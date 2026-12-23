@@ -1,0 +1,256 @@
+package acp_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/skoowoo/axle/acp"
+	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/tool"
+)
+
+type echoProvider struct{}
+
+func (echoProvider) ID() string { return "echo" }
+
+func (echoProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) { return nil, nil }
+
+func (echoProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+	text := "echo: " + req.Messages[len(req.Messages)-1].Text()
+	return &oneShotStream{
+		evs: []agent.ModelEvent{
+			{Type: agent.ModelEventTextDelta, Delta: text},
+			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		},
+	}, nil
+}
+
+type oneShotStream struct {
+	evs []agent.ModelEvent
+	i   int
+}
+
+func (s *oneShotStream) Next() (agent.ModelEvent, error) {
+	if s.i >= len(s.evs) {
+		return agent.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.i]
+	s.i++
+	return ev, nil
+}
+
+func (s *oneShotStream) Close() error { return nil }
+
+func TestACPInitializeNewPrompt(t *testing.T) {
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-1","prompt":[{"type":"text","text":"hello acp"}]}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+		ag, err := agent.New(
+			agent.WithProvider(echoProvider{}),
+			agent.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}, strings.NewReader(input), &out)
+
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	raw := out.String()
+	if !strings.Contains(raw, `"agentInfo":{"name":"axle"`) {
+		t.Fatalf("missing initialize agentInfo: %s", raw)
+	}
+	if !strings.Contains(raw, `"sessionId":"sess-1"`) {
+		t.Fatalf("missing session/new result: %s", raw)
+	}
+	if !strings.Contains(raw, `"echo: hello acp"`) {
+		t.Fatalf("missing streamed agent_message_chunk: %s", raw)
+	}
+	if !strings.Contains(raw, `"stopReason":"end_turn"`) {
+		t.Fatalf("missing prompt stopReason: %s", raw)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid json line %q: %v", line, err)
+		}
+	}
+}
+
+func TestACPLoadReplaysHistory(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+		ag, err := agent.New(
+			agent.WithProvider(echoProvider{}),
+			agent.WithSessionStore(store),
+			agent.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+
+	var first bytes.Buffer
+	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-load"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-load","prompt":[{"type":"text","text":"hello load"}]}}`,
+	}, "\n")+"\n"), &first)
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	var second bytes.Buffer
+	srv = acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"sess-load","cwd":"/tmp","mcpServers":[]}}`,
+	}, "\n")+"\n"), &second)
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("load Serve: %v", err)
+	}
+	raw := second.String()
+	if !strings.Contains(raw, `"sessionUpdate":"user_message_chunk"`) || !strings.Contains(raw, "hello load") {
+		t.Fatalf("expected history replay, got: %s", raw)
+	}
+}
+
+func TestACPCancelRepliesWhenIDPresent(t *testing.T) {
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-cancel"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/cancel","params":{"sessionId":"sess-cancel"}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+		ag, err := agent.New(agent.WithProvider(echoProvider{}), agent.WithEventSink(cfg.Sink))
+		return ag, nil, err
+	}, strings.NewReader(input), &out)
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if !strings.Contains(out.String(), `"id":3`) {
+		t.Fatalf("expected cancel reply, got: %s", out.String())
+	}
+}
+
+type blockProvider struct {
+	started chan struct{}
+}
+
+func (blockProvider) ID() string { return "block" }
+func (blockProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
+	return nil, nil
+}
+func (p blockProvider) Stream(ctx context.Context, _ agent.ModelRequest) (agent.ModelStream, error) {
+	select {
+	case <-p.started:
+	default:
+		close(p.started)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestACPRejectsConcurrentPrompt(t *testing.T) {
+	started := make(chan struct{})
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+		ag, err := agent.New(agent.WithProvider(blockProvider{started: started}), agent.WithEventSink(cfg.Sink))
+		return ag, nil, err
+	}
+
+	pr, pw := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- acp.NewServer("0.1.0-test", factory, pr, &out).Serve(context.Background())
+	}()
+
+	write := func(line string) {
+		if _, err := io.WriteString(pw, line+"\n"); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	}
+	write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-busy"}}}`)
+	write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-busy","prompt":[{"type":"text","text":"one"}]}}`)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first prompt did not start")
+	}
+	write(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-busy","prompt":[{"type":"text","text":"two"}]}}`)
+	write(`{"jsonrpc":"2.0","id":5,"method":"session/cancel","params":{"sessionId":"sess-busy"}}`)
+	_ = pw.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	raw := out.String()
+	if !strings.Contains(raw, "session is busy") {
+		t.Fatalf("expected busy rejection, got: %s", raw)
+	}
+}
+
+type writeProvider struct{}
+
+func (writeProvider) ID() string { return "write" }
+func (writeProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
+	return nil, nil
+}
+func (writeProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+	for _, m := range req.Messages {
+		if m.Role == agent.RoleTool {
+			return &oneShotStream{evs: []agent.ModelEvent{
+				{Type: agent.ModelEventTextDelta, Delta: "after tool"},
+				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+			}}, nil
+		}
+	}
+	return &oneShotStream{evs: []agent.ModelEvent{
+		{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{
+			ID: "w1", Name: "write", Input: json.RawMessage(`{"path":"/blocked.md","content":"nope"}`),
+		}},
+		{Type: agent.ModelEventDone, StopReason: "tool_use"},
+	}}, nil
+}
+
+func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
+	memFS := sandbox.NewMemFS(nil)
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mode","permissionMode":"bypass"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"sess-mode","modeId":"readonly"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-mode","prompt":[{"type":"text","text":"write"}]}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+		ag, err := agent.New(
+			agent.WithProvider(writeProvider{}),
+			agent.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+			agent.WithPermissionPolicy(permission.New(cfg.PermissionMode)),
+			agent.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}, strings.NewReader(input), &out)
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if len(memFS.Snapshot()) != 0 {
+		t.Fatalf("expected set_mode readonly to block writes, files=%v output=%s", memFS.Snapshot(), out.String())
+	}
+}

@@ -1,0 +1,184 @@
+package agent
+
+import (
+	"encoding/json"
+	"time"
+)
+
+type Role string
+
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+type BlockType string
+
+const (
+	BlockText       BlockType = "text"
+	BlockThought    BlockType = "thought"
+	BlockImage      BlockType = "image"
+	BlockToolCall   BlockType = "tool_call"
+	BlockToolResult BlockType = "tool_result"
+)
+
+type ReasoningEffort string
+
+const (
+	ReasoningDefault ReasoningEffort = "default"
+	ReasoningOff     ReasoningEffort = "off"
+	ReasoningMinimal ReasoningEffort = "minimal"
+	ReasoningLow     ReasoningEffort = "low"
+	ReasoningMedium  ReasoningEffort = "medium"
+	ReasoningHigh    ReasoningEffort = "high"
+	ReasoningXHigh   ReasoningEffort = "xhigh"
+	ReasoningMax     ReasoningEffort = "max"
+)
+
+type Location struct {
+	Path   string `json:"path"`
+	Action string `json:"action,omitempty"` // "read" | "write"
+	Line   int    `json:"line,omitempty"`
+}
+
+type ToolCall struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
+	Meta  map[string]any  `json:"meta,omitempty"`
+}
+
+type ToolResult struct {
+	ToolCallID string         `json:"toolCallId"`
+	Name       string         `json:"name,omitempty"`
+	Content    string         `json:"content"`
+	IsError    bool           `json:"isError,omitempty"`
+	Locations  []Location     `json:"locations,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
+}
+
+type ContentBlock struct {
+	Type       BlockType   `json:"type"`
+	Text       string      `json:"text,omitempty"`
+	Thought    string      `json:"thought,omitempty"`
+	Signature  string      `json:"signature,omitempty"` // provider thinking signature
+	MimeType   string      `json:"mimeType,omitempty"`
+	ImageData  string      `json:"imageData,omitempty"` // base64
+	ImagePath  string      `json:"imagePath,omitempty"`
+	ToolCall   *ToolCall   `json:"toolCall,omitempty"`
+	ToolResult *ToolResult `json:"toolResult,omitempty"`
+}
+
+func TextBlock(text string) ContentBlock {
+	return ContentBlock{Type: BlockText, Text: text}
+}
+
+func ThoughtBlock(thought string) ContentBlock {
+	return ContentBlock{Type: BlockThought, Thought: thought}
+}
+
+func ImageBase64Block(mimeType, b64 string) ContentBlock {
+	return ContentBlock{Type: BlockImage, MimeType: mimeType, ImageData: b64}
+}
+
+type Usage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+}
+
+func (u Usage) Total() int {
+	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+func (u *Usage) Add(o Usage) {
+	u.InputTokens += o.InputTokens
+	u.OutputTokens += o.OutputTokens
+	u.CacheReadTokens += o.CacheReadTokens
+	u.CacheWriteTokens += o.CacheWriteTokens
+}
+
+type Message struct {
+	ID        string         `json:"id,omitempty"`
+	Role      Role           `json:"role"`
+	Blocks    []ContentBlock `json:"blocks"`
+	Model     string         `json:"model,omitempty"`
+	Usage     *Usage         `json:"usage,omitempty"`
+	CreatedAt time.Time      `json:"createdAt"`
+	Meta      map[string]any `json:"meta,omitempty"`
+}
+
+func (m Message) Text() string {
+	var out string
+	for _, b := range m.Blocks {
+		if b.Type == BlockText {
+			out += b.Text
+		}
+	}
+	return out
+}
+
+func (m Message) ToolCalls() []ToolCall {
+	var out []ToolCall
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolCall && b.ToolCall != nil {
+			out = append(out, *b.ToolCall)
+		}
+	}
+	return out
+}
+
+type RecordKind string
+
+const (
+	RecordMessage RecordKind = "message"
+	RecordCompact RecordKind = "compact"
+	RecordMeta    RecordKind = "meta"
+)
+
+// Record is one immutable node in an append-only session log.
+type Record struct {
+	ID        string         `json:"id"`
+	ParentID  string         `json:"parentId,omitempty"`
+	Kind      RecordKind     `json:"kind"`
+	Message   *Message       `json:"message,omitempty"`
+	Summary   string         `json:"summary,omitempty"`
+	KeepFrom  string         `json:"keepFrom,omitempty"` // live-tail record that must stay visible after compact
+	CreatedAt time.Time      `json:"createdAt"`
+	Meta      map[string]any `json:"meta,omitempty"`
+}
+
+type EventType string
+
+const (
+	EventRunStart     EventType = "run_start"
+	EventStepStart    EventType = "step_start"
+	EventTextDelta    EventType = "text_delta"
+	EventThoughtDelta EventType = "thought_delta"
+	EventToolStart    EventType = "tool_start"
+	EventToolEnd      EventType = "tool_end"
+	EventCompactStart EventType = "compact_start"
+	EventCompactEnd   EventType = "compact_end"
+	EventUsage        EventType = "usage"
+	EventStatus       EventType = "status"
+	EventError        EventType = "error"
+	EventRunEnd       EventType = "run_end"
+)
+
+type Event struct {
+	Type       EventType      `json:"type"`
+	SessionID  string         `json:"sessionId,omitempty"`
+	Step       int            `json:"step,omitempty"`
+	Delta      string         `json:"delta,omitempty"`
+	Status     string         `json:"status,omitempty"`
+	ToolCall   *ToolCall      `json:"toolCall,omitempty"`
+	ToolResult *ToolResult    `json:"toolResult,omitempty"`
+	Usage      *Usage         `json:"usage,omitempty"`
+	DurationMs int64          `json:"durationMs,omitempty"`
+	TTFTMs     int64          `json:"ttftMs,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	StopReason string         `json:"stopReason,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
+}

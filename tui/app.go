@@ -1,0 +1,596 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"github.com/google/uuid"
+	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/session"
+)
+
+type Config struct {
+	Agent          *agent.Agent
+	Router         *provider.Router
+	Store          *session.JSONLStore
+	Bridge         *Bridge
+	Cwd            string
+	SessionID      string
+	Model          string
+	Reasoning      agent.ReasoningEffort
+	PermissionMode string
+	OnModelChange  func(model string) error
+}
+
+type App struct {
+	cfg    Config
+	theme  Theme
+	width  int
+	height int
+
+	composer composer
+	run      runView
+	spin     spinner.Model
+	picker   *Picker
+
+	cachedModels    []agent.ModelInfo
+	lastInputTokens int
+	lastCacheRead   int
+	lastTotalIn     int
+	lastCtrlC       time.Time
+	cursorNonce     bool
+}
+
+func NewApp(cfg Config) *App {
+	if cfg.SessionID == "" {
+		cfg.SessionID = uuid.NewString()
+	}
+	if cfg.Reasoning == "" {
+		cfg.Reasoning = agent.ReasoningDefault
+	}
+	th := DefaultTheme()
+	sp := spinner.New()
+	sp.Spinner = spinner.MiniDot
+
+	return &App{
+		cfg:      cfg,
+		theme:    th,
+		width:    80,
+		height:   24,
+		composer: newComposer(th),
+		run:      newRunView(),
+		spin:     sp,
+	}
+}
+
+func Run(cfg Config) error {
+	app := NewApp(cfg)
+	fmt.Println(app.banner())
+	p := tea.NewProgram(app)
+	if cfg.Bridge != nil {
+		cfg.Bridge.Attach(p)
+	}
+	_, err := p.Run()
+	return err
+}
+
+func (a *App) Init() tea.Cmd {
+	return tea.Batch(
+		a.spin.Tick,
+		tea.RequestBackgroundColor,
+		a.fetchModelsCmd(false),
+		a.loadHistoryCmd(a.cfg.SessionID, ""),
+	)
+}
+
+func (a *App) banner() string {
+	return fmt.Sprintf("%s  %s  %s",
+		a.theme.Bold.Render("axle"),
+		a.theme.Muted.Render(shortenHome(a.cfg.Cwd)),
+		a.theme.Badge.Render(strings.ToUpper(a.cfg.PermissionMode)),
+	)
+}
+
+// println prints above the inline view and schedules a follow-up frame so Bubble Tea v2
+// restores the hardware cursor from (0,0) back into the focused input box.
+func (a *App) println(s string) tea.Cmd {
+	return tea.Sequence(
+		tea.Println(s),
+		tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return cursorSyncMsg{} }),
+	)
+}
+
+func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case cursorSyncMsg:
+		// Break Bubble Tea v2's viewEquals fast-path so flushLocked runs MoveTo after insertAbove.
+		a.cursorNonce = !a.cursorNonce
+		return a, nil
+
+	case tea.BackgroundColorMsg:
+		a.theme = NewTheme(msg.IsDark())
+		a.composer.SetTheme(a.theme)
+		return a, nil
+
+	case tea.WindowSizeMsg:
+		a.width, a.height = msg.Width, msg.Height
+		a.composer.SetWidth(msg.Width)
+		return a, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		a.spin, cmd = a.spin.Update(msg)
+		return a, cmd
+
+	case modelsLoadedMsg:
+		if msg.Err == nil && len(msg.Models) > 0 {
+			a.cachedModels = msg.Models
+		}
+		if msg.Open {
+			return a, a.openModelPicker()
+		}
+		return a, nil
+
+	case sessionsLoadedMsg:
+		if msg.Open {
+			a.openSessionPicker(msg.Sessions)
+		}
+		return a, nil
+
+	case historyLoadedMsg:
+		if msg.Err != nil {
+			return a, a.println(a.theme.Warning.Render("· failed to load session: " + msg.Err.Error()))
+		}
+		out := formatHistory(msg.Records, a.theme, a.width)
+		if msg.Announce != "" {
+			if out != "" {
+				out = msg.Announce + "\n" + out
+			} else {
+				out = msg.Announce
+			}
+		}
+		if out == "" {
+			return a, nil
+		}
+		return a, a.println(out)
+
+	case compactDoneMsg:
+		if msg.Err != nil {
+			return a, a.println(a.theme.Danger.Render("· compact failed: " + msg.Err.Error()))
+		}
+		return a, a.println(a.theme.Muted.Render("· context compacted"))
+
+	case approvalReqMsg:
+		req := msg
+		a.run.pending = &req
+		a.composer.Blur()
+		return a, nil
+
+	case agentEventMsg:
+		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width); line != "" {
+			return a, a.println(line)
+		}
+		return a, nil
+
+	case runDoneMsg:
+		if msg.Err == nil && msg.Result != nil && msg.Result.TotalUsage.Total() > 0 {
+			a.lastInputTokens = msg.Result.LastInputTokens
+			a.lastCacheRead = msg.Result.TotalUsage.CacheReadTokens
+			a.lastTotalIn = msg.Result.TotalUsage.InputTokens
+		}
+		out := a.run.Finish(msg.Result, msg.Err, a.theme, a.width)
+		if a.picker == nil {
+			a.composer.Focus()
+		}
+		if out == "" {
+			return a, nil
+		}
+		return a, a.println(out)
+
+	case tea.KeyPressMsg:
+		return a.handleKey(msg)
+	}
+
+	if a.picker == nil && a.run.pending == nil {
+		return a, a.composer.UpdateNonKey(msg)
+	}
+	return a, nil
+}
+
+func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if a.run.HandleApprovalKey(msg.String()) {
+		if a.run.pending == nil {
+			a.composer.Focus()
+		}
+		return a, nil
+	}
+
+	if a.picker != nil {
+		chosen, closed := a.picker.Update(msg)
+		if closed {
+			kind := a.picker.Kind
+			a.picker = nil
+			a.composer.Focus()
+			if chosen != nil {
+				return a, a.applyPickerChoice(kind, *chosen)
+			}
+		}
+		return a, nil
+	}
+
+	switch msg.String() {
+	case "ctrl+c":
+		if a.run.running {
+			a.run.Cancel()
+			return a, nil
+		}
+		if strings.TrimSpace(a.composer.Value()) != "" {
+			a.composer.Reset()
+			return a, nil
+		}
+		if time.Since(a.lastCtrlC) < 2*time.Second {
+			return a, tea.Quit
+		}
+		a.lastCtrlC = time.Now()
+		return a, a.println(a.theme.Muted.Render("· press Ctrl+C again to quit"))
+
+	case "ctrl+d":
+		if !a.run.running && strings.TrimSpace(a.composer.Value()) == "" {
+			return a, tea.Quit
+		}
+
+	case "ctrl+k":
+		if !a.run.running {
+			if len(a.cachedModels) > 0 {
+				return a, a.openModelPicker()
+			}
+			return a, a.fetchModelsCmd(true)
+		}
+
+	case "ctrl+r":
+		if !a.run.running {
+			return a, a.fetchSessionsCmd(true)
+		}
+
+	case "ctrl+t":
+		a.run.showThought = !a.run.showThought
+		if a.run.lastThought != "" && a.run.showThought {
+			return a, a.println(a.theme.Thought.Render(a.run.lastThought) + "\n")
+		}
+		return a, nil
+
+	case "ctrl+o":
+		a.run.showTool = !a.run.showTool
+		if a.run.lastTool != "" && a.run.showTool {
+			return a, a.println(a.theme.Muted.Render(a.run.lastTool) + "\n")
+		}
+		return a, nil
+
+	case "ctrl+l":
+		return a, tea.ClearScreen
+	}
+
+	if a.run.running {
+		return a, nil
+	}
+	submitted, cmd := a.composer.HandleKey(msg)
+	if submitted != "" {
+		if strings.HasPrefix(submitted, "/") {
+			return a, a.handleSlash(submitted)
+		}
+		return a, a.startRun(submitted)
+	}
+	return a, cmd
+}
+
+func (a *App) handleSlash(raw string) tea.Cmd {
+	fields := strings.Fields(raw)
+	switch fields[0] {
+	case "/exit", "/quit":
+		return tea.Quit
+	case "/clear":
+		return tea.ClearScreen
+	case "/help":
+		var sb strings.Builder
+		sb.WriteString(a.theme.Bold.Render("Commands & Shortcuts") + "\n")
+		for _, c := range slashCommands {
+			fmt.Fprintf(&sb, "  %-14s %s\n", a.theme.Accent.Render(c.Name), a.theme.Muted.Render(c.Desc))
+		}
+		return a.println(strings.TrimRight(sb.String(), "\n"))
+	case "/new":
+		a.cfg.SessionID = uuid.NewString()
+		a.lastInputTokens = 0
+		return a.println(a.theme.Muted.Render("· new session → " + a.cfg.SessionID[:8]))
+	case "/model":
+		if len(fields) >= 2 {
+			return a.switchModel(fields[1], 0)
+		}
+		if len(a.cachedModels) > 0 {
+			return a.openModelPicker()
+		}
+		return a.fetchModelsCmd(true)
+	case "/resume":
+		return a.fetchSessionsCmd(true)
+	case "/compact":
+		return a.compactCmd()
+	case "/reasoning":
+		if len(fields) >= 2 {
+			a.cfg.Reasoning = agent.ReasoningEffort(fields[1])
+			return a.println(a.theme.Muted.Render("· reasoning → " + string(a.cfg.Reasoning)))
+		}
+		levels := []string{"default", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
+		items := make([]PickerItem, 0, len(levels))
+		for _, lv := range levels {
+			items = append(items, PickerItem{ID: lv, Title: lv, Current: string(a.cfg.Reasoning) == lv})
+		}
+		a.openPicker(NewPicker(PickerReasoning, "Reasoning Effort", items))
+		return nil
+	default:
+		return a.println(a.theme.Warning.Render("· unknown command: " + fields[0] + " (try /help)"))
+	}
+}
+
+func (a *App) startRun(prompt string) tea.Cmd {
+	runCtx, cancel := context.WithCancel(context.Background())
+	a.run.Start(cancel)
+
+	userEcho := "\n" + a.theme.UserBar.Render(prompt) + "\n"
+	runCmd := func() tea.Msg {
+		res, err := a.cfg.Agent.Run(runCtx, agent.RunInput{
+			SessionID: a.cfg.SessionID,
+			Blocks:    []agent.ContentBlock{agent.TextBlock(prompt)},
+			Model:     a.cfg.Model,
+			Reasoning: a.cfg.Reasoning,
+		})
+		return runDoneMsg{Result: res, Err: err}
+	}
+	return tea.Batch(tea.Println(userEcho), runCmd)
+}
+
+func (a *App) openPicker(p *Picker) {
+	a.picker = p
+	a.composer.Blur()
+}
+
+func (a *App) openModelPicker() tea.Cmd {
+	if len(a.cachedModels) == 0 {
+		return a.println(a.theme.Warning.Render("· no configured providers found; set DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY"))
+	}
+	items := make([]PickerItem, 0, len(a.cachedModels))
+	for _, m := range a.cachedModels {
+		var tags []string
+		if m.ContextWindow > 0 {
+			tags = append(tags, formatTokens(m.ContextWindow))
+		}
+		if m.Vision {
+			tags = append(tags, "vision")
+		}
+		if m.Reasoning {
+			tags = append(tags, "reasoning")
+		}
+		items = append(items, PickerItem{
+			ID:      m.ID,
+			Title:   m.ID,
+			Meta:    strings.Join(tags, " · "),
+			Current: m.ID == a.cfg.Model,
+			Payload: m,
+		})
+	}
+	a.openPicker(NewPicker(PickerModel, "Select Model", items))
+	return nil
+}
+
+func (a *App) openSessionPicker(sessions []session.SessionSummary) {
+	items := make([]PickerItem, 0, len(sessions))
+	for _, s := range sessions {
+		short := s.ID
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		meta := s.UpdatedAt.Format("01-02 15:04")
+		if s.Preview != "" {
+			meta += " · " + s.Preview
+		}
+		items = append(items, PickerItem{
+			ID:      s.ID,
+			Title:   short,
+			Meta:    meta,
+			Current: s.ID == a.cfg.SessionID,
+		})
+	}
+	a.openPicker(NewPicker(PickerSession, "Resume Session", items))
+}
+
+func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
+	switch kind {
+	case PickerModel:
+		cw := 0
+		if m, ok := item.Payload.(agent.ModelInfo); ok {
+			cw = m.ContextWindow
+		}
+		return a.switchModel(item.ID, cw)
+	case PickerSession:
+		a.cfg.SessionID = item.ID
+		a.lastInputTokens = 0
+		return a.loadHistoryCmd(item.ID, a.theme.Muted.Render("· session → "+item.Title))
+	case PickerReasoning:
+		a.cfg.Reasoning = agent.ReasoningEffort(item.ID)
+		return a.println(a.theme.Muted.Render("· reasoning → " + item.ID))
+	}
+	return nil
+}
+
+func (a *App) switchModel(id string, contextWindow int) tea.Cmd {
+	a.cfg.Model = id
+	if contextWindow <= 0 && a.cfg.Router != nil {
+		if info, ok := a.cfg.Router.LookupModel(context.Background(), id); ok {
+			contextWindow = info.ContextWindow
+		}
+	}
+	if contextWindow > 0 && a.cfg.Agent != nil {
+		a.cfg.Agent.SetContextWindow(contextWindow)
+	}
+	if a.cfg.OnModelChange != nil {
+		if err := a.cfg.OnModelChange(id); err != nil {
+			return a.println(a.theme.Warning.Render("· model → " + id + " (save failed: " + err.Error() + ")"))
+		}
+	}
+	return a.println(a.theme.Muted.Render("· model → " + id))
+}
+
+func (a *App) fetchModelsCmd(open bool) tea.Cmd {
+	return func() tea.Msg {
+		if a.cfg.Router == nil {
+			return modelsLoadedMsg{Open: open}
+		}
+		list, err := a.cfg.Router.ListModels(context.Background())
+		return modelsLoadedMsg{Models: list, Err: err, Open: open}
+	}
+}
+
+func (a *App) fetchSessionsCmd(open bool) tea.Cmd {
+	return func() tea.Msg {
+		if a.cfg.Store == nil {
+			return sessionsLoadedMsg{Open: open}
+		}
+		list, err := a.cfg.Store.ListSessions()
+		return sessionsLoadedMsg{Sessions: list, Err: err, Open: open}
+	}
+}
+
+func (a *App) loadHistoryCmd(sessionID, announce string) tea.Cmd {
+	return func() tea.Msg {
+		if a.cfg.Agent == nil || sessionID == "" {
+			return historyLoadedMsg{SessionID: sessionID, Announce: announce}
+		}
+		recs, err := a.cfg.Agent.LoadSession(context.Background(), sessionID)
+		return historyLoadedMsg{SessionID: sessionID, Records: recs, Err: err, Announce: announce}
+	}
+}
+
+func (a *App) compactCmd() tea.Cmd {
+	return func() tea.Msg {
+		if a.cfg.Agent == nil {
+			return compactDoneMsg{Err: fmt.Errorf("agent is not configured")}
+		}
+		summary, err := a.cfg.Agent.Compact(context.Background(), a.cfg.SessionID, a.cfg.Model)
+		return compactDoneMsg{Summary: summary, Err: err}
+	}
+}
+
+func formatHistory(records []agent.Record, th Theme, width int) string {
+	var blocks []string
+	for _, rec := range records {
+		if rec.Kind == agent.RecordCompact && rec.Summary != "" {
+			blocks = append(blocks, th.Muted.Render("✦ "+rec.Summary))
+			continue
+		}
+		if rec.Kind != agent.RecordMessage || rec.Message == nil {
+			continue
+		}
+		switch rec.Message.Role {
+		case agent.RoleUser:
+			if text := rec.Message.Text(); text != "" {
+				blocks = append(blocks, th.UserBar.Render(text))
+			}
+		case agent.RoleAssistant:
+			if text := rec.Message.Text(); text != "" {
+				blocks = append(blocks, RenderMarkdown(text, th, width))
+			}
+		case agent.RoleTool:
+			for _, b := range rec.Message.Blocks {
+				if b.ToolResult == nil {
+					continue
+				}
+				mark := th.Success.Render("  ✓ ")
+				if b.ToolResult.IsError {
+					mark = th.Danger.Render("  ✗ ")
+				}
+				blocks = append(blocks, mark+b.ToolResult.Name)
+			}
+		}
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func (a *App) View() tea.View {
+	var sections []string
+	var cursor *tea.Cursor
+
+	prefixRows := func() int {
+		rows := 0
+		for _, s := range sections {
+			rows += strings.Count(s, "\n") + 1
+		}
+		return rows
+	}
+
+	if live := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width); live != "" {
+		sections = append(sections, live)
+	}
+
+	if a.picker != nil {
+		top := prefixRows()
+		sections = append(sections, a.picker.View(a.theme, a.width))
+		if c := a.picker.CursorPos(); c != nil {
+			c.Position.X += 2
+			c.Position.Y += top + 1
+			cursor = c
+		}
+	} else if a.run.pending == nil && !a.run.running {
+		top := prefixRows()
+		viewStr, c := a.composer.View(a.theme, a.width)
+		sections = append(sections, viewStr)
+		if c != nil {
+			c.Position.Y += top
+			cursor = c
+		}
+	}
+
+	sections = append(sections, a.statusBar())
+	v := tea.NewView(strings.Join(sections, "\n"))
+	v.Cursor = cursor
+	return v
+}
+
+func (a *App) statusBar() string {
+	dot := a.theme.Success.Render("●")
+	if a.run.running {
+		dot = a.theme.Accent.Render("●")
+	}
+	cw := 0
+	if a.cfg.Agent != nil {
+		cw = a.cfg.Agent.ContextWindow()
+	}
+	ctxStr := fmt.Sprintf("ctx %s/%s", formatTokens(a.lastInputTokens), formatTokens(cw))
+	if cw > 0 && a.lastInputTokens > 0 {
+		pct := float64(a.lastInputTokens) / float64(cw)
+		switch {
+		case pct >= 0.85:
+			ctxStr = a.theme.Danger.Render(ctxStr)
+		case pct >= 0.70:
+			ctxStr = a.theme.Warning.Render(ctxStr)
+		}
+	}
+	parts := []string{dot + " " + a.cfg.Model}
+	if a.cfg.Reasoning != "" && a.cfg.Reasoning != agent.ReasoningDefault {
+		parts = append(parts, "reasoning:"+string(a.cfg.Reasoning))
+	}
+	parts = append(parts, ctxStr)
+	if a.lastTotalIn > 0 && a.lastCacheRead > 0 {
+		parts = append(parts, fmt.Sprintf("cache %d%%", a.lastCacheRead*100/a.lastTotalIn))
+	}
+	if a.run.running {
+		parts = append(parts, "Ctrl+C stop")
+	}
+	bar := a.theme.StatusBar.Render(strings.Join(parts, " · "))
+	if a.cursorNonce {
+		bar += " "
+	}
+	return bar
+}

@@ -1,0 +1,80 @@
+package session
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/skoowoo/axle/agent"
+)
+
+func TestLoadRejectsCorruptLine(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.OpenOrCreate(context.Background(), "t1", agent.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("{not-json\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := store.Load(context.Background(), id); err == nil {
+		t.Fatal("expected corrupt session to fail")
+	}
+}
+
+func TestSessionPreviewLatestAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	id1, err := store.OpenOrCreate(ctx, "s1", agent.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, id1, agent.Record{
+		Kind: agent.RecordMessage,
+		Message: &agent.Message{
+			Role:   agent.RoleUser,
+			Blocks: []agent.ContentBlock{agent.TextBlock("  hello   world\nsecond line  ")},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := store.ListSessions()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListSessions = %v, %v", list, err)
+	}
+	if list[0].Preview != "hello world second line" {
+		t.Fatalf("preview = %q, want %q", list[0].Preview, "hello world second line")
+	}
+
+	latest, err := store.LatestSessionID()
+	if err != nil || latest != id1 {
+		t.Fatalf("LatestSessionID = %q, %v; want %q", latest, err, id1)
+	}
+
+	if err := store.Delete(id1); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := store.Delete("missing"); err == nil {
+		t.Fatal("expected deleting missing session to fail")
+	}
+	if latest, err := store.LatestSessionID(); err != nil || latest != "" {
+		t.Fatalf("LatestSessionID after delete = %q, %v", latest, err)
+	}
+}

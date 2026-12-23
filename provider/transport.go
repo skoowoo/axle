@@ -1,0 +1,236 @@
+package provider
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/skoowoo/axle/agent"
+)
+
+// AuthProvider supplies credentials dynamically (env, static key, OAuth refresh, KMS, etc.).
+type AuthProvider interface {
+	Apply(ctx context.Context, req *http.Request) error
+}
+
+type AuthFunc func(ctx context.Context, req *http.Request) error
+
+func (f AuthFunc) Apply(ctx context.Context, req *http.Request) error { return f(ctx, req) }
+
+func BearerAuth(providerID, key string) AuthProvider {
+	return AuthFunc(func(_ context.Context, req *http.Request) error {
+		if key == "" {
+			return &APIError{Provider: providerID, Kind: ErrAuth, Message: "API key is not configured"}
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		return nil
+	})
+}
+
+func OptionalBearerAuth(key string) AuthProvider {
+	return AuthFunc(func(_ context.Context, req *http.Request) error {
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		return nil
+	})
+}
+
+func HeaderAuth(providerID, header, key string) AuthProvider {
+	return AuthFunc(func(_ context.Context, req *http.Request) error {
+		if key == "" {
+			return &APIError{Provider: providerID, Kind: ErrAuth, Message: "API key is not configured"}
+		}
+		req.Header.Set(header, key)
+		return nil
+	})
+}
+
+type EncodedRequest struct {
+	Method  string
+	Path    string // relative to BaseURL
+	Query   string
+	Headers map[string]string
+	Body    []byte
+}
+
+// WireCodec abstracts protocol serialization/deserialization so providers share the HTTP/SSE transport.
+type WireCodec interface {
+	EncodeRequest(req agent.ModelRequest) (EncodedRequest, error)
+	DecodeStream(body io.ReadCloser) agent.ModelStream
+}
+
+// ModelListCodec is an optional WireCodec extension for live model discovery.
+type ModelListCodec interface {
+	EncodeListModels() EncodedRequest
+	DecodeListModels(body []byte) ([]agent.ModelInfo, error)
+}
+
+type Spec struct {
+	ID           string
+	BaseURL      string
+	DefaultModel string
+	Headers      map[string]string
+	Models       []agent.ModelInfo
+	Auth         AuthProvider
+	Codec        WireCodec
+	HTTPClient   *http.Client
+}
+
+// HTTPProvider implements agent.Provider by composing Spec + WireCodec + AuthProvider.
+type HTTPProvider struct {
+	spec Spec
+}
+
+func defaultHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 60 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+		},
+	}
+}
+
+func NewHTTPProvider(spec Spec) *HTTPProvider {
+	spec.BaseURL = strings.TrimRight(spec.BaseURL, "/")
+	if spec.HTTPClient == nil {
+		spec.HTTPClient = defaultHTTPClient()
+	}
+	return &HTTPProvider{spec: spec}
+}
+
+func (p *HTTPProvider) ID() string { return p.spec.ID }
+
+func (p *HTTPProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
+	fallback := make([]agent.ModelInfo, len(p.spec.Models))
+	copy(fallback, p.spec.Models)
+
+	lister, ok := p.spec.Codec.(ModelListCodec)
+	if !ok {
+		return fallback, nil
+	}
+
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	enc := lister.EncodeListModels()
+	method := enc.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	url := p.spec.BaseURL + enc.Path
+	if enc.Query != "" {
+		url += "?" + enc.Query
+	}
+	httpReq, err := http.NewRequestWithContext(listCtx, method, url, nil)
+	if err != nil {
+		return fallback, nil
+	}
+	for k, v := range p.spec.Headers {
+		httpReq.Header.Set(k, v)
+	}
+	for k, v := range enc.Headers {
+		httpReq.Header.Set(k, v)
+	}
+	if p.spec.Auth != nil {
+		if err := p.spec.Auth.Apply(listCtx, httpReq); err != nil {
+			return fallback, nil
+		}
+	}
+
+	resp, err := p.spec.HTTPClient.Do(httpReq)
+	if err != nil {
+		return fallback, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fallback, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return fallback, nil
+	}
+	live, err := lister.DecodeListModels(body)
+	if err != nil || len(live) == 0 {
+		return fallback, nil
+	}
+
+	known := make(map[string]agent.ModelInfo, len(fallback))
+	for _, m := range fallback {
+		known[m.ID] = m
+	}
+	seen := make(map[string]bool, len(live)+len(fallback))
+	for i := range live {
+		live[i].Provider = p.spec.ID
+		if k, ok := known[live[i].ID]; ok {
+			if live[i].Label == "" || live[i].Label == live[i].ID {
+				live[i].Label = k.Label
+			}
+			if live[i].ContextWindow == 0 {
+				live[i].ContextWindow = k.ContextWindow
+			}
+			live[i].Vision = live[i].Vision || k.Vision
+			live[i].Reasoning = live[i].Reasoning || k.Reasoning
+		}
+		if live[i].Label == "" {
+			live[i].Label = live[i].ID
+		}
+		seen[live[i].ID] = true
+	}
+	for _, m := range fallback {
+		if !seen[m.ID] {
+			live = append(live, m)
+		}
+	}
+	return live, nil
+}
+
+func (p *HTTPProvider) Stream(ctx context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+	if req.Model == "" || req.Model == "default" {
+		req.Model = p.spec.DefaultModel
+	}
+	enc, err := p.spec.Codec.EncodeRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	method := enc.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	url := p.spec.BaseURL + enc.Path
+	if enc.Query != "" {
+		url += "?" + enc.Query
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(enc.Body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	for k, v := range p.spec.Headers {
+		httpReq.Header.Set(k, v)
+	}
+	for k, v := range enc.Headers {
+		httpReq.Header.Set(k, v)
+	}
+	if p.spec.Auth != nil {
+		if err := p.spec.Auth.Apply(ctx, httpReq); err != nil {
+			return nil, err
+		}
+	}
+
+	resp, err := p.spec.HTTPClient.Do(httpReq)
+	if err != nil {
+		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		return nil, classifyHTTPError(p.spec.ID, resp.StatusCode, readErrorBody(resp.Body))
+	}
+	return p.spec.Codec.DecodeStream(resp.Body), nil
+}

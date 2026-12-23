@@ -1,0 +1,273 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+type ModelInfo struct {
+	ID            string `json:"id"`
+	Provider      string `json:"provider"`
+	Label         string `json:"label"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+	Vision        bool   `json:"vision,omitempty"`
+	Reasoning     bool   `json:"reasoning,omitempty"`
+}
+
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"inputSchema"`
+	ReadOnly    bool            `json:"readOnly,omitempty"`
+}
+
+// SystemPrompt separates stable cacheable prefix from per-turn dynamic suffix.
+type SystemPrompt struct {
+	StaticPrefix  string
+	DynamicSuffix string
+}
+
+type ModelRequest struct {
+	Model     string
+	System    SystemPrompt
+	Messages  []Message
+	Tools     []ToolSpec
+	Reasoning ReasoningEffort
+	MaxTokens int
+	Meta      map[string]any
+}
+
+type ModelEventType string
+
+const (
+	ModelEventTextDelta    ModelEventType = "text_delta"
+	ModelEventThoughtDelta ModelEventType = "thought_delta"
+	ModelEventToolCall     ModelEventType = "tool_call"
+	ModelEventUsage        ModelEventType = "usage"
+	ModelEventDone         ModelEventType = "done"
+)
+
+type ModelEvent struct {
+	Type       ModelEventType
+	Delta      string
+	Signature  string
+	ToolCall   *ToolCall
+	Usage      *Usage
+	StopReason string
+}
+
+type ModelStream interface {
+	Next() (ModelEvent, error) // io.EOF when finished
+	Close() error
+}
+
+type Provider interface {
+	ID() string
+	Stream(ctx context.Context, req ModelRequest) (ModelStream, error)
+	ListModels(ctx context.Context) ([]ModelInfo, error)
+}
+
+type StreamFunc func(ctx context.Context, req ModelRequest) (ModelStream, error)
+
+type ModelInterceptor func(next StreamFunc) StreamFunc
+
+type RetryDecision struct {
+	Retry bool
+	Delay time.Duration
+}
+
+type RetryPolicy interface {
+	Decide(attempt int, err error) RetryDecision
+}
+
+type RetryPolicyFunc func(attempt int, err error) RetryDecision
+
+func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f(attempt, err) }
+
+type PromptState struct {
+	Cwd              string
+	ExtraAllowedDirs []string
+	BaseInstructions string
+	HostInstructions string
+	ReplaceBase      bool
+	ProjectContext   string
+	Skills           []SkillMeta
+	Tools            []ToolSpec
+	Meta             map[string]any
+}
+
+type ProjectContextSource interface {
+	Load(ctx context.Context, cwd string) string
+}
+
+type ProjectContextFunc func(ctx context.Context, cwd string) string
+
+func (f ProjectContextFunc) Load(ctx context.Context, cwd string) string { return f(ctx, cwd) }
+
+type PromptComposer interface {
+	Compose(ctx context.Context, state PromptState) (SystemPrompt, error)
+}
+
+type PromptComposerFunc func(ctx context.Context, state PromptState) (SystemPrompt, error)
+
+func (f PromptComposerFunc) Compose(ctx context.Context, state PromptState) (SystemPrompt, error) {
+	return f(ctx, state)
+}
+
+type HistoryView interface {
+	Project(ctx context.Context, records []Record) ([]Message, error)
+}
+
+type HistoryViewFunc func(ctx context.Context, records []Record) ([]Message, error)
+
+func (f HistoryViewFunc) Project(ctx context.Context, records []Record) ([]Message, error) {
+	return f(ctx, records)
+}
+
+type TokenEstimator interface {
+	Estimate(system SystemPrompt, messages []Message, last Usage) int
+}
+
+type TokenEstimatorFunc func(system SystemPrompt, messages []Message, last Usage) int
+
+func (f TokenEstimatorFunc) Estimate(system SystemPrompt, messages []Message, last Usage) int {
+	return f(system, messages, last)
+}
+
+type CompactState struct {
+	SessionID             string
+	Model                 string
+	ContextWindow         int
+	EstimatedTokens       int
+	LastUsage             Usage
+	Records               []Record
+	StepsSinceLastCompact int
+	Meta                  map[string]any
+}
+
+type CompactTrigger interface {
+	ShouldCompact(ctx context.Context, state CompactState) (bool, string)
+}
+
+type CompactTriggerFunc func(ctx context.Context, state CompactState) (bool, string)
+
+func (f CompactTriggerFunc) ShouldCompact(ctx context.Context, state CompactState) (bool, string) {
+	return f(ctx, state)
+}
+
+type CompactOutput struct {
+	Summary string
+	Meta    map[string]any
+}
+
+type Compactor interface {
+	Compact(ctx context.Context, state CompactState) (CompactOutput, error)
+}
+
+type CompactorFunc func(ctx context.Context, state CompactState) (CompactOutput, error)
+
+func (f CompactorFunc) Compact(ctx context.Context, state CompactState) (CompactOutput, error) {
+	return f(ctx, state)
+}
+
+type Tool interface {
+	Spec() ToolSpec
+	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
+}
+
+type ToolProvider interface {
+	Tools(ctx context.Context, step int, meta map[string]any) ([]Tool, error)
+}
+
+type ToolExecFunc func(ctx context.Context, call ToolCall) (ToolResult, error)
+
+type ToolInterceptor func(next ToolExecFunc) ToolExecFunc
+
+type OutputTruncator interface {
+	Truncate(toolName, output string) string
+}
+
+type OutputTruncatorFunc func(toolName, output string) string
+
+func (f OutputTruncatorFunc) Truncate(toolName, output string) string { return f(toolName, output) }
+
+type PermissionDecision string
+
+const (
+	PermissionAllow PermissionDecision = "allow"
+	PermissionDeny  PermissionDecision = "deny"
+	PermissionAsk   PermissionDecision = "ask"
+)
+
+type PermissionVerdict struct {
+	Decision PermissionDecision
+	Reason   string
+}
+
+type PermissionPolicy interface {
+	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error)
+}
+
+type PermissionPolicyFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error)
+
+func (f PermissionPolicyFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error) {
+	return f(ctx, call, spec)
+}
+
+type Approver interface {
+	Approve(ctx context.Context, call ToolCall, reason string) (bool, error)
+}
+
+type ApproverFunc func(ctx context.Context, call ToolCall, reason string) (bool, error)
+
+func (f ApproverFunc) Approve(ctx context.Context, call ToolCall, reason string) (bool, error) {
+	return f(ctx, call, reason)
+}
+
+type StopState struct {
+	Step       int
+	TotalUsage Usage
+	Elapsed    time.Duration
+	Meta       map[string]any
+}
+
+type StopCondition interface {
+	ShouldStop(ctx context.Context, state StopState) (bool, string)
+}
+
+type StopConditionFunc func(ctx context.Context, state StopState) (bool, string)
+
+func (f StopConditionFunc) ShouldStop(ctx context.Context, state StopState) (bool, string) {
+	return f(ctx, state)
+}
+
+type SessionMeta struct {
+	Cwd   string         `json:"cwd,omitempty"`
+	Model string         `json:"model,omitempty"`
+	Meta  map[string]any `json:"meta,omitempty"`
+}
+
+type SessionStore interface {
+	OpenOrCreate(ctx context.Context, sessionID string, meta SessionMeta) (string, error)
+	Append(ctx context.Context, sessionID string, rec Record) error
+	Load(ctx context.Context, sessionID string) ([]Record, error)
+}
+
+type SkillMeta struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Path        string `json:"path"`
+}
+
+type SkillSource interface {
+	List(ctx context.Context) ([]SkillMeta, error)
+}
+
+type EventSink interface {
+	Emit(ev Event)
+}
+
+type EventSinkFunc func(ev Event)
+
+func (f EventSinkFunc) Emit(ev Event) { f(ev) }
