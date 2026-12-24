@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,57 @@ type RouterConfig struct {
 	OpenAI       EndpointConfig
 	Google       EndpointConfig
 	Compat       EndpointConfig
+}
+
+// WithEnv fills empty RouterConfig fields from standard provider environment
+// variables. Explicit values already set on the config are left unchanged.
+// This does not read ~/.config/axle.
+func (c RouterConfig) WithEnv() RouterConfig {
+	fill := func(dst *string, key string) {
+		if strings.TrimSpace(*dst) == "" {
+			if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+				*dst = v
+			}
+		}
+	}
+	fill(&c.DeepSeek.APIKey, "DEEPSEEK_API_KEY")
+	fill(&c.DeepSeek.BaseURL, "DEEPSEEK_BASE_URL")
+	fill(&c.Anthropic.APIKey, "ANTHROPIC_API_KEY")
+	fill(&c.Anthropic.BaseURL, "ANTHROPIC_BASE_URL")
+	fill(&c.OpenAI.APIKey, "OPENAI_API_KEY")
+	fill(&c.OpenAI.BaseURL, "OPENAI_BASE_URL")
+	fill(&c.Google.APIKey, "GEMINI_API_KEY")
+	fill(&c.Compat.BaseURL, "AXLE_COMPAT_BASE_URL")
+	fill(&c.Compat.APIKey, "AXLE_COMPAT_API_KEY")
+	fill(&c.DefaultModel, "AXLE_MODEL")
+	if strings.TrimSpace(c.DefaultModel) == "" {
+		switch {
+		case c.DeepSeek.APIKey != "":
+			c.DefaultModel = "deepseek/deepseek-flash"
+		case c.Anthropic.APIKey != "":
+			c.DefaultModel = "anthropic/claude-sonnet-4-5"
+		case c.OpenAI.APIKey != "":
+			c.DefaultModel = "openai/gpt-5"
+		case c.Google.APIKey != "":
+			c.DefaultModel = "google/gemini-2.5-pro"
+		case c.Compat.BaseURL != "":
+			m := c.Compat.Model
+			if m == "" {
+				m = "default"
+			}
+			c.DefaultModel = "compat/" + m
+		}
+	}
+	return c
+}
+
+// HasProvider reports whether at least one model provider is configured.
+func (c RouterConfig) HasProvider() bool {
+	return c.DeepSeek.APIKey != "" ||
+		c.Anthropic.APIKey != "" ||
+		c.OpenAI.APIKey != "" ||
+		c.Google.APIKey != "" ||
+		c.Compat.BaseURL != ""
 }
 
 // BuildRouter constructs a Router with all providers that have credentials/endpoints set.

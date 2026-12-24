@@ -9,16 +9,16 @@ CLI / TUI / ACP 只是参考宿主（会读取 `~/.config/axle` 并扫描默认�
 ## `runtime.Config` 常用配置
 
 ### 模型与工作区
-- `Provider` / `RouterConfig`：二选一。生产环境填 `provider.RouterConfig` 配置各家 API Key；测试或自定义协议直接注入 `Provider`。启动只查内存预设元数据，不发额外网络请求。
+- `Provider` / `RouterConfig`：二选一。生产环境填 `provider.RouterConfig` 配置各家 API Key；测试或自定义协议直接注入 `Provider`。启动只查内存预设元数据，不发额外网络请求。需要用标准环境变量补齐空字段时，调用 `RouterConfig.WithEnv()`；它不会读取 `~/.config/axle`。
 - `Model` / `Reasoning`：默认模型 ID（如 `"deepseek/deepseek-flash"`）和思考强度。
 - `Cwd` / `ExtraAllowedDirs` / `ReadOnlyDirs`：工作区根目录，以及额外允许读写或只读的目录。
 - `DisableBuiltins` / `DisableBash`：默认开启 6 个内置工作区工具（`read`/`glob`/`grep`/`edit`/`write`/`bash`）；纯业务 Agent 可按需关闭 `bash` 或关闭全部内置工具。
-- `Env` / `WrapFS`：子进程环境变量与自定义文件系统包装（如路径拦截、审计）。
+- `Env` / `WrapFS`：子进程环境变量与自定义文件系统包装（如路径拦截、审计）。隐藏某个目录树时用 `sandbox.DenyDirs(fs, dirs...)`。
 
 ### 指令、上下文与技能
 - `Instructions`：静态角色与业务指令，直接放进 System Prompt 最前面并享受缓存（详见 [Prompt 管理](./prompts.md)）。
 - `ProjectContext` / `DisableProjectContext`：默认自动加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或换成从数据库/内存加载。
-- `SkillSource`：提供按需加载的 Agent Skills（支持磁盘目录 `skills.NewDirSource`、Go 嵌入文件系统 `skills.NewFSSource` 或内存 `skills.NewStaticSource`）。磁盘技能目录会自动设为只读；无需启用 `read` 工具也能通过内置的 `load_skill` 按需读取技能内容。
+- `SkillSource`：提供按需加载的 Agent Skills（支持磁盘目录 `skills.NewDirSource`、Go 嵌入文件系统 `skills.NewFSSource`、内存 `skills.NewStaticSource`，或宿主已筛选好的磁盘技能 `skills.NewPathSource`）。磁盘技能目录会自动设为只读；无需启用 `read` 工具也能通过内置的 `load_skill` 按需读取技能内容。
 
 ### 工具、MCP 与事件
 - `ExtraTools`：自定义 Go 工具（推荐用泛型 `agent.NewFuncTool` 注册，详见 [工具扩展](./tools.md)）。
@@ -66,6 +66,8 @@ _, err = rt.Agent.Run(ctx, agent.RunInput{
 	Blocks:    []agent.ContentBlock{agent.TextBlock(prompt)},
 })
 ```
+
+本地图片可用 `agent.ImageFileBlocks` 转成内容块：CLI 遇到坏图会报错，宿主也可以设 `SkipInvalid: true` 跳过无效文件，并用 `Root` 限制可读目录。
 
 ---
 

@@ -105,4 +105,4 @@ agent.WithSkillSource(
 )
 ```
 
-启动时只把每个 `SKILL.md` 的 `name` 和 `description` 写进 `<skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取完整 `SKILL.md` 和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")` 或 `skills.NewStaticSource(...)` 直接从内存或二进制内嵌文件加载，无需本地磁盘目录。
+启动时只把每个 `SKILL.md` 的 `name` 和 `description` 写进 `<skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取完整 `SKILL.md` 和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")`、`skills.NewStaticSource(...)` 或宿主已筛选好的 `skills.NewPathSource(...)` 加载，无需让 Axle 自己扫描技能目录。

@@ -2,12 +2,10 @@ package cli
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/skoowoo/axle/acp"
@@ -19,14 +17,6 @@ import (
 )
 
 const Version = "0.2.0-dev"
-
-var imageExtMIME = map[string]string{
-	".png":  "image/png",
-	".jpg":  "image/jpeg",
-	".jpeg": "image/jpeg",
-	".gif":  "image/gif",
-	".webp": "image/webp",
-}
 
 func NewRootCmd() *cobra.Command {
 	var (
@@ -300,48 +290,16 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
-const maxImageBytes = 10 << 20
-
 func buildInputBlocks(text string, imagePaths []string) ([]agent.ContentBlock, error) {
 	var blocks []agent.ContentBlock
 	if strings.TrimSpace(text) != "" {
 		blocks = append(blocks, agent.TextBlock(text))
 	}
-	for _, p := range imagePaths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > maxImageBytes {
-			return nil, fmt.Errorf("image %s exceeds %d bytes", p, maxImageBytes)
-		}
-		mime := sniffImageMIME(data)
-		if mime == "" {
-			ext := strings.ToLower(filepath.Ext(p))
-			mime = imageExtMIME[ext]
-		}
-		if mime == "" {
-			return nil, fmt.Errorf("unsupported image format: %s", p)
-		}
-		blocks = append(blocks, agent.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(data)))
+	images, err := agent.ImageFileBlocks(imagePaths, agent.ImageFileOptions{})
+	if err != nil {
+		return nil, err
 	}
-	return blocks, nil
-}
-
-func sniffImageMIME(data []byte) string {
-	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
-		return "image/png"
-	}
-	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-		return "image/jpeg"
-	}
-	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
-		return "image/gif"
-	}
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
-		return "image/webp"
-	}
-	return ""
+	return append(blocks, images...), nil
 }
 
 func isTerminal(f *os.File) bool {
