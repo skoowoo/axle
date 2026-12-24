@@ -1,4 +1,4 @@
-package sandbox
+package env
 
 import (
 	"os"

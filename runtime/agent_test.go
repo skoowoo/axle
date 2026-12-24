@@ -12,7 +12,7 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
 )
@@ -56,7 +56,7 @@ func (s *sliceStream) Next() (runtime.ModelEvent, error) {
 func (s *sliceStream) Close() error { return nil }
 
 func TestAgentToolLoopAndMemFS(t *testing.T) {
-	memFS := sandbox.NewMemFS(map[string]string{
+	memFS := env.NewMemFS(map[string]string{
 		"/notes/todo.md": "hello world\n",
 	})
 	prov := &scriptProvider{
@@ -178,7 +178,7 @@ func TestCustomCompactorAndJSONLSession(t *testing.T) {
 }
 
 func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
-	memFS := sandbox.NewMemFS(nil)
+	memFS := env.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -212,7 +212,7 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 }
 
 func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
-	memFS := sandbox.NewMemFS(map[string]string{
+	memFS := env.NewMemFS(map[string]string{
 		"/provider/presets.go": "func NewDeepSeek() {}\n",
 		"/provider/router.go":  "type Router struct{}\n",
 	})
@@ -269,7 +269,7 @@ func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
 }
 
 func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
-	memFS := sandbox.NewMemFS(map[string]string{"/a.md": "hello\n"})
+	memFS := env.NewMemFS(map[string]string{"/a.md": "hello\n"})
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{{Type: runtime.ModelEventTextDelta, Delta: "seeded"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
@@ -338,7 +338,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 }
 
 func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
-	memFS := sandbox.NewMemFS(nil)
+	memFS := env.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -370,7 +370,7 @@ func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
 }
 
 func TestApproverErrorFailsRun(t *testing.T) {
-	memFS := sandbox.NewMemFS(nil)
+	memFS := env.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{

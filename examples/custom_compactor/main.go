@@ -7,12 +7,12 @@ import (
 
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/tool"
 )
 
 func main() {
-	memFS := sandbox.NewMemFS(map[string]string{
+	memFS := env.NewMemFS(map[string]string{
 		"/README.md": "# Demo\n",
 	})
 	router := provider.NewRouter("anthropic",

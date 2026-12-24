@@ -12,7 +12,7 @@ import (
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
 )
@@ -229,7 +229,7 @@ func (writeProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtim
 }
 
 func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
-	memFS := sandbox.NewMemFS(nil)
+	memFS := env.NewMemFS(nil)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mode","permissionMode":"bypass"}}}`,

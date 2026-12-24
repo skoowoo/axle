@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 	maxReadImageBytes = 5 << 20
 )
 
-func DefaultBuiltins(fs sandbox.FS, exec sandbox.Exec) []runtime.Tool {
+func DefaultBuiltins(fs env.FS, exec env.Exec) []runtime.Tool {
 	tools := []runtime.Tool{
 		&ReadTool{FS: fs},
 		&GlobTool{FS: fs},
@@ -39,7 +39,7 @@ func DefaultBuiltins(fs sandbox.FS, exec sandbox.Exec) []runtime.Tool {
 }
 
 type ReadTool struct {
-	FS sandbox.FS
+	FS env.FS
 }
 
 func (t *ReadTool) Spec() runtime.ToolSpec {
@@ -170,7 +170,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 }
 
 type GlobTool struct {
-	FS sandbox.FS
+	FS env.FS
 }
 
 func (t *GlobTool) Spec() runtime.ToolSpec {
@@ -275,7 +275,7 @@ func matchGlob(pattern, rel string) bool {
 }
 
 type GrepTool struct {
-	FS sandbox.FS
+	FS env.FS
 }
 
 func (t *GrepTool) Spec() runtime.ToolSpec {
@@ -370,7 +370,7 @@ func isBinary(data []byte) bool {
 }
 
 type EditTool struct {
-	FS sandbox.FS
+	FS env.FS
 }
 
 func (t *EditTool) Spec() runtime.ToolSpec {
@@ -463,7 +463,7 @@ func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 }
 
 type WriteTool struct {
-	FS sandbox.FS
+	FS env.FS
 }
 
 func (t *WriteTool) Spec() runtime.ToolSpec {
@@ -511,7 +511,7 @@ func (t *WriteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime
 }
 
 type BashTool struct {
-	Exec sandbox.Exec
+	Exec env.Exec
 }
 
 func (t *BashTool) Spec() runtime.ToolSpec {
@@ -540,7 +540,7 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if strings.TrimSpace(in.Command) == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "command is required", IsError: true}, nil
 	}
-	res, err := t.Exec.Run(ctx, sandbox.ExecRequest{
+	res, err := t.Exec.Run(ctx, env.ExecRequest{
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
 	})

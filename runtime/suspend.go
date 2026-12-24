@@ -69,18 +69,28 @@ func AsSuspendError(err error) (*SuspendError, bool) {
 	return nil, false
 }
 
+type suspendApprover struct{}
+
+func (suspendApprover) Approve(_ context.Context, call ToolCall, reason string) (bool, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("approval required for tool %q", call.Name)
+	}
+	return false, Suspend(reason, map[string]any{
+		"tool": call.Name,
+	})
+}
+
 // SuspendApprover returns an Approver that always pauses the Run for external/async
 // approval instead of blocking a goroutine. Hosts inspect RunResult.Suspended and
 // later call Agent.Resume with Approved: true/false.
 func SuspendApprover() Approver {
-	return ApproverFunc(func(_ context.Context, call ToolCall, reason string) (bool, error) {
-		if strings.TrimSpace(reason) == "" {
-			reason = fmt.Sprintf("approval required for tool %q", call.Name)
-		}
-		return false, Suspend(reason, map[string]any{
-			"tool": call.Name,
-		})
-	})
+	return suspendApprover{}
+}
+
+// IsSuspendApprover reports whether a is the built-in asynchronous SuspendApprover.
+func IsSuspendApprover(a Approver) bool {
+	_, ok := a.(suspendApprover)
+	return ok
 }
 
 // PendingAction describes the suspended action awaiting external input via Agent.Resume.

@@ -1,0 +1,611 @@
+package policy
+
+import (
+	"path"
+	"strings"
+)
+
+// ClassifyCommand performs a zero-allocation semantic classification of an already-expanded
+// argv slice (e.g. from mvdan.cc/sh/v3/interp ExecHandler or static AST extraction).
+func ClassifyCommand(argv []string) (CommandCategory, string) {
+	if len(argv) == 0 || argv[0] == "" {
+		return CategoryUnknown, "empty command"
+	}
+
+	name := commandBaseName(argv[0])
+	args := argv[1:]
+
+	if _, ok := destructiveCommands[name]; ok {
+		return CategoryDestructive, "destructive command"
+	}
+	if _, ok := networkCommands[name]; ok {
+		return CategoryNetwork, "network command"
+	}
+	if _, ok := execWrapperCommands[name]; ok {
+		return CategoryExecWrapper, "command wrapper or interpreter"
+	}
+
+	if isReadOnlyCommand(name, args) {
+		return CategoryReadOnly, "read-only command"
+	}
+
+	if _, ok := knownMutatingCommands[name]; ok {
+		return CategoryMutating, "mutating command"
+	}
+
+	return CategoryUnknown, "unclassified command"
+}
+
+// ApprovalScope returns a coarse session-level approval key (e.g. "git commit", "go test")
+// for commands where session-wide approval is safe. It returns "" for shells, interpreters,
+// destructive tools, and high-risk subcommands so they always require per-invocation approval.
+func ApprovalScope(argv []string) string {
+	if len(argv) == 0 || argv[0] == "" {
+		return ""
+	}
+	name := commandBaseName(argv[0])
+	args := argv[1:]
+
+	if _, ok := safeSessionCommands[name]; ok {
+		return name
+	}
+	if allowed, ok := safeSessionSubcommands[name]; ok {
+		sub := firstSubcommand(name, args)
+		if sub != "" {
+			if scope, ok := allowed[sub]; ok {
+				return scope
+			}
+		}
+	}
+	return ""
+}
+
+func commandBaseName(cmd string) string {
+	// Fast path: common commands contain no '/'.
+	if strings.IndexByte(cmd, '/') < 0 {
+		return cmd
+	}
+	return path.Base(cmd)
+}
+
+func isAlwaysReadOnlyBase(cmd string) bool {
+	_, ok := alwaysReadOnlyCommands[commandBaseName(cmd)]
+	return ok
+}
+
+func isReadOnlyCommand(name string, args []string) bool {
+	if _, ok := alwaysReadOnlyCommands[name]; ok {
+		return true
+	}
+
+	switch name {
+	case "git":
+		return isReadOnlyGit(args)
+	case "find":
+		return isReadOnlyFind(args)
+	case "sort":
+		return isReadOnlySort(args)
+	case "rg", "ag", "fd", "fdfind":
+		return isReadOnlySearch(name, args)
+	case "date":
+		return isReadOnlyDate(args)
+	case "hostname":
+		return len(args) == 0 || (len(args) == 1 && (args[0] == "-s" || args[0] == "-f" || args[0] == "-i" || args[0] == "--short" || args[0] == "--fqdn"))
+	case "file":
+		return isReadOnlyFile(args)
+	case "tail":
+		return isReadOnlyTail(args)
+	case "sed":
+		return isReadOnlySed(args)
+	case "go":
+		return isReadOnlyGo(args)
+	case "cargo":
+		return isReadOnlyCargo(args)
+	case "npm", "pnpm", "yarn", "bun":
+		return isReadOnlyNodePM(name, args)
+	case "docker", "kubectl":
+		return isReadOnlyContainerCLI(name, args)
+	}
+
+	if vflags, ok := versionOnlyToolFlags[name]; ok {
+		return len(args) == 1 && vflags[args[0]]
+	}
+	return false
+}
+
+// --- Per-tool read-only validators (zero-allocation, strict flag checking) ---
+
+func isReadOnlyGit(args []string) bool {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+		// Reject config overrides and aliases that could execute arbitrary hooks/commands.
+		if a == "-c" || strings.HasPrefix(a, "-c") || a == "--config-env" || strings.HasPrefix(a, "--config-env=") {
+			return false
+		}
+		if a == "--exec-path" || strings.HasPrefix(a, "--exec-path=") || a == "--git-dir" || strings.HasPrefix(a, "--git-dir=") {
+			if a == "--exec-path" || a == "--git-dir" {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if a == "-C" || a == "--work-tree" || a == "--namespace" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-C") || strings.HasPrefix(a, "--work-tree=") || strings.HasPrefix(a, "--namespace=") ||
+			a == "--no-pager" || a == "-P" || a == "--paginate" || a == "-p" ||
+			a == "--bare" || a == "--no-replace-objects" || a == "--literal-pathspecs" ||
+			a == "--version" || a == "-v" || a == "--help" || a == "-h" {
+			if a == "--version" || a == "-v" || a == "--help" || a == "-h" {
+				return true
+			}
+			i++
+			continue
+		}
+		return false
+	}
+
+	if i >= len(args) {
+		return false
+	}
+	sub := args[i]
+	subArgs := args[i+1:]
+
+	switch sub {
+	case "status", "rev-parse", "rev-list", "merge-base", "cat-file",
+		"ls-files", "ls-tree", "describe", "shortlog", "count-objects",
+		"name-rev", "for-each-ref", "show-ref", "symbolic-ref", "check-ignore",
+		"check-attr", "var", "version", "help":
+		return !hasGitExecFlags(subArgs)
+	case "log", "show", "diff", "diff-tree", "diff-index", "diff-files", "blame", "annotate", "grep":
+		return !hasGitExecFlags(subArgs)
+	case "branch":
+		return isReadOnlyGitBranch(subArgs)
+	case "tag":
+		return isReadOnlyGitTag(subArgs)
+	case "remote":
+		return isReadOnlyGitRemote(subArgs)
+	case "stash":
+		return len(subArgs) > 0 && (subArgs[0] == "list" || subArgs[0] == "show") && !hasGitExecFlags(subArgs[1:])
+	case "config":
+		return isReadOnlyGitConfig(subArgs)
+	case "reflog":
+		return len(subArgs) == 0 || subArgs[0] == "show"
+	}
+	return false
+}
+
+func hasGitExecFlags(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-O" || strings.HasPrefix(a, "-O") ||
+			a == "--open-files-in-pager" || strings.HasPrefix(a, "--open-files-in-pager=") ||
+			a == "--textconv" || a == "--ext-diff" || a == "--filters" ||
+			a == "--output" || strings.HasPrefix(a, "--output=") {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlyGitBranch(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+			"--list", "-l", "--show-current", "--merged", "--no-merged",
+			"--contains", "--no-contains", "--points-at", "--sort", "--format",
+			"--color", "--no-color", "--abbrev", "--no-abbrev":
+			continue
+		default:
+			if strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "--sort=") ||
+				strings.HasPrefix(a, "--color=") || strings.HasPrefix(a, "--contains=") ||
+				strings.HasPrefix(a, "--merged=") || strings.HasPrefix(a, "--no-merged=") ||
+				strings.HasPrefix(a, "--points-at=") {
+				continue
+			}
+			// Positional args without --list create a branch.
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyGitTag(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	for _, a := range args {
+		if a == "-d" || a == "--delete" || a == "-a" || a == "--annotate" ||
+			a == "-s" || a == "--sign" || a == "-u" || a == "--local-user" ||
+			a == "-f" || a == "--force" || a == "-m" || strings.HasPrefix(a, "-m") ||
+			a == "-F" || strings.HasPrefix(a, "-F") || a == "--file" || strings.HasPrefix(a, "--file=") {
+			return false
+		}
+		if a == "-l" || a == "--list" || a == "-v" || a == "--verify" {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlyGitRemote(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "-v", "--verbose", "show", "get-url":
+		return true
+	}
+	return false
+}
+
+func isReadOnlyGitConfig(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--show-origin", "--show-scope":
+			return true
+		case "--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit":
+			return false
+		}
+	}
+	return false
+}
+
+func isReadOnlyFind(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf":
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySort(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-o" || strings.HasPrefix(a, "-o") || a == "--output" || strings.HasPrefix(a, "--output=") ||
+			a == "--compress-program" || strings.HasPrefix(a, "--compress-program=") {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySearch(name string, args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--pre" || strings.HasPrefix(a, "--pre=") {
+			return false
+		}
+		if (name == "fd" || name == "fdfind") &&
+			(a == "-x" || a == "--exec" || a == "-X" || a == "--exec-batch") {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyDate(args []string) bool {
+	for _, a := range args {
+		if a == "-s" || strings.HasPrefix(a, "-s") || a == "--set" || strings.HasPrefix(a, "--set=") {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyFile(args []string) bool {
+	for _, a := range args {
+		if a == "-C" || a == "--compile" {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyTail(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-f" || a == "-F" || a == "--follow" || strings.HasPrefix(a, "--follow=") {
+			// Follow mode hangs non-interactive agents indefinitely.
+			return false
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
+			if strings.ContainsAny(a[1:], "fF") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isReadOnlySed(args []string) bool {
+	hasExplicitExpr := false
+	seenPositionalScript := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			return false
+		}
+		if a == "-f" || strings.HasPrefix(a, "-f") || a == "--file" || strings.HasPrefix(a, "--file=") {
+			// External sed script file could contain w/e commands.
+			return false
+		}
+		if a == "-e" || a == "--expression" {
+			hasExplicitExpr = true
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+			if !isSafeSedScript(args[i]) {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--expression=") {
+			hasExplicitExpr = true
+			if !isSafeSedScript(strings.TrimPrefix(a, "--expression=")) {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		// First non-flag argument is the sed script unless -e was supplied;
+		// subsequent arguments are input file paths.
+		if !hasExplicitExpr && !seenPositionalScript {
+			seenPositionalScript = true
+			if !isSafeSedScript(a) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafeSedScript(expr string) bool {
+	if expr == "" {
+		return false
+	}
+	if isSimpleSedPrint(expr) {
+		return true
+	}
+	// Disallow sed write (w/W) and GNU execute (e) commands.
+	for i := 0; i < len(expr); i++ {
+		if expr[i] == 'w' || expr[i] == 'W' || expr[i] == 'e' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleSedPrint(expr string) bool {
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if (c >= '0' && c <= '9') || c == ',' || c == '$' || c == 'p' || c == 'q' || c == ';' || c == ' ' {
+			continue
+		}
+		return false
+	}
+	return expr != ""
+}
+
+func isReadOnlyGo(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "version", "env", "doc", "list", "bug":
+		if args[0] == "env" {
+			for _, a := range args[1:] {
+				if a == "-w" || a == "-u" {
+					return false
+				}
+			}
+		}
+		if args[0] == "list" {
+			for _, a := range args[1:] {
+				if a == "-e" || a == "-json" || a == "-m" || a == "-f" || strings.HasPrefix(a, "-f=") || !strings.HasPrefix(a, "-") {
+					continue
+				}
+			}
+		}
+		return true
+	case "mod":
+		if len(args) >= 2 {
+			switch args[1] {
+			case "graph", "why", "verify":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isReadOnlyCargo(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "--version", "-V", "version", "metadata", "tree", "pkgid", "locate-project", "verify-project":
+		return true
+	}
+	return false
+}
+
+func isReadOnlyNodePM(_ string, args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "--version", "-v", "ls", "list", "outdated", "why", "view", "info":
+		return true
+	}
+	return false
+}
+
+func isReadOnlyContainerCLI(name string, args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := args[0]
+	if name == "docker" {
+		switch sub {
+		case "ps", "images", "inspect", "logs", "stats", "info", "version", "top", "port", "diff":
+			for _, a := range args[1:] {
+				if a == "-f" || a == "--follow" {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if name == "kubectl" {
+		switch sub {
+		case "get", "describe", "logs", "version", "cluster-info", "api-resources", "api-versions", "explain", "top":
+			for _, a := range args[1:] {
+				if a == "-w" || a == "--watch" || a == "-f" || a == "--follow" {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func firstSubcommand(name string, args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			if name == "git" && (a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "-c") {
+				i++
+			}
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+// --- Static lookup tables (allocated once at init, O(1) lookup) ---
+
+var alwaysReadOnlyCommands = map[string]struct{}{
+	"ls": {}, "ll": {}, "la": {}, "dir": {}, "tree": {},
+	"cat": {}, "head": {}, "nl": {}, "tac": {}, "rev": {},
+	"wc": {}, "cut": {}, "tr": {}, "uniq": {}, "comm": {}, "join": {}, "paste": {}, "fold": {}, "fmt": {}, "column": {},
+	"grep": {}, "egrep": {}, "fgrep": {}, "zgrep": {}, "bzgrep": {},
+	"diff": {}, "cmp": {}, "sdiff": {}, "colordiff": {},
+	"stat": {}, "readlink": {}, "realpath": {}, "basename": {}, "dirname": {},
+	"pwd": {}, "whoami": {}, "id": {}, "groups": {}, "uname": {}, "arch": {}, "uptime": {}, "nproc": {}, "getconf": {},
+	"which": {}, "whereis": {}, "type": {}, "command": {},
+	"du": {}, "df": {}, "free": {}, "lsblk": {}, "lscpu": {}, "vm_stat": {}, "sysctl": {},
+	"ps": {}, "pgrep": {}, "lsof": {},
+	"echo": {}, "printf": {}, "true": {}, "false": {}, "test": {}, "[": {}, "expr": {}, "seq": {}, "yes": {},
+	"jq": {}, "yq": {}, "xq": {},
+	"md5": {}, "md5sum": {}, "sha1sum": {}, "sha256sum": {}, "sha512sum": {}, "shasum": {}, "cksum": {}, "b2sum": {},
+	"xxd": {}, "hexdump": {}, "od": {}, "strings": {}, "base64": {},
+	"env": {}, "printenv": {}, "locale": {}, "cal": {}, "tzselect": {},
+	"bat": {}, "eza": {}, "exa": {}, "lsd": {}, "tokei": {}, "cloc": {}, "scc": {},
+}
+
+var destructiveCommands = map[string]struct{}{
+	"rm": {}, "rmdir": {}, "shred": {}, "srm": {}, "unlink": {},
+	"mkfs": {}, "fdisk": {}, "parted": {}, "diskutil": {}, "dd": {},
+	"shutdown": {}, "reboot": {}, "halt": {}, "poweroff": {},
+	"kill": {}, "killall": {}, "pkill": {},
+	"chmod": {}, "chown": {}, "chgrp": {}, "chattr": {},
+}
+
+var networkCommands = map[string]struct{}{
+	"curl": {}, "wget": {}, "http": {}, "xh": {},
+	"ssh": {}, "scp": {}, "sftp": {}, "rsync": {},
+	"nc": {}, "ncat": {}, "netcat": {}, "socat": {}, "telnet": {},
+	"ping": {}, "traceroute": {}, "dig": {}, "nslookup": {}, "host": {}, "nmap": {},
+}
+
+var execWrapperCommands = map[string]struct{}{
+	"sh": {}, "bash": {}, "zsh": {}, "dash": {}, "fish": {}, "ksh": {}, "csh": {}, "tcsh": {}, "agsh": {},
+	"sudo": {}, "su": {}, "doas": {}, "runuser": {},
+	"xargs": {}, "parallel": {}, "nohup": {}, "timeout": {}, "nice": {}, "ionice": {}, "stdbuf": {}, "script": {}, "watch": {},
+	"python": {}, "python3": {}, "pypy": {}, "node": {}, "deno": {}, "bun": {},
+	"ruby": {}, "perl": {}, "php": {}, "lua": {}, "awk": {}, "gawk": {}, "mawk": {}, "nawk": {},
+	"osascript": {}, "expect": {},
+}
+
+var knownMutatingCommands = map[string]struct{}{
+	"cp": {}, "mv": {}, "mkdir": {}, "touch": {}, "ln": {}, "install": {}, "tee": {}, "truncate": {},
+	"tar": {}, "zip": {}, "unzip": {}, "gzip": {}, "gunzip": {}, "bzip2": {}, "xz": {}, "patch": {},
+	"git": {}, "go": {}, "cargo": {}, "rustc": {}, "npm": {}, "pnpm": {}, "yarn": {}, "pip": {}, "pip3": {}, "uv": {},
+	"make": {}, "cmake": {}, "ninja": {}, "just": {}, "bazel": {},
+	"docker": {}, "kubectl": {}, "helm": {}, "terraform": {}, "brew": {}, "apt": {}, "apt-get": {},
+}
+
+var versionOnlyToolFlags = map[string]map[string]bool{
+	"go":      {"version": true},
+	"rustc":   {"--version": true, "-V": true},
+	"node":    {"--version": true, "-v": true},
+	"python":  {"--version": true, "-V": true},
+	"python3": {"--version": true, "-V": true},
+	"ruby":    {"--version": true, "-v": true},
+	"java":    {"-version": true, "--version": true},
+	"gcc":     {"--version": true},
+	"clang":   {"--version": true},
+	"make":    {"--version": true, "-v": true},
+	"cmake":   {"--version": true},
+	"gh":      {"--version": true},
+}
+
+var safeSessionCommands = map[string]struct{}{
+	"mkdir": {}, "touch": {}, "cp": {}, "mv": {},
+	"make": {}, "cmake": {}, "ninja": {}, "just": {},
+	"gofmt": {}, "goimports": {}, "golangci-lint": {},
+	"prettier": {}, "eslint": {}, "tsc": {}, "vitest": {}, "jest": {}, "pytest": {}, "ruff": {}, "black": {},
+}
+
+var safeSessionSubcommands = map[string]map[string]string{
+	"git": {
+		"add": "git add", "commit": "git commit", "checkout": "git checkout",
+		"switch": "git switch", "restore": "git restore", "stash": "git stash",
+		"fetch": "git fetch", "pull": "git pull", "merge": "git merge",
+		"rebase": "git rebase", "cherry-pick": "git cherry-pick",
+	},
+	"go": {
+		"build": "go build", "test": "go test", "vet": "go vet",
+		"fmt": "go fmt", "mod": "go mod", "run": "go run", "generate": "go generate",
+	},
+	"cargo": {
+		"build": "cargo build", "test": "cargo test", "check": "cargo check",
+		"clippy": "cargo clippy", "fmt": "cargo fmt", "run": "cargo run", "doc": "cargo doc",
+	},
+	"npm":  {"test": "npm test", "run": "npm run", "ci": "npm ci", "install": "npm install", "build": "npm build"},
+	"pnpm": {"test": "pnpm test", "run": "pnpm run", "install": "pnpm install", "build": "pnpm build"},
+	"yarn": {"test": "yarn test", "run": "yarn run", "install": "yarn install", "build": "yarn build"},
+	"bun":  {"test": "bun test", "run": "bun run", "install": "bun install", "build": "bun build"},
+}

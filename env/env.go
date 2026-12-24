@@ -1,4 +1,4 @@
-package sandbox
+package env
 
 import (
 	"bytes"
@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -284,131 +283,6 @@ func (l *LocalFS) loadParentIgnores(ig *ignorer, walkRoot string) {
 		ig.pushDir(dirs[i])
 	}
 }
-
-// LocalExec executes shell commands using the host OS shell.
-type LocalExec struct {
-	DefaultCwd     string
-	DefaultTimeout time.Duration
-	OutputLimit    int
-	BaseEnv        []string
-}
-
-func (l *LocalExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error) {
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = l.DefaultTimeout
-	}
-	if timeout <= 0 {
-		timeout = 2 * time.Minute
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd.exe", "/C", req.Command)
-	} else {
-		cmd = exec.Command("/bin/sh", "-c", req.Command)
-	}
-	setProcessGroup(cmd)
-	cwd := req.Cwd
-	if cwd == "" {
-		cwd = l.DefaultCwd
-	}
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	if len(req.Env) > 0 {
-		if len(l.BaseEnv) > 0 {
-			env := make([]string, 0, len(l.BaseEnv)+len(req.Env))
-			env = append(env, l.BaseEnv...)
-			env = append(env, req.Env...)
-			cmd.Env = env
-		} else {
-			cmd.Env = req.Env
-		}
-	} else if len(l.BaseEnv) > 0 {
-		cmd.Env = l.BaseEnv
-	}
-
-	limit := l.OutputLimit
-	if limit <= 0 {
-		limit = defaultExecOutputLimit
-	}
-	stdout := &capBuffer{max: limit}
-	stderr := &capBuffer{max: limit}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
-		return ExecResult{}, err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	var err error
-	select {
-	case err = <-done:
-	case <-runCtx.Done():
-		killProcessGroup(cmd)
-		err = <-done
-		res := ExecResult{Stdout: stdout.String(), Stderr: stderr.String()}
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				res.ExitCode = exitErr.ExitCode()
-			}
-		}
-		if res.ExitCode == 0 {
-			res.ExitCode = -1
-		}
-		return res, runCtx.Err()
-	}
-
-	res := ExecResult{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			res.ExitCode = exitErr.ExitCode()
-			return res, nil
-		}
-		return res, err
-	}
-	return res, nil
-}
-
-type capBuffer struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-}
-
-func (c *capBuffer) Write(p []byte) (int, error) {
-	remain := c.max - c.buf.Len()
-	if remain <= 0 {
-		c.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remain {
-		_, _ = c.buf.Write(p[:remain])
-		c.truncated = true
-		return len(p), nil
-	}
-	return c.buf.Write(p)
-}
-
-func (c *capBuffer) String() string {
-	s := c.buf.String()
-	if c.truncated {
-		s += "\n... [output truncated] ..."
-	}
-	return s
-}
-
-var _ io.Writer = (*capBuffer)(nil)
 
 // MemFS is an in-memory FS implementation for deterministic tests and dry-runs.
 type MemFS struct {

@@ -63,7 +63,7 @@ hylo/
     ├── session/                    # Append-Only JSONL SessionStore
     ├── compact/                    # 默认 CompactTrigger / Compactor
     ├── permission/                 # 默认 PermissionPolicy
-    ├── sandbox/                    # FS / Exec
+    ├── env/                        # FS / Exec (agsh)
     ├── mcpclient/                  # MCP Client（复用 modelcontextprotocol/go-sdk）
     ├── skills/                     # Agent Skills 懒加载发现器
     ├── acp/                        # ACP (JSON-RPC 2.0) 协议层

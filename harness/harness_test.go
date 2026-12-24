@@ -11,7 +11,7 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 )
 
 type scriptedStream struct {
@@ -209,7 +209,7 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		Model:      "mock/test",
 		Cwd:        cwd,
 		Permission: permission.ModeBypass,
-		WrapFS: func(fs sandbox.FS) sandbox.FS {
+		WrapFS: func(fs env.FS) env.FS {
 			return denyFS{inner: fs, deny: secret}
 		},
 	})
@@ -365,7 +365,7 @@ func lastToolResults(req runtime.ModelRequest) []string {
 }
 
 type denyFS struct {
-	inner sandbox.FS
+	inner env.FS
 	deny  string
 }
 
@@ -421,3 +421,145 @@ var errDenied = errString("denied")
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
+	cwd := t.TempDir()
+	var toolOutput string
+
+	prov := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			input, _ := json.Marshal(map[string]string{"command": `printenv AGSH`})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b1", Name: "bash", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		for _, m := range req.Messages {
+			for _, blk := range m.Blocks {
+				if blk.Type == runtime.BlockToolResult && blk.ToolResult != nil && blk.ToolResult.ToolCallID == "b1" {
+					toolOutput = blk.ToolResult.Content
+				}
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "done"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	rt, err := Open(context.Background(), Config{
+		Provider:   prov,
+		Model:      "mock/test",
+		Cwd:        cwd,
+		Permission: permission.ModeReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check shell")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(toolOutput) != "1" {
+		t.Fatalf("expected default bash backend to be agsh (AGSH=1), got %q", toolOutput)
+	}
+}
+
+func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
+	cwd := t.TempDir()
+	var approvedCmds []string
+
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			// Dynamic expansion + compound script: `echo hi` is read-only (no prompt),
+			// while `$CMD created.txt` expands to `touch created.txt` inside agsh
+			// before invoking axle's bridged Approver.
+			input, _ := json.Marshal(map[string]string{"command": `echo hi && CMD=touch; $CMD created.txt`})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "d1", Name: "bash", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "done"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	rt, err := Open(context.Background(), Config{
+		Provider:   prov,
+		Model:      "mock/test",
+		Cwd:        cwd,
+		Permission: permission.ModeSafe,
+		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
+			approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
+			return true, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(approvedCmds) != 1 || approvedCmds[0] != "touch created.txt" {
+		t.Fatalf("expected agsh to request approval for expanded 'touch created.txt', got %v", approvedCmds)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "created.txt")); err != nil {
+		t.Fatalf("created.txt should have been created after approval: %v", err)
+	}
+}
+
+func TestOpenDefaultPermissionDoesNotDoublePromptBash(t *testing.T) {
+	cwd := t.TempDir()
+	var prompts int
+
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			input, _ := json.Marshal(map[string]string{"command": `touch single_prompt.txt`})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "sp1", Name: "bash", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "done"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	// Permission omitted (empty) must still delegate bash approval to agsh
+	// rather than triggering both DefaultPermissionPolicy and agsh ModeSafe.
+	rt, err := Open(context.Background(), Config{
+		Provider: prov,
+		Model:    "mock/test",
+		Cwd:      cwd,
+		Approver: runtime.ApproverFunc(func(_ context.Context, _ runtime.ToolCall, _ string) (bool, error) {
+			prompts++
+			return true, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 1 {
+		t.Fatalf("expected exactly 1 approval prompt with default Permission, got %d", prompts)
+	}
+}

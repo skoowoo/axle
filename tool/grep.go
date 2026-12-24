@@ -12,7 +12,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 )
 
 const maxGrepFileBytes = 2 << 20
@@ -61,7 +61,7 @@ type grepCand struct {
 	rel  string
 }
 
-func grepFiles(ctx context.Context, fs sandbox.FS, root, glob string, m *matcher, limit int) ([]grepHit, bool, error) {
+func grepFiles(ctx context.Context, fs env.FS, root, glob string, m *matcher, limit int) ([]grepHit, bool, error) {
 	base, err := fs.Resolve(root)
 	if err != nil {
 		return nil, false, err
@@ -165,7 +165,7 @@ func grepFiles(ctx context.Context, fs sandbox.FS, root, glob string, m *matcher
 	return hits, truncated, nil
 }
 
-func scanGrepFile(ctx context.Context, fs sandbox.FS, job grepCand, m *matcher) ([]grepHit, error) {
+func scanGrepFile(ctx context.Context, fs env.FS, job grepCand, m *matcher) ([]grepHit, error) {
 	info, err := fs.Stat(job.path)
 	if err != nil || info.IsDir() || info.Size() > maxGrepFileBytes {
 		return nil, nil

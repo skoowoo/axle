@@ -106,3 +106,25 @@ func TestRulePolicyMatchingAndPrecedence(t *testing.T) {
 		t.Fatalf("expected non-destructive github tool allow, got %+v", v)
 	}
 }
+
+func TestRulePolicyAllowPrefixDoesNotSwallowUnrelatedReadOnly(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	pol, err := permission.NewRulePolicy(
+		permission.New(permission.ModeSafe),
+		cwd,
+		permission.Rule{Decision: runtime.PermissionAllow, Tools: []string{"bash"}, CommandPrefixes: []string{"go test"}},
+		permission.Rule{Decision: runtime.PermissionDeny, Tools: []string{"bash"}, CommandPrefixes: []string{"git status"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v, _ := pol.Evaluate(ctx, runtime.ToolCall{
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"git status"}`),
+	}, runtime.ToolSpec{Name: "bash"})
+	if v.Decision != runtime.PermissionDeny {
+		t.Fatalf("allow prefix 'go test' must not swallow unrelated 'git status', got %+v", v)
+	}
+}

@@ -15,7 +15,7 @@ import (
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
 )
@@ -378,13 +378,13 @@ func TestACPManualCompact(t *testing.T) {
 }
 
 func TestACPPermissionAllowAndReject(t *testing.T) {
-	allowFS := sandbox.NewMemFS(nil)
+	allowFS := env.NewMemFS(nil)
 	allowOut := runPermissionPrompt(t, allowFS, "allow_once")
 	if len(allowFS.Snapshot()) == 0 {
 		t.Fatalf("expected write after allow, output=%s", allowOut)
 	}
 
-	rejectFS := sandbox.NewMemFS(nil)
+	rejectFS := env.NewMemFS(nil)
 	rejectOut := runPermissionPrompt(t, rejectFS, "reject_once")
 	if len(rejectFS.Snapshot()) != 0 {
 		t.Fatalf("expected reject to block write, files=%v output=%s", rejectFS.Snapshot(), rejectOut)
@@ -573,7 +573,7 @@ func suspendFactory(store *session.JSONLStore) acp.SessionFactory {
 	}
 }
 
-func runPermissionPrompt(t *testing.T, memFS *sandbox.MemFS, optionID string) string {
+func runPermissionPrompt(t *testing.T, memFS *env.MemFS, optionID string) string {
 	t.Helper()
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(

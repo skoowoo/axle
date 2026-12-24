@@ -6,6 +6,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,9 +17,11 @@ import (
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
+	agshpolicy "github.com/skoowoo/agsh/policy"
+	agshrt "github.com/skoowoo/agsh/runtime"
 )
 
 // Config is the host-facing assembly input for one Agent.
@@ -32,10 +35,13 @@ type Config struct {
 	Cwd              string
 	ExtraAllowedDirs []string
 	ReadOnlyDirs     []string
-	FS               sandbox.FS
-	WrapFS           func(sandbox.FS) sandbox.FS
-	Exec             sandbox.Exec
-	Env              []string
+	FS               env.FS
+	WrapFS           func(env.FS) env.FS
+	// Exec optionally injects a custom env.Exec (for tests or bespoke hosts).
+	// When nil, Open creates an agsh-backed env.AgshExec configured from Shell.
+	Exec  env.Exec
+	Shell *env.AgshConfig
+	Env   []string
 
 	// Built-in workspace tools (read, glob, grep, edit, write, bash) are enabled by default.
 	DisableBuiltins bool
@@ -85,7 +91,7 @@ func (r *Harness) JSONLStore() *session.JSONLStore {
 	return r.jsonl
 }
 
-// Close releases MCP connections opened by Open.
+// Close releases MCP connections and shell resources opened by Open.
 func (r *Harness) Close() {
 	if r != nil && r.close != nil {
 		r.close()
@@ -133,17 +139,25 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		store = jsonl
 	}
 
+	// Delegate shell command policy and post-expansion approval directly to agsh
+	// whenever we own the built-in agsh executor and are not running under
+	// asynchronous SuspendApprover or a custom PermissionPolicy.
+	delegateShellToAgsh := !cfg.DisableBuiltins && !cfg.DisableBash &&
+		cfg.Exec == nil && cfg.PermissionPolicy == nil &&
+		!runtime.IsSuspendApprover(cfg.Approver)
+
 	rwDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
 	var tools []runtime.Tool
+	var closeShell func() error
 	if !cfg.DisableBuiltins {
 		roDirs := append([]string(nil), cfg.ReadOnlyDirs...)
 		if cfg.SkillSource != nil {
 			roDirs = append(roDirs, skillDirsFromSource(ctx, cfg.SkillSource)...)
 		}
 
-		var fs sandbox.FS = cfg.FS
+		var fs env.FS = cfg.FS
 		if fs == nil {
-			localFS := sandbox.NewLocalFS(cwd, rwDirs...)
+			localFS := env.NewLocalFS(cwd, rwDirs...)
 			if len(roDirs) > 0 {
 				localFS.WithReadOnlyDirs(roDirs...)
 			}
@@ -153,11 +167,17 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			fs = cfg.WrapFS(fs)
 		}
 
-		var bashExec sandbox.Exec
+		var bashExec env.Exec
 		if !cfg.DisableBash {
 			bashExec = cfg.Exec
 			if bashExec == nil {
-				bashExec = &sandbox.LocalExec{DefaultCwd: cwd, BaseEnv: cfg.Env}
+				agCfg := buildAgshConfig(cfg, cwd, rwDirs, delegateShellToAgsh)
+				agExec, err := env.NewAgshExec(agCfg)
+				if err != nil {
+					return nil, fmt.Errorf("axle agsh: %w", err)
+				}
+				closeShell = agExec.Close
+				bashExec = agExec
 			}
 		}
 		tools = tool.DefaultBuiltins(fs, bashExec)
@@ -187,8 +207,16 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	}
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
-	} else if cfg.Permission != "" {
-		opts = append(opts, runtime.WithPermissionPolicy(permission.New(cfg.Permission)))
+	} else {
+		effectivePerm := cfg.Permission
+		if effectivePerm == "" {
+			effectivePerm = permission.ModeSafe
+		}
+		if delegateShellToAgsh {
+			opts = append(opts, runtime.WithPermissionPolicy(permission.NewWithDelegatedShell(effectivePerm)))
+		} else {
+			opts = append(opts, runtime.WithPermissionPolicy(permission.New(effectivePerm)))
+		}
 	}
 	if cfg.SkillSource != nil {
 		opts = append(opts, runtime.WithSkillSource(cfg.SkillSource))
@@ -218,6 +246,9 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		}
 		mgr, err := mcpclient.Connect(ctx, cfg.Version, cfg.MCPServers, mcpOpts)
 		if err != nil {
+			if closeShell != nil {
+				_ = closeShell()
+			}
 			return nil, err
 		}
 		mcpMgr = mgr
@@ -233,6 +264,9 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		if mcpMgr != nil {
 			mcpMgr.Close()
 		}
+		if closeShell != nil {
+			_ = closeShell()
+		}
 		return nil, err
 	}
 	return &Harness{
@@ -245,8 +279,79 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			if mcpMgr != nil {
 				mcpMgr.Close()
 			}
+			if closeShell != nil {
+				_ = closeShell()
+			}
 		},
 	}, nil
+}
+
+func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgsh bool) env.AgshConfig {
+	var agCfg env.AgshConfig
+	if cfg.Shell != nil {
+		agCfg = *cfg.Shell
+	}
+	if strings.TrimSpace(agCfg.DefaultCwd) == "" {
+		agCfg.DefaultCwd = cwd
+	}
+	if len(agCfg.ExtraWritableDirs) == 0 && len(rwDirs) > 0 {
+		agCfg.ExtraWritableDirs = rwDirs
+	}
+	if len(agCfg.BaseEnv) == 0 && len(cfg.Env) > 0 {
+		agCfg.BaseEnv = cfg.Env
+	}
+
+	if !agCfg.ModeSet && !agCfg.ReadOnly {
+		agCfg.ModeSet = true
+		if delegateShellToAgsh {
+			switch cfg.Permission {
+			case permission.ModeReadOnly:
+				agCfg.Mode = agshpolicy.ModeReadOnly
+			case permission.ModeBypass:
+				agCfg.Mode = agshpolicy.ModeBypass
+			default:
+				agCfg.Mode = agshpolicy.ModeSafe
+			}
+		} else {
+			// When axle's tool-level policy/SuspendApprover has already gated the
+			// bash tool call, keep agsh's PathGuard + OS sandbox enforcing while
+			// mirroring ModeReadOnly for defense in depth.
+			if cfg.Permission == permission.ModeReadOnly && cfg.PermissionPolicy == nil {
+				agCfg.Mode = agshpolicy.ModeReadOnly
+			} else {
+				agCfg.Mode = agshpolicy.ModeBypass
+			}
+		}
+	}
+
+	if delegateShellToAgsh && agCfg.Approver == nil && cfg.Approver != nil {
+		agCfg.Approver = bridgeAgshApprover(cfg.Approver)
+	}
+	return agCfg
+}
+
+// bridgeAgshApprover forwards agsh post-expansion approval requests directly to
+// axle's runtime.Approver (such as the TUI approval bar or CLI prompt).
+func bridgeAgshApprover(app runtime.Approver) agshrt.Approver {
+	return agshrt.ApproverFunc(func(ctx context.Context, req agshrt.ApprovalRequest) (bool, error) {
+		var display string
+		if req.Kind == "file" {
+			display = fmt.Sprintf("> %s", req.Path)
+		} else {
+			display = strings.Join(req.Argv, " ")
+		}
+		payload, _ := json.Marshal(struct {
+			Command string `json:"command"`
+		}{Command: display})
+		reason := req.Decision.Reason
+		if reason == "" {
+			reason = "shell operation requires approval"
+		}
+		return app.Approve(ctx, runtime.ToolCall{
+			Name:  "bash",
+			Input: payload,
+		}, reason)
+	})
 }
 
 func skillDirsFromSource(ctx context.Context, src runtime.SkillSource) []string {

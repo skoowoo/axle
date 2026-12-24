@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
+	agshpolicy "github.com/skoowoo/agsh/policy"
 )
 
 // Rule defines one declarative permission rule evaluated in order (first match wins).
@@ -27,10 +28,7 @@ type Rule struct {
 	Destructive *bool
 	// PathPrefixes matches file path arguments ("path") located under any listed directory prefix.
 	PathPrefixes []string
-	// CommandPrefixes matches shell "command" arguments via shell AST parsing (e.g. "git status", "go test").
-	// For Allow rules, every command in the AST must match an allowed prefix (or be strictly read-only)
-	// with no write redirections or command substitutions; for Deny/Ask rules, any matching command triggers.
-	// Note: command matching is a practical guardrail, not an OS-level shell sandbox.
+	// CommandPrefixes matches shell "command" arguments via agsh/policy (e.g. "git status", "go test").
 	CommandPrefixes []string
 	// CommandRegex matches shell "command" arguments against a regular expression.
 	CommandRegex string
@@ -55,11 +53,11 @@ func AskTools(reason string, patterns ...string) Rule {
 }
 
 type compiledRule struct {
-	rule            Rule
-	cmdRe           *regexp.Regexp
-	absDirs         []string
-	cmdPrefixTokens [][]string
-	cmdPrefixesRaw  []string
+	rule      Rule
+	cmdRe     *regexp.Regexp
+	absDirs   []string
+	agshEng   *agshpolicy.DefaultEngine // compiled agsh/policy engine for CommandPrefixes
+	hasCmdPre bool
 }
 
 // RulePolicy evaluates ordered declarative Rules and falls back to a base PermissionPolicy.
@@ -101,17 +99,9 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 			}
 			cr.absDirs = append(cr.absDirs, resolveRulePath(absCwd, p))
 		}
-		for _, pref := range r.CommandPrefixes {
-			trimmed := strings.TrimSpace(pref)
-			if trimmed == "" {
-				continue
-			}
-			toks := strings.Fields(trimmed)
-			if len(toks) == 0 {
-				continue
-			}
-			cr.cmdPrefixesRaw = append(cr.cmdPrefixesRaw, trimmed)
-			cr.cmdPrefixTokens = append(cr.cmdPrefixTokens, toks)
+		if len(r.CommandPrefixes) > 0 {
+			cr.hasCmdPre = true
+			cr.agshEng = buildPrefixEngine(r.Decision, r.CommandPrefixes)
 		}
 		compiled = append(compiled, cr)
 	}
@@ -122,47 +112,55 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 	}, nil
 }
 
-type evalCache struct {
-	raw           json.RawMessage
-	pathLoaded    bool
-	path          string
-	cmdLoaded     bool
-	cmd           string
-	analysisReady bool
-	analysis      BashAnalysis
-}
-
-func (c *evalCache) getPath() string {
-	if !c.pathLoaded {
-		c.pathLoaded = true
-		c.path = extractPathArg(c.raw)
+func buildPrefixEngine(dec runtime.PermissionDecision, prefixes []string) *agshpolicy.DefaultEngine {
+	var act agshpolicy.Action
+	var baseMode agshpolicy.Mode
+	switch dec {
+	case runtime.PermissionAllow:
+		act = agshpolicy.Allow
+		baseMode = agshpolicy.ModeReadOnly // allow only if every command matches allow prefix or is readonly
+	case runtime.PermissionDeny:
+		act = agshpolicy.Deny
+		baseMode = agshpolicy.ModeBypass
+	default:
+		act = agshpolicy.Ask
+		baseMode = agshpolicy.ModeBypass
 	}
-	return c.path
-}
-
-func (c *evalCache) getCommand() string {
-	if !c.cmdLoaded {
-		c.cmdLoaded = true
-		c.cmd = strings.TrimSpace(ExtractBashCommand(c.raw))
+	agRules := make([]agshpolicy.Rule, 0, len(prefixes))
+	for _, pref := range prefixes {
+		if p := strings.TrimSpace(pref); p != "" {
+			agRules = append(agRules, agshpolicy.Rule{Action: act, Prefix: p})
+		}
 	}
-	return c.cmd
-}
-
-func (c *evalCache) getAnalysis() *BashAnalysis {
-	if !c.analysisReady {
-		c.analysisReady = true
-		c.analysis = AnalyzeBashCommand(c.getCommand())
-	}
-	return &c.analysis
+	return agshpolicy.NewEngine(agshpolicy.Config{
+		Mode:  baseMode,
+		Rules: agRules,
+	})
 }
 
 func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
 	isReadOnly := spec.ReadOnly || readOnlyTools[call.Name]
-	cache := evalCache{raw: call.Input}
+	var pathVal, cmdVal string
+	var pathLoaded, cmdLoaded bool
+
+	getPath := func() string {
+		if !pathLoaded {
+			pathLoaded = true
+			pathVal = extractPathArg(call.Input)
+		}
+		return pathVal
+	}
+	getCmd := func() string {
+		if !cmdLoaded {
+			cmdLoaded = true
+			cmdVal = strings.TrimSpace(ExtractBashCommand(call.Input))
+		}
+		return cmdVal
+	}
 
 	for i := range p.rules {
 		cr := &p.rules[i]
-		if cr.matches(p.cwd, call, spec, isReadOnly, &cache) {
+		if cr.matches(p.cwd, call, spec, isReadOnly, getPath, getCmd) {
 			reason := cr.rule.Reason
 			if reason == "" && cr.rule.Decision != runtime.PermissionAllow {
 				reason = fmt.Sprintf("matched permission rule for tool %s", call.Name)
@@ -170,17 +168,10 @@ func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec r
 			return runtime.PermissionVerdict{Decision: cr.rule.Decision, Reason: reason}, nil
 		}
 	}
-	if mp, ok := p.fallback.(modePolicy); ok {
-		var cached *BashAnalysis
-		if cache.analysisReady {
-			cached = &cache.analysis
-		}
-		return mp.evaluateWithAnalysis(call, spec, cached), nil
-	}
 	return p.fallback.Evaluate(ctx, call, spec)
 }
 
-func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.ToolSpec, isReadOnly bool, cache *evalCache) bool {
+func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.ToolSpec, isReadOnly bool, getPath, getCmd func() string) bool {
 	r := &cr.rule
 	if len(r.Tools) > 0 && !matchAnyGlob(r.Tools, call.Name) {
 		return false
@@ -201,7 +192,7 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 		}
 	}
 	if len(cr.absDirs) > 0 {
-		rawPath := cache.getPath()
+		rawPath := getPath()
 		if strings.TrimSpace(rawPath) == "" {
 			return false
 		}
@@ -217,15 +208,13 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 			return false
 		}
 	}
-	if len(cr.cmdPrefixTokens) > 0 || cr.cmdRe != nil {
-		cmd := cache.getCommand()
+	if cr.hasCmdPre || cr.cmdRe != nil {
+		cmd := getCmd()
 		if cmd == "" {
 			return false
 		}
-		if len(cr.cmdPrefixTokens) > 0 {
-			if !matchCommandPrefixes(r.Decision, cmd, cache.getAnalysis(), cr.cmdPrefixTokens, cr.cmdPrefixesRaw) {
-				return false
-			}
+		if cr.hasCmdPre && !matchCommandPrefixesViaAgsh(r.Decision, cr.agshEng, cmd, cwd) {
+			return false
 		}
 		if cr.cmdRe != nil && !cr.cmdRe.MatchString(cmd) {
 			return false
@@ -234,12 +223,34 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 	return true
 }
 
+func matchCommandPrefixesViaAgsh(dec runtime.PermissionDecision, eng *agshpolicy.DefaultEngine, cmd, cwd string) bool {
+	exp := agshpolicy.Explain(eng, cmd, cwd)
+	if exp.ParseError != "" || len(exp.Commands) == 0 {
+		return false
+	}
+	switch dec {
+	case runtime.PermissionAllow:
+		if exp.HasDynamicCode || exp.Overall != agshpolicy.Allow {
+			return false
+		}
+		// Require at least one command to explicitly match a configured prefix
+		// so unrelated read-only commands fall through to subsequent rules.
+		for _, c := range exp.Commands {
+			if c.Decision.Rule != "" {
+				return true
+			}
+		}
+		return false
+	case runtime.PermissionDeny:
+		return exp.Overall == agshpolicy.Deny
+	default:
+		return exp.Overall == agshpolicy.Ask
+	}
+}
+
 func extractPathArg(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
-	}
-	if val, ok := extractJSONStringFieldFast(raw, "path"); ok {
-		return val
 	}
 	var payload struct {
 		Path string `json:"path"`
@@ -250,78 +261,32 @@ func extractPathArg(raw json.RawMessage) string {
 	return payload.Path
 }
 
-func matchCommandPrefixes(decision runtime.PermissionDecision, cmd string, analysis *BashAnalysis, prefixTokens [][]string, rawPrefixes []string) bool {
-	matchesAnyPrefix := func(pc ParsedCommand) bool {
-		for _, toks := range prefixTokens {
-			if commandMatchesPrefixTokens(pc, toks) {
-				return true
-			}
-		}
-		return false
-	}
-
-	if decision == runtime.PermissionAllow {
-		if !analysis.Valid || analysis.HasUnsafeSyntax || len(analysis.Commands) == 0 {
-			return false
-		}
-		matchedExplicit := false
-		for _, pc := range analysis.Commands {
-			if matchesAnyPrefix(pc) {
-				matchedExplicit = true
-				continue
-			}
-			if !pc.ReadOnly {
-				return false
-			}
-		}
-		return matchedExplicit
-	}
-
-	// For Deny / Ask rules, match if any parsed command matches any prefix.
-	if analysis.Valid && len(analysis.Commands) > 0 {
-		for _, pc := range analysis.Commands {
-			if matchesAnyPrefix(pc) {
-				return true
-			}
-		}
-		return false
-	}
-	// Fallback when the command fails to parse so Deny/Ask rules still catch malformed prefixes.
-	for _, pref := range rawPrefixes {
-		if cmd == pref || strings.HasPrefix(cmd, pref+" ") || strings.HasPrefix(cmd, pref+"\t") {
-			return true
-		}
-	}
-	return false
-}
-
-func matchAnyGlob(patterns []string, value string) bool {
-	for _, pat := range patterns {
-		if pat == value || pat == "*" {
-			return true
-		}
-		if ok, _ := filepath.Match(pat, value); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func resolveRulePath(cwd, p string) string {
-	p = strings.TrimSpace(p)
 	if !filepath.IsAbs(p) && cwd != "" {
 		p = filepath.Join(cwd, p)
 	}
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(real)
+	}
 	return filepath.Clean(p)
 }
 
 func pathWithin(root, target string) bool {
 	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func matchAnyGlob(patterns []string, value string) bool {
+	for _, pat := range patterns {
+		if pat == value {
+			return true
+		}
+		if ok, err := filepath.Match(pat, value); err == nil && ok {
+			return true
+		}
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return false
 }

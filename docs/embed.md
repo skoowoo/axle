@@ -302,7 +302,7 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | `FS` / `WrapFS` / `Exec` / `Env` | 自定义文件系统、包装层、命令执行器和子进程环境 |
 | `DisableBuiltins` / `DisableBash` | 关闭全部内置工具，或只关闭 `bash` |
 
-隐藏某个目录树时，用 `sandbox.DenyDirs(fs, dirs...)` 包一层文件系统。
+隐藏某个目录树时，用 `env.DenyDirs(fs, dirs...)` 包一层文件系统。
 
 ### 指令、技能与工具
 
