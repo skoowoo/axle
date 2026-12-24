@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, initial bool) error {
@@ -31,7 +31,7 @@ func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, i
 			}
 		case "reasoning":
 			if value != "" {
-				cfg.Reasoning = agent.ReasoningEffort(value)
+				cfg.Reasoning = runtime.ReasoningEffort(value)
 			}
 		case "mode", "permissionMode":
 			switch permission.Mode(value) {
@@ -70,7 +70,7 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 	}
 	reasoning := string(cfg.Reasoning)
 	if reasoning == "" {
-		reasoning = string(agent.ReasoningDefault)
+		reasoning = string(runtime.ReasoningDefault)
 	}
 	opts := []map[string]any{
 		selectOption("mode", "Permission mode", "mode", string(mode), [][2]string{
@@ -79,14 +79,14 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 			{string(permission.ModeBypass), "Bypass"},
 		}),
 		selectOption("reasoning", "Reasoning", "thought_level", reasoning, [][2]string{
-			{string(agent.ReasoningDefault), "Default"},
-			{string(agent.ReasoningOff), "Off"},
-			{string(agent.ReasoningMinimal), "Minimal"},
-			{string(agent.ReasoningLow), "Low"},
-			{string(agent.ReasoningMedium), "Medium"},
-			{string(agent.ReasoningHigh), "High"},
-			{string(agent.ReasoningXHigh), "XHigh"},
-			{string(agent.ReasoningMax), "Max"},
+			{string(runtime.ReasoningDefault), "Default"},
+			{string(runtime.ReasoningOff), "Off"},
+			{string(runtime.ReasoningMinimal), "Minimal"},
+			{string(runtime.ReasoningLow), "Low"},
+			{string(runtime.ReasoningMedium), "Medium"},
+			{string(runtime.ReasoningHigh), "High"},
+			{string(runtime.ReasoningXHigh), "XHigh"},
+			{string(runtime.ReasoningMax), "Max"},
 		}),
 	}
 	models := s.listModels(ctx)
@@ -137,19 +137,19 @@ func selectOption(id, name, category, current string, choices [][2]string) map[s
 	}
 }
 
-func (s *Server) listModels(ctx context.Context) []agent.ModelInfo {
+func (s *Server) listModels(ctx context.Context) []runtime.ModelInfo {
 	s.modelMu.Lock()
 	defer s.modelMu.Unlock()
 	if s.cachedModels != nil {
 		return s.cachedModels
 	}
 	if s.models == nil {
-		s.cachedModels = []agent.ModelInfo{}
+		s.cachedModels = []runtime.ModelInfo{}
 		return s.cachedModels
 	}
 	list, err := s.models(ctx)
 	if err != nil || list == nil {
-		s.cachedModels = []agent.ModelInfo{}
+		s.cachedModels = []runtime.ModelInfo{}
 		return s.cachedModels
 	}
 	s.cachedModels = list

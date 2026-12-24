@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/acp"
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
@@ -21,26 +21,26 @@ type echoProvider struct{}
 
 func (echoProvider) ID() string { return "echo" }
 
-func (echoProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) { return nil, nil }
+func (echoProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
 
-func (echoProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (echoProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	text := "echo: " + req.Messages[len(req.Messages)-1].Text()
 	return &oneShotStream{
-		evs: []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: text},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		evs: []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: text},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		},
 	}, nil
 }
 
 type oneShotStream struct {
-	evs []agent.ModelEvent
+	evs []runtime.ModelEvent
 	i   int
 }
 
-func (s *oneShotStream) Next() (agent.ModelEvent, error) {
+func (s *oneShotStream) Next() (runtime.ModelEvent, error) {
 	if s.i >= len(s.evs) {
-		return agent.ModelEvent{}, io.EOF
+		return runtime.ModelEvent{}, io.EOF
 	}
 	ev := s.evs[s.i]
 	s.i++
@@ -57,10 +57,10 @@ func TestACPInitializeNewPrompt(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(
-			agent.WithProvider(echoProvider{}),
-			agent.WithEventSink(cfg.Sink),
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithEventSink(cfg.Sink),
 		)
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
@@ -95,11 +95,11 @@ func TestACPLoadReplaysHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(
-			agent.WithProvider(echoProvider{}),
-			agent.WithSessionStore(store),
-			agent.WithEventSink(cfg.Sink),
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSink(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -136,8 +136,8 @@ func TestACPCancelRepliesWhenIDPresent(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(agent.WithProvider(echoProvider{}), agent.WithEventSink(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -153,10 +153,10 @@ type blockProvider struct {
 }
 
 func (blockProvider) ID() string { return "block" }
-func (blockProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
+func (blockProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
-func (p blockProvider) Stream(ctx context.Context, _ agent.ModelRequest) (agent.ModelStream, error) {
+func (p blockProvider) Stream(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
 	select {
 	case <-p.started:
 	default:
@@ -168,8 +168,8 @@ func (p blockProvider) Stream(ctx context.Context, _ agent.ModelRequest) (agent.
 
 func TestACPRejectsConcurrentPrompt(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(agent.WithProvider(blockProvider{started: started}), agent.WithEventSink(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSink(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -208,23 +208,23 @@ func TestACPRejectsConcurrentPrompt(t *testing.T) {
 type writeProvider struct{}
 
 func (writeProvider) ID() string { return "write" }
-func (writeProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
+func (writeProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
-func (writeProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (writeProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	for _, m := range req.Messages {
-		if m.Role == agent.RoleTool {
-			return &oneShotStream{evs: []agent.ModelEvent{
-				{Type: agent.ModelEventTextDelta, Delta: "after tool"},
-				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		if m.Role == runtime.RoleTool {
+			return &oneShotStream{evs: []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "after tool"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			}}, nil
 		}
 	}
-	return &oneShotStream{evs: []agent.ModelEvent{
-		{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{
+	return &oneShotStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 			ID: "w1", Name: "write", Input: json.RawMessage(`{"path":"/blocked.md","content":"nope"}`),
 		}},
-		{Type: agent.ModelEventDone, StopReason: "tool_use"},
+		{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 	}}, nil
 }
 
@@ -238,12 +238,12 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(
-			agent.WithProvider(writeProvider{}),
-			agent.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			agent.WithPermissionPolicy(permission.New(cfg.PermissionMode)),
-			agent.WithEventSink(cfg.Sink),
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+			runtime.WithPermissionPolicy(permission.New(cfg.PermissionMode)),
+			runtime.WithEventSink(cfg.Sink),
 		)
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
@@ -258,8 +258,8 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 func TestACPInitializeAdvertisesV1Capabilities(t *testing.T) {
 	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{},"notices":{}}}}}` + "\n"
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(agent.WithProvider(echoProvider{}), agent.WithEventSink(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -278,11 +278,11 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(
-			agent.WithProvider(echoProvider{}),
-			agent.WithSessionStore(store),
-			agent.WithEventSink(cfg.Sink),
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSink(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -312,8 +312,8 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 
 func TestACPSteerDuringRun(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(agent.WithProvider(blockProvider{started: started}), agent.WithEventSink(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSink(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -357,13 +357,13 @@ func TestACPResourceLinkAndMCPHeaderList(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		if len(cfg.MCPServers) != 1 {
 			t.Errorf("expected mcp server, got %+v", cfg.MCPServers)
 		} else {
 			gotHeaders = cfg.MCPServers[0].Headers
 		}
-		ag, err := agent.New(agent.WithProvider(echoProvider{}), agent.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -380,23 +380,23 @@ func TestACPResourceLinkAndMCPHeaderList(t *testing.T) {
 type deployProvider struct{}
 
 func (deployProvider) ID() string { return "deploy" }
-func (deployProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
+func (deployProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
-func (deployProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (deployProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	for _, m := range req.Messages {
-		if m.Role == agent.RoleTool {
-			return &oneShotStream{evs: []agent.ModelEvent{
-				{Type: agent.ModelEventTextDelta, Delta: "deploy finished"},
-				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		if m.Role == runtime.RoleTool {
+			return &oneShotStream{evs: []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "deploy finished"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			}}, nil
 		}
 	}
-	return &oneShotStream{evs: []agent.ModelEvent{
-		{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{
+	return &oneShotStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 			ID: "d1", Name: "deploy", Input: json.RawMessage(`{"version":"v2"}`),
 		}},
-		{Type: agent.ModelEventDone, StopReason: "tool_use"},
+		{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 	}}, nil
 }
 
@@ -405,18 +405,18 @@ func TestACPSuspendAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*agent.Agent, func(), error) {
-		ag, err := agent.New(
-			agent.WithProvider(deployProvider{}),
-			agent.WithTools(agent.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(deployProvider{}),
+			runtime.WithTools(runtime.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			agent.WithPermissionPolicy(permission.New(permission.ModeSafe)),
-			agent.WithApprover(cfg.Approver),
-			agent.WithSessionStore(store),
-			agent.WithEventSink(cfg.Sink),
+			runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+			runtime.WithApprover(cfg.Approver),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSink(cfg.Sink),
 		)
 		return ag, nil, err
 	}

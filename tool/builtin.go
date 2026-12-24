@@ -13,19 +13,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 )
 
 const (
-	defaultReadLines   = 500
-	maxEditFileBytes   = 8 << 20
-	maxWriteBytes      = 8 << 20
-	maxReadImageBytes  = 5 << 20
+	defaultReadLines  = 500
+	maxEditFileBytes  = 8 << 20
+	maxWriteBytes     = 8 << 20
+	maxReadImageBytes = 5 << 20
 )
 
-func DefaultBuiltins(fs sandbox.FS, exec sandbox.Exec) []agent.Tool {
-	tools := []agent.Tool{
+func DefaultBuiltins(fs sandbox.FS, exec sandbox.Exec) []runtime.Tool {
+	tools := []runtime.Tool{
 		&ReadTool{FS: fs},
 		&GlobTool{FS: fs},
 		&GrepTool{FS: fs},
@@ -42,8 +42,8 @@ type ReadTool struct {
 	FS sandbox.FS
 }
 
-func (t *ReadTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *ReadTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "read",
 		Description: "Read a text file with optional 1-based line offset and limit. Always use this instead of bash cat/head/tail/sed.",
 		ReadOnly:    true,
@@ -59,65 +59,65 @@ func (t *ReadTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *ReadTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Path   string `json:"path"`
 		Offset int    `json:"offset"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	info, err := t.FS.Stat(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	f, err := t.FS.Open(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	defer f.Close()
 
 	head := make([]byte, 512)
 	n, err := io.ReadFull(f, head)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	head = head[:n]
 	if mime := sniffImageMIME(head); mime != "" {
 		summary := fmt.Sprintf("[image %s, %d bytes]", mime, info.Size())
-		var blocks []agent.ContentBlock
+		var blocks []runtime.ContentBlock
 		if info.Size() <= maxReadImageBytes {
 			rest, rerr := io.ReadAll(io.LimitReader(f, maxReadImageBytes-int64(len(head))+1))
 			if rerr == nil && int64(len(head)+len(rest)) <= maxReadImageBytes {
 				full := append(append([]byte(nil), head...), rest...)
-				blocks = []agent.ContentBlock{
-					agent.TextBlock(summary),
-					agent.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(full)),
+				blocks = []runtime.ContentBlock{
+					runtime.TextBlock(summary),
+					runtime.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(full)),
 				}
 			}
 		}
-		return agent.ToolResult{
+		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
 			Content:    summary,
 			Blocks:     blocks,
-			Locations:  []agent.Location{{Path: resolved, Action: "read"}},
+			Locations:  []runtime.Location{{Path: resolved, Action: "read"}},
 		}, nil
 	}
 	if isBinary(head) {
-		return agent.ToolResult{
+		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
 			Content:    fmt.Sprintf("[binary file, %d bytes]", info.Size()),
-			Locations:  []agent.Location{{Path: resolved, Action: "read"}},
+			Locations:  []runtime.Location{{Path: resolved, Action: "read"}},
 		}, nil
 	}
 
@@ -137,7 +137,7 @@ func (t *ReadTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 	more := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 		}
 		line, err := r.ReadBytes('\n')
 		if len(line) > 0 {
@@ -155,17 +155,17 @@ func (t *ReadTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 			break
 		}
 		if err != nil {
-			return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 		}
 	}
 	if more > 0 {
 		fmt.Fprintf(&sb, "... (%d more lines)\n", more)
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       "read",
 		Content:    sb.String(),
-		Locations:  []agent.Location{{Path: resolved, Action: "read", Line: start + 1}},
+		Locations:  []runtime.Location{{Path: resolved, Action: "read", Line: start + 1}},
 	}, nil
 }
 
@@ -173,8 +173,8 @@ type GlobTool struct {
 	FS sandbox.FS
 }
 
-func (t *GlobTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *GlobTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "glob",
 		Description: "List or find workspace files by optional glob pattern (e.g. '*.go', 'provider/*.go'). Always use this instead of bash ls or find.",
 		ReadOnly:    true,
@@ -189,14 +189,14 @@ func (t *GlobTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *GlobTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		Pattern string `json:"pattern"`
 		Limit   int    `json:"limit"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	root := in.Path
 	if root == "" {
@@ -204,7 +204,7 @@ func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 	}
 	base, err := t.FS.Resolve(root)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
 	}
 	limit := in.Limit
 	if limit <= 0 {
@@ -232,7 +232,7 @@ func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		return nil
 	})
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
 	}
 	sort.Strings(matches)
 	truncated := 0
@@ -241,7 +241,7 @@ func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		matches = matches[:limit]
 	}
 	if len(matches) == 0 {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "(no matching files)"}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "(no matching files)"}, nil
 	}
 	out := strings.Join(matches, "\n")
 	total := len(matches) + truncated
@@ -249,7 +249,7 @@ func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		out += fmt.Sprintf("\n... (%d more files)", truncated)
 	}
 	out += fmt.Sprintf("\n(%d files)", total)
-	return agent.ToolResult{ToolCallID: call.ID, Name: "glob", Content: out}, nil
+	return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: out}, nil
 }
 
 func matchGlob(pattern, rel string) bool {
@@ -278,8 +278,8 @@ type GrepTool struct {
 	FS sandbox.FS
 }
 
-func (t *GrepTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *GrepTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "grep",
 		Description: "Search text or regex across workspace files. Always use this instead of bash grep or rg.",
 		ReadOnly:    true,
@@ -296,7 +296,7 @@ func (t *GrepTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *GrepTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *GrepTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -304,14 +304,14 @@ func (t *GrepTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		Limit   int    `json:"limit"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	if strings.TrimSpace(in.Pattern) == "" {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "pattern is required", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "pattern is required", IsError: true}, nil
 	}
 	m, err := compileMatcher(in.Pattern)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid regex: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid regex: " + err.Error(), IsError: true}, nil
 	}
 	root := in.Path
 	if root == "" {
@@ -323,10 +323,10 @@ func (t *GrepTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 	}
 	hits, truncated, err := grepFiles(ctx, t.FS, root, in.Glob, m, limit)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
 	}
 	if len(hits) == 0 {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "(no matches)"}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "(no matches)"}, nil
 	}
 	lines := make([]string, len(hits))
 	for i, h := range hits {
@@ -337,7 +337,7 @@ func (t *GrepTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		out += "\n... (limit reached)"
 	}
 	out += fmt.Sprintf("\n(%d matches)", len(hits))
-	return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: out}, nil
+	return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: out}, nil
 }
 
 func sniffImageMIME(data []byte) string {
@@ -373,8 +373,8 @@ type EditTool struct {
 	FS sandbox.FS
 }
 
-func (t *EditTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *EditTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "edit",
 		Description: "Perform targeted text replacements in an existing file. Each old_text must uniquely match. Batch all changes to the same file (including imports) in one call via edits.",
 		InputSchema: json.RawMessage(`{
@@ -400,7 +400,7 @@ func (t *EditTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *EditTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		OldText string `json:"old_text"`
@@ -411,7 +411,7 @@ func (t *EditTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		} `json:"edits"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	if len(in.Edits) == 0 && in.OldText != "" {
 		in.Edits = append(in.Edits, struct {
@@ -420,45 +420,45 @@ func (t *EditTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 		}{OldText: in.OldText, NewText: in.NewText})
 	}
 	if len(in.Edits) == 0 {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "old_text or edits is required", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "old_text or edits is required", IsError: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
 	info, err := t.FS.Stat(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
 	if info.Size() > maxEditFileBytes {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "file too large to edit", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "file too large to edit", IsError: true}, nil
 	}
 	data, err := t.FS.ReadFile(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
 	content := string(data)
 	for i, ed := range in.Edits {
 		count := strings.Count(content, ed.OldText)
 		if count == 0 {
-			return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text not found", i+1), IsError: true}, nil
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text not found", i+1), IsError: true}, nil
 		}
 		if count > 1 {
-			return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text matched %d times; make it unique", i+1, count), IsError: true}, nil
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text matched %d times; make it unique", i+1, count), IsError: true}, nil
 		}
 		content = strings.Replace(content, ed.OldText, ed.NewText, 1)
 	}
 	if err := t.FS.WriteFile(in.Path, []byte(content), 0o644); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       "edit",
 		Content:    fmt.Sprintf("applied %d edit(s) to %s", len(in.Edits), in.Path),
-		Locations:  []agent.Location{{Path: resolved, Action: "write"}},
+		Locations:  []runtime.Location{{Path: resolved, Action: "write"}},
 	}, nil
 }
 
@@ -466,8 +466,8 @@ type WriteTool struct {
 	FS sandbox.FS
 }
 
-func (t *WriteTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *WriteTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "write",
 		Description: "Create a new file or overwrite an existing file with the provided content.",
 		InputSchema: json.RawMessage(`{
@@ -481,32 +481,32 @@ func (t *WriteTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *WriteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *WriteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
 	}
 	if len(in.Content) > maxWriteBytes {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: "content too large to write", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: "content too large to write", IsError: true}, nil
 	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
 	}
 	if err := t.FS.WriteFile(in.Path, []byte(in.Content), 0o644); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       "write",
 		Content:    fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.Path),
-		Locations:  []agent.Location{{Path: resolved, Action: "write"}},
+		Locations:  []runtime.Location{{Path: resolved, Action: "write"}},
 	}, nil
 }
 
@@ -514,8 +514,8 @@ type BashTool struct {
 	Exec sandbox.Exec
 }
 
-func (t *BashTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *BashTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "bash",
 		Description: "Run build, test, git, or system commands in the workspace. Do NOT use for listing, finding, reading, or searching files (use glob, read, grep instead).",
 		InputSchema: json.RawMessage(`{
@@ -529,23 +529,23 @@ func (t *BashTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *BashTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Command        string `json:"command"`
 		TimeoutSeconds int    `json:"timeout_seconds"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	if strings.TrimSpace(in.Command) == "" {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "command is required", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "command is required", IsError: true}, nil
 	}
 	res, err := t.Exec.Run(ctx, sandbox.ExecRequest{
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
 	})
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "bash", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: err.Error(), IsError: true}, nil
 	}
 	var sb strings.Builder
 	if res.Stdout != "" {
@@ -561,7 +561,7 @@ func (t *BashTool) Execute(ctx context.Context, call agent.ToolCall) (agent.Tool
 	if sb.Len() == 0 {
 		fmt.Fprintf(&sb, "(exit code %d)", res.ExitCode)
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       "bash",
 		Content:    sb.String(),

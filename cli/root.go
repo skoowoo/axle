@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/acp"
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 )
@@ -77,9 +77,9 @@ func NewRootCmd() *cobra.Command {
 
 			mode := defaultPermissionMode(isOneShot, permMode)
 
-			var sink agent.EventSink
+			var sink runtime.EventSink
 			var flush func()
-			var approver agent.Approver
+			var approver runtime.Approver
 			var bridge *tui.Bridge
 			if !isOneShot {
 				bridge = tui.NewBridge()
@@ -118,7 +118,7 @@ func NewRootCmd() *cobra.Command {
 				ExtraDirs:      extraDirs,
 				SkillsDirs:     skillsDirs,
 				Model:          model,
-				Reasoning:      agent.ReasoningEffort(reasoning),
+				Reasoning:      runtime.ReasoningEffort(reasoning),
 				PermissionMode: mode,
 				Instructions:   instructions,
 				MCPServers:     mcpServers,
@@ -139,7 +139,7 @@ func NewRootCmd() *cobra.Command {
 					Cwd:            resolvedCwd,
 					SessionID:      sessionID,
 					Model:          model,
-					Reasoning:      agent.ReasoningEffort(reasoning),
+					Reasoning:      runtime.ReasoningEffort(reasoning),
 					PermissionMode: string(mode),
 					OnModelChange:  SaveDefaultModel,
 				})
@@ -152,11 +152,11 @@ func NewRootCmd() *cobra.Command {
 			if len(blocks) == 0 {
 				return fmt.Errorf("empty prompt")
 			}
-			res, err := ag.Run(cmd.Context(), agent.RunInput{
+			res, err := ag.Run(cmd.Context(), runtime.RunInput{
 				SessionID: sessionID,
 				Blocks:    blocks,
 				Model:     model,
-				Reasoning: agent.ReasoningEffort(reasoning),
+				Reasoning: runtime.ReasoningEffort(reasoning),
 				NoPersist: noSession,
 			})
 			if flush != nil {
@@ -204,7 +204,7 @@ func newACPCmd() *cobra.Command {
 		Short: "Run as an ACP (Agent Client Protocol) JSON-RPC 2.0 server over stdio",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := LoadConfig()
-			factory := func(ctx context.Context, sc acp.SessionConfig) (*agent.Agent, func(), error) {
+			factory := func(ctx context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
 				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
 				for _, ms := range sc.MCPServers {
 					envMap := map[string]string{}
@@ -223,7 +223,7 @@ func newACPCmd() *cobra.Command {
 				}
 				approver := sc.Approver
 				if sc.ApprovalMode == "suspend" {
-					approver = agent.SuspendApprover()
+					approver = runtime.SuspendApprover()
 				}
 				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{
 					Version:        Version,
@@ -266,7 +266,7 @@ func newModelsCmd() *cobra.Command {
 			}
 			if asJSON {
 				if list == nil {
-					list = []agent.ModelInfo{}
+					list = []runtime.ModelInfo{}
 				}
 				b, err := json.MarshalIndent(list, "", "  ")
 				if err != nil {
@@ -299,12 +299,12 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
-func buildInputBlocks(text string, imagePaths []string) ([]agent.ContentBlock, error) {
-	var blocks []agent.ContentBlock
+func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock, error) {
+	var blocks []runtime.ContentBlock
 	if strings.TrimSpace(text) != "" {
-		blocks = append(blocks, agent.TextBlock(text))
+		blocks = append(blocks, runtime.TextBlock(text))
 	}
-	images, err := agent.ImageFileBlocks(imagePaths, agent.ImageFileOptions{})
+	images, err := runtime.ImageFileBlocks(imagePaths, runtime.ImageFileOptions{})
 	if err != nil {
 		return nil, err
 	}

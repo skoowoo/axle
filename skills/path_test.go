@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestPathSourceReadsSkillAndRejectsEscape(t *testing.T) {
@@ -23,7 +23,7 @@ func TestPathSourceReadsSkillAndRejectsEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := NewPathSource(agent.SkillMeta{Name: "briefing", Description: "Daily brief", Path: skillPath})
+	src := NewPathSource(runtime.SkillMeta{Name: "briefing", Description: "Daily brief", Path: skillPath})
 	list, err := src.List(context.Background())
 	if err != nil || len(list) != 1 || list[0].Name != "briefing" {
 		t.Fatalf("list = %+v err=%v", list, err)

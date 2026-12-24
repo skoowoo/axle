@@ -39,7 +39,7 @@ axle -p "简述当前仓库的目录结构"
 echo "检查 README 是否有错别字" | axle
 
 # 结合 -c 连续多轮执行（与 TUI 共享同一份会话存储）
-axle -p "先看 agent/loop.go 的整体流程"
+axle -p "先看 runtime/loop.go 的整体流程"
 axle -c -p "再解释其中只读工具并发的部分"
 
 # JSONL 事件流输出（供程序消费）

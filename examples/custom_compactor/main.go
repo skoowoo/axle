@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 	"github.com/skoowoo/axle/tool"
 )
@@ -19,20 +19,20 @@ func main() {
 		provider.NewAnthropic(provider.AnthropicConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")}),
 	)
 
-	ag, err := agent.New(
-		agent.WithProvider(router),
-		agent.WithModel("anthropic/claude-sonnet-4-5"),
-		agent.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		agent.WithCompactTrigger(agent.CompactTriggerFunc(func(_ context.Context, s agent.CompactState) (bool, string) {
+	ag, err := runtime.New(
+		runtime.WithProvider(router),
+		runtime.WithModel("anthropic/claude-sonnet-4-5"),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 12, "custom_step_budget"
 		})),
-		agent.WithCompactor(agent.CompactorFunc(func(_ context.Context, s agent.CompactState) (agent.CompactOutput, error) {
-			return agent.CompactOutput{
+		runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, s runtime.CompactState) (runtime.CompactOutput, error) {
+			return runtime.CompactOutput{
 				Summary: fmt.Sprintf("Compacted %d records for session %s.", len(s.Records), s.SessionID),
 			}, nil
 		})),
-		agent.WithEventSink(agent.EventSinkFunc(func(ev agent.Event) {
-			if ev.Type == agent.EventTextDelta {
+		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
 		})),
@@ -40,7 +40,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	_, _ = ag.Run(context.Background(), agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("Read /README.md and summarize it.")},
+	_, _ = ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("Read /README.md and summarize it.")},
 	})
 }

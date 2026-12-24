@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
@@ -24,7 +24,7 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 	}
 	blocks := contentBlocks(p.Prompt)
 	if len(blocks) == 0 && p.Message != "" {
-		blocks = []agent.ContentBlock{agent.TextBlock(p.Message)}
+		blocks = []runtime.ContentBlock{runtime.TextBlock(p.Message)}
 	}
 	if len(blocks) == 0 {
 		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: "prompt or message is required"})
@@ -41,10 +41,10 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 
 func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 	var p struct {
-		SessionID  string            `json:"sessionId"`
-		Token      string            `json:"token"`
-		Approved   *bool             `json:"approved"`
-		ToolResult *agent.ToolResult `json:"toolResult"`
+		SessionID  string              `json:"sessionId"`
+		Token      string              `json:"token"`
+		Approved   *bool               `json:"approved"`
+		ToolResult *runtime.ToolResult `json:"toolResult"`
 		Meta       struct {
 			Model        string `json:"model"`
 			Reasoning    string `json:"reasoning"`
@@ -68,13 +68,13 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 	ag := sess.ag
 	sess.mu.Unlock()
 
-	res, err := ag.Resume(runCtx, agent.ResumeInput{
+	res, err := ag.Resume(runCtx, runtime.ResumeInput{
 		SessionID:    p.SessionID,
 		Token:        p.Token,
 		Approved:     p.Approved,
 		ToolResult:   p.ToolResult,
 		Model:        p.Meta.Model,
-		Reasoning:    agent.ReasoningEffort(p.Meta.Reasoning),
+		Reasoning:    runtime.ReasoningEffort(p.Meta.Reasoning),
 		Instructions: p.Meta.Instructions,
 	})
 	s.markIdle(p.SessionID)

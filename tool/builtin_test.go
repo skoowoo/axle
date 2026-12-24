@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 )
 
@@ -20,7 +20,7 @@ func TestGlobAndGrepReportMatchCounts(t *testing.T) {
 		"/c.md": "hello\n",
 	})
 
-	glob, err := (&GlobTool{FS: fs}).Execute(context.Background(), agent.ToolCall{
+	glob, err := (&GlobTool{FS: fs}).Execute(context.Background(), runtime.ToolCall{
 		ID:    "g1",
 		Name:  "glob",
 		Input: json.RawMessage(`{"pattern":"*.go"}`),
@@ -32,7 +32,7 @@ func TestGlobAndGrepReportMatchCounts(t *testing.T) {
 		t.Fatalf("expected glob count, got %q", glob.Content)
 	}
 
-	grep, err := (&GrepTool{FS: fs}).Execute(context.Background(), agent.ToolCall{
+	grep, err := (&GrepTool{FS: fs}).Execute(context.Background(), runtime.ToolCall{
 		ID:    "g2",
 		Name:  "grep",
 		Input: json.RawMessage(`{"pattern":"Hello"}`),
@@ -57,7 +57,7 @@ func TestGrepHonorsLimitAndGitignore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(context.Background(), agent.ToolCall{
+	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(context.Background(), runtime.ToolCall{
 		ID:    "g3",
 		Name:  "grep",
 		Input: json.RawMessage(`{"pattern":"Hello","limit":2}`),
@@ -83,7 +83,7 @@ func TestGrepCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(ctx, agent.ToolCall{
+	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(ctx, runtime.ToolCall{
 		ID:    "g4",
 		Name:  "grep",
 		Input: json.RawMessage(`{"pattern":"needle"}`),
@@ -109,7 +109,7 @@ func TestGrepCancelDuringScan(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
 	defer cancel()
-	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(ctx, agent.ToolCall{
+	res, err := (&GrepTool{FS: sandbox.NewLocalFS(root)}).Execute(ctx, runtime.ToolCall{
 		ID:    "g5",
 		Name:  "grep",
 		Input: json.RawMessage(`{"pattern":"needle","limit":10000}`),
@@ -126,7 +126,7 @@ func TestReadStreamsLineWindow(t *testing.T) {
 	fs := sandbox.NewMemFS(map[string]string{
 		"/note.md": "one\ntwo\nthree\nfour\n",
 	})
-	res, err := (&ReadTool{FS: fs}).Execute(context.Background(), agent.ToolCall{
+	res, err := (&ReadTool{FS: fs}).Execute(context.Background(), runtime.ToolCall{
 		ID:    "r1",
 		Name:  "read",
 		Input: json.RawMessage(`{"path":"note.md","offset":2,"limit":2}`),
@@ -150,7 +150,7 @@ func TestReadImageReturnsMultimodalBlock(t *testing.T) {
 	fs := sandbox.NewMemFS(map[string]string{
 		"/shot.png": pngBytes,
 	})
-	res, err := (&ReadTool{FS: fs}).Execute(context.Background(), agent.ToolCall{
+	res, err := (&ReadTool{FS: fs}).Execute(context.Background(), runtime.ToolCall{
 		ID:    "img1",
 		Name:  "read",
 		Input: json.RawMessage(`{"path":"shot.png"}`),

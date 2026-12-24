@@ -1,4 +1,4 @@
-package agent_test
+package runtime_test
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestFuncToolSchemaAndExecution(t *testing.T) {
@@ -14,9 +14,9 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 		A int `json:"a" jsonschema:"first number"`
 		B int `json:"b" jsonschema:"second number"`
 	}
-	tl := agent.NewFuncTool("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
+	tl := runtime.NewFuncTool("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
 		return json.Number(string(rune('0' + in.A + in.B))).String(), nil
-	}, agent.FuncToolReadOnly())
+	}, runtime.FuncToolReadOnly())
 
 	sp := tl.Spec()
 	if !sp.ReadOnly || sp.Name != "add" {
@@ -25,7 +25,7 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 	if !strings.Contains(string(sp.InputSchema), `"first number"`) {
 		t.Fatalf("expected jsonschema tag in schema: %s", sp.InputSchema)
 	}
-	res, err := tl.Execute(context.Background(), agent.ToolCall{
+	res, err := tl.Execute(context.Background(), runtime.ToolCall{
 		ID:    "c1",
 		Name:  "add",
 		Input: json.RawMessage(`{"a":2,"b":3}`),
@@ -37,32 +37,32 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 
 func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	type Empty struct{}
-	first := agent.NewFuncTool("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
+	first := runtime.NewFuncTool("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
 		return "v1", nil
-	}, agent.FuncToolReadOnly())
-	override := agent.NewFuncTool("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
+	}, runtime.FuncToolReadOnly())
+	override := runtime.NewFuncTool("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
 		return "v2", nil
-	}, agent.FuncToolReadOnly())
+	}, runtime.FuncToolReadOnly())
 
 	prov := &scriptProvider{
-		turns: [][]agent.ModelEvent{
+		turns: [][]runtime.ModelEvent{
 			{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "c1", Name: "ping", Input: json.RawMessage(`{}`)}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},
-			{{Type: agent.ModelEventTextDelta, Delta: "done"}, {Type: agent.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
 
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithTools(first, override),
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(first, override),
 	)
 	if err != nil {
-		t.Fatalf("agent.New: %v", err)
+		t.Fatalf("runtime.New: %v", err)
 	}
-	if _, err := ag.Run(context.Background(), agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("call ping")},
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("call ping")},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -76,17 +76,17 @@ func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 
 func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 	prov := &scriptProvider{
-		turns: [][]agent.ModelEvent{
-			{{Type: agent.ModelEventTextDelta, Delta: "ok"}, {Type: agent.ModelEventDone, StopReason: "end_turn"}},
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
 
 	// Pure business agent: no workspace tools, project context disabled, wrapping DefaultPromptComposer.
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
-		agent.WithPromptComposer(agent.PromptComposerFunc(func(ctx context.Context, s agent.PromptState) (agent.SystemPrompt, error) {
-			sp, err := agent.DefaultPromptComposer(ctx, s)
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithPromptComposer(runtime.PromptComposerFunc(func(ctx context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
+			sp, err := runtime.DefaultPromptComposer(ctx, s)
 			if err != nil {
 				return sp, err
 			}
@@ -95,10 +95,10 @@ func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 		})),
 	)
 	if err != nil {
-		t.Fatalf("agent.New: %v", err)
+		t.Fatalf("runtime.New: %v", err)
 	}
-	if _, err := ag.Run(context.Background(), agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("hi")},
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}

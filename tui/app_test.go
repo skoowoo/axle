@@ -6,7 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestPickerUpDownWrapAndSelect(t *testing.T) {
@@ -43,7 +43,7 @@ func TestPickerUpDownWrapAndSelect(t *testing.T) {
 
 func TestSlashMenuNavigationAndExecute(t *testing.T) {
 	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
-	app.cachedModels = []agent.ModelInfo{
+	app.cachedModels = []runtime.ModelInfo{
 		{ID: "deepseek/deepseek-flash", Label: "DeepSeek Flash"},
 	}
 
@@ -76,7 +76,7 @@ func TestAppApprovalHandshake(t *testing.T) {
 	replyCh := make(chan approvalDecision, 1)
 
 	m, _ := app.Update(approvalReqMsg{
-		Call:    agent.ToolCall{ID: "c1", Name: "bash"},
+		Call:    runtime.ToolCall{ID: "c1", Name: "bash"},
 		Reason:  "requires approval",
 		ReplyCh: replyCh,
 	})
@@ -112,8 +112,8 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	th := DefaultTheme()
 	rv := newRunView()
 	rv.Start(nil)
-	rv.ApplyEvent(agent.Event{Type: agent.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
-	rv.ApplyEvent(agent.Event{Type: agent.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
 
 	live := rv.View(NewApp(Config{}).spin, "", th, 80)
 	if !strings.Contains(live, "Hello! What can I help you with?") {
@@ -123,10 +123,10 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 		t.Fatalf("live view should hide thinking once the answer starts, got %q", live)
 	}
 
-	out := rv.Finish(&agent.RunResult{
+	out := rv.Finish(&runtime.RunResult{
 		Steps:    1,
 		Duration: 900 * time.Millisecond,
-		TotalUsage: agent.Usage{
+		TotalUsage: runtime.Usage{
 			InputTokens:     6332,
 			CacheReadTokens: 6144,
 			OutputTokens:    33,

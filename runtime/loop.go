@@ -1,4 +1,4 @@
-package agent
+package runtime
 
 import (
 	"context"
@@ -308,19 +308,19 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		resultBlocks, suspSig, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls, sq)
 		if suspSig != nil {
 			return e.persistSuspend(ctx, store, sessionID, steps, started, lastAssistant, totalUsage, lastUsage, records, suspendPersistInput{
-				Kind:             suspSig.Kind,
-				Call:             suspSig.Call,
-				Err:              suspSig.Err,
-				AssistantMsgID:   assistantMsg.ID,
-				Completed:        suspSig.Completed,
-				Remaining:        suspSig.Remaining,
-				OriginalOrder:    suspSig.OriginalOrder,
+				Kind:           suspSig.Kind,
+				Call:           suspSig.Call,
+				Err:            suspSig.Err,
+				AssistantMsgID: assistantMsg.ID,
+				Completed:      suspSig.Completed,
+				Remaining:      suspSig.Remaining,
+				OriginalOrder:  suspSig.OriginalOrder,
 				Model:          model,
 				Reasoning:      reasoning,
 				Instructions:   runInstr,
 				ResponseFormat: st.responseFormat,
-				KeepFrom:         userRecID,
-				Meta:             meta,
+				KeepFrom:       userRecID,
+				Meta:           meta,
 			})
 		}
 

@@ -9,11 +9,11 @@ Axle 把发给模型的指令分成两类，分别放在不同位置，目的是
 
 ## 1. 静态 System Prompt 的 5 个段落
 
-默认组装器 `agent.DefaultPromptComposer` 会调用 `agent.DefaultPromptSections(state)`，按稳定度从高到低依次拼出 5 个**彼此独立**的段落，全部放入 `StaticPrefix`（哪一项有配置就生成哪一段，互不依赖）：
+默认组装器 `runtime.DefaultPromptComposer` 会调用 `runtime.DefaultPromptSections(state)`，按稳定度从高到低依次拼出 5 个**彼此独立**的段落，全部放入 `StaticPrefix`（哪一项有配置就生成哪一段，互不依赖）：
 
 | 顺序 | 段落（`PromptSections` 字段） | 决定因素 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 1 | `Instructions` | `WithInstructions` | 角色与静态业务指令（默认 `agent.DefaultBaseInstructions`） |
+| 1 | `Instructions` | `WithInstructions` | 角色与静态业务指令（默认 `runtime.DefaultBaseInstructions`） |
 | 2 | `Discipline` | 已注册的内置工作区工具 | 按已注册的 `read`/`glob`/`grep`/`edit`/`write`/`bash` 生成 `<workspace_discipline>`；未注册则为空 |
 | 3 | `Environment` | `WithCwd` / `WithExtraAllowedDirs` | 生成 `<environment>` 声明工作目录与额外目录；未配置目录则为空 |
 | 4 | `Project` | `WithProjectContext` | 项目级上下文（默认在设置了 `Cwd` 时读取 `AGENTS.md` 或 `CLAUDE.md`）；传 `WithProjectContext(nil)` 可关闭 |
@@ -36,29 +36,29 @@ Axle 把发给模型的指令分成两类，分别放在不同位置，目的是
 ```go
 // 替换默认的极简基础指令（DefaultBaseInstructions），放入 StaticPrefix 首位。
 // 工具使用规范、工作目录、项目上下文和 Skills 会继续按需自动保留。
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithInstructions("你是一名 Go 代码审查助手，只指出实际 bug 与并发风险。"),
+ag, _ := runtime.New(
+    runtime.WithProvider(router),
+    runtime.WithInstructions("你是一名 Go 代码审查助手，只指出实际 bug 与并发风险。"),
 )
 ```
 
-在 `runtime.Config` 中对应 `Instructions`；CLI 中对应 `--system-prompt-file`。
+在 `harness.Config` 中对应 `Instructions`；CLI 中对应 `--system-prompt-file`。
 
 ### 方式 B：注入动态记忆与单轮临时要求
 
 ```go
 // 动态记忆 / RAG / 实时状态（自动作为临时 <system-reminder> 挂在请求末尾）
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithContextProvider(agent.ContextProviderFunc(func(ctx context.Context, st agent.ContextState) (string, error) {
+ag, _ := runtime.New(
+    runtime.WithProvider(router),
+    runtime.WithContextProvider(runtime.ContextProviderFunc(func(ctx context.Context, st runtime.ContextState) (string, error) {
         return "<memory>\n用户偏好简洁中文回答。\n</memory>", nil
     })),
 )
 
 // 单轮临时要求（仅本轮生效，不落盘，不改变 System Prompt）
-_, err := ag.Run(ctx, agent.RunInput{
+_, err := ag.Run(ctx, runtime.RunInput{
     SessionID:    sid,
-    Blocks:       []agent.ContentBlock{agent.TextBlock("检查当前变更")},
+    Blocks:       []runtime.ContentBlock{runtime.TextBlock("检查当前变更")},
     Instructions: "本轮回答控制在 3 条以内。",
 })
 ```
@@ -67,10 +67,10 @@ _, err := ag.Run(ctx, agent.RunInput{
 
 ```go
 // 关闭自动读取磁盘上的 AGENTS.md / CLAUDE.md
-agent.WithProjectContext(nil)
+runtime.WithProjectContext(nil)
 
 // 改为从数据库或内存加载
-agent.WithProjectContext(agent.ProjectContextFunc(func(ctx context.Context, cwd string) string {
+runtime.WithProjectContext(runtime.ProjectContextFunc(func(ctx context.Context, cwd string) string {
     return "<project_context>\nRepo rules from DB...\n</project_context>"
 }))
 ```
@@ -80,10 +80,10 @@ agent.WithProjectContext(agent.ProjectContextFunc(func(ctx context.Context, cwd 
 不需要重写整套组装逻辑，拿到默认 5 个段落后直接改写或清空其中任意一段即可：
 
 ```go
-agent.WithPromptComposer(agent.PromptComposerFunc(func(_ context.Context, s agent.PromptState) (agent.SystemPrompt, error) {
-    sec := agent.DefaultPromptSections(s)
+runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
+    sec := runtime.DefaultPromptSections(s)
     sec.Discipline = "" // 仅关闭内置工具使用规范，其余段落保持不变
-    return agent.SystemPrompt{
+    return runtime.SystemPrompt{
         StaticPrefix: sec.Join(),
     }, nil
 }))
@@ -100,7 +100,7 @@ agent.WithPromptComposer(agent.PromptComposerFunc(func(_ context.Context, s agen
 Skills 用来存放“只有特定任务才用得到”的操作指南和脚本，避免把所有说明一次性塞进 System Prompt：
 
 ```go
-agent.WithSkillSource(
+runtime.WithSkillSource(
     skills.NewDirSource(".agents/skills", "/path/to/shared/skills"),
 )
 ```

@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/spf13/cobra"
 )
 
@@ -167,7 +167,7 @@ func newMCPToolsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			specs := make([]agent.ToolSpec, 0, len(tools))
+			specs := make([]runtime.ToolSpec, 0, len(tools))
 			for _, t := range tools {
 				specs = append(specs, t.Spec())
 			}

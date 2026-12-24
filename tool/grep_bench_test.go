@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 )
 
@@ -25,7 +25,7 @@ func BenchmarkGrepLocalFS(b *testing.B) {
 		}
 	}
 	tool := &GrepTool{FS: sandbox.NewLocalFS(root)}
-	call := agent.ToolCall{ID: "b1", Name: "grep", Input: json.RawMessage(`{"pattern":"needle"}`)}
+	call := runtime.ToolCall{ID: "b1", Name: "grep", Input: json.RawMessage(`{"pattern":"needle"}`)}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := tool.Execute(context.Background(), call); err != nil {

@@ -1,12 +1,12 @@
 # 工具注入与扩展
 
-在 Axle 中，**内置工作区工具、自定义 Go 工具、MCP 远端工具**都统一实现 `agent.Tool` 接口，共享同一套并发调度、权限控制、拦截器与输出截断机制。
+在 Axle 中，**内置工作区工具、自定义 Go 工具、MCP 远端工具**都统一实现 `runtime.Tool` 接口，共享同一套并发调度、权限控制、拦截器与输出截断机制。
 
 ---
 
 ## 1. 内置工作区工具
 
-`runtime.Open` 默认启用 6 个内置工作区工具（也可通过 `tool.DefaultBuiltins(fs, exec)` 手动装配）：
+`harness.Open` 默认启用 6 个内置工作区工具（也可通过 `tool.DefaultBuiltins(fs, exec)` 手动装配）：
 
 | 工具 | 执行方式 | 说明 |
 | :--- | :--- | :--- |
@@ -23,7 +23,7 @@
 
 ## 2. 注册自定义 Go 工具（推荐 `NewFuncTool`）
 
-用泛型函数 `agent.NewFuncTool` 几行代码就能注册强类型工具，JSON Schema 生成与参数反序列化会自动完成：
+用泛型函数 `runtime.NewFuncTool` 几行代码就能注册强类型工具，JSON Schema 生成与参数反序列化会自动完成：
 
 ```go
 type WeatherIn struct {
@@ -31,22 +31,22 @@ type WeatherIn struct {
     Unit string `json:"unit,omitempty" jsonschema:"celsius or fahrenheit"`
 }
 
-weatherTool := agent.NewFuncTool(
+weatherTool := runtime.NewFuncTool(
     "get_weather",
     "Get current weather for a city",
     func(ctx context.Context, in WeatherIn) (string, error) {
         return fmt.Sprintf("%s: 22°C, sunny", in.City), nil
     },
-    agent.FuncToolReadOnly(), // 标记为只读（允许并发，且在 safe 模式下免审批）
+    runtime.FuncToolReadOnly(), // 标记为只读（允许并发，且在 safe 模式下免审批）
 )
 
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithTools(weatherTool),
+ag, _ := runtime.New(
+    runtime.WithProvider(router),
+    runtime.WithTools(weatherTool),
 )
 ```
 
-如果需要返回图片等多模态块或自定义 `Meta`，直接实现 `agent.Tool` 接口（`Spec()` + `Execute()`）即可。
+如果需要返回图片等多模态块或自定义 `Meta`，直接实现 `runtime.Tool` 接口（`Spec()` + `Execute()`）即可。
 
 ---
 
@@ -55,10 +55,10 @@ ag, _ := agent.New(
 工具列表会**按 `Name` 自动去重，后注册的覆盖先注册的**。你可以轻松用同名工具替换任意内置工具（例如把 `read` 接到宿主的内存缓冲区或数据库）：
 
 ```go
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithTools(tool.DefaultBuiltins(fs, exec)...),
-    agent.WithTools(myCustomReadTool), // 同名 "read" 自动覆盖内置 read
+ag, _ := runtime.New(
+    runtime.WithProvider(router),
+    runtime.WithTools(tool.DefaultBuiltins(fs, exec)...),
+    runtime.WithTools(myCustomReadTool), // 同名 "read" 自动覆盖内置 read
 )
 ```
 
@@ -68,16 +68,16 @@ ag, _ := agent.New(
 
 ### 按步动态决定可用工具
 
-实现 `agent.ToolProvider` 可以根据当前步数 `step` 或业务元数据 `meta` 动态返回工具集：
+实现 `runtime.ToolProvider` 可以根据当前步数 `step` 或业务元数据 `meta` 动态返回工具集：
 
 ```go
 type StageTools struct{}
 
-func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]agent.Tool, error) {
+func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error) {
     if step == 1 {
-        return []agent.Tool{searchTool}, nil
+        return []runtime.Tool{searchTool}, nil
     }
-    return []agent.Tool{searchTool, writeReportTool}, nil
+    return []runtime.Tool{searchTool, writeReportTool}, nil
 }
 ```
 
@@ -95,12 +95,12 @@ mgr, err := mcpclient.Connect(ctx, "0.1.0", []mcpclient.ServerConfig{
 }, mcpclient.ConnectOptions{BestEffort: true}) // 单点故障隔离，不阻断其余服务
 defer mgr.Close()
 
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithToolProvider(mgr),
+ag, _ := runtime.New(
+    runtime.WithProvider(router),
+    runtime.WithToolProvider(mgr),
     // 如需让模型直接读取 MCP Resources 或 Prompts，可按需追加：
-    // agent.WithTools(mgr.ResourceTools()...),
-    // agent.WithTools(mgr.PromptTools()...),
+    // runtime.WithTools(mgr.ResourceTools()...),
+    // runtime.WithTools(mgr.PromptTools()...),
 )
 ```
 
@@ -108,6 +108,6 @@ ag, _ := agent.New(
 
 ## 5. 拦截器、权限与输出截断
 
-- **工具拦截器**：`agent.WithToolInterceptor(mw)` 像 HTTP 中间件一样包裹工具执行，适合做审计日志、耗时统计、参数改写或错误包装。
-- **权限与审批**：`agent.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `agent.WithApprover(...)` 处理。默认策略 `agent.DefaultPermissionPolicy` 会自动放行只读工具、拒绝非只读工具；可通过 `permission.New(...)` 或声明式 `permission.NewRulePolicy(...)` 按需配置。
-- **输出截断**：`agent.WithOutputTruncator(...)` 限制超长工具输出，防止撑爆上下文；默认 `agent.DefaultOutputTruncator` 按 32KB 保留首尾截断。
+- **工具拦截器**：`runtime.WithToolInterceptor(mw)` 像 HTTP 中间件一样包裹工具执行，适合做审计日志、耗时统计、参数改写或错误包装。
+- **权限与审批**：`runtime.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `runtime.WithApprover(...)` 处理。默认策略 `runtime.DefaultPermissionPolicy` 会自动放行只读工具、拒绝非只读工具；可通过 `permission.New(...)` 或声明式 `permission.NewRulePolicy(...)` 按需配置。
+- **输出截断**：`runtime.WithOutputTruncator(...)` 限制超长工具输出，防止撑爆上下文；默认 `runtime.DefaultOutputTruncator` 按 32KB 保留首尾截断。

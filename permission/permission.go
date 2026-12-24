@@ -3,7 +3,7 @@ package permission
 import (
 	"context"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type Mode string
@@ -20,22 +20,22 @@ var readOnlyTools = map[string]bool{
 	"grep": true,
 }
 
-func New(mode Mode) agent.PermissionPolicy {
-	return agent.PermissionPolicyFunc(func(_ context.Context, call agent.ToolCall, spec agent.ToolSpec) (agent.PermissionVerdict, error) {
+func New(mode Mode) runtime.PermissionPolicy {
+	return runtime.PermissionPolicyFunc(func(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
 		readOnly := spec.ReadOnly || readOnlyTools[call.Name]
 		switch mode {
 		case ModeBypass:
-			return agent.PermissionVerdict{Decision: agent.PermissionAllow}, nil
+			return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
 		case ModeReadOnly:
 			if readOnly {
-				return agent.PermissionVerdict{Decision: agent.PermissionAllow}, nil
+				return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
 			}
-			return agent.PermissionVerdict{Decision: agent.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
+			return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
 		default: // ModeSafe
 			if readOnly {
-				return agent.PermissionVerdict{Decision: agent.PermissionAllow}, nil
+				return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
 			}
-			return agent.PermissionVerdict{Decision: agent.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+			return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
 		}
 	})
 }

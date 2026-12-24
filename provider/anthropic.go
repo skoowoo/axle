@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type AnthropicConfig struct {
@@ -29,7 +29,7 @@ func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 		Auth:         HeaderAuth("anthropic", "x-api-key", cfg.APIKey),
 		Codec:        AnthropicCodec{},
 		HTTPClient:   cfg.Client,
-		Models: []agent.ModelInfo{
+		Models: []runtime.ModelInfo{
 			{ID: "claude-sonnet-4-5", Provider: "anthropic", Label: "Claude Sonnet 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
 			{ID: "claude-opus-4-5", Provider: "anthropic", Label: "Claude Opus 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
 			{ID: "claude-haiku-4-5", Provider: "anthropic", Label: "Claude Haiku 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
@@ -39,7 +39,7 @@ func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 
 type AnthropicCodec struct{}
 
-func (AnthropicCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, error) {
+func (AnthropicCodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, error) {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 8192
@@ -91,7 +91,7 @@ func (AnthropicCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, err
 	return EncodedRequest{Path: "/v1/messages", Body: body}, nil
 }
 
-func (AnthropicCodec) DecodeStream(body io.ReadCloser) agent.ModelStream {
+func (AnthropicCodec) DecodeStream(body io.ReadCloser) runtime.ModelStream {
 	return &anthropicStream{
 		body:      body,
 		sse:       newSSEScanner(body),
@@ -103,7 +103,7 @@ func (AnthropicCodec) EncodeListModels() EncodedRequest {
 	return EncodedRequest{Method: "GET", Path: "/v1/models", Query: "limit=100"}
 }
 
-func (AnthropicCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
+func (AnthropicCodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) {
 	var doc struct {
 		Data []struct {
 			ID          string `json:"id"`
@@ -113,7 +113,7 @@ func (AnthropicCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
 	}
-	out := make([]agent.ModelInfo, 0, len(doc.Data))
+	out := make([]runtime.ModelInfo, 0, len(doc.Data))
 	for _, item := range doc.Data {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
@@ -123,12 +123,12 @@ func (AnthropicCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 		if label == "" {
 			label = id
 		}
-		out = append(out, agent.ModelInfo{ID: id, Label: label, ContextWindow: 200_000, Vision: true, Reasoning: true})
+		out = append(out, runtime.ModelInfo{ID: id, Label: label, ContextWindow: 200_000, Vision: true, Reasoning: true})
 	}
 	return out, nil
 }
 
-func buildAnthropicSystem(sys agent.SystemPrompt) []map[string]any {
+func buildAnthropicSystem(sys runtime.SystemPrompt) []map[string]any {
 	var out []map[string]any
 	if strings.TrimSpace(sys.StaticPrefix) != "" {
 		out = append(out, map[string]any{
@@ -146,28 +146,28 @@ func buildAnthropicSystem(sys agent.SystemPrompt) []map[string]any {
 	return out
 }
 
-func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
+func buildAnthropicMessages(msgs []runtime.Message) []map[string]any {
 	var out []map[string]any
 	lastPersistedMsg := -1
 	lastPersistedBlock := -1
 	for _, m := range msgs {
 		role := "user"
-		if m.Role == agent.RoleAssistant {
+		if m.Role == runtime.RoleAssistant {
 			role = "assistant"
 		}
 		isEphemeral, _ := m.Meta["ephemeral"].(bool)
 		var blocks []map[string]any
 		for _, b := range m.Blocks {
 			switch b.Type {
-			case agent.BlockText:
+			case runtime.BlockText:
 				if b.Text != "" {
 					blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
 				}
-			case agent.BlockThought:
+			case runtime.BlockThought:
 				if b.Thought != "" && b.Signature != "" && (b.SignatureProvider == "" || b.SignatureProvider == "anthropic") {
 					blocks = append(blocks, map[string]any{"type": "thinking", "thinking": b.Thought, "signature": b.Signature})
 				}
-			case agent.BlockImage:
+			case runtime.BlockImage:
 				if b.ImageData != "" {
 					blocks = append(blocks, map[string]any{
 						"type": "image",
@@ -178,7 +178,7 @@ func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 						},
 					})
 				}
-			case agent.BlockToolCall:
+			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
 					var input any = map[string]any{}
 					if len(b.ToolCall.Input) > 0 {
@@ -191,18 +191,18 @@ func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 						"input": input,
 					})
 				}
-			case agent.BlockToolResult:
+			case runtime.BlockToolResult:
 				if b.ToolResult != nil {
 					var content any = b.ToolResult.TextContent()
 					if b.ToolResult.HasImages() {
 						var contentBlocks []map[string]any
 						for _, tb := range b.ToolResult.ContentBlocks() {
 							switch tb.Type {
-							case agent.BlockText:
+							case runtime.BlockText:
 								if tb.Text != "" {
 									contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": tb.Text})
 								}
-							case agent.BlockImage:
+							case runtime.BlockImage:
 								if tb.ImageData != "" {
 									contentBlocks = append(contentBlocks, map[string]any{
 										"type": "image",
@@ -260,17 +260,17 @@ func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 	return out
 }
 
-func anthropicThinkingBudget(r agent.ReasoningEffort) int {
+func anthropicThinkingBudget(r runtime.ReasoningEffort) int {
 	switch r {
-	case agent.ReasoningMinimal:
+	case runtime.ReasoningMinimal:
 		return 1024
-	case agent.ReasoningLow:
+	case runtime.ReasoningLow:
 		return 2048
-	case agent.ReasoningMedium:
+	case runtime.ReasoningMedium:
 		return 4096
-	case agent.ReasoningHigh:
+	case runtime.ReasoningHigh:
 		return 8192
-	case agent.ReasoningXHigh, agent.ReasoningMax:
+	case runtime.ReasoningXHigh, runtime.ReasoningMax:
 		return 16384
 	default:
 		return 0
@@ -287,13 +287,13 @@ type anthropicStream struct {
 	body      io.ReadCloser
 	sse       *sseScanner
 	toolCalls map[int]*partialAnthropicTool
-	pending   []agent.ModelEvent
-	lastUsage agent.Usage
+	pending   []runtime.ModelEvent
+	lastUsage runtime.Usage
 }
 
 func (s *anthropicStream) Close() error { return s.body.Close() }
 
-func (s *anthropicStream) emitUsageDelta(cur agent.Usage) (agent.Usage, bool) {
+func (s *anthropicStream) emitUsageDelta(cur runtime.Usage) (runtime.Usage, bool) {
 	merged := s.lastUsage
 	if cur.InputTokens > merged.InputTokens {
 		merged.InputTokens = cur.InputTokens
@@ -307,7 +307,7 @@ func (s *anthropicStream) emitUsageDelta(cur agent.Usage) (agent.Usage, bool) {
 	if cur.CacheWriteTokens > merged.CacheWriteTokens {
 		merged.CacheWriteTokens = cur.CacheWriteTokens
 	}
-	delta := agent.Usage{
+	delta := runtime.Usage{
 		InputTokens:      merged.InputTokens - s.lastUsage.InputTokens,
 		OutputTokens:     merged.OutputTokens - s.lastUsage.OutputTokens,
 		CacheReadTokens:  merged.CacheReadTokens - s.lastUsage.CacheReadTokens,
@@ -317,7 +317,7 @@ func (s *anthropicStream) emitUsageDelta(cur agent.Usage) (agent.Usage, bool) {
 	return delta, delta.Total() > 0
 }
 
-func (s *anthropicStream) Next() (agent.ModelEvent, error) {
+func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 	if len(s.pending) > 0 {
 		ev := s.pending[0]
 		s.pending = s.pending[1:]
@@ -326,7 +326,7 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 	for {
 		raw, err := s.sse.Next()
 		if err != nil {
-			return agent.ModelEvent{}, err
+			return runtime.ModelEvent{}, err
 		}
 		if raw.Data == "" || raw.Data == "[DONE]" {
 			continue
@@ -340,7 +340,7 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 		case "message_start":
 			if msg, ok := doc["message"].(map[string]any); ok {
 				if delta, has := s.emitUsageDelta(parseAnthropicUsage(msg["usage"])); has {
-					return agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &delta}, nil
+					return runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta}, nil
 				}
 			}
 		case "content_block_start":
@@ -357,15 +357,15 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 			switch dt {
 			case "text_delta":
 				if txt, _ := delta["text"].(string); txt != "" {
-					return agent.ModelEvent{Type: agent.ModelEventTextDelta, Delta: txt}, nil
+					return runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: txt}, nil
 				}
 			case "thinking_delta":
 				if th, _ := delta["thinking"].(string); th != "" {
-					return agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Delta: th}, nil
+					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: th}, nil
 				}
 			case "signature_delta":
 				if sig, _ := delta["signature"].(string); sig != "" {
-					return agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Signature: sig}, nil
+					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Signature: sig}, nil
 				}
 			case "input_json_delta":
 				if pt, ok := s.toolCalls[idx]; ok {
@@ -382,9 +382,9 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 				if rawInput == "" {
 					rawInput = "{}"
 				}
-				return agent.ModelEvent{
-					Type: agent.ModelEventToolCall,
-					ToolCall: &agent.ToolCall{
+				return runtime.ModelEvent{
+					Type: runtime.ModelEventToolCall,
+					ToolCall: &runtime.ToolCall{
 						ID:    pt.id,
 						Name:  pt.name,
 						Input: json.RawMessage(rawInput),
@@ -393,11 +393,11 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 			}
 		case "message_delta":
 			if delta, has := s.emitUsageDelta(parseAnthropicUsage(doc["usage"])); has {
-				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &delta})
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
 			}
 			if d, ok := doc["delta"].(map[string]any); ok {
 				if sr, _ := d["stop_reason"].(string); sr != "" {
-					s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventDone, StopReason: sr})
+					s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: sr})
 				}
 			}
 			if len(s.pending) > 0 {
@@ -408,23 +408,23 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 		case "error":
 			if errObj, ok := doc["error"].(map[string]any); ok {
 				msg, _ := errObj["message"].(string)
-				return agent.ModelEvent{}, errors.New("anthropic stream error: " + msg)
+				return runtime.ModelEvent{}, errors.New("anthropic stream error: " + msg)
 			}
 		}
 	}
 }
 
-func parseAnthropicUsage(v any) agent.Usage {
+func parseAnthropicUsage(v any) runtime.Usage {
 	m, _ := v.(map[string]any)
 	if m == nil {
-		return agent.Usage{}
+		return runtime.Usage{}
 	}
 	nonCached := int(jsonNum(m["input_tokens"]))
 	cacheRead := int(jsonNum(m["cache_read_input_tokens"]))
 	cacheWrite := int(jsonNum(m["cache_creation_input_tokens"]))
 	// Normalize InputTokens to total prompt tokens (uncached + cache read + cache write)
 	// so Usage.InputTokens has identical semantics across Anthropic, OpenAI, DeepSeek, and Gemini.
-	return agent.Usage{
+	return runtime.Usage{
 		InputTokens:      nonCached + cacheRead + cacheWrite,
 		OutputTokens:     int(jsonNum(m["output_tokens"])),
 		CacheReadTokens:  cacheRead,

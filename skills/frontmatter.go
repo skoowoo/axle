@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"gopkg.in/yaml.v3"
 )
 
@@ -44,23 +44,23 @@ func (f *flexStringList) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // parseFrontmatter parses YAML frontmatter delimited by --- lines according to the Agent Skills spec.
-func parseFrontmatter(data []byte, fallbackPath string) (agent.SkillMeta, bool) {
+func parseFrontmatter(data []byte, fallbackPath string) (runtime.SkillMeta, bool) {
 	text := strings.TrimPrefix(string(data), "\xef\xbb\xbf") // strip UTF-8 BOM
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 
 	if !strings.HasPrefix(text, "---\n") && text != "---" {
-		return agent.SkillMeta{}, false
+		return runtime.SkillMeta{}, false
 	}
 	rest := text[4:]
 	endIdx := findClosingFence(rest)
 	if endIdx < 0 {
-		return agent.SkillMeta{}, false
+		return runtime.SkillMeta{}, false
 	}
 
 	var doc frontmatterDoc
 	if err := yaml.Unmarshal([]byte(rest[:endIdx]), &doc); err != nil {
-		return agent.SkillMeta{}, false
+		return runtime.SkillMeta{}, false
 	}
 
 	name := strings.TrimSpace(doc.Name)
@@ -68,7 +68,7 @@ func parseFrontmatter(data []byte, fallbackPath string) (agent.SkillMeta, bool) 
 		name = filepath.Base(filepath.Dir(fallbackPath))
 	}
 	if name == "" {
-		return agent.SkillMeta{}, false
+		return runtime.SkillMeta{}, false
 	}
 
 	allowed := append([]string(nil), doc.AllowedTools...)
@@ -84,7 +84,7 @@ func parseFrontmatter(data []byte, fallbackPath string) (agent.SkillMeta, bool) 
 		}
 	}
 
-	return agent.SkillMeta{
+	return runtime.SkillMeta{
 		Name:         name,
 		Description:  strings.TrimSpace(doc.Description),
 		Path:         fallbackPath,

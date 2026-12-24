@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // JSONLStore persists each session as an append-only JSONL file.
@@ -37,7 +37,7 @@ func (s *JSONLStore) path(sessionID string) string {
 	return filepath.Join(s.dir, clean+".jsonl")
 }
 
-func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta agent.SessionMeta) (string, error) {
+func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runtime.SessionMeta) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -51,9 +51,9 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta agen
 		return "", err
 	}
 
-	header := agent.Record{
+	header := runtime.Record{
 		ID:        uuid.NewString(),
-		Kind:      agent.RecordMeta,
+		Kind:      runtime.RecordMeta,
 		CreatedAt: time.Now(),
 		Meta: map[string]any{
 			"sessionId": sessionID,
@@ -64,13 +64,13 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta agen
 	return sessionID, s.appendUnlocked(sessionID, header)
 }
 
-func (s *JSONLStore) Append(_ context.Context, sessionID string, rec agent.Record) error {
+func (s *JSONLStore) Append(_ context.Context, sessionID string, rec runtime.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.appendUnlocked(sessionID, rec)
 }
 
-func (s *JSONLStore) appendUnlocked(sessionID string, rec agent.Record) error {
+func (s *JSONLStore) appendUnlocked(sessionID string, rec runtime.Record) error {
 	f, err := os.OpenFile(s.path(sessionID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -88,7 +88,7 @@ func (s *JSONLStore) appendUnlocked(sessionID string, rec agent.Record) error {
 	return err
 }
 
-func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]agent.Record, error) {
+func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]runtime.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -105,14 +105,14 @@ func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]agent.Record, 
 	}
 	defer unlockFile(f)
 
-	var out []agent.Record
+	var out []runtime.Record
 	r := bufio.NewReaderSize(f, 64*1024)
 	for {
 		lineBytes, err := r.ReadBytes('\n')
 		if len(lineBytes) > 0 {
 			line := bytes.TrimSpace(lineBytes)
 			if len(line) > 0 {
-				var rec agent.Record
+				var rec runtime.Record
 				if uerr := json.Unmarshal(line, &rec); uerr != nil {
 					return nil, fmt.Errorf("corrupt session %s: %w", sessionID, uerr)
 				}
@@ -147,7 +147,7 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 		if len(line) == 0 {
 			continue
 		}
-		var rec agent.Record
+		var rec runtime.Record
 		if json.Unmarshal(line, &rec) != nil {
 			dropped++
 			continue
@@ -245,9 +245,9 @@ func (s *JSONLStore) firstUserPreview(sessionID string) string {
 	for {
 		lineBytes, err := r.ReadBytes('\n')
 		if len(lineBytes) > 0 {
-			var rec agent.Record
+			var rec runtime.Record
 			if json.Unmarshal(bytes.TrimSpace(lineBytes), &rec) == nil {
-				if rec.Kind == agent.RecordMessage && rec.Message != nil && rec.Message.Role == agent.RoleUser {
+				if rec.Kind == runtime.RecordMessage && rec.Message != nil && rec.Message.Role == runtime.RoleUser {
 					text := strings.Join(strings.Fields(rec.Message.Text()), " ")
 					runes := []rune(text)
 					if len(runes) > 64 {

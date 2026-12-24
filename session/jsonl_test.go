@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestLoadRejectsCorruptLine(t *testing.T) {
@@ -15,7 +15,7 @@ func TestLoadRejectsCorruptLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := store.OpenOrCreate(context.Background(), "t1", agent.SessionMeta{})
+	id, err := store.OpenOrCreate(context.Background(), "t1", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,15 +49,15 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	id1, err := store.OpenOrCreate(ctx, "s1", agent.SessionMeta{})
+	id1, err := store.OpenOrCreate(ctx, "s1", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Append(ctx, id1, agent.Record{
-		Kind: agent.RecordMessage,
-		Message: &agent.Message{
-			Role:   agent.RoleUser,
-			Blocks: []agent.ContentBlock{agent.TextBlock("  hello   world\nsecond line  ")},
+	if err := store.Append(ctx, id1, runtime.Record{
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role:   runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{runtime.TextBlock("  hello   world\nsecond line  ")},
 		},
 	}); err != nil {
 		t.Fatal(err)

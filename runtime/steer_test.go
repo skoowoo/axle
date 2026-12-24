@@ -1,4 +1,4 @@
-package agent_test
+package runtime_test
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type blockingTool struct {
@@ -21,15 +21,15 @@ type blockingTool struct {
 	callCount atomic.Int32
 }
 
-func (b *blockingTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (b *blockingTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        b.name,
 		ReadOnly:    b.readOnly,
 		InputSchema: json.RawMessage(`{"type":"object"}`),
 	}
 }
 
-func (b *blockingTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (b *blockingTool) Execute(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	b.callCount.Add(1)
 	if b.onStart != nil {
 		b.onStart()
@@ -37,7 +37,7 @@ func (b *blockingTool) Execute(_ context.Context, call agent.ToolCall) (agent.To
 	if b.release != nil {
 		<-b.release
 	}
-	return agent.ToolResult{ToolCallID: call.ID, Name: b.name, Content: "ran:" + b.name}, nil
+	return runtime.ToolResult{ToolCallID: call.ID, Name: b.name, Content: "ran:" + b.name}, nil
 }
 
 func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
@@ -51,28 +51,28 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	toolB := &blockingTool{name: "mut_b"}
 
 	prov := &scriptProvider{
-		turns: [][]agent.ModelEvent{
+		turns: [][]runtime.ModelEvent{
 			{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "c1", Name: "mut_a", Input: json.RawMessage(`{}`)}},
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "c2", Name: "mut_b", Input: json.RawMessage(`{}`)}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "mut_a", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c2", Name: "mut_b", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},
 			{
-				{Type: agent.ModelEventTextDelta, Delta: "redirected"},
-				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+				{Type: runtime.ModelEventTextDelta, Delta: "redirected"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			},
 		},
 	}
 
-	var steerEvents []agent.Event
+	var steerEvents []runtime.Event
 	var evMu sync.Mutex
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
-		agent.WithTools(toolA, toolB),
-		agent.WithPermissionPolicy(permission.New(permission.ModeBypass)),
-		agent.WithEventSink(agent.EventSinkFunc(func(ev agent.Event) {
-			if ev.Type == agent.EventSteer {
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(toolA, toolB),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
+		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventSteer {
 				evMu.Lock()
 				steerEvents = append(steerEvents, ev)
 				evMu.Unlock()
@@ -84,12 +84,12 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	}
 
 	const sid = "steer-seq-session"
-	done := make(chan *agent.RunResult, 1)
+	done := make(chan *runtime.RunResult, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		res, rerr := ag.Run(context.Background(), agent.RunInput{
+		res, rerr := ag.Run(context.Background(), runtime.RunInput{
 			SessionID: sid,
-			Blocks:    []agent.ContentBlock{agent.TextBlock("run both")},
+			Blocks:    []runtime.ContentBlock{runtime.TextBlock("run both")},
 		})
 		if rerr != nil {
 			errCh <- rerr
@@ -110,7 +110,7 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	if !ag.IsRunning(sid) {
 		t.Fatalf("expected IsRunning(%q) == true during tool execution", sid)
 	}
-	if ok := ag.Steer(sid, agent.TextBlock("abort mut_b and do X")); !ok {
+	if ok := ag.Steer(sid, runtime.TextBlock("abort mut_b and do X")); !ok {
 		t.Fatalf("expected Steer to accept message during active run")
 	}
 	close(release)
@@ -135,12 +135,12 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	if ag.IsRunning(sid) {
 		t.Fatalf("expected IsRunning == false after Run finished")
 	}
-	if ag.Steer(sid, agent.TextBlock("too late")) {
+	if ag.Steer(sid, runtime.TextBlock("too late")) {
 		t.Fatalf("expected Steer to return false after Run finished")
 	}
 
 	evMu.Lock()
-	if len(steerEvents) != 1 || steerEvents[0].Status != string(agent.SteerInterrupt) {
+	if len(steerEvents) != 1 || steerEvents[0].Status != string(runtime.SteerInterrupt) {
 		t.Fatalf("expected 1 interrupt steer event, got %+v", steerEvents)
 	}
 	evMu.Unlock()
@@ -153,7 +153,7 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 			if b.ToolResult != nil && b.ToolResult.ToolCallID == "c2" && strings.Contains(b.ToolResult.Content, "skipped") {
 				sawSkipped = true
 			}
-			if m.Role == agent.RoleUser && strings.Contains(b.Text, "abort mut_b and do X") {
+			if m.Role == runtime.RoleUser && strings.Contains(b.Text, "abort mut_b and do X") {
 				sawSteer = true
 			}
 		}
@@ -165,19 +165,19 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 
 type hookProvider struct {
 	mu       sync.Mutex
-	onStream func(call int, req agent.ModelRequest)
+	onStream func(call int, req runtime.ModelRequest)
 	calls    int
-	reqs     []agent.ModelRequest
+	reqs     []runtime.ModelRequest
 	replies  []string
 }
 
 func (p *hookProvider) ID() string { return "hook" }
 
-func (p *hookProvider) ListModels(_ context.Context) ([]agent.ModelInfo, error) {
-	return []agent.ModelInfo{{ID: "hook/mock", Provider: "hook", Label: "Mock"}}, nil
+func (p *hookProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
+	return []runtime.ModelInfo{{ID: "hook/mock", Provider: "hook", Label: "Mock"}}, nil
 }
 
-func (p *hookProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (p *hookProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.mu.Lock()
 	idx := p.calls
 	p.calls++
@@ -191,20 +191,20 @@ func (p *hookProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.
 	if cb != nil {
 		cb(idx, req)
 	}
-	return &sliceStream{evs: []agent.ModelEvent{
-		{Type: agent.ModelEventTextDelta, Delta: reply},
-		{Type: agent.ModelEventDone, StopReason: "end_turn"},
+	return &sliceStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventTextDelta, Delta: reply},
+		{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 	}}, nil
 }
 
 func TestFollowUpRunsAfterTurnCompletion(t *testing.T) {
 	const sid = "followup-session"
-	var ag *agent.Agent
+	var ag *runtime.Agent
 	prov := &hookProvider{
 		replies: []string{"first answer", "second answer"},
-		onStream: func(call int, _ agent.ModelRequest) {
+		onStream: func(call int, _ runtime.ModelRequest) {
 			if call == 0 {
-				if !ag.FollowUp(sid, agent.TextBlock("follow up question")) {
+				if !ag.FollowUp(sid, runtime.TextBlock("follow up question")) {
 					t.Errorf("FollowUp returned false during active run")
 				}
 			}
@@ -212,17 +212,17 @@ func TestFollowUpRunsAfterTurnCompletion(t *testing.T) {
 	}
 
 	var err error
-	ag, err = agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
+	ag, err = runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := ag.Run(context.Background(), agent.RunInput{
+	res, err := ag.Run(context.Background(), runtime.RunInput{
 		SessionID: sid,
-		Blocks:    []agent.ContentBlock{agent.TextBlock("initial question")},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("initial question")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,9 +237,9 @@ func TestSteerNoLostMessageRace(t *testing.T) {
 		prov := &hookProvider{
 			replies: []string{"r1", "r2"},
 		}
-		ag, err := agent.New(
-			agent.WithProvider(prov),
-			agent.WithProjectContext(nil),
+		ag, err := runtime.New(
+			runtime.WithProvider(prov),
+			runtime.WithProjectContext(nil),
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -248,11 +248,11 @@ func TestSteerNoLostMessageRace(t *testing.T) {
 		accepted := make(chan bool, 1)
 		go func() {
 			// Race Steer directly against Run completion.
-			accepted <- ag.Steer(sid, agent.TextBlock("raced-steer"))
+			accepted <- ag.Steer(sid, runtime.TextBlock("raced-steer"))
 		}()
-		res, err := ag.Run(context.Background(), agent.RunInput{
+		res, err := ag.Run(context.Background(), runtime.RunInput{
 			SessionID: sid,
-			Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+			Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		})
 		if err != nil {
 			t.Fatal(err)

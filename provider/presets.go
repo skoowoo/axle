@@ -3,7 +3,7 @@ package provider
 import (
 	"net/http"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type DeepSeekConfig struct {
@@ -25,7 +25,7 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 		Auth:         BearerAuth("deepseek", cfg.APIKey),
 		Codec:        OpenAICodec{Dialect: DialectDeepSeek},
 		HTTPClient:   cfg.Client,
-		Models: []agent.ModelInfo{
+		Models: []runtime.ModelInfo{
 			{ID: "deepseek-flash", Provider: "deepseek", Label: "DeepSeek Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "deepseek-v4-pro", Provider: "deepseek", Label: "DeepSeek V4 Pro", ContextWindow: 1_000_000, Reasoning: true},
 			{ID: "deepseek-chat", Provider: "deepseek", Label: "DeepSeek Chat", ContextWindow: 128_000, Reasoning: false},
@@ -41,7 +41,7 @@ type OpenAIConfig struct {
 	DefaultModel string
 	Dialect      *OpenAIDialect
 	Client       *http.Client
-	Models       []agent.ModelInfo
+	Models       []runtime.ModelInfo
 }
 
 func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
@@ -69,7 +69,7 @@ func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 	}
 	models := cfg.Models
 	if len(models) == 0 && id == "openai" {
-		models = []agent.ModelInfo{
+		models = []runtime.ModelInfo{
 			{ID: "gpt-5", Provider: "openai", Label: "GPT-5", ContextWindow: 200_000, Vision: true, Reasoning: true},
 			{ID: "gpt-5-mini", Provider: "openai", Label: "GPT-5 Mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
 			{ID: "o4-mini", Provider: "openai", Label: "o4-mini", ContextWindow: 200_000, Vision: true, Reasoning: true},

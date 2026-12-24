@@ -7,18 +7,18 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // PathSource serves a host-selected set of on-disk skills by SKILL.md path.
 type PathSource struct {
-	skills []agent.SkillMeta
+	skills []runtime.SkillMeta
 }
 
 // NewPathSource creates a SkillSource + SkillReader for already discovered skills.
 // Each SkillMeta.Path should point at that skill's SKILL.md file.
-func NewPathSource(metas ...agent.SkillMeta) *PathSource {
-	out := make([]agent.SkillMeta, 0, len(metas))
+func NewPathSource(metas ...runtime.SkillMeta) *PathSource {
+	out := make([]runtime.SkillMeta, 0, len(metas))
 	seen := map[string]struct{}{}
 	for _, meta := range metas {
 		meta.Name = strings.TrimSpace(meta.Name)
@@ -35,14 +35,14 @@ func NewPathSource(metas ...agent.SkillMeta) *PathSource {
 	return &PathSource{skills: out}
 }
 
-func (s *PathSource) List(_ context.Context) ([]agent.SkillMeta, error) {
-	out := make([]agent.SkillMeta, len(s.skills))
+func (s *PathSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
+	out := make([]runtime.SkillMeta, len(s.skills))
 	copy(out, s.skills)
 	return out, nil
 }
 
 func (s *PathSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
-	var target *agent.SkillMeta
+	var target *runtime.SkillMeta
 	for i := range s.skills {
 		if s.skills[i].Name == name {
 			target = &s.skills[i]
@@ -84,6 +84,6 @@ func (s *PathSource) ReadSkill(_ context.Context, name, relPath string) (string,
 }
 
 var (
-	_ agent.SkillSource = (*PathSource)(nil)
-	_ agent.SkillReader = (*PathSource)(nil)
+	_ runtime.SkillSource = (*PathSource)(nil)
+	_ runtime.SkillReader = (*PathSource)(nil)
 )

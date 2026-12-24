@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type promptBlock struct {
@@ -58,12 +58,12 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 	}
 	reasoning := sess.cfg.Reasoning
 	if p.Meta.Reasoning != "" {
-		reasoning = agent.ReasoningEffort(p.Meta.Reasoning)
+		reasoning = runtime.ReasoningEffort(p.Meta.Reasoning)
 	}
 	ag := sess.ag
 	sess.mu.Unlock()
 
-	in := agent.RunInput{
+	in := runtime.RunInput{
 		SessionID:    p.SessionID,
 		Blocks:       blocks,
 		Model:        model,
@@ -97,13 +97,13 @@ func (s *Server) handleCancel(msg rpcMessage) {
 	}
 }
 
-func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *agent.RunResult, err error) {
+func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *runtime.RunResult, err error) {
 	if err != nil {
 		if runCtx != nil && runCtx.Err() != nil {
 			s.reply(id, map[string]any{"stopReason": "cancelled"}, nil)
 			return
 		}
-		if errors.Is(err, agent.ErrSessionSuspended) {
+		if errors.Is(err, runtime.ErrSessionSuspended) {
 			s.reply(id, map[string]any{
 				"stopReason": "end_turn",
 				"_meta": map[string]any{
@@ -149,15 +149,15 @@ func mapStopReason(reason string) string {
 	}
 }
 
-func contentBlocks(prompt []promptBlock) []agent.ContentBlock {
-	var blocks []agent.ContentBlock
+func contentBlocks(prompt []promptBlock) []runtime.ContentBlock {
+	var blocks []runtime.ContentBlock
 	for _, b := range prompt {
 		switch b.Type {
 		case "text":
-			blocks = append(blocks, agent.TextBlock(b.Text))
+			blocks = append(blocks, runtime.TextBlock(b.Text))
 		case "image":
 			if b.Data != "" {
-				blocks = append(blocks, agent.ImageBase64Block(b.MimeType, b.Data))
+				blocks = append(blocks, runtime.ImageBase64Block(b.MimeType, b.Data))
 			}
 		case "resource_link":
 			label := b.URI
@@ -165,7 +165,7 @@ func contentBlocks(prompt []promptBlock) []agent.ContentBlock {
 				label = b.Name + " (" + b.URI + ")"
 			}
 			if label != "" {
-				blocks = append(blocks, agent.TextBlock("[resource_link "+label+"]"))
+				blocks = append(blocks, runtime.TextBlock("[resource_link "+label+"]"))
 			}
 		case "resource":
 			if b.Resource != nil {
@@ -174,9 +174,9 @@ func contentBlocks(prompt []promptBlock) []agent.ContentBlock {
 					if b.Resource.URI != "" {
 						header = "[resource " + b.Resource.URI + "]\n"
 					}
-					blocks = append(blocks, agent.TextBlock(header+b.Resource.Text))
+					blocks = append(blocks, runtime.TextBlock(header+b.Resource.Text))
 				} else if b.Resource.Blob != "" && strings.HasPrefix(b.Resource.MimeType, "image/") {
-					blocks = append(blocks, agent.ImageBase64Block(b.Resource.MimeType, b.Resource.Blob))
+					blocks = append(blocks, runtime.ImageBase64Block(b.Resource.MimeType, b.Resource.Blob))
 				}
 			}
 		}
@@ -184,11 +184,11 @@ func contentBlocks(prompt []promptBlock) []agent.ContentBlock {
 	return blocks
 }
 
-func parseResponseFormat(raw json.RawMessage) *agent.ResponseFormat {
+func parseResponseFormat(raw json.RawMessage) *runtime.ResponseFormat {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	var format agent.ResponseFormat
+	var format runtime.ResponseFormat
 	if err := json.Unmarshal(raw, &format); err != nil {
 		return nil
 	}

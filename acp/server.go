@@ -9,7 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type Server struct {
@@ -27,7 +27,7 @@ type Server struct {
 	caps   clientCaps
 
 	modelMu      sync.Mutex
-	cachedModels []agent.ModelInfo
+	cachedModels []runtime.ModelInfo
 
 	nextReqID atomic.Int64
 	pendingMu sync.Mutex

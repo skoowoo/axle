@@ -56,7 +56,8 @@ hylo/
 └── axle/                           # 独立子模块
     ├── go.mod                      # 独立模块 (github.com/skoowoo/axle)
     ├── cmd/axle/main.go            # CLI / TUI / ACP Server 入口
-    ├── agent/                      # 公开 Go SDK：Agent、Loop、Options、Events
+    ├── runtime/                    # 公开 Go SDK：Agent、Loop、Options、Events
+    ├── harness/                    # 宿主装配：Open、Config、默认工具与 MCP
     ├── provider/                   # Provider 接口 + 内置实现（Anthropic/OpenAI/Gemini/Compat）
     ├── tool/                       # Tool 接口 + 内置工具
     ├── session/                    # Append-Only JSONL SessionStore
@@ -89,7 +90,7 @@ hylo/
 | **Interactive CLI (TUI)** | `axle` | 开发者终端交互使用：流式文本/思考折叠、工具执行视图、`/model`、`/reasoning`、`/resume`、`/new`、`/compact` |
 | **Headless One-shot** | `axle -p "..." [--format json\|text]` | 脚本、CI/CD、管道单次执行；支持 stdin 传入 prompt |
 | **ACP Server** | `axle acp` | 面向 Hylo、Zed 等支持 ACP 的客户端，通过 `stdio` 进行 JSON-RPC 2.0 双向通信 |
-| **Embedded Go SDK** | `agent.New(opts...)` | 开发者在 Go 程序内直接嵌入核心循环，自定义 Provider/Tool/SessionStore/Hooks |
+| **Embedded Go SDK** | `runtime.New(opts...)` | 开发者在 Go 程序内直接嵌入核心循环，自定义 Provider/Tool/SessionStore/Hooks |
 
 ### 3.2 模型与多模态层（Model & Provider）
 
@@ -222,7 +223,7 @@ flowchart LR
 
 1. **小接口 + 函数适配器优先**：尽量采用 1~2 个方法的接口，并提供 `Func` 适配器（如 `CompactTriggerFunc`），支持一行闭包注入。
 2. **组合与装饰（Decorator / Interceptor）**：开发者既可以**完全替换**某个组件，也可以**包裹默认实现**在其前后插入自定义逻辑（例如在默认 `Compactor` 前过滤掉某些敏感消息）。
-3. **零配置开箱即用（Batteries Included）**：`agent.New(agent.WithProvider(p))` 即可运行，其余所有扩展点自动装配轻量默认实现。
+3. **零配置开箱即用（Batteries Included）**：`runtime.New(runtime.WithProvider(p))` 即可运行，其余所有扩展点自动装配轻量默认实现。
 4. **策略与机制分离**：例如把“什么时候压缩（CompactTrigger）”和“怎么压缩（Compactor）”拆开，把“权限判定（PermissionPolicy）”和“人工审批交互（Approver）”拆开，避免改一个小逻辑被迫重写整块代码。
 5. **强类型上下文 + `Meta` 透传**：所有接口均接收 `context.Context` 与不可变状态快照，同时提供 `Meta map[string]any` 让宿主在不同扩展点之间传递私有状态（例如把 Hylo 的 `RunID` 透传给 MCP、Tool 和 Observer）。
 
@@ -305,7 +306,7 @@ flowchart LR
 
 ```go
 // 1. 定义“何时压缩”：每超过 20 步或上下文超过 70% 时触发
-trigger := agent.CompactTriggerFunc(func(ctx context.Context, s agent.CompactState) (bool, string) {
+trigger := runtime.CompactTriggerFunc(func(ctx context.Context, s runtime.CompactState) (bool, string) {
     if s.EstimatedTokens > int(float64(s.ContextWindow)*0.70) {
         return true, "token_threshold"
     }
@@ -322,12 +323,12 @@ compactor := &MyHybridCompactor{
 }
 
 // 3. 组合装配进 Agent
-ag, err := agent.New(
-    agent.WithProvider(mainProvider),
-    agent.WithSessionStore(mySQLiteStore),
-    agent.WithCompactTrigger(trigger),
-    agent.WithCompactor(compactor),
-    agent.WithToolInterceptor(auditLogInterceptor),
+ag, err := runtime.New(
+    runtime.WithProvider(mainProvider),
+    runtime.WithSessionStore(mySQLiteStore),
+    runtime.WithCompactTrigger(trigger),
+    runtime.WithCompactor(compactor),
+    runtime.WithToolInterceptor(auditLogInterceptor),
 )
 ```
 
@@ -426,7 +427,7 @@ ag, err := agent.New(
 
 14. **Type-Safe Structured Output + 自动纠偏**
     - **痛点**：业务系统集成 Agent（分类、提取、审批决策、Pulse 简报结构化输出）最怕模型偶发 JSON 格式错误导致解析崩溃。
-    - **方案**：Go SDK 提供泛型 `agent.RunTyped[T](ctx, prompt)`（CLI 提供 `--output-schema`），自动由 Go struct 派生 JSON Schema 并开启厂商原生约束输出；本地反序列化失败时自动把错误回喂模型自修复。
+    - **方案**：Go SDK 提供泛型 `runtime.RunTyped[T](ctx, prompt)`（CLI 提供 `--output-schema`），自动由 Go struct 派生 JSON Schema 并开启厂商原生约束输出；本地反序列化失败时自动把错误回喂模型自修复。
 
 #### 四、生态与自演化
 
@@ -599,7 +600,7 @@ sequenceDiagram
 
 ## 11. 已拍板事项
 
-1. **命名**：项目、子模块、二进制均为 `axle`；公开 SDK 包为 `agent`；其余包名与用户概念跟主流 Agent 对齐（`session` / `compact` / `permission`）。
+1. **命名**：项目、子模块、二进制均为 `axle`；公开 SDK 内核包为 `runtime`，宿主装配包为 `harness`；其余包名与用户概念跟主流 Agent 对齐（`session` / `compact` / `permission`）。
 2. **Provider**：轻量自研 HTTP/SSE 客户端，不引入各厂商官方 Go SDK。
 3. **ACP**：自研 JSON-RPC 2.0 over stdio。
 4. **配置**：`~/.config/axle/config.toml` + 环境变量；会话落在 `~/.local/share/axle/sessions`。

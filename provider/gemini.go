@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type GeminiConfig struct {
@@ -29,7 +29,7 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 		Auth:         HeaderAuth("google", "x-goog-api-key", cfg.APIKey),
 		Codec:        GeminiCodec{},
 		HTTPClient:   cfg.Client,
-		Models: []agent.ModelInfo{
+		Models: []runtime.ModelInfo{
 			{ID: "gemini-2.5-pro", Provider: "google", Label: "Gemini 2.5 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "gemini-2.5-flash", Provider: "google", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 		},
@@ -38,7 +38,7 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 
 type GeminiCodec struct{}
 
-func (GeminiCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, error) {
+func (GeminiCodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, error) {
 	payload := map[string]any{
 		"contents": buildGeminiContents(req.Messages),
 	}
@@ -97,7 +97,7 @@ func (GeminiCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, error)
 	}, nil
 }
 
-func (GeminiCodec) DecodeStream(body io.ReadCloser) agent.ModelStream {
+func (GeminiCodec) DecodeStream(body io.ReadCloser) runtime.ModelStream {
 	return &geminiStream{
 		body: body,
 		sse:  newSSEScanner(body),
@@ -108,7 +108,7 @@ func (GeminiCodec) EncodeListModels() EncodedRequest {
 	return EncodedRequest{Method: "GET", Path: "/models", Query: "pageSize=100"}
 }
 
-func (GeminiCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
+func (GeminiCodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) {
 	var doc struct {
 		Models []struct {
 			Name                       string   `json:"name"`
@@ -120,7 +120,7 @@ func (GeminiCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
 	}
-	var out []agent.ModelInfo
+	var out []runtime.ModelInfo
 	for _, m := range doc.Models {
 		supportsGen := false
 		for _, method := range m.SupportedGenerationMethods {
@@ -140,7 +140,7 @@ func (GeminiCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 		if label == "" {
 			label = id
 		}
-		out = append(out, agent.ModelInfo{
+		out = append(out, runtime.ModelInfo{
 			ID:            id,
 			Label:         label,
 			ContextWindow: m.InputTokenLimit,
@@ -204,17 +204,17 @@ func allowGeminiSignature(provider string) bool {
 	return provider == "" || provider == "google"
 }
 
-func buildGeminiContents(msgs []agent.Message) []map[string]any {
+func buildGeminiContents(msgs []runtime.Message) []map[string]any {
 	var out []map[string]any
 	for _, m := range msgs {
 		role := "user"
-		if m.Role == agent.RoleAssistant {
+		if m.Role == runtime.RoleAssistant {
 			role = "model"
 		}
 		var parts []map[string]any
 		for _, b := range m.Blocks {
 			switch b.Type {
-			case agent.BlockText:
+			case runtime.BlockText:
 				if b.Text != "" {
 					part := map[string]any{"text": b.Text}
 					if b.Signature != "" && allowGeminiSignature(b.SignatureProvider) {
@@ -222,7 +222,7 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 					}
 					parts = append(parts, part)
 				}
-			case agent.BlockThought:
+			case runtime.BlockThought:
 				if b.Thought != "" || (b.Signature != "" && allowGeminiSignature(b.SignatureProvider)) {
 					part := map[string]any{"text": b.Thought, "thought": true}
 					if b.Signature != "" && allowGeminiSignature(b.SignatureProvider) {
@@ -230,7 +230,7 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 					}
 					parts = append(parts, part)
 				}
-			case agent.BlockImage:
+			case runtime.BlockImage:
 				if b.ImageData != "" {
 					parts = append(parts, map[string]any{
 						"inlineData": map[string]string{
@@ -239,7 +239,7 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 						},
 					})
 				}
-			case agent.BlockToolCall:
+			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
 					var args any = map[string]any{}
 					if len(b.ToolCall.Input) > 0 {
@@ -262,7 +262,7 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 					}
 					parts = append(parts, part)
 				}
-			case agent.BlockToolResult:
+			case runtime.BlockToolResult:
 				if b.ToolResult != nil {
 					name := b.ToolResult.Name
 					if name == "" {
@@ -279,7 +279,7 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 					})
 					if b.ToolResult.HasImages() {
 						for _, tb := range b.ToolResult.Blocks {
-							if tb.Type == agent.BlockImage && tb.ImageData != "" {
+							if tb.Type == runtime.BlockImage && tb.ImageData != "" {
 								parts = append(parts, map[string]any{
 									"inlineData": map[string]string{
 										"mimeType": tb.MimeType,
@@ -306,19 +306,19 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 	return out
 }
 
-func geminiThinkingBudget(r agent.ReasoningEffort) int {
+func geminiThinkingBudget(r runtime.ReasoningEffort) int {
 	switch r {
-	case agent.ReasoningOff:
+	case runtime.ReasoningOff:
 		return 0
-	case agent.ReasoningMinimal:
+	case runtime.ReasoningMinimal:
 		return 512
-	case agent.ReasoningLow:
+	case runtime.ReasoningLow:
 		return 2048
-	case agent.ReasoningMedium:
+	case runtime.ReasoningMedium:
 		return 4096
-	case agent.ReasoningHigh:
+	case runtime.ReasoningHigh:
 		return 8192
-	case agent.ReasoningXHigh, agent.ReasoningMax:
+	case runtime.ReasoningXHigh, runtime.ReasoningMax:
 		return 16384
 	default:
 		return -1
@@ -328,13 +328,13 @@ func geminiThinkingBudget(r agent.ReasoningEffort) int {
 type geminiStream struct {
 	body      io.ReadCloser
 	sse       *sseScanner
-	pending   []agent.ModelEvent
-	lastUsage agent.Usage
+	pending   []runtime.ModelEvent
+	lastUsage runtime.Usage
 }
 
 func (s *geminiStream) Close() error { return s.body.Close() }
 
-func (s *geminiStream) Next() (agent.ModelEvent, error) {
+func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 	if len(s.pending) > 0 {
 		ev := s.pending[0]
 		s.pending = s.pending[1:]
@@ -343,7 +343,7 @@ func (s *geminiStream) Next() (agent.ModelEvent, error) {
 	for {
 		raw, err := s.sse.Next()
 		if err != nil {
-			return agent.ModelEvent{}, err
+			return runtime.ModelEvent{}, err
 		}
 		if raw.Data == "" {
 			continue
@@ -365,18 +365,18 @@ func (s *geminiStream) Next() (agent.ModelEvent, error) {
 						txt, _ := pm["text"].(string)
 						if txt != "" || sig != "" {
 							if thought, _ := pm["thought"].(bool); thought || (txt == "" && sig != "" && pm["functionCall"] == nil) {
-								s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Delta: txt, Signature: sig})
+								s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: txt, Signature: sig})
 							} else if txt != "" {
-								s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventTextDelta, Delta: txt, Signature: sig})
+								s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: txt, Signature: sig})
 							}
 						}
 						if fc, ok := pm["functionCall"].(map[string]any); ok {
 							name, _ := fc["name"].(string)
 							argsBytes, _ := json.Marshal(fc["args"])
-							s.pending = append(s.pending, agent.ModelEvent{
-								Type:      agent.ModelEventToolCall,
+							s.pending = append(s.pending, runtime.ModelEvent{
+								Type:      runtime.ModelEventToolCall,
 								Signature: sig,
-								ToolCall: &agent.ToolCall{
+								ToolCall: &runtime.ToolCall{
 									ID:    uuid.NewString(),
 									Name:  name,
 									Input: argsBytes,
@@ -387,11 +387,11 @@ func (s *geminiStream) Next() (agent.ModelEvent, error) {
 				}
 			}
 			if fr, _ := cand["finishReason"].(string); fr != "" {
-				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventDone, StopReason: strings.ToLower(fr)})
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: strings.ToLower(fr)})
 			}
 		}
 		if um, ok := doc["usageMetadata"].(map[string]any); ok {
-			cur := agent.Usage{
+			cur := runtime.Usage{
 				InputTokens:     int(jsonNum(um["promptTokenCount"])),
 				OutputTokens:    int(jsonNum(um["candidatesTokenCount"])) + int(jsonNum(um["thoughtsTokenCount"])),
 				CacheReadTokens: int(jsonNum(um["cachedContentTokenCount"])),
@@ -399,7 +399,7 @@ func (s *geminiStream) Next() (agent.ModelEvent, error) {
 			delta := usageDelta(s.lastUsage, cur)
 			s.lastUsage = cur
 			if delta.Total() > 0 {
-				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &delta})
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
 			}
 		}
 		if len(s.pending) > 0 {
@@ -410,8 +410,8 @@ func (s *geminiStream) Next() (agent.ModelEvent, error) {
 	}
 }
 
-func usageDelta(prev, cur agent.Usage) agent.Usage {
-	delta := agent.Usage{
+func usageDelta(prev, cur runtime.Usage) runtime.Usage {
+	delta := runtime.Usage{
 		InputTokens:     cur.InputTokens - prev.InputTokens,
 		OutputTokens:    cur.OutputTokens - prev.OutputTokens,
 		CacheReadTokens: cur.CacheReadTokens - prev.CacheReadTokens,

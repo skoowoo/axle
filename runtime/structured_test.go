@@ -1,11 +1,11 @@
-package agent_test
+package runtime_test
 
 import (
 	"context"
 	"errors"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
@@ -15,23 +15,23 @@ func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
 	}
 
 	prov := &scriptProvider{
-		turns: [][]agent.ModelEvent{
-			{{Type: agent.ModelEventTextDelta, Delta: "not json at all"}, {Type: agent.ModelEventDone, StopReason: "end_turn"}},
-			{{Type: agent.ModelEventTextDelta, Delta: "```json\n{\"priority\":\"high\",\"summary\":\"DB timeout\"}\n```"}, {Type: agent.ModelEventDone, StopReason: "end_turn"}},
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "not json at all"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "```json\n{\"priority\":\"high\",\"summary\":\"DB timeout\"}\n```"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
 
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := agent.RunTyped[Ticket](context.Background(), ag, agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("classify this incident")},
-	}, agent.WithTypedValidator(func(tk Ticket) error {
+	res, err := runtime.RunTyped[Ticket](context.Background(), ag, runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("classify this incident")},
+	}, runtime.WithTypedValidator(func(tk Ticket) error {
 		if tk.Priority != "high" && tk.Priority != "medium" && tk.Priority != "low" {
 			return errors.New("invalid priority")
 		}

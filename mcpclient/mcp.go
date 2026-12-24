@@ -16,7 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 const (
@@ -38,11 +38,11 @@ type ServerConfig struct {
 	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty" toml:"timeout_seconds,omitempty"`
 
 	// Code-first Go SDK hooks (not serialized to config files).
-	OAuthHandler auth.OAuthHandler        `json:"-" toml:"-"`
-	HTTPClient   *http.Client             `json:"-" toml:"-"`
+	OAuthHandler auth.OAuthHandler          `json:"-" toml:"-"`
+	HTTPClient   *http.Client               `json:"-" toml:"-"`
 	ToolFilter   func(toolName string) bool `json:"-" toml:"-"`
-	Stderr       io.Writer                `json:"-" toml:"-"`
-	Timeout      time.Duration            `json:"-" toml:"-"`
+	Stderr       io.Writer                  `json:"-" toml:"-"`
+	Timeout      time.Duration              `json:"-" toml:"-"`
 }
 
 func (c ServerConfig) effectiveTimeout(fallback time.Duration) time.Duration {
@@ -74,11 +74,11 @@ type ResourceInfo struct {
 
 // ResourceContent holds the read result of an MCP resource.
 type ResourceContent struct {
-	Server   string               `json:"server"`
-	URI      string               `json:"uri"`
-	MIMEType string               `json:"mimeType,omitempty"`
-	Text     string               `json:"text,omitempty"`
-	Blocks   []agent.ContentBlock `json:"blocks,omitempty"`
+	Server   string                 `json:"server"`
+	URI      string                 `json:"uri"`
+	MIMEType string                 `json:"mimeType,omitempty"`
+	Text     string                 `json:"text,omitempty"`
+	Blocks   []runtime.ContentBlock `json:"blocks,omitempty"`
 }
 
 // PromptInfo describes a prompt template exposed by a connected MCP server.
@@ -97,9 +97,9 @@ type PromptArgument struct {
 
 // PromptMessage represents one rendered message from an MCP prompt template.
 type PromptMessage struct {
-	Role    string               `json:"role"`
-	Content string               `json:"content"`
-	Blocks  []agent.ContentBlock `json:"blocks,omitempty"`
+	Role    string                 `json:"role"`
+	Content string                 `json:"content"`
+	Blocks  []runtime.ContentBlock `json:"blocks,omitempty"`
 }
 
 // ConnectOptions configures MCP Manager fault isolation and progress notifications.
@@ -115,12 +115,12 @@ type serverEntry struct {
 	name    string
 	cfg     ServerConfig
 	session *mcp.ClientSession
-	tools   []agent.Tool
+	tools   []runtime.Tool
 	status  ServerStatus
 }
 
 // Manager connects to configured MCP servers in-memory (no project disk files)
-// and exposes their tools via agent.ToolProvider alongside Resources/Prompts APIs.
+// and exposes their tools via runtime.ToolProvider alongside Resources/Prompts APIs.
 type Manager struct {
 	mu      sync.RWMutex
 	opts    ConnectOptions
@@ -390,9 +390,9 @@ func (m *Manager) refreshServerTools(ctx context.Context, serverName string) err
 	return nil
 }
 
-func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig) ([]agent.Tool, error) {
+func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig) ([]runtime.Tool, error) {
 	cursor := ""
-	var discovered []agent.Tool
+	var discovered []runtime.Tool
 	callTimeout := cfg.effectiveTimeout(defaultCallTimeout)
 
 	for {
@@ -478,16 +478,16 @@ func matchToolPattern(pattern, name string) bool {
 	return ok
 }
 
-// Tools implements agent.ToolProvider.
-func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]agent.Tool, error) {
+// Tools implements runtime.ToolProvider.
+func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]runtime.Tool, error) {
 	return m.AllTools(), nil
 }
 
 // AllTools returns every discovered MCP tool across connected servers.
-func (m *Manager) AllTools() []agent.Tool {
+func (m *Manager) AllTools() []runtime.Tool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var all []agent.Tool
+	var all []runtime.Tool
 	for _, name := range m.order {
 		if entry, ok := m.servers[name]; ok && entry.status.Connected {
 			all = append(all, entry.tools...)
@@ -540,7 +540,7 @@ func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) (*Re
 		return nil, err
 	}
 	var textParts []string
-	var blocks []agent.ContentBlock
+	var blocks []runtime.ContentBlock
 	mime := ""
 	for _, c := range res.Contents {
 		if mime == "" && c.MIMEType != "" {
@@ -548,16 +548,16 @@ func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) (*Re
 		}
 		if c.Text != "" {
 			textParts = append(textParts, c.Text)
-			blocks = append(blocks, agent.TextBlock(c.Text))
+			blocks = append(blocks, runtime.TextBlock(c.Text))
 		} else if len(c.Blob) > 0 {
 			if strings.HasPrefix(c.MIMEType, "image/") {
 				summary := fmt.Sprintf("[resource image %s (%s), %d bytes]", c.URI, c.MIMEType, len(c.Blob))
 				textParts = append(textParts, summary)
-				blocks = append(blocks, agent.ImageBase64Block(c.MIMEType, base64.StdEncoding.EncodeToString(c.Blob)))
+				blocks = append(blocks, runtime.ImageBase64Block(c.MIMEType, base64.StdEncoding.EncodeToString(c.Blob)))
 			} else {
 				summary := fmt.Sprintf("[resource binary %s (%s), %d bytes]", c.URI, c.MIMEType, len(c.Blob))
 				textParts = append(textParts, summary)
-				blocks = append(blocks, agent.TextBlock(summary))
+				blocks = append(blocks, runtime.TextBlock(summary))
 			}
 		}
 	}
@@ -637,9 +637,9 @@ func (m *Manager) GetPrompt(ctx context.Context, serverName, name string, args m
 
 // ResourceTools returns optional read-only tools (mcp_list_resources, mcp_read_resource)
 // that hosts can pass to ExtraTools when they want the LLM to browse MCP resources directly.
-func (m *Manager) ResourceTools() []agent.Tool {
+func (m *Manager) ResourceTools() []runtime.Tool {
 	type listIn struct{}
-	listTool := agent.NewFuncTool(
+	listTool := runtime.NewFuncTool(
 		"mcp_list_resources",
 		"List resources exposed by connected MCP servers.",
 		func(ctx context.Context, _ listIn) (string, error) {
@@ -653,19 +653,19 @@ func (m *Manager) ResourceTools() []agent.Tool {
 			b, err := json.MarshalIndent(list, "", "  ")
 			return string(b), err
 		},
-		agent.FuncToolReadOnly(),
+		runtime.FuncToolReadOnly(),
 	)
 
 	readTool := &mcpReadResourceTool{mgr: m}
-	return []agent.Tool{listTool, readTool}
+	return []runtime.Tool{listTool, readTool}
 }
 
 type mcpReadResourceTool struct {
 	mgr *Manager
 }
 
-func (t *mcpReadResourceTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (t *mcpReadResourceTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        "mcp_read_resource",
 		Description: "Read a resource by server name and URI from a connected MCP server.",
 		ReadOnly:    true,
@@ -680,19 +680,19 @@ func (t *mcpReadResourceTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *mcpReadResourceTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *mcpReadResourceTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Server string `json:"server"`
 		URI    string `json:"uri"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "mcp_read_resource", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "mcp_read_resource", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	rc, err := t.mgr.ReadResource(ctx, in.Server, in.URI)
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "mcp_read_resource", Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "mcp_read_resource", Content: err.Error(), IsError: true}, nil
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       "mcp_read_resource",
 		Content:    rc.Text,
@@ -702,9 +702,9 @@ func (t *mcpReadResourceTool) Execute(ctx context.Context, call agent.ToolCall) 
 
 // PromptTools returns optional read-only tools (mcp_list_prompts, mcp_get_prompt)
 // that hosts can pass to ExtraTools when they want the LLM to browse MCP prompts directly.
-func (m *Manager) PromptTools() []agent.Tool {
+func (m *Manager) PromptTools() []runtime.Tool {
 	type listIn struct{}
-	listTool := agent.NewFuncTool(
+	listTool := runtime.NewFuncTool(
 		"mcp_list_prompts",
 		"List prompt templates exposed by connected MCP servers.",
 		func(ctx context.Context, _ listIn) (string, error) {
@@ -718,7 +718,7 @@ func (m *Manager) PromptTools() []agent.Tool {
 			b, err := json.MarshalIndent(list, "", "  ")
 			return string(b), err
 		},
-		agent.FuncToolReadOnly(),
+		runtime.FuncToolReadOnly(),
 	)
 
 	type getIn struct {
@@ -726,7 +726,7 @@ func (m *Manager) PromptTools() []agent.Tool {
 		Name   string            `json:"name" jsonschema:"Prompt template name"`
 		Args   map[string]string `json:"args,omitempty" jsonschema:"Optional prompt arguments"`
 	}
-	getTool := agent.NewFuncTool(
+	getTool := runtime.NewFuncTool(
 		"mcp_get_prompt",
 		"Retrieve and render a prompt template from a connected MCP server.",
 		func(ctx context.Context, in getIn) (string, error) {
@@ -740,9 +740,9 @@ func (m *Manager) PromptTools() []agent.Tool {
 			}
 			return strings.TrimSpace(sb.String()), nil
 		},
-		agent.FuncToolReadOnly(),
+		runtime.FuncToolReadOnly(),
 	)
-	return []agent.Tool{listTool, getTool}
+	return []runtime.Tool{listTool, getTool}
 }
 
 type namedSession struct {
@@ -800,8 +800,8 @@ type remoteTool struct {
 	timeout     time.Duration
 }
 
-func (r *remoteTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
+func (r *remoteTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
 		Name:        r.exposedName,
 		Description: r.description,
 		InputSchema: r.schema,
@@ -810,11 +810,11 @@ func (r *remoteTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (r *remoteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (r *remoteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var args map[string]any
 	if len(call.Input) > 0 && string(call.Input) != "null" {
 		if err := json.Unmarshal(call.Input, &args); err != nil {
-			return agent.ToolResult{
+			return runtime.ToolResult{
 				ToolCallID: call.ID,
 				Name:       r.exposedName,
 				Content:    "invalid arguments: " + err.Error(),
@@ -833,7 +833,7 @@ func (r *remoteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.To
 		Arguments: args,
 	})
 	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: r.exposedName, Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: r.exposedName, Content: err.Error(), IsError: true}, nil
 	}
 
 	text, blocks := convertMCPContent(res.Content, res.StructuredContent)
@@ -841,7 +841,7 @@ func (r *remoteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.To
 	if res.StructuredContent != nil {
 		meta = map[string]any{"structuredContent": res.StructuredContent}
 	}
-	return agent.ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       r.exposedName,
 		Content:    text,
@@ -851,9 +851,9 @@ func (r *remoteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.To
 	}, nil
 }
 
-func convertMCPContent(items []mcp.Content, structured any) (string, []agent.ContentBlock) {
+func convertMCPContent(items []mcp.Content, structured any) (string, []runtime.ContentBlock) {
 	var textParts []string
-	var blocks []agent.ContentBlock
+	var blocks []runtime.ContentBlock
 	hasMedia := false
 
 	for _, c := range items {
@@ -861,7 +861,7 @@ func convertMCPContent(items []mcp.Content, structured any) (string, []agent.Con
 		case *mcp.TextContent:
 			if v != nil && v.Text != "" {
 				textParts = append(textParts, v.Text)
-				blocks = append(blocks, agent.TextBlock(v.Text))
+				blocks = append(blocks, runtime.TextBlock(v.Text))
 			}
 		case *mcp.ImageContent:
 			if v != nil && len(v.Data) > 0 {
@@ -872,13 +872,13 @@ func convertMCPContent(items []mcp.Content, structured any) (string, []agent.Con
 				}
 				summary := fmt.Sprintf("[image %s, %d bytes]", mime, len(v.Data))
 				textParts = append(textParts, summary)
-				blocks = append(blocks, agent.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(v.Data)))
+				blocks = append(blocks, runtime.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(v.Data)))
 			}
 		case *mcp.AudioContent:
 			if v != nil && len(v.Data) > 0 {
 				summary := fmt.Sprintf("[audio %s, %d bytes]", v.MIMEType, len(v.Data))
 				textParts = append(textParts, summary)
-				blocks = append(blocks, agent.TextBlock(summary))
+				blocks = append(blocks, runtime.TextBlock(summary))
 			}
 		case *mcp.EmbeddedResource:
 			if v != nil && v.Resource != nil {
@@ -886,17 +886,17 @@ func convertMCPContent(items []mcp.Content, structured any) (string, []agent.Con
 				if rc.Text != "" {
 					entry := fmt.Sprintf("[resource %s]\n%s", rc.URI, rc.Text)
 					textParts = append(textParts, entry)
-					blocks = append(blocks, agent.TextBlock(entry))
+					blocks = append(blocks, runtime.TextBlock(entry))
 				} else if len(rc.Blob) > 0 {
 					if strings.HasPrefix(rc.MIMEType, "image/") {
 						hasMedia = true
 						summary := fmt.Sprintf("[resource image %s (%s), %d bytes]", rc.URI, rc.MIMEType, len(rc.Blob))
 						textParts = append(textParts, summary)
-						blocks = append(blocks, agent.ImageBase64Block(rc.MIMEType, base64.StdEncoding.EncodeToString(rc.Blob)))
+						blocks = append(blocks, runtime.ImageBase64Block(rc.MIMEType, base64.StdEncoding.EncodeToString(rc.Blob)))
 					} else {
 						summary := fmt.Sprintf("[resource %s (%s), %d bytes]", rc.URI, rc.MIMEType, len(rc.Blob))
 						textParts = append(textParts, summary)
-						blocks = append(blocks, agent.TextBlock(summary))
+						blocks = append(blocks, runtime.TextBlock(summary))
 					}
 				}
 			}
@@ -907,7 +907,7 @@ func convertMCPContent(items []mcp.Content, structured any) (string, []agent.Con
 					summary += ": " + v.Description
 				}
 				textParts = append(textParts, summary)
-				blocks = append(blocks, agent.TextBlock(summary))
+				blocks = append(blocks, runtime.TextBlock(summary))
 			}
 		}
 	}
@@ -916,7 +916,7 @@ func convertMCPContent(items []mcp.Content, structured any) (string, []agent.Con
 		if b, err := json.Marshal(structured); err == nil {
 			s := string(b)
 			textParts = append(textParts, s)
-			blocks = append(blocks, agent.TextBlock(s))
+			blocks = append(blocks, runtime.TextBlock(s))
 		}
 	}
 	if !hasMedia {

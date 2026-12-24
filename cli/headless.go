@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func defaultPermissionMode(isOneShot bool, permMode string) permission.Mode {
@@ -23,13 +23,13 @@ func defaultPermissionMode(isOneShot bool, permMode string) permission.Mode {
 	return permission.ModeSafe
 }
 
-func headlessSafeApprover() agent.Approver {
-	return agent.ApproverFunc(func(_ context.Context, call agent.ToolCall, _ string) (bool, error) {
+func headlessSafeApprover() runtime.Approver {
+	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
 		return false, fmt.Errorf("approval required for %s; re-run with --permission-mode bypass", call.Name)
 	})
 }
 
-func headlessRunError(res *agent.RunResult) error {
+func headlessRunError(res *runtime.RunResult) error {
 	if res == nil {
 		return nil
 	}
@@ -41,11 +41,11 @@ func headlessRunError(res *agent.RunResult) error {
 	}
 }
 
-func newHeadlessTextSink(verbose bool) agent.EventSink {
+func newHeadlessTextSink(verbose bool) runtime.EventSink {
 	return newHeadlessTextSinkTo(os.Stdout, os.Stderr, verbose)
 }
 
-func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSink {
+func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) runtime.EventSink {
 	var mu sync.Mutex
 	inThought := false
 	hasText := false
@@ -63,11 +63,11 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSi
 			fmt.Fprintln(stderr)
 		}
 	}
-	return agent.EventSinkFunc(func(ev agent.Event) {
+	return runtime.EventSinkFunc(func(ev runtime.Event) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch ev.Type {
-		case agent.EventThoughtDelta:
+		case runtime.EventThoughtDelta:
 			if !verbose {
 				return
 			}
@@ -76,7 +76,7 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSi
 				fmt.Fprint(stderr, "[thinking] ")
 			}
 			fmt.Fprint(stderr, ev.Delta)
-		case agent.EventTextDelta:
+		case runtime.EventTextDelta:
 			if verbose {
 				endThought()
 			}
@@ -93,7 +93,7 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSi
 				hasText = true
 				lastChar = ev.Delta[len(ev.Delta)-1]
 			}
-		case agent.EventToolStart:
+		case runtime.EventToolStart:
 			if hasText {
 				needBreak = true
 			}
@@ -104,7 +104,7 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSi
 			if ev.ToolCall != nil {
 				fmt.Fprintf(stderr, "[tool] %s %s\n", ev.ToolCall.Name, truncateInline(string(ev.ToolCall.Input), 140))
 			}
-		case agent.EventToolEnd:
+		case runtime.EventToolEnd:
 			if !verbose || ev.ToolResult == nil {
 				return
 			}
@@ -113,17 +113,17 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSi
 			} else {
 				fmt.Fprintf(stderr, "  ✓ %s (%dms, %d bytes)\n", ev.ToolResult.Name, ev.DurationMs, len(ev.ToolResult.Content))
 			}
-		case agent.EventCompactStart:
+		case runtime.EventCompactStart:
 			if verbose {
 				endThought()
 				fmt.Fprintf(stderr, "[compact] %s\n", ev.Status)
 			}
-		case agent.EventError:
+		case runtime.EventError:
 			if verbose {
 				endThought()
 				fmt.Fprintf(stderr, "[error] %s\n", ev.Error)
 			}
-		case agent.EventRunEnd:
+		case runtime.EventRunEnd:
 			if verbose {
 				endThought()
 			}
@@ -144,7 +144,7 @@ type headlessJSONSink struct {
 	mu          sync.Mutex
 	w           io.Writer
 	omitSession bool
-	pending     *agent.Event
+	pending     *runtime.Event
 	buf         strings.Builder
 }
 
@@ -152,13 +152,13 @@ func newHeadlessJSONSink(w io.Writer, omitSession bool) *headlessJSONSink {
 	return &headlessJSONSink{w: w, omitSession: omitSession}
 }
 
-func (s *headlessJSONSink) Emit(ev agent.Event) {
+func (s *headlessJSONSink) Emit(ev runtime.Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.omitSession {
 		ev.SessionID = ""
 	}
-	if ev.Type == agent.EventTextDelta || ev.Type == agent.EventThoughtDelta {
+	if ev.Type == runtime.EventTextDelta || ev.Type == runtime.EventThoughtDelta {
 		if s.pending != nil && (s.pending.Type != ev.Type || s.pending.Step != ev.Step) {
 			s.flushLocked()
 		}
@@ -191,7 +191,7 @@ func (s *headlessJSONSink) flushLocked() {
 	s.writeLocked(ev)
 }
 
-func (s *headlessJSONSink) writeLocked(ev agent.Event) {
+func (s *headlessJSONSink) writeLocked(ev runtime.Event) {
 	b, _ := json.Marshal(ev)
 	_, _ = s.w.Write(append(b, '\n'))
 }

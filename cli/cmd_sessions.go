@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/spf13/cobra"
 )
@@ -102,9 +102,9 @@ func newSessionsShowCmd() *cobra.Command {
 			}
 			for _, r := range recs {
 				switch r.Kind {
-				case agent.RecordCompact:
+				case runtime.RecordCompact:
 					fmt.Fprintf(os.Stdout, "[compact] %s\n\n", strings.TrimSpace(r.Summary))
-				case agent.RecordMessage:
+				case runtime.RecordMessage:
 					if r.Message == nil {
 						continue
 					}

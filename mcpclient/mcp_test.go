@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func startMockMCPServer(t *testing.T) (*mcp.Server, mcp.Transport) {
@@ -113,7 +113,7 @@ func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
-	byName := map[string]agent.Tool{}
+	byName := map[string]runtime.Tool{}
 	for _, tl := range tools {
 		byName[tl.Spec().Name] = tl
 	}
@@ -126,7 +126,7 @@ func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
 	}
 
 	// Call screenshot tool and verify multimodal Image block + StructuredContent metadata.
-	shotRes, err := shotTool.Execute(ctx, agent.ToolCall{ID: "c1", Name: "demo__screenshot", Input: json.RawMessage(`{}`)})
+	shotRes, err := shotTool.Execute(ctx, runtime.ToolCall{ID: "c1", Name: "demo__screenshot", Input: json.RawMessage(`{}`)})
 	if err != nil || shotRes.IsError {
 		t.Fatalf("screenshot failed: %+v err=%v", shotRes, err)
 	}
@@ -139,7 +139,7 @@ func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
 
 	// Verify structured_only tool serializes StructuredContent to text fallback.
 	structTool := byName["demo__structured_only"]
-	stRes, err := structTool.Execute(ctx, agent.ToolCall{ID: "c2", Name: "demo__structured_only", Input: json.RawMessage(`{}`)})
+	stRes, err := structTool.Execute(ctx, runtime.ToolCall{ID: "c2", Name: "demo__structured_only", Input: json.RawMessage(`{}`)})
 	if err != nil || !strings.Contains(stRes.Content, `"count":42`) {
 		t.Fatalf("expected structuredContent fallback JSON, got %+v err=%v", stRes, err)
 	}

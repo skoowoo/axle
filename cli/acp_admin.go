@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/skoowoo/axle/acp"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
@@ -49,7 +49,7 @@ func sessionCwd(ctx context.Context, store *session.JSONLStore, sessionID string
 		return ""
 	}
 	for _, rec := range records {
-		if rec.Kind != agent.RecordMeta || rec.Meta == nil {
+		if rec.Kind != runtime.RecordMeta || rec.Meta == nil {
 			continue
 		}
 		if cwd, ok := rec.Meta["cwd"].(string); ok {

@@ -1,4 +1,4 @@
-package agent
+package runtime
 
 import (
 	"context"
@@ -101,10 +101,10 @@ type SuspendCheckpoint struct {
 	CompletedResults []ToolResult    `json:"completedResults,omitempty"`
 	RemainingCalls   []ToolCall      `json:"remainingCalls,omitempty"`
 	OriginalOrder    []string        `json:"originalOrder,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	Reasoning      ReasoningEffort `json:"reasoning,omitempty"`
-	Instructions   string          `json:"instructions,omitempty"`
-	ResponseFormat *ResponseFormat `json:"responseFormat,omitempty"`
+	Model            string          `json:"model,omitempty"`
+	Reasoning        ReasoningEffort `json:"reasoning,omitempty"`
+	Instructions     string          `json:"instructions,omitempty"`
+	ResponseFormat   *ResponseFormat `json:"responseFormat,omitempty"`
 	KeepFrom         string          `json:"keepFrom,omitempty"`
 	Meta             map[string]any  `json:"meta,omitempty"`
 }
@@ -362,19 +362,19 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		allCompleted := append([]ToolResult(nil), completedList...)
 		allCompleted = append(allCompleted, sig.Completed...)
 		return e.persistSuspend(ctx, e.sessions, in.SessionID, 0, started, Message{}, Usage{}, Usage{}, records, suspendPersistInput{
-			Kind:             sig.Kind,
-			Call:             sig.Call,
-			Err:              sig.Err,
-			AssistantMsgID:   cp.Action.AssistantMsgID,
-			Completed:        allCompleted,
-			Remaining:        sig.Remaining,
-			OriginalOrder:    cp.OriginalOrder,
+			Kind:           sig.Kind,
+			Call:           sig.Call,
+			Err:            sig.Err,
+			AssistantMsgID: cp.Action.AssistantMsgID,
+			Completed:      allCompleted,
+			Remaining:      sig.Remaining,
+			OriginalOrder:  cp.OriginalOrder,
 			Model:          model,
 			Reasoning:      reasoning,
 			Instructions:   runInstr,
 			ResponseFormat: respFmt,
-			KeepFrom:         cp.KeepFrom,
-			Meta:             meta,
+			KeepFrom:       cp.KeepFrom,
+			Meta:           meta,
 		})
 	}
 
@@ -514,19 +514,19 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 }
 
 type suspendPersistInput struct {
-	Kind             SuspendKind
-	Call             ToolCall
-	Err              *SuspendError
-	AssistantMsgID   string
-	Completed        []ToolResult
-	Remaining        []ToolCall
-	OriginalOrder    []string
+	Kind           SuspendKind
+	Call           ToolCall
+	Err            *SuspendError
+	AssistantMsgID string
+	Completed      []ToolResult
+	Remaining      []ToolCall
+	OriginalOrder  []string
 	Model          string
 	Reasoning      ReasoningEffort
 	Instructions   string
 	ResponseFormat *ResponseFormat
-	KeepFrom         string
-	Meta             map[string]any
+	KeepFrom       string
+	Meta           map[string]any
 }
 
 func (e *Agent) persistSuspend(
@@ -555,10 +555,10 @@ func (e *Agent) persistSuspend(
 		CompletedResults: in.Completed,
 		RemainingCalls:   in.Remaining,
 		OriginalOrder:    in.OriginalOrder,
-		Model:          in.Model,
-		Reasoning:      in.Reasoning,
-		Instructions:   in.Instructions,
-		ResponseFormat: in.ResponseFormat,
+		Model:            in.Model,
+		Reasoning:        in.Reasoning,
+		Instructions:     in.Instructions,
+		ResponseFormat:   in.ResponseFormat,
 		KeepFrom:         in.KeepFrom,
 		Meta:             in.Meta,
 	}

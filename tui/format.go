@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // RenderMarkdown performs lightweight, zero-dependency terminal Markdown formatting.
@@ -185,7 +185,7 @@ func lastLinePreview(s string, maxCells int) string {
 	return ""
 }
 
-func formatRunUsage(res *agent.RunResult) string {
+func formatRunUsage(res *runtime.RunResult) string {
 	if res == nil {
 		return ""
 	}

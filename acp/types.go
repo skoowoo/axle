@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 const ProtocolVersion = 1
@@ -41,15 +41,15 @@ type SessionConfig struct {
 	SessionID        string
 	Cwd              string
 	Model            string
-	Reasoning        agent.ReasoningEffort
+	Reasoning        runtime.ReasoningEffort
 	PermissionMode   permission.Mode
 	Instructions     string
 	ExtraAllowedDirs []string
 	SkillsDirs       []string
 	MCPServers       []MCPServerSpec
 	ApprovalMode     string // "callback" (default) or "suspend"
-	Approver         agent.Approver
-	Sink             agent.EventSink
+	Approver         runtime.Approver
+	Sink             runtime.EventSink
 }
 
 type MCPServerSpec struct {
@@ -111,7 +111,7 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type SessionFactory func(ctx context.Context, cfg SessionConfig) (*agent.Agent, func(), error)
+type SessionFactory func(ctx context.Context, cfg SessionConfig) (*runtime.Agent, func(), error)
 
 // SessionInfo is one entry returned by session/list.
 type SessionInfo struct {
@@ -129,7 +129,7 @@ type SessionAdmin interface {
 }
 
 // ModelLister returns models that can be offered as a session config option.
-type ModelLister func(ctx context.Context) ([]agent.ModelInfo, error)
+type ModelLister func(ctx context.Context) ([]runtime.ModelInfo, error)
 
 type clientCaps struct {
 	compaction bool
@@ -139,7 +139,7 @@ type clientCaps struct {
 type activeSession struct {
 	mu       sync.Mutex
 	cfg      SessionConfig
-	ag       *agent.Agent
+	ag       *runtime.Agent
 	cleanup  func()
 	busy     bool
 	runCtx   context.Context

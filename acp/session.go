@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type sessionOpenKind int
@@ -81,7 +81,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		SessionID:        sid,
 		Cwd:              cwd,
 		Model:            p.Meta.Model,
-		Reasoning:        agent.ReasoningEffort(p.Meta.Reasoning),
+		Reasoning:        runtime.ReasoningEffort(p.Meta.Reasoning),
 		PermissionMode:   permission.Mode(p.Meta.PermissionMode),
 		Instructions:     strings.TrimSpace(p.Meta.Instructions),
 		ExtraAllowedDirs: append([]string{}, p.AdditionalDirectories...),
@@ -103,7 +103,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 
 	cfg.Sink = s.newEventSink(sid)
 	if cfg.ApprovalMode == "suspend" {
-		cfg.Approver = agent.SuspendApprover()
+		cfg.Approver = runtime.SuspendApprover()
 	} else {
 		cfg.Approver = s.newApprover(sid)
 	}
@@ -366,5 +366,5 @@ func applySystemPrompt(mode, text string) string {
 	if mode == "override" {
 		return text
 	}
-	return strings.TrimSpace(agent.DefaultBaseInstructions + "\n\n" + text)
+	return strings.TrimSpace(runtime.DefaultBaseInstructions + "\n\n" + text)
 }

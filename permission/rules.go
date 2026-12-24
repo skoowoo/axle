@@ -8,13 +8,13 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // Rule defines one declarative permission rule evaluated in order (first match wins).
 // All non-empty fields in a Rule must match for the rule to apply.
 type Rule struct {
-	Decision agent.PermissionDecision
+	Decision runtime.PermissionDecision
 	Reason   string
 
 	// Tools matches ToolCall.Name by exact name or filepath.Match glob (e.g. "write", "github__*").
@@ -39,17 +39,17 @@ func BoolPtr(v bool) *bool { return &v }
 
 // AllowTools builds a rule allowing tools matching any pattern.
 func AllowTools(patterns ...string) Rule {
-	return Rule{Decision: agent.PermissionAllow, Tools: patterns}
+	return Rule{Decision: runtime.PermissionAllow, Tools: patterns}
 }
 
 // DenyTools builds a rule denying tools matching any pattern.
 func DenyTools(reason string, patterns ...string) Rule {
-	return Rule{Decision: agent.PermissionDeny, Reason: reason, Tools: patterns}
+	return Rule{Decision: runtime.PermissionDeny, Reason: reason, Tools: patterns}
 }
 
 // AskTools builds a rule requiring approval for tools matching any pattern.
 func AskTools(reason string, patterns ...string) Rule {
-	return Rule{Decision: agent.PermissionAsk, Reason: reason, Tools: patterns}
+	return Rule{Decision: runtime.PermissionAsk, Reason: reason, Tools: patterns}
 }
 
 type compiledRule struct {
@@ -62,12 +62,12 @@ type compiledRule struct {
 type RulePolicy struct {
 	cwd      string
 	rules    []compiledRule
-	fallback agent.PermissionPolicy
+	fallback runtime.PermissionPolicy
 }
 
 // NewRulePolicy creates a rule-based PermissionPolicy delegating unmatched calls to fallback
 // (defaults to ModeSafe when fallback is nil).
-func NewRulePolicy(fallback agent.PermissionPolicy, cwd string, rules ...Rule) (*RulePolicy, error) {
+func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule) (*RulePolicy, error) {
 	if fallback == nil {
 		fallback = New(ModeSafe)
 	}
@@ -106,23 +106,23 @@ func NewRulePolicy(fallback agent.PermissionPolicy, cwd string, rules ...Rule) (
 	}, nil
 }
 
-func (p *RulePolicy) Evaluate(ctx context.Context, call agent.ToolCall, spec agent.ToolSpec) (agent.PermissionVerdict, error) {
+func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
 	args := parseCallArgs(call.Input)
 	isReadOnly := spec.ReadOnly || readOnlyTools[call.Name]
 
 	for _, cr := range p.rules {
 		if cr.matches(p.cwd, call, spec, isReadOnly, args) {
 			reason := cr.rule.Reason
-			if reason == "" && cr.rule.Decision != agent.PermissionAllow {
+			if reason == "" && cr.rule.Decision != runtime.PermissionAllow {
 				reason = fmt.Sprintf("matched permission rule for tool %s", call.Name)
 			}
-			return agent.PermissionVerdict{Decision: cr.rule.Decision, Reason: reason}, nil
+			return runtime.PermissionVerdict{Decision: cr.rule.Decision, Reason: reason}, nil
 		}
 	}
 	return p.fallback.Evaluate(ctx, call, spec)
 }
 
-func (cr compiledRule) matches(cwd string, call agent.ToolCall, spec agent.ToolSpec, isReadOnly bool, args map[string]any) bool {
+func (cr compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.ToolSpec, isReadOnly bool, args map[string]any) bool {
 	r := cr.rule
 	if len(r.Tools) > 0 && !matchAnyGlob(r.Tools, call.Name) {
 		return false

@@ -6,37 +6,37 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/compact"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type mockCompactProvider struct {
-	lastReq agent.ModelRequest
+	lastReq runtime.ModelRequest
 }
 
 func (p *mockCompactProvider) ID() string { return "mock" }
-func (p *mockCompactProvider) ListModels(context.Context) ([]agent.ModelInfo, error) {
+func (p *mockCompactProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
-func (p *mockCompactProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (p *mockCompactProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.lastReq = req
 	return &compactStream{
-		evs: []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "Concise summary."},
-			{Type: agent.ModelEventUsage, Usage: &agent.Usage{InputTokens: 500, OutputTokens: 30}},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		evs: []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "Concise summary."},
+			{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 500, OutputTokens: 30}},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		},
 	}, nil
 }
 
 type compactStream struct {
-	evs []agent.ModelEvent
+	evs []runtime.ModelEvent
 	i   int
 }
 
-func (s *compactStream) Next() (agent.ModelEvent, error) {
+func (s *compactStream) Next() (runtime.ModelEvent, error) {
 	if s.i >= len(s.evs) {
-		return agent.ModelEvent{}, io.EOF
+		return runtime.ModelEvent{}, io.EOF
 	}
 	ev := s.evs[s.i]
 	s.i++
@@ -51,29 +51,29 @@ func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 		MaxInputChars: 200,
 	}
 
-	records := []agent.Record{
+	records := []runtime.Record{
 		{
 			ID:   "r1",
-			Kind: agent.RecordMessage,
-			Message: &agent.Message{
-				Role:   agent.RoleUser,
-				Blocks: []agent.ContentBlock{agent.TextBlock(strings.Repeat("old-content ", 40))},
+			Kind: runtime.RecordMessage,
+			Message: &runtime.Message{
+				Role:   runtime.RoleUser,
+				Blocks: []runtime.ContentBlock{runtime.TextBlock(strings.Repeat("old-content ", 40))},
 			},
 		},
 		{
 			ID:   "r2",
-			Kind: agent.RecordMessage,
-			Message: &agent.Message{
-				Role: agent.RoleUser,
-				Blocks: []agent.ContentBlock{
-					agent.TextBlock("latest important goal"),
-					agent.ImageBase64Block("image/png", "AAAA"),
+			Kind: runtime.RecordMessage,
+			Message: &runtime.Message{
+				Role: runtime.RoleUser,
+				Blocks: []runtime.ContentBlock{
+					runtime.TextBlock("latest important goal"),
+					runtime.ImageBase64Block("image/png", "AAAA"),
 				},
 			},
 		},
 	}
 
-	out, err := comp.Compact(context.Background(), agent.CompactState{
+	out, err := comp.Compact(context.Background(), runtime.CompactState{
 		SessionID:     "s1",
 		Model:         "mock/fast",
 		ContextWindow: 100_000,

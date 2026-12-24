@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/spinner"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type activeTool struct {
@@ -58,14 +58,14 @@ func (r *runView) Cancel() {
 }
 
 // ApplyEvent updates live state and optionally returns a completed line to print above the view.
-func (r *runView) ApplyEvent(ev agent.Event, cwd string, th Theme, width int) string {
+func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) string {
 	switch ev.Type {
-	case agent.EventStepStart:
+	case runtime.EventStepStart:
 		r.statusText = "Thinking…"
-	case agent.EventThoughtDelta:
+	case runtime.EventThoughtDelta:
 		r.thoughtBuf.WriteString(ev.Delta)
 		r.statusText = "Thinking…"
-	case agent.EventTextDelta:
+	case runtime.EventTextDelta:
 		if r.needTextBreak && ev.Delta != "" {
 			r.needTextBreak = false
 			cur := r.textBuf.String()
@@ -77,7 +77,7 @@ func (r *runView) ApplyEvent(ev agent.Event, cwd string, th Theme, width int) st
 		}
 		r.textBuf.WriteString(ev.Delta)
 		r.statusText = ""
-	case agent.EventToolStart:
+	case runtime.EventToolStart:
 		if r.textBuf.Len() > 0 {
 			r.needTextBreak = true
 		}
@@ -87,7 +87,7 @@ func (r *runView) ApplyEvent(ev agent.Event, cwd string, th Theme, width int) st
 			r.activeOrder = append(r.activeOrder, ev.ToolCall.ID)
 			r.statusText = ""
 		}
-	case agent.EventToolEnd:
+	case runtime.EventToolEnd:
 		if ev.ToolResult == nil {
 			return ""
 		}
@@ -115,7 +115,7 @@ func (r *runView) ApplyEvent(ev agent.Event, cwd string, th Theme, width int) st
 			line += "\n" + th.Muted.Render(truncateDisplay(r.lastTool, max(width-6, 32)))
 		}
 		return line
-	case agent.EventCompactStart:
+	case runtime.EventCompactStart:
 		r.statusText = "Compacting context…"
 		return th.Warning.Render("  ✦ compacting context: " + ev.Status)
 	}
@@ -123,7 +123,7 @@ func (r *runView) ApplyEvent(ev agent.Event, cwd string, th Theme, width int) st
 }
 
 // Finish finalizes the run and returns the formatted transcript block to print above the view.
-func (r *runView) Finish(res *agent.RunResult, err error, th Theme, width int) string {
+func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int) string {
 	r.running = false
 	r.cancel = nil
 	r.statusText = ""

@@ -1,8 +1,8 @@
 # 嵌入 Axle
 
-Axle 作为 Go SDK 嵌入业务应用。宿主通过 `runtime.Open` 显式传入模型、工作区、工具、技能和会话存储，得到一个可运行的 `*agent.Agent`。
+Axle 作为 Go SDK 嵌入业务应用。宿主通过 `harness.Open` 显式传入模型、工作区、工具、技能和会话存储，得到一个可运行的 `*runtime.Agent`。
 
-CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描默认技能目录。嵌入 SDK 时，`runtime.Open` 只使用 `Config` 里传入的值。需要完全从零装配时，可以直接调用底层 `agent.New`。
+CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描默认技能目录。嵌入 SDK 时，`harness.Open` 只使用 `Config` 里传入的值。需要完全从零装配时，可以直接调用底层 `runtime.New`。
 
 相关专题见：[Prompt 管理](./prompts.md)、[工具扩展](./tools.md)、[ACP 协议](./acp.md)。
 
@@ -12,12 +12,12 @@ CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描�
 
 | 概念 | 作用 |
 | :--- | :--- |
-| `runtime.Config` | 宿主装配入口。模型、目录、工具、技能、权限、会话都从这里传入 |
-| `runtime.Runtime` | `Open` 的返回值。持有 `Agent`、可选的 `Router` / `Store` / `MCP` |
-| `*agent.Agent` | 真正执行对话的对象。宿主调用 `Run`、`Steer`、`Resume` |
+| `harness.Config` | 宿主装配入口。模型、目录、工具、技能、权限、会话都从这里传入 |
+| `harness.Harness` | `Open` 的返回值。持有 `Agent`、可选的 `Router` / `Store` / `MCP` |
+| `*runtime.Agent` | 真正执行对话的对象。宿主调用 `Run`、`Steer`、`Resume` |
 | `SessionID` | 一次连续对话的标识。同一 ID 会加载历史；留空则由运行时生成 |
 | `EventSink` | 运行过程中的流式事件出口，用来对接前端、IM 或日志 |
-| `agent.New` | 底层装配 API。适合自定义压缩、拦截器，或完全不用 `runtime.Open` |
+| `runtime.New` | 底层装配 API。适合自定义压缩、拦截器，或完全不用 `harness.Open` |
 
 嵌入时有三条边界：
 
@@ -33,7 +33,7 @@ CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描�
 
 ```text
 准备 Config
-  → runtime.Open
+  → harness.Open
   → Agent.Run / RunTyped
   → 通过 Sink 消费事件
   → 需要时 Steer / Resume
@@ -46,7 +46,7 @@ CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描�
 2. **定工作区。** 设置 `Cwd`。需要额外可写或只读目录时，再填 `ExtraAllowedDirs` / `ReadOnlyDirs`。
 3. **挂能力。** 按需加入业务工具 `ExtraTools`、技能 `SkillSource`、MCP `MCPServers`。
 4. **定权限和会话。** 选择 `Permission`，需要落盘时设置 `SessionDir` 或 `SessionStore`。
-5. **打开运行时。** `runtime.Open` 返回 `*Runtime`。
+5. **打开运行时。** `harness.Open` 返回 `*Harness`。
 6. **跑一轮对话。** `rt.Agent.Run` 传入 `SessionID` 和用户内容块。
 7. **收尾。** `defer rt.Close()`。
 
@@ -66,7 +66,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/harness"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
@@ -74,15 +74,15 @@ import (
 
 func main() {
 	ctx := context.Background()
-	rt, err := runtime.Open(ctx, runtime.Config{
+	rt, err := harness.Open(ctx, harness.Config{
 		RouterConfig: provider.RouterConfig{
 			DefaultModel: "deepseek/deepseek-flash",
 			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
 		Cwd:        ".",
 		Permission: permission.ModeBypass,
-		Sink: agent.EventSinkFunc(func(ev agent.Event) {
-			if ev.Type == agent.EventTextDelta {
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
 		}),
@@ -92,9 +92,9 @@ func main() {
 	}
 	defer rt.Close()
 
-	_, err = rt.Agent.Run(ctx, agent.RunInput{
+	_, err = rt.Agent.Run(ctx, runtime.RunInput{
 		SessionID: "demo",
-		Blocks:    []agent.ContentBlock{agent.TextBlock("用一句话介绍你自己")},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("用一句话介绍你自己")},
 	})
 	if err != nil {
 		panic(err)
@@ -115,7 +115,7 @@ func main() {
 业务宿主通常会同时接入自定义工具、内嵌技能、MCP 和本地会话：
 
 ```go
-rt, err := runtime.Open(ctx, runtime.Config{
+rt, err := harness.Open(ctx, harness.Config{
 	RouterConfig: provider.RouterConfig{
 		DefaultModel: "deepseek/deepseek-flash",
 		DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
@@ -129,12 +129,12 @@ rt, err := runtime.Open(ctx, runtime.Config{
 	Permission:   permission.ModeSafe,
 	Approver:     hostApprover,
 	Instructions: instructions,
-	Sink: agent.EventSinkFunc(func(ev agent.Event) {
+	Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 		// 转发给前端、IM 或日志
 	}),
-	AgentOptions: []agent.Option{
-		agent.WithMaxTotalTokens(100_000),
-		agent.WithDoomLoopLimit(3),
+	AgentOptions: []runtime.Option{
+		runtime.WithMaxTotalTokens(100_000),
+		runtime.WithDoomLoopLimit(3),
 	},
 })
 if err != nil {
@@ -142,9 +142,9 @@ if err != nil {
 }
 defer rt.Close()
 
-_, err = rt.Agent.Run(ctx, agent.RunInput{
+_, err = rt.Agent.Run(ctx, runtime.RunInput{
 	SessionID: sessionID,
-	Blocks:    []agent.ContentBlock{agent.TextBlock(prompt)},
+	Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 })
 ```
 
@@ -156,7 +156,7 @@ _, err = rt.Agent.Run(ctx, agent.RunInput{
 - 需要让模型浏览 MCP 资源或提示词时，把 `rt.MCP.ResourceTools()` / `rt.MCP.PromptTools()` 放进 `ExtraTools`。
 - `SessionDir` 使用本地 JSONL；`SessionStore` 可换成自定义存储。未设置这两项时，会话保存在内存中。
 
-本地图片可用 `agent.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
+本地图片可用 `runtime.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
 
 ### 4.2 接收运行事件
 
@@ -184,13 +184,13 @@ _, err = rt.Agent.Run(ctx, agent.RunInput{
 ```go
 pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 	permission.Rule{
-		Decision:     agent.PermissionDeny,
+		Decision:     runtime.PermissionDeny,
 		Reason:       "禁止强推",
 		Tools:        []string{"bash"},
 		CommandRegex: `git\s+push\s+.*(--force|-f)`,
 	},
 	permission.Rule{
-		Decision:        agent.PermissionAllow,
+		Decision:        runtime.PermissionAllow,
 		Tools:           []string{"bash"},
 		CommandPrefixes: []string{"git status", "go test"},
 	},
@@ -198,7 +198,7 @@ pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 )
 ```
 
-把 `pol` 赋给 `runtime.Config.PermissionPolicy`。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `agent.SuspendApprover()`。
+把 `pol` 赋给 `harness.Config.PermissionPolicy`。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `runtime.SuspendApprover()`。
 
 ---
 
@@ -206,7 +206,7 @@ pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 
 ### 5.1 结构化输出
 
-`agent.RunTyped[T]` 会按 Go 结构体生成 JSON Schema，并把最终回复解码成 `T`。JSON 无法解析或自定义校验失败时，错误会回灌给模型重试，默认最多 2 次。
+`runtime.RunTyped[T]` 会按 Go 结构体生成 JSON Schema，并把最终回复解码成 `T`。JSON 无法解析或自定义校验失败时，错误会回灌给模型重试，默认最多 2 次。
 
 ```go
 type Decision struct {
@@ -214,27 +214,27 @@ type Decision struct {
 	Reason string `json:"reason"`
 }
 
-out, err := agent.RunTyped[Decision](ctx, rt.Agent, agent.RunInput{
+out, err := runtime.RunTyped[Decision](ctx, rt.Agent, runtime.RunInput{
 	SessionID: sessionID,
-	Blocks:    []agent.ContentBlock{agent.TextBlock("审核以下工单...")},
+	Blocks:    []runtime.ContentBlock{runtime.TextBlock("审核以下工单...")},
 })
 // out.Value 是 Decision
 ```
 
-可用 `agent.WithTypedValidator`、`agent.WithTypedRetries`、`agent.WithTypedName` 调整校验和重试。
+可用 `runtime.WithTypedValidator`、`runtime.WithTypedRetries`、`runtime.WithTypedName` 调整校验和重试。
 
 ### 5.2 子代理
 
-`agent.NewSubAgentTool` 把一个独立 `*agent.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
+`runtime.NewSubAgentTool` 把一个独立 `*runtime.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
 
 ```go
-sub, err := agent.New(
-	agent.WithProvider(cheapProvider),
-	agent.WithTools(readOnlyTools...),
-	agent.WithMaxSteps(12),
-	agent.WithInstructions("仅返回简洁要点。"),
+sub, err := runtime.New(
+	runtime.WithProvider(cheapProvider),
+	runtime.WithTools(readOnlyTools...),
+	runtime.WithMaxSteps(12),
+	runtime.WithInstructions("仅返回简洁要点。"),
 )
-researcher, err := agent.NewSubAgentTool(
+researcher, err := runtime.NewSubAgentTool(
 	"researcher",
 	"在独立子上下文中调研并仅返回精炼结论",
 	sub,
@@ -251,15 +251,15 @@ researcher, err := agent.NewSubAgentTool(
 ```go
 // 当前工具跑完后立刻注入新指令，并跳过同批次尚未启动的后续工具。
 // 返回 false 表示该会话当前没有正在运行的任务。
-if !rt.Agent.Steer(sessionID, agent.TextBlock("先停下，改成只看 prod 日志")) {
-	_, err = rt.Agent.Run(ctx, agent.RunInput{
+if !rt.Agent.Steer(sessionID, runtime.TextBlock("先停下，改成只看 prod 日志")) {
+	_, err = rt.Agent.Run(ctx, runtime.RunInput{
 		SessionID: sessionID,
-		Blocks:    []agent.ContentBlock{agent.TextBlock("先停下，改成只看 prod 日志")},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("先停下，改成只看 prod 日志")},
 	})
 }
 
 // 等当前这轮结束后自动接着执行
-rt.Agent.FollowUp(sessionID, agent.TextBlock("顺便整理一份 Markdown 摘要"))
+rt.Agent.FollowUp(sessionID, runtime.TextBlock("顺便整理一份 Markdown 摘要"))
 ```
 
 ### 5.4 跨进程挂起与恢复
@@ -268,17 +268,17 @@ rt.Agent.FollowUp(sessionID, agent.TextBlock("顺便整理一份 Markdown 摘要
 
 挂起有两种来源：
 
-1. 人工审批：`Approver: agent.SuspendApprover()`
-2. 异步工具：在 `Tool.Execute` 中返回 `agent.Suspend("waiting webhook", map[string]any{"jobId": id})`
+1. 人工审批：`Approver: runtime.SuspendApprover()`
+2. 异步工具：在 `Tool.Execute` 中返回 `runtime.Suspend("waiting webhook", map[string]any{"jobId": id})`
 
 ```go
-res, err := rt.Agent.Run(ctx, agent.RunInput{SessionID: sid, Blocks: blocks})
+res, err := rt.Agent.Run(ctx, runtime.RunInput{SessionID: sid, Blocks: blocks})
 if res != nil && res.StopReason == "suspended" && res.Suspended != nil {
 	token := res.Suspended.Token // 发给审批卡片或回调方
 }
 
 approved := true
-res, err = rt.Agent.Resume(ctx, agent.ResumeInput{
+res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 	SessionID: sid,
 	Token:     token,
 	Approved:  &approved, // 异步工具挂起时改填 ToolResult
@@ -311,7 +311,7 @@ res, err = rt.Agent.Resume(ctx, agent.ResumeInput{
 | `Instructions` | 静态角色与业务指令，进入 System Prompt 前缀。详见 [Prompt 管理](./prompts.md) |
 | `ProjectContext` / `DisableProjectContext` | 默认加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或改成从数据库、内存加载 |
 | `SkillSource` | 按需加载的 Agent Skills。磁盘技能目录会自动设为只读 |
-| `ExtraTools` | 自定义 Go 工具。推荐 `agent.NewFuncTool`，详见 [工具扩展](./tools.md) |
+| `ExtraTools` | 自定义 Go 工具。推荐 `runtime.NewFuncTool`，详见 [工具扩展](./tools.md) |
 | `MCPServers` / `MCPOptions` | 通过代码接入 HTTP / SSE / Stdio / OAuth2 MCP |
 
 ### 会话、权限与扩展
@@ -321,15 +321,15 @@ res, err = rt.Agent.Resume(ctx, agent.ResumeInput{
 | `SessionDir` / `SessionStore` | 本地 JSONL 目录，或自定义存储 |
 | `Permission` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调 |
 | `Sink` | 流式事件出口 |
-| `AgentOptions` | 透传底层 `agent.Option`，例如 `WithContextProvider`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptor` |
+| `AgentOptions` | 透传底层 `runtime.Option`，例如 `WithContextProvider`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptor` |
 
 `Open` 默认启用阈值压缩：上下文估计用量达到窗口的 80% 时，用当前 Provider 生成摘要。需要替换时，通过 `AgentOptions` 传入 `WithCompactTrigger` / `WithCompactor`。
 
 ---
 
-## 7. 何时直接使用 `agent.New`
+## 7. 何时直接使用 `runtime.New`
 
-`runtime.Open` 覆盖大多数宿主装配。下面这些情况更适合直接调用 `agent.New`：
+`harness.Open` 覆盖大多数宿主装配。下面这些情况更适合直接调用 `runtime.New`：
 
 - 不需要内置工作区工具、MCP 管理和默认压缩
 - 要完全自定义 Prompt 组装、历史投影或 token 估算
@@ -338,12 +338,12 @@ res, err = rt.Agent.Resume(ctx, agent.ResumeInput{
 一个最小底层装配如下：
 
 ```go
-ag, err := agent.New(
-	agent.WithProvider(provider),
-	agent.WithModel("deepseek/deepseek-flash"),
-	agent.WithCwd(cwd),
-	agent.WithTools(hostTools...),
-	agent.WithEventSink(sink),
+ag, err := runtime.New(
+	runtime.WithProvider(provider),
+	runtime.WithModel("deepseek/deepseek-flash"),
+	runtime.WithCwd(cwd),
+	runtime.WithTools(hostTools...),
+	runtime.WithEventSink(sink),
 )
 ```
 

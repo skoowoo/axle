@@ -1,4 +1,4 @@
-package agent_test
+package runtime_test
 
 import (
 	"context"
@@ -7,44 +7,44 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) {
-	echoTool := agent.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
+	echoTool := runtime.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
-	}, agent.FuncToolReadOnly())
+	}, runtime.FuncToolReadOnly())
 
 	prov := &scriptProvider{
-		turns: [][]agent.ModelEvent{
+		turns: [][]runtime.ModelEvent{
 			{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "p1", Name: "ping", Input: json.RawMessage(`{}`)}},
-				{Type: agent.ModelEventUsage, Usage: &agent.Usage{InputTokens: 20, OutputTokens: 5}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 20, OutputTokens: 5}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},
 			{
-				{Type: agent.ModelEventTextDelta, Delta: "hi"},
-				{Type: agent.ModelEventUsage, Usage: &agent.Usage{InputTokens: 30, OutputTokens: 5}},
-				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+				{Type: runtime.ModelEventTextDelta, Delta: "hi"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 30, OutputTokens: 5}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			},
 		},
 	}
 
-	var order []agent.EventType
+	var order []runtime.EventType
 	var stepEndMsgs []string
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
-		agent.WithTools(echoTool),
-		agent.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
-		agent.WithContextProvider(agent.ContextProviderFunc(func(_ context.Context, st agent.ContextState) (string, error) {
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(echoTool),
+		runtime.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
+		runtime.WithContextProvider(runtime.ContextProviderFunc(func(_ context.Context, st runtime.ContextState) (string, error) {
 			return fmt.Sprintf("<memory step=%d>User prefers concise Chinese.</memory>", st.Step), nil
 		})),
-		agent.WithEventSink(agent.EventSinkFunc(func(ev agent.Event) {
+		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
 			switch ev.Type {
-			case agent.EventRunStart, agent.EventStepStart, agent.EventStepEnd, agent.EventRunEnd:
+			case runtime.EventRunStart, runtime.EventStepStart, runtime.EventStepEnd, runtime.EventRunEnd:
 				order = append(order, ev.Type)
-				if ev.Type == agent.EventStepEnd && ev.Message != nil {
+				if ev.Type == runtime.EventStepEnd && ev.Message != nil {
 					stepEndMsgs = append(stepEndMsgs, ev.Message.Text())
 				}
 			}
@@ -55,15 +55,15 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 	}
 
 	const sid = "cache-prefix-test"
-	if _, err := ag.Run(context.Background(), agent.RunInput{
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
 		SessionID:    sid,
-		Blocks:       []agent.ContentBlock{agent.TextBlock("hello")},
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hello")},
 		Instructions: "Limit answer to 2 bullets.",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(order) != 6 || order[0] != agent.EventRunStart || order[len(order)-1] != agent.EventRunEnd {
+	if len(order) != 6 || order[0] != runtime.EventRunStart || order[len(order)-1] != runtime.EventRunEnd {
 		t.Fatalf("unexpected lifecycle event order: %v", order)
 	}
 	if len(stepEndMsgs) != 2 || stepEndMsgs[1] != "hi" {
@@ -109,38 +109,38 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 
 func TestDefaultPromptSectionsAreIndependentAndCustomizable(t *testing.T) {
 	// Pure business agent without Cwd or workspace tools has neither Environment nor Discipline.
-	secPure := agent.DefaultPromptSections(agent.PromptState{
+	secPure := runtime.DefaultPromptSections(runtime.PromptState{
 		Instructions: "You are a support bot.",
-		Tools:        []agent.ToolSpec{{Name: "lookup_ticket"}},
+		Tools:        []runtime.ToolSpec{{Name: "lookup_ticket"}},
 	})
 	if secPure.Environment != "" || secPure.Discipline != "" {
 		t.Fatalf("expected empty Environment and Discipline, got env=%q disc=%q", secPure.Environment, secPure.Discipline)
 	}
 
 	// Environment depends ONLY on Cwd / ExtraAllowedDirs, regardless of registered tools.
-	secEnvOnly := agent.DefaultPromptSections(agent.PromptState{
+	secEnvOnly := runtime.DefaultPromptSections(runtime.PromptState{
 		Cwd:          "/workspace/app",
 		Instructions: "You are a custom agent.",
-		Tools:        []agent.ToolSpec{{Name: "custom_tool"}},
+		Tools:        []runtime.ToolSpec{{Name: "custom_tool"}},
 	})
 	if !strings.Contains(secEnvOnly.Environment, "/workspace/app") || secEnvOnly.Discipline != "" {
 		t.Fatalf("Environment should be independent of built-in tools: env=%q disc=%q", secEnvOnly.Environment, secEnvOnly.Discipline)
 	}
 
 	// Discipline depends ONLY on built-in workspace tools, regardless of Cwd.
-	secDiscOnly := agent.DefaultPromptSections(agent.PromptState{
+	secDiscOnly := runtime.DefaultPromptSections(runtime.PromptState{
 		Instructions: "You are a Go reviewer.",
-		Tools:        []agent.ToolSpec{{Name: "read"}, {Name: "bash"}},
+		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
 	})
 	if secDiscOnly.Environment != "" || !strings.Contains(secDiscOnly.Discipline, "Explore files with read") {
 		t.Fatalf("Discipline should be independent of Cwd: env=%q disc=%q", secDiscOnly.Environment, secDiscOnly.Discipline)
 	}
 
 	// Each section can be individually cleared before Join().
-	secBoth := agent.DefaultPromptSections(agent.PromptState{
+	secBoth := runtime.DefaultPromptSections(runtime.PromptState{
 		Cwd:          "/repo/axle",
 		Instructions: "You are a Go reviewer.",
-		Tools:        []agent.ToolSpec{{Name: "read"}, {Name: "bash"}},
+		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
 	})
 	secBoth.Discipline = ""
 	joined := secBoth.Join()

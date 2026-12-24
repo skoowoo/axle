@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
@@ -14,10 +14,10 @@ func TestACPSessionAdminListAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := store.OpenOrCreate(ctx, "sess-a", agent.SessionMeta{Cwd: "/tmp/a"}); err != nil {
+	if _, err := store.OpenOrCreate(ctx, "sess-a", runtime.SessionMeta{Cwd: "/tmp/a"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.OpenOrCreate(ctx, "sess-b", agent.SessionMeta{Cwd: "/tmp/b"}); err != nil {
+	if _, err := store.OpenOrCreate(ctx, "sess-b", runtime.SessionMeta{Cwd: "/tmp/b"}); err != nil {
 		t.Fatal(err)
 	}
 

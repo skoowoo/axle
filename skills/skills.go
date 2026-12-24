@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // DirSource discovers Agent Skills (SKILL.md) across one or more local directories,
@@ -23,9 +23,9 @@ func NewDirSource(dirs ...string) *DirSource {
 	return &DirSource{Dirs: dirs}
 }
 
-func (s *DirSource) List(_ context.Context) ([]agent.SkillMeta, error) {
+func (s *DirSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 	seenNames := map[string]struct{}{}
-	var out []agent.SkillMeta
+	var out []runtime.SkillMeta
 
 	for _, dir := range s.Dirs {
 		dir = strings.TrimSpace(dir)
@@ -55,14 +55,14 @@ func (s *DirSource) List(_ context.Context) ([]agent.SkillMeta, error) {
 	return out, nil
 }
 
-// ReadSkill implements agent.SkillReader so skills and their companion files
+// ReadSkill implements runtime.SkillReader so skills and their companion files
 // (references/, scripts/, assets/) can be loaded without a workspace read tool.
 func (s *DirSource) ReadSkill(ctx context.Context, name, relPath string) (string, error) {
 	list, err := s.List(ctx)
 	if err != nil {
 		return "", err
 	}
-	var target *agent.SkillMeta
+	var target *runtime.SkillMeta
 	for i := range list {
 		if list[i].Name == name {
 			target = &list[i]
@@ -156,12 +156,12 @@ func NewFSSource(fsys fs.FS, root string) *FSSource {
 	return &FSSource{FS: fsys, Root: path.Clean(root)}
 }
 
-func (s *FSSource) List(_ context.Context) ([]agent.SkillMeta, error) {
+func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 	if s.FS == nil {
 		return nil, nil
 	}
 	seen := map[string]struct{}{}
-	var out []agent.SkillMeta
+	var out []runtime.SkillMeta
 	err := fs.WalkDir(s.FS, s.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || d.Name() != "SKILL.md" {
 			return nil
@@ -249,10 +249,10 @@ func NewStaticSource(items ...StaticSkill) *StaticSource {
 	return &StaticSource{skills: append([]StaticSkill(nil), items...)}
 }
 
-func (s *StaticSource) List(_ context.Context) ([]agent.SkillMeta, error) {
-	out := make([]agent.SkillMeta, 0, len(s.skills))
+func (s *StaticSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
+	out := make([]runtime.SkillMeta, 0, len(s.skills))
 	for _, sk := range s.skills {
-		out = append(out, agent.SkillMeta{
+		out = append(out, runtime.SkillMeta{
 			Name:         sk.Name,
 			Description:  sk.Description,
 			AllowedTools: sk.AllowedTools,
@@ -281,10 +281,10 @@ func (s *StaticSource) ReadSkill(_ context.Context, name, relPath string) (strin
 }
 
 var (
-	_ agent.SkillSource = (*DirSource)(nil)
-	_ agent.SkillReader = (*DirSource)(nil)
-	_ agent.SkillSource = (*FSSource)(nil)
-	_ agent.SkillReader = (*FSSource)(nil)
-	_ agent.SkillSource = (*StaticSource)(nil)
-	_ agent.SkillReader = (*StaticSource)(nil)
+	_ runtime.SkillSource = (*DirSource)(nil)
+	_ runtime.SkillReader = (*DirSource)(nil)
+	_ runtime.SkillSource = (*FSSource)(nil)
+	_ runtime.SkillReader = (*FSSource)(nil)
+	_ runtime.SkillSource = (*StaticSource)(nil)
+	_ runtime.SkillReader = (*StaticSource)(nil)
 )

@@ -1,0 +1,440 @@
+package runtime_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/sandbox"
+	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/tool"
+)
+
+type scriptProvider struct {
+	turns [][]runtime.ModelEvent
+	reqs  []runtime.ModelRequest
+	idx   int
+}
+
+func (p *scriptProvider) ID() string { return "script" }
+
+func (p *scriptProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
+	return []runtime.ModelInfo{{ID: "script/mock", Provider: "script", Label: "Mock"}}, nil
+}
+
+func (p *scriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.reqs = append(p.reqs, req)
+	var evs []runtime.ModelEvent
+	if p.idx < len(p.turns) {
+		evs = p.turns[p.idx]
+	}
+	p.idx++
+	return &sliceStream{evs: evs}, nil
+}
+
+type sliceStream struct {
+	evs []runtime.ModelEvent
+	pos int
+}
+
+func (s *sliceStream) Next() (runtime.ModelEvent, error) {
+	if s.pos >= len(s.evs) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.pos]
+	s.pos++
+	return ev, nil
+}
+
+func (s *sliceStream) Close() error { return nil }
+
+func TestAgentToolLoopAndMemFS(t *testing.T) {
+	memFS := sandbox.NewMemFS(map[string]string{
+		"/notes/todo.md": "hello world\n",
+	})
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-1",
+					Name:  "edit",
+					Input: json.RawMessage(`{"path":"/notes/todo.md","old_text":"world","new_text":"axle"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "Updated todo.md."},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, OutputTokens: 20}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var locations []runtime.Location
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithModel("script/mock"),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
+		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
+				locations = append(locations, ev.ToolResult.Locations...)
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("replace world with axle")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Steps != 2 {
+		t.Fatalf("expected 2 steps, got %d", res.Steps)
+	}
+	if got := memFS.Snapshot()["/notes/todo.md"]; got != "hello axle\n" {
+		t.Fatalf("unexpected file content: %q", got)
+	}
+	if len(locations) != 1 || locations[0].Path != "/notes/todo.md" || locations[0].Action != "write" {
+		t.Fatalf("unexpected locations: %+v", locations)
+	}
+}
+
+func TestCustomCompactorAndJSONLSession(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewJSONLStore: %v", err)
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "first reply"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "second reply"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+
+	compacted := false
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithSessionStore(store),
+		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
+			return s.StepsSinceLastCompact >= 1, "step_limit"
+		})),
+		runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
+			compacted = true
+			return runtime.CompactOutput{Summary: "custom compacted state"}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	r1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "session-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 1")},
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if compacted {
+		t.Fatalf("should not compact on turn 1")
+	}
+
+	_, err = ag.Run(context.Background(), runtime.RunInput{
+		SessionID: r1.SessionID,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 2")},
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !compacted {
+		t.Fatalf("expected custom compactor to run on turn 2")
+	}
+	if len(prov.reqs) != 2 {
+		t.Fatalf("expected 2 model requests, got %d", len(prov.reqs))
+	}
+	var sawSummary, sawTurn2 bool
+	for _, m := range prov.reqs[1].Messages {
+		text := m.Text()
+		if strings.Contains(text, "custom compacted state") {
+			sawSummary = true
+		}
+		if strings.Contains(text, "turn 2") {
+			sawTurn2 = true
+		}
+	}
+	if !sawSummary || !sawTurn2 {
+		t.Fatalf("expected compacted summary and current user turn, got: %+v", prov.reqs[1].Messages)
+	}
+}
+
+func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
+	memFS := sandbox.NewMemFS(nil)
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-w",
+					Name:  "write",
+					Input: json.RawMessage(`{"path":"/a.md","content":"nope"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "denied"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeReadOnly)),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("write file")},
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(memFS.Snapshot()) != 0 {
+		t.Fatalf("expected no files written in read-only mode")
+	}
+}
+
+func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
+	memFS := sandbox.NewMemFS(map[string]string{
+		"/provider/presets.go": "func NewDeepSeek() {}\n",
+		"/provider/router.go":  "type Router struct{}\n",
+	})
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-g1",
+					Name:  "glob",
+					Input: json.RawMessage(`{"pattern":"*.go"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-g2",
+					Name:  "grep",
+					Input: json.RawMessage(`{"pattern":"NewDeepSeek"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "found"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var toolResults []runtime.ToolResult
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
+				toolResults = append(toolResults, *ev.ToolResult)
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("find presets")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Steps != 2 || len(toolResults) != 2 {
+		t.Fatalf("expected 2 steps and 2 tool results, got steps=%d results=%d", res.Steps, len(toolResults))
+	}
+	for _, tr := range toolResults {
+		if tr.IsError {
+			t.Fatalf("unexpected tool error on %s: %s", tr.Name, tr.Content)
+		}
+	}
+}
+
+func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
+	memFS := sandbox.NewMemFS(map[string]string{"/a.md": "hello\n"})
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "seeded"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-r",
+					Name:  "read",
+					Input: json.RawMessage(`{"path":"/a.md"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
+		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
+			return s.StepsSinceLastCompact >= 2, "step_limit"
+		})),
+		runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
+			return runtime.CompactOutput{Summary: "live-tail summary"}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	r1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "mid-run",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("seed history")},
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: r1.SessionID,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("keep this turn")},
+	}); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if len(prov.reqs) != 3 {
+		t.Fatalf("expected 3 model requests, got %d", len(prov.reqs))
+	}
+	var sawSummary, sawUser, sawTool, sawSeed bool
+	for _, m := range prov.reqs[2].Messages {
+		text := m.Text()
+		if strings.Contains(text, "live-tail summary") {
+			sawSummary = true
+		}
+		if strings.Contains(text, "keep this turn") {
+			sawUser = true
+		}
+		if strings.Contains(text, "seed history") {
+			sawSeed = true
+		}
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil && strings.Contains(b.ToolResult.Content, "hello") {
+				sawTool = true
+			}
+		}
+	}
+	if !sawSummary || !sawUser || !sawTool || sawSeed {
+		t.Fatalf("expected compacted prefix and live tail, got: %+v", prov.reqs[2].Messages)
+	}
+}
+
+func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
+	memFS := sandbox.NewMemFS(nil)
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-w",
+					Name:  "write",
+					Input: json.RawMessage(`{"path":"/a.md","content":"nope"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "denied"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("write file")},
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(memFS.Snapshot()) != 0 {
+		t.Fatalf("expected default permission to block writes")
+	}
+}
+
+func TestApproverErrorFailsRun(t *testing.T) {
+	memFS := sandbox.NewMemFS(nil)
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "tc-w",
+					Name:  "write",
+					Input: json.RawMessage(`{"path":"/a.md","content":"nope"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "should not run"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
+			return false, errors.New("approval required for write; re-run with --permission-mode bypass")
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("write file")},
+	})
+	if err == nil {
+		t.Fatal("expected approval error to fail the run")
+	}
+	if res == nil || res.StopReason != "error" {
+		t.Fatalf("expected error stop reason, got %+v", res)
+	}
+	if len(memFS.Snapshot()) != 0 {
+		t.Fatalf("expected write to be blocked")
+	}
+	if prov.idx != 1 {
+		t.Fatalf("expected run to stop after the denied tool call, turns used=%d", prov.idx)
+	}
+}
+
+func TestProjectContextLoadsAGENTS(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("always use tabs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithCwd(dir),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(prov.reqs) != 1 || !strings.Contains(prov.reqs[0].System.StaticPrefix, "always use tabs") {
+		t.Fatalf("expected AGENTS.md in system prompt, got %+v", prov.reqs)
+	}
+}

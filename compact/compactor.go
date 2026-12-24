@@ -7,15 +7,15 @@ import (
 	"io"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // ThresholdTrigger triggers compacting when estimated tokens cross ratio of ContextWindow.
-func ThresholdTrigger(ratio float64) agent.CompactTrigger {
+func ThresholdTrigger(ratio float64) runtime.CompactTrigger {
 	if ratio <= 0 || ratio >= 1 {
 		ratio = 0.80
 	}
-	return agent.CompactTriggerFunc(func(_ context.Context, s agent.CompactState) (bool, string) {
+	return runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 		if s.ContextWindow <= 0 {
 			return false, ""
 		}
@@ -36,15 +36,15 @@ Be concise and factual.`
 
 // SummaryCompactor summarizes history using a configurable Provider and Model.
 type SummaryCompactor struct {
-	Provider      agent.Provider
+	Provider      runtime.Provider
 	Model         string
 	Prompt        string
 	MaxInputChars int // optional cap on transcript length sent to the summary model
 }
 
-func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState) (agent.CompactOutput, error) {
+func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactState) (runtime.CompactOutput, error) {
 	if c.Provider == nil {
-		return agent.CompactOutput{}, errors.New("compactor: provider is required")
+		return runtime.CompactOutput{}, errors.New("compactor: provider is required")
 	}
 	model := c.Model
 	if model == "" {
@@ -72,26 +72,26 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 
 	var sections []string
 	for _, r := range state.Records {
-		if r.Kind == agent.RecordCompact && r.Summary != "" {
+		if r.Kind == runtime.RecordCompact && r.Summary != "" {
 			sections = append(sections, "[Previous summary]\n"+r.Summary+"\n")
 			continue
 		}
-		if r.Kind != agent.RecordMessage || r.Message == nil {
+		if r.Kind != runtime.RecordMessage || r.Message == nil {
 			continue
 		}
 		var sec strings.Builder
 		fmt.Fprintf(&sec, "[%s]\n", r.Message.Role)
 		for _, b := range r.Message.Blocks {
 			switch b.Type {
-			case agent.BlockText:
+			case runtime.BlockText:
 				sec.WriteString(b.Text + "\n")
-			case agent.BlockImage:
+			case runtime.BlockImage:
 				mime := b.MimeType
 				if mime == "" {
 					mime = "image"
 				}
 				fmt.Fprintf(&sec, "[attached %s]\n", mime)
-			case agent.BlockToolCall:
+			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
 					inp := string(b.ToolCall.Input)
 					if len(inp) > 1000 {
@@ -99,7 +99,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 					}
 					fmt.Fprintf(&sec, "tool_call %s(%s)\n", b.ToolCall.Name, inp)
 				}
-			case agent.BlockToolResult:
+			case runtime.BlockToolResult:
 				if b.ToolResult != nil {
 					content := b.ToolResult.TextContent()
 					if len(content) > 1000 {
@@ -118,46 +118,46 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 	// Keep the most recent sections within maxChars (preserving any leading previous summary if present).
 	transcript := fitTranscriptBudget(sections, maxChars)
 
-	stream, err := c.Provider.Stream(ctx, agent.ModelRequest{
+	stream, err := c.Provider.Stream(ctx, runtime.ModelRequest{
 		Model: model,
-		System: agent.SystemPrompt{
+		System: runtime.SystemPrompt{
 			StaticPrefix: prompt,
 		},
-		Messages: []agent.Message{
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock(transcript)}},
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(transcript)}},
 		},
 		MaxTokens: 2048,
 	})
 	if err != nil {
-		return agent.CompactOutput{}, err
+		return runtime.CompactOutput{}, err
 	}
 	defer stream.Close()
 
 	var sb strings.Builder
-	var usage agent.Usage
+	var usage runtime.Usage
 	for {
 		ev, err := stream.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return agent.CompactOutput{}, err
+			return runtime.CompactOutput{}, err
 		}
 		switch ev.Type {
-		case agent.ModelEventTextDelta:
+		case runtime.ModelEventTextDelta:
 			sb.WriteString(ev.Delta)
-		case agent.ModelEventUsage:
+		case runtime.ModelEventUsage:
 			if ev.Usage != nil {
 				usage.Add(*ev.Usage)
 			}
 		}
 	}
-	var usagePtr *agent.Usage
+	var usagePtr *runtime.Usage
 	if usage.Total() > 0 {
 		u := usage
 		usagePtr = &u
 	}
-	return agent.CompactOutput{
+	return runtime.CompactOutput{
 		Summary: strings.TrimSpace(sb.String()),
 		Usage:   usagePtr,
 		Meta:    map[string]any{"compactor": "summary", "model": model},

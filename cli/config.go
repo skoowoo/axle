@@ -4,8 +4,8 @@ import (
 	"context"
 	"path/filepath"
 
-	"github.com/skoowoo/axle/agent"
 	axlecfg "github.com/skoowoo/axle/config"
+	"github.com/skoowoo/axle/harness"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
@@ -43,27 +43,27 @@ func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {
 }
 
 type BuildAgentParams struct {
-	Version          string
-	Config           Config
-	Cwd              string
-	ExtraDirs        []string
-	SkillsDirs       []string
-	Model            string
-	Reasoning        agent.ReasoningEffort
+	Version        string
+	Config         Config
+	Cwd            string
+	ExtraDirs      []string
+	SkillsDirs     []string
+	Model          string
+	Reasoning      runtime.ReasoningEffort
 	PermissionMode permission.Mode
 	Instructions   string
 	MCPServers     []mcpclient.ServerConfig
-	Approver         agent.Approver
-	Sink             agent.EventSink
+	Approver       runtime.Approver
+	Sink           runtime.EventSink
 }
 
-func BuildAgent(ctx context.Context, p BuildAgentParams) (*agent.Agent, *provider.Router, *session.JSONLStore, func(), error) {
+func BuildAgent(ctx context.Context, p BuildAgentParams) (*runtime.Agent, *provider.Router, *session.JSONLStore, func(), error) {
 	sessionDir := ""
 	if p.Config.DataDir != "" {
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
 	}
 	skillDirs := DefaultSkillDirs(p.Cwd, p.SkillsDirs...)
-	rt, err := runtime.Open(ctx, runtime.Config{
+	rt, err := harness.Open(ctx, harness.Config{
 		Version:          p.Version,
 		RouterConfig:     p.Config.RouterConfig(nil),
 		Cwd:              p.Cwd,
@@ -72,9 +72,9 @@ func BuildAgent(ctx context.Context, p BuildAgentParams) (*agent.Agent, *provide
 		SkillSource:      skills.NewDirSource(skillDirs...),
 		Model:            p.Model,
 		Reasoning:        p.Reasoning,
-		Permission:   p.PermissionMode,
-		Instructions: p.Instructions,
-		MCPServers:   MergeMCPServers(p.Config.MCPServers, p.MCPServers),
+		Permission:       p.PermissionMode,
+		Instructions:     p.Instructions,
+		MCPServers:       MergeMCPServers(p.Config.MCPServers, p.MCPServers),
 		Approver:         p.Approver,
 		Sink:             p.Sink,
 		SessionDir:       sessionDir,

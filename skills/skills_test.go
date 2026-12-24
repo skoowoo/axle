@@ -10,7 +10,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skills"
 )
 
@@ -144,29 +144,29 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 		Content:     "Use 3 bullets max.",
 	})
 	prov := &skillScriptProvider{
-		turns: [][]agent.ModelEvent{
+		turns: [][]runtime.ModelEvent{
 			{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 					ID: "s1", Name: "load_skill", Input: json.RawMessage(`{"name":"briefing"}`),
 				}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},
 			{
-				{Type: agent.ModelEventTextDelta, Delta: "ready"},
-				{Type: agent.ModelEventDone, StopReason: "end_turn"},
+				{Type: runtime.ModelEventTextDelta, Delta: "ready"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			},
 		},
 	}
-	ag, err := agent.New(
-		agent.WithProvider(prov),
-		agent.WithProjectContext(nil),
-		agent.WithSkillSource(staticSrc),
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithSkillSource(staticSrc),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("make a briefing")},
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("make a briefing")},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -190,16 +190,16 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 }
 
 type skillScriptProvider struct {
-	turns [][]agent.ModelEvent
-	reqs  []agent.ModelRequest
+	turns [][]runtime.ModelEvent
+	reqs  []runtime.ModelRequest
 	idx   int
 }
 
 func (p *skillScriptProvider) ID() string { return "mock" }
-func (p *skillScriptProvider) ListModels(context.Context) ([]agent.ModelInfo, error) {
+func (p *skillScriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
-func (p *skillScriptProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (p *skillScriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.reqs = append(p.reqs, req)
 	evs := p.turns[p.idx]
 	p.idx++
@@ -207,13 +207,13 @@ func (p *skillScriptProvider) Stream(_ context.Context, req agent.ModelRequest) 
 }
 
 type skillSliceStream struct {
-	evs []agent.ModelEvent
+	evs []runtime.ModelEvent
 	i   int
 }
 
-func (s *skillSliceStream) Next() (agent.ModelEvent, error) {
+func (s *skillSliceStream) Next() (runtime.ModelEvent, error) {
 	if s.i >= len(s.evs) {
-		return agent.ModelEvent{}, io.EOF
+		return runtime.ModelEvent{}, io.EOF
 	}
 	ev := s.evs[s.i]
 	s.i++

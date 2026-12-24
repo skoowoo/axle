@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skills"
 	"github.com/spf13/cobra"
 )
@@ -41,7 +41,7 @@ func newSkillsListCmd() *cobra.Command {
 			}
 			if asJSON {
 				if list == nil {
-					list = []agent.SkillMeta{}
+					list = []runtime.SkillMeta{}
 				}
 				b, err := json.MarshalIndent(list, "", "  ")
 				if err != nil {

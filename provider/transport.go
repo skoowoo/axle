@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // AuthProvider supplies credentials dynamically (env, static key, OAuth refresh, KMS, etc.).
@@ -59,14 +59,14 @@ type EncodedRequest struct {
 
 // WireCodec abstracts protocol serialization/deserialization so providers share the HTTP/SSE transport.
 type WireCodec interface {
-	EncodeRequest(req agent.ModelRequest) (EncodedRequest, error)
-	DecodeStream(body io.ReadCloser) agent.ModelStream
+	EncodeRequest(req runtime.ModelRequest) (EncodedRequest, error)
+	DecodeStream(body io.ReadCloser) runtime.ModelStream
 }
 
 // ModelListCodec is an optional WireCodec extension for live model discovery.
 type ModelListCodec interface {
 	EncodeListModels() EncodedRequest
-	DecodeListModels(body []byte) ([]agent.ModelInfo, error)
+	DecodeListModels(body []byte) ([]runtime.ModelInfo, error)
 }
 
 type Spec struct {
@@ -74,13 +74,13 @@ type Spec struct {
 	BaseURL      string
 	DefaultModel string
 	Headers      map[string]string
-	Models       []agent.ModelInfo
+	Models       []runtime.ModelInfo
 	Auth         AuthProvider
 	Codec        WireCodec
 	HTTPClient   *http.Client
 }
 
-// HTTPProvider implements agent.Provider by composing Spec + WireCodec + AuthProvider.
+// HTTPProvider implements runtime.Provider by composing Spec + WireCodec + AuthProvider.
 type HTTPProvider struct {
 	spec Spec
 }
@@ -107,14 +107,14 @@ func NewHTTPProvider(spec Spec) *HTTPProvider {
 func (p *HTTPProvider) ID() string { return p.spec.ID }
 
 // PresetModels returns statically known model metadata without making network requests.
-func (p *HTTPProvider) PresetModels() []agent.ModelInfo {
-	out := make([]agent.ModelInfo, len(p.spec.Models))
+func (p *HTTPProvider) PresetModels() []runtime.ModelInfo {
+	out := make([]runtime.ModelInfo, len(p.spec.Models))
 	copy(out, p.spec.Models)
 	return out
 }
 
-func (p *HTTPProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
-	fallback := make([]agent.ModelInfo, len(p.spec.Models))
+func (p *HTTPProvider) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
+	fallback := make([]runtime.ModelInfo, len(p.spec.Models))
 	copy(fallback, p.spec.Models)
 
 	lister, ok := p.spec.Codec.(ModelListCodec)
@@ -167,7 +167,7 @@ func (p *HTTPProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error
 		return fallback, nil
 	}
 
-	known := make(map[string]agent.ModelInfo, len(fallback))
+	known := make(map[string]runtime.ModelInfo, len(fallback))
 	for _, m := range fallback {
 		known[m.ID] = m
 	}
@@ -197,7 +197,7 @@ func (p *HTTPProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error
 	return live, nil
 }
 
-func (p *HTTPProvider) Stream(ctx context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	if req.Model == "" || req.Model == "default" {
 		req.Model = p.spec.DefaultModel
 	}

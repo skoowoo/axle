@@ -1,4 +1,4 @@
-package agent
+package runtime
 
 import (
 	"context"
@@ -13,7 +13,7 @@ type subAgentTool struct {
 	sub  *Agent
 }
 
-// NewSubAgentTool wraps an assembled *Agent as a standard agent.Tool.
+// NewSubAgentTool wraps an assembled *Agent as a standard Tool.
 // Each invocation runs in an isolated ephemeral session (NoPersist: true) so a
 // single *Agent instance can be safely reused across concurrent calls, returning
 // only the final distilled answer to the parent agent.

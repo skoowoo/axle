@@ -6,7 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
@@ -16,11 +16,11 @@ type (
 	cursorSyncMsg struct{}
 
 	agentEventMsg struct {
-		Event agent.Event
+		Event runtime.Event
 	}
 
 	runDoneMsg struct {
-		Result *agent.RunResult
+		Result *runtime.RunResult
 		Err    error
 	}
 
@@ -30,13 +30,13 @@ type (
 	}
 
 	approvalReqMsg struct {
-		Call    agent.ToolCall
+		Call    runtime.ToolCall
 		Reason  string
 		ReplyCh chan approvalDecision
 	}
 
 	modelsLoadedMsg struct {
-		Models []agent.ModelInfo
+		Models []runtime.ModelInfo
 		Err    error
 		Open   bool
 	}
@@ -49,7 +49,7 @@ type (
 
 	historyLoadedMsg struct {
 		SessionID string
-		Records   []agent.Record
+		Records   []runtime.Record
 		Err       error
 		Announce  string
 	}
@@ -89,12 +89,12 @@ func (b *Bridge) Send(msg tea.Msg) {
 	}
 }
 
-func (b *Bridge) Sink() agent.EventSink {
-	return agent.EventSinkFunc(func(ev agent.Event) {
+func (b *Bridge) Sink() runtime.EventSink {
+	return runtime.EventSinkFunc(func(ev runtime.Event) {
 		switch ev.Type {
-		case agent.EventTextDelta:
+		case runtime.EventTextDelta:
 			b.bufferDelta(false, ev)
-		case agent.EventThoughtDelta:
+		case runtime.EventThoughtDelta:
 			b.bufferDelta(true, ev)
 		default:
 			b.flushDeltas()
@@ -103,7 +103,7 @@ func (b *Bridge) Sink() agent.EventSink {
 	})
 }
 
-func (b *Bridge) bufferDelta(thought bool, ev agent.Event) {
+func (b *Bridge) bufferDelta(thought bool, ev runtime.Event) {
 	b.mu.Lock()
 	if thought {
 		b.thoughtBuf += ev.Delta
@@ -132,15 +132,15 @@ func (b *Bridge) flushDeltas() {
 		return
 	}
 	if thought != "" {
-		p.Send(agentEventMsg{Event: agent.Event{Type: agent.EventThoughtDelta, Delta: thought}})
+		p.Send(agentEventMsg{Event: runtime.Event{Type: runtime.EventThoughtDelta, Delta: thought}})
 	}
 	if text != "" {
-		p.Send(agentEventMsg{Event: agent.Event{Type: agent.EventTextDelta, Delta: text}})
+		p.Send(agentEventMsg{Event: runtime.Event{Type: runtime.EventTextDelta, Delta: text}})
 	}
 }
 
-func (b *Bridge) Approver() agent.Approver {
-	return agent.ApproverFunc(func(ctx context.Context, call agent.ToolCall, reason string) (bool, error) {
+func (b *Bridge) Approver() runtime.Approver {
+	return runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		b.mu.Lock()
 		if b.allowedSession[call.Name] {
 			b.mu.Unlock()

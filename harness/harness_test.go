@@ -1,4 +1,4 @@
-package runtime
+package harness
 
 import (
 	"context"
@@ -9,19 +9,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 )
 
 type scriptedStream struct {
-	events []agent.ModelEvent
+	events []runtime.ModelEvent
 	idx    int
 }
 
-func (s *scriptedStream) Next() (agent.ModelEvent, error) {
+func (s *scriptedStream) Next() (runtime.ModelEvent, error) {
 	if s.idx >= len(s.events) {
-		return agent.ModelEvent{}, io.EOF
+		return runtime.ModelEvent{}, io.EOF
 	}
 	ev := s.events[s.idx]
 	s.idx++
@@ -31,27 +31,27 @@ func (s *scriptedStream) Next() (agent.ModelEvent, error) {
 func (s *scriptedStream) Close() error { return nil }
 
 type scriptedProvider struct {
-	last agent.ModelRequest
-	next func(call int, req agent.ModelRequest) []agent.ModelEvent
+	last runtime.ModelRequest
+	next func(call int, req runtime.ModelRequest) []runtime.ModelEvent
 	n    int
 }
 
 func (p *scriptedProvider) ID() string { return "mock" }
 
-func (p *scriptedProvider) Stream(_ context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (p *scriptedProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.last = req
 	call := p.n
 	p.n++
 	return &scriptedStream{events: p.next(call, req)}, nil
 }
 
-func (p *scriptedProvider) ListModels(context.Context) ([]agent.ModelInfo, error) {
+func (p *scriptedProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
 	return nil, nil
 }
 
-type staticSkills []agent.SkillMeta
+type staticSkills []runtime.SkillMeta
 
-func (s staticSkills) List(context.Context) ([]agent.SkillMeta, error) { return s, nil }
+func (s staticSkills) List(context.Context) ([]runtime.SkillMeta, error) { return s, nil }
 
 func TestOpenUsesHostSkillSource(t *testing.T) {
 	cwd := t.TempDir()
@@ -61,10 +61,10 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := &scriptedProvider{next: func(int, agent.ModelRequest) []agent.ModelEvent {
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "ok"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+	prov := &scriptedProvider{next: func(int, runtime.ModelRequest) []runtime.ModelEvent {
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
@@ -79,8 +79,8 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -102,10 +102,10 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := &scriptedProvider{next: func(int, agent.ModelRequest) []agent.ModelEvent {
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "ok"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+	prov := &scriptedProvider{next: func(int, runtime.ModelRequest) []runtime.ModelEvent {
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
@@ -119,8 +119,8 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -138,17 +138,17 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := &scriptedProvider{next: func(call int, _ agent.ModelRequest) []agent.ModelEvent {
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
 		if call == 0 {
 			input, _ := json.Marshal(map[string]string{"path": skillPath})
-			return []agent.ModelEvent{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "r1", Name: "read", Input: input}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r1", Name: "read", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			}
 		}
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "read"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "read"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
@@ -163,8 +163,8 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("read skill")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read skill")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -190,18 +190,18 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := &scriptedProvider{next: func(call int, _ agent.ModelRequest) []agent.ModelEvent {
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
 		if call == 0 {
-			return []agent.ModelEvent{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 					ID: "r1", Name: "read", Input: json.RawMessage(`{"path":"secret.txt"}`),
 				}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			}
 		}
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "done"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "done"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
@@ -218,8 +218,8 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("read secret")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -249,17 +249,17 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prov := &scriptedProvider{next: func(call int, _ agent.ModelRequest) []agent.ModelEvent {
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
 		if call == 0 {
 			input, _ := json.Marshal(map[string]string{"path": skillPath, "content": "hacked"})
-			return []agent.ModelEvent{
-				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "w1", Name: "write", Input: input}},
-				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w1", Name: "write", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			}
 		}
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "done"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "done"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 
@@ -271,15 +271,15 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		DisableProjectContext: true,
 		DisableBash:           true,
 		Permission:            permission.ModeBypass,
-		AgentOptions:          []agent.Option{agent.WithMaxSteps(5)},
+		AgentOptions:          []runtime.Option{runtime.WithMaxSteps(5)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("try overwrite skill")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -299,10 +299,10 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 }
 
 func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
-	prov := &scriptedProvider{next: func(int, agent.ModelRequest) []agent.ModelEvent {
-		return []agent.ModelEvent{
-			{Type: agent.ModelEventTextDelta, Delta: "ok"},
-			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+	prov := &scriptedProvider{next: func(int, runtime.ModelRequest) []runtime.ModelEvent {
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}
 	}}
 
@@ -317,8 +317,8 @@ func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -341,8 +341,8 @@ func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
 	}
 	defer rt2.Close()
 
-	if _, err := rt2.Agent.Run(context.Background(), agent.RunInput{
-		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+	if _, err := rt2.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
@@ -352,11 +352,11 @@ func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
 	}
 }
 
-func lastToolResults(req agent.ModelRequest) []string {
+func lastToolResults(req runtime.ModelRequest) []string {
 	var out []string
 	for _, msg := range req.Messages {
 		for _, b := range msg.Blocks {
-			if b.Type == agent.BlockToolResult && b.ToolResult != nil {
+			if b.Type == runtime.BlockToolResult && b.ToolResult != nil {
 				out = append(out, b.ToolResult.Content)
 			}
 		}

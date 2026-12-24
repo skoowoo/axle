@@ -5,7 +5,7 @@
 
 ## 核心特性
 
-- **为嵌入而生**：通过 `runtime.Open` 显式传入模型、工具、技能和会话；默认不读取 `~/.config/axle`，也不扫描用户主目录下的技能。
+- **为嵌入而生**：通过 `harness.Open` 显式传入模型、工具、技能和会话；默认不读取 `~/.config/axle`，也不扫描用户主目录下的技能。
 - **轻量快速**：单二进制、不依赖重型第三方 LLM SDK、启动无多余网络请求。
 - **代码级可定制**：Prompt 组装、工具、权限规则、上下文压缩、会话存储、模型路由都可以直接用 Go 代码替换或扩展。
 - **原生开放协议**：支持 MCP（HTTP / SSE / Stdio，直接通过代码接入）与 Agent Skills 按需加载。
@@ -21,22 +21,22 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/harness"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 )
 
 func main() {
-	rt, err := runtime.Open(context.Background(), runtime.Config{
+	rt, err := harness.Open(context.Background(), harness.Config{
 		RouterConfig: provider.RouterConfig{
 			DefaultModel: "deepseek/deepseek-flash",
 			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
 		Cwd:        ".",
 		Permission: permission.ModeBypass,
-		Sink: agent.EventSinkFunc(func(ev agent.Event) {
-			if ev.Type == agent.EventTextDelta {
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
 		}),
@@ -46,8 +46,8 @@ func main() {
 	}
 	defer rt.Close()
 
-	_, err = rt.Agent.Run(context.Background(), agent.RunInput{
-		Blocks: []agent.ContentBlock{agent.TextBlock("你好，用一句话介绍你自己")},
+	_, err = rt.Agent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("你好，用一句话介绍你自己")},
 	})
 	if err != nil {
 		panic(err)
@@ -55,7 +55,7 @@ func main() {
 }
 ```
 
-嵌入时由你的应用自己提供 API Key、技能和工具。完整配置见 [嵌入说明](./docs/embed.md)；需要完全从零组装时，可以直接调用底层 `agent.New`。
+嵌入时由你的应用自己提供 API Key、技能和工具。完整配置见 [嵌入说明](./docs/embed.md)；需要完全从零组装时，可以直接调用底层 `runtime.New`。
 
 ## 参考宿主：CLI
 

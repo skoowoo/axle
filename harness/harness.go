@@ -1,8 +1,8 @@
-// Package runtime assembles a ready-to-run Agent for host applications.
+// Package harness assembles a ready-to-run Agent for host applications.
 // Hosts supply provider, skills, tools, session storage, and instructions.
 // Standalone CLI defaults such as ~/.config/axle and home skill directories
 // stay in the CLI reference host.
-package runtime
+package harness
 
 import (
 	"context"
@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/compact"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/sandbox"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
@@ -24,10 +24,10 @@ import (
 // Config is the host-facing assembly input for one Agent.
 type Config struct {
 	Version      string
-	Provider     agent.Provider
+	Provider     runtime.Provider
 	RouterConfig provider.RouterConfig
 	Model        string
-	Reasoning    agent.ReasoningEffort
+	Reasoning    runtime.ReasoningEffort
 
 	Cwd              string
 	ExtraAllowedDirs []string
@@ -44,41 +44,41 @@ type Config struct {
 	// ProjectContext controls AGENTS.md / CLAUDE.md loading from Cwd (enabled by default).
 	// Set DisableProjectContext to true to skip automatic disk reads, or supply ProjectContext
 	// to load instructions from a custom source (e.g. DB or memory).
-	ProjectContext        agent.ProjectContextSource
+	ProjectContext        runtime.ProjectContextSource
 	DisableProjectContext bool
 
-	SkillSource agent.SkillSource
-	ExtraTools  []agent.Tool
+	SkillSource runtime.SkillSource
+	ExtraTools  []runtime.Tool
 	MCPServers  []mcpclient.ServerConfig
 	MCPOptions  mcpclient.ConnectOptions
 
-	SessionStore agent.SessionStore
+	SessionStore runtime.SessionStore
 	SessionDir   string
 
 	Permission       permission.Mode
-	PermissionPolicy agent.PermissionPolicy // if set, takes precedence over Permission mode
-	Approver         agent.Approver
+	PermissionPolicy runtime.PermissionPolicy // if set, takes precedence over Permission mode
+	Approver         runtime.Approver
 	Instructions     string // if non-empty, replaces DefaultBaseInstructions in StaticPrefix
-	Sink             agent.EventSink
+	Sink             runtime.EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
-	// any low-level agent.Option (e.g. WithContextProvider, WithCompactor, WithStopCondition,
-	// WithToolInterceptor) without abandoning runtime.Open.
-	AgentOptions []agent.Option
+	// any low-level runtime.Option (e.g. WithContextProvider, WithCompactor, WithStopCondition,
+	// WithToolInterceptor) without abandoning harness.Open.
+	AgentOptions []runtime.Option
 }
 
-// Runtime is an assembled Agent plus the resources Open created.
-type Runtime struct {
-	Agent  *agent.Agent
+// Harness is an assembled Agent plus the resources Open created.
+type Harness struct {
+	Agent  *runtime.Agent
 	Router *provider.Router
-	Store  agent.SessionStore
+	Store  runtime.SessionStore
 	MCP    *mcpclient.Manager
 	jsonl  *session.JSONLStore
 	close  func()
 }
 
 // JSONLStore returns the on-disk session store when Open created one.
-func (r *Runtime) JSONLStore() *session.JSONLStore {
+func (r *Harness) JSONLStore() *session.JSONLStore {
 	if r == nil {
 		return nil
 	}
@@ -86,7 +86,7 @@ func (r *Runtime) JSONLStore() *session.JSONLStore {
 }
 
 // Close releases MCP connections opened by Open.
-func (r *Runtime) Close() {
+func (r *Harness) Close() {
 	if r != nil && r.close != nil {
 		r.close()
 	}
@@ -95,7 +95,7 @@ func (r *Runtime) Close() {
 // Open builds an Agent from host-supplied config. It does not read
 // ~/.config/axle or scan home skill directories, and performs no network
 // model-list requests during startup.
-func Open(ctx context.Context, cfg Config) (*Runtime, error) {
+func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	cwd := strings.TrimSpace(cfg.Cwd)
 	if cwd == "" && !cfg.DisableBuiltins {
 		cwd, _ = os.Getwd()
@@ -134,7 +134,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 
 	rwDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
-	var tools []agent.Tool
+	var tools []runtime.Tool
 	if !cfg.DisableBuiltins {
 		roDirs := append([]string(nil), cfg.ReadOnlyDirs...)
 		if cfg.SkillSource != nil {
@@ -166,41 +166,41 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		tools = append(tools, cfg.ExtraTools...)
 	}
 
-	opts := []agent.Option{
-		agent.WithProvider(prov),
-		agent.WithModel(model),
-		agent.WithContextWindow(contextWindow),
-		agent.WithReasoning(cfg.Reasoning),
-		agent.WithCwd(cwd),
-		agent.WithExtraAllowedDirs(rwDirs...),
-		agent.WithTools(tools...),
-		agent.WithCompactTrigger(compact.ThresholdTrigger(0.80)),
-		agent.WithCompactor(&compact.SummaryCompactor{Provider: prov}),
+	opts := []runtime.Option{
+		runtime.WithProvider(prov),
+		runtime.WithModel(model),
+		runtime.WithContextWindow(contextWindow),
+		runtime.WithReasoning(cfg.Reasoning),
+		runtime.WithCwd(cwd),
+		runtime.WithExtraAllowedDirs(rwDirs...),
+		runtime.WithTools(tools...),
+		runtime.WithCompactTrigger(compact.ThresholdTrigger(0.80)),
+		runtime.WithCompactor(&compact.SummaryCompactor{Provider: prov}),
 	}
 	if strings.TrimSpace(cfg.Instructions) != "" {
-		opts = append(opts, agent.WithInstructions(cfg.Instructions))
+		opts = append(opts, runtime.WithInstructions(cfg.Instructions))
 	}
 	if cfg.DisableProjectContext {
-		opts = append(opts, agent.WithProjectContext(nil))
+		opts = append(opts, runtime.WithProjectContext(nil))
 	} else if cfg.ProjectContext != nil {
-		opts = append(opts, agent.WithProjectContext(cfg.ProjectContext))
+		opts = append(opts, runtime.WithProjectContext(cfg.ProjectContext))
 	}
 	if cfg.PermissionPolicy != nil {
-		opts = append(opts, agent.WithPermissionPolicy(cfg.PermissionPolicy))
+		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
 	} else if cfg.Permission != "" {
-		opts = append(opts, agent.WithPermissionPolicy(permission.New(cfg.Permission)))
+		opts = append(opts, runtime.WithPermissionPolicy(permission.New(cfg.Permission)))
 	}
 	if cfg.SkillSource != nil {
-		opts = append(opts, agent.WithSkillSource(cfg.SkillSource))
+		opts = append(opts, runtime.WithSkillSource(cfg.SkillSource))
 	}
 	if store != nil {
-		opts = append(opts, agent.WithSessionStore(store))
+		opts = append(opts, runtime.WithSessionStore(store))
 	}
 	if cfg.Approver != nil {
-		opts = append(opts, agent.WithApprover(cfg.Approver))
+		opts = append(opts, runtime.WithApprover(cfg.Approver))
 	}
 	if cfg.Sink != nil {
-		opts = append(opts, agent.WithEventSink(cfg.Sink))
+		opts = append(opts, runtime.WithEventSink(cfg.Sink))
 	}
 
 	var mcpMgr *mcpclient.Manager
@@ -213,7 +213,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 				if message != "" {
 					status += " " + message
 				}
-				sink.Emit(agent.Event{Type: agent.EventStatus, Status: status})
+				sink.Emit(runtime.Event{Type: runtime.EventStatus, Status: status})
 			}
 		}
 		mgr, err := mcpclient.Connect(ctx, cfg.Version, cfg.MCPServers, mcpOpts)
@@ -221,21 +221,21 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 			return nil, err
 		}
 		mcpMgr = mgr
-		opts = append(opts, agent.WithToolProvider(mgr))
+		opts = append(opts, runtime.WithToolProvider(mgr))
 	}
 
 	if len(cfg.AgentOptions) > 0 {
 		opts = append(opts, cfg.AgentOptions...)
 	}
 
-	ag, err := agent.New(opts...)
+	ag, err := runtime.New(opts...)
 	if err != nil {
 		if mcpMgr != nil {
 			mcpMgr.Close()
 		}
 		return nil, err
 	}
-	return &Runtime{
+	return &Harness{
 		Agent:  ag,
 		Router: router,
 		Store:  store,
@@ -249,7 +249,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	}, nil
 }
 
-func skillDirsFromSource(ctx context.Context, src agent.SkillSource) []string {
+func skillDirsFromSource(ctx context.Context, src runtime.SkillSource) []string {
 	list, err := src.List(ctx)
 	if err != nil {
 		return nil

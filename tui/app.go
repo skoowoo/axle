@@ -9,20 +9,20 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/uuid"
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
 type Config struct {
-	Agent          *agent.Agent
+	Agent          *runtime.Agent
 	Router         *provider.Router
 	Store          *session.JSONLStore
 	Bridge         *Bridge
 	Cwd            string
 	SessionID      string
 	Model          string
-	Reasoning      agent.ReasoningEffort
+	Reasoning      runtime.ReasoningEffort
 	PermissionMode string
 	OnModelChange  func(model string) error
 }
@@ -38,7 +38,7 @@ type App struct {
 	spin     spinner.Model
 	picker   *Picker
 
-	cachedModels    []agent.ModelInfo
+	cachedModels    []runtime.ModelInfo
 	lastInputTokens int
 	lastCacheRead   int
 	lastTotalIn     int
@@ -51,7 +51,7 @@ func NewApp(cfg Config) *App {
 		cfg.SessionID = uuid.NewString()
 	}
 	if cfg.Reasoning == "" {
-		cfg.Reasoning = agent.ReasoningDefault
+		cfg.Reasoning = runtime.ReasoningDefault
 	}
 	th := DefaultTheme()
 	sp := spinner.New()
@@ -320,7 +320,7 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.compactCmd()
 	case "/reasoning":
 		if len(fields) >= 2 {
-			a.cfg.Reasoning = agent.ReasoningEffort(fields[1])
+			a.cfg.Reasoning = runtime.ReasoningEffort(fields[1])
 			return a.println(a.theme.Muted.Render("· reasoning → " + string(a.cfg.Reasoning)))
 		}
 		levels := []string{"default", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -341,9 +341,9 @@ func (a *App) startRun(prompt string) tea.Cmd {
 
 	userEcho := "\n" + a.theme.UserBar.Render(prompt) + "\n"
 	runCmd := func() tea.Msg {
-		res, err := a.cfg.Agent.Run(runCtx, agent.RunInput{
+		res, err := a.cfg.Agent.Run(runCtx, runtime.RunInput{
 			SessionID: a.cfg.SessionID,
-			Blocks:    []agent.ContentBlock{agent.TextBlock(prompt)},
+			Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 			Model:     a.cfg.Model,
 			Reasoning: a.cfg.Reasoning,
 		})
@@ -410,7 +410,7 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 	switch kind {
 	case PickerModel:
 		cw := 0
-		if m, ok := item.Payload.(agent.ModelInfo); ok {
+		if m, ok := item.Payload.(runtime.ModelInfo); ok {
 			cw = m.ContextWindow
 		}
 		return a.switchModel(item.ID, cw)
@@ -419,7 +419,7 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 		a.lastInputTokens = 0
 		return a.loadHistoryCmd(item.ID, a.theme.Muted.Render("· session → "+item.Title))
 	case PickerReasoning:
-		a.cfg.Reasoning = agent.ReasoningEffort(item.ID)
+		a.cfg.Reasoning = runtime.ReasoningEffort(item.ID)
 		return a.println(a.theme.Muted.Render("· reasoning → " + item.ID))
 	}
 	return nil
@@ -483,26 +483,26 @@ func (a *App) compactCmd() tea.Cmd {
 	}
 }
 
-func formatHistory(records []agent.Record, th Theme, width int) string {
+func formatHistory(records []runtime.Record, th Theme, width int) string {
 	var blocks []string
 	for _, rec := range records {
-		if rec.Kind == agent.RecordCompact && rec.Summary != "" {
+		if rec.Kind == runtime.RecordCompact && rec.Summary != "" {
 			blocks = append(blocks, th.Muted.Render("✦ "+rec.Summary))
 			continue
 		}
-		if rec.Kind != agent.RecordMessage || rec.Message == nil {
+		if rec.Kind != runtime.RecordMessage || rec.Message == nil {
 			continue
 		}
 		switch rec.Message.Role {
-		case agent.RoleUser:
+		case runtime.RoleUser:
 			if text := rec.Message.Text(); text != "" {
 				blocks = append(blocks, th.UserBar.Render(text))
 			}
-		case agent.RoleAssistant:
+		case runtime.RoleAssistant:
 			if text := rec.Message.Text(); text != "" {
 				blocks = append(blocks, RenderMarkdown(text, th, width))
 			}
-		case agent.RoleTool:
+		case runtime.RoleTool:
 			for _, b := range rec.Message.Blocks {
 				if b.ToolResult == nil {
 					continue
@@ -578,7 +578,7 @@ func (a *App) statusBar() string {
 		}
 	}
 	parts := []string{dot + " " + a.cfg.Model}
-	if a.cfg.Reasoning != "" && a.cfg.Reasoning != agent.ReasoningDefault {
+	if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.ReasoningDefault {
 		parts = append(parts, "reasoning:"+string(a.cfg.Reasoning))
 	}
 	parts = append(parts, ctxStr)

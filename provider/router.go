@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // EndpointConfig holds API credentials and optional base URL for one LLM provider.
@@ -20,7 +20,7 @@ type EndpointConfig struct {
 }
 
 // RouterConfig is a pure-Go provider configuration (independent of CLI TOML files)
-// used by BuildRouter and runtime.Open.
+// used by BuildRouter and harness.Open.
 type RouterConfig struct {
 	DefaultModel string
 	HTTPClient   *http.Client
@@ -133,14 +133,14 @@ func BuildRouter(cfg RouterConfig) *Router {
 // Router dispatches "provider/model" (and optional aliases) to registered providers.
 type Router struct {
 	mu              sync.RWMutex
-	providers       map[string]agent.Provider
+	providers       map[string]runtime.Provider
 	aliases         map[string]string
 	defaultProvider string
 }
 
-func NewRouter(defaultProvider string, providers ...agent.Provider) *Router {
+func NewRouter(defaultProvider string, providers ...runtime.Provider) *Router {
 	r := &Router{
-		providers:       make(map[string]agent.Provider, len(providers)),
+		providers:       make(map[string]runtime.Provider, len(providers)),
 		aliases:         map[string]string{},
 		defaultProvider: defaultProvider,
 	}
@@ -152,7 +152,7 @@ func NewRouter(defaultProvider string, providers ...agent.Provider) *Router {
 	return r
 }
 
-func (r *Router) Register(p agent.Provider) {
+func (r *Router) Register(p runtime.Provider) {
 	if p == nil {
 		return
 	}
@@ -169,7 +169,7 @@ func (r *Router) Alias(alias, target string) {
 
 func (r *Router) ID() string { return "router" }
 
-func (r *Router) Resolve(spec string) (agent.Provider, string, error) {
+func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -188,7 +188,7 @@ func (r *Router) Resolve(spec string) (agent.Provider, string, error) {
 	return p, modelID, nil
 }
 
-func (r *Router) Stream(ctx context.Context, req agent.ModelRequest) (agent.ModelStream, error) {
+func (r *Router) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p, modelID, err := r.Resolve(req.Model)
 	if err != nil {
 		return nil, err
@@ -197,10 +197,10 @@ func (r *Router) Stream(ctx context.Context, req agent.ModelRequest) (agent.Mode
 	return p.Stream(ctx, req)
 }
 
-func (r *Router) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
+func (r *Router) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
 	r.mu.RLock()
 	ids := make([]string, 0, len(r.providers))
-	provs := make(map[string]agent.Provider, len(r.providers))
+	provs := make(map[string]runtime.Provider, len(r.providers))
 	for id, p := range r.providers {
 		ids = append(ids, id)
 		provs[id] = p
@@ -208,11 +208,11 @@ func (r *Router) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
 	r.mu.RUnlock()
 
 	sort.Strings(ids)
-	results := make([][]agent.ModelInfo, len(ids))
+	results := make([][]runtime.ModelInfo, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
-		go func(idx int, provID string, p agent.Provider) {
+		go func(idx int, provID string, p runtime.Provider) {
 			defer wg.Done()
 			list, err := p.ListModels(ctx)
 			if err != nil {
@@ -229,7 +229,7 @@ func (r *Router) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
 	}
 	wg.Wait()
 
-	var out []agent.ModelInfo
+	var out []runtime.ModelInfo
 	for _, list := range results {
 		out = append(out, list...)
 	}
@@ -237,17 +237,17 @@ func (r *Router) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
 }
 
 // LookupPresetModel resolves static model metadata without making any network requests.
-func (r *Router) LookupPresetModel(spec string) (agent.ModelInfo, bool) {
+func (r *Router) LookupPresetModel(spec string) (runtime.ModelInfo, bool) {
 	p, modelID, err := r.Resolve(spec)
 	if err != nil {
-		return agent.ModelInfo{}, false
+		return runtime.ModelInfo{}, false
 	}
 	type presetLister interface {
-		PresetModels() []agent.ModelInfo
+		PresetModels() []runtime.ModelInfo
 	}
 	pl, ok := p.(presetLister)
 	if !ok {
-		return agent.ModelInfo{}, false
+		return runtime.ModelInfo{}, false
 	}
 	provID := p.ID()
 	for _, m := range pl.PresetModels() {
@@ -261,21 +261,21 @@ func (r *Router) LookupPresetModel(spec string) (agent.ModelInfo, bool) {
 			return m, true
 		}
 	}
-	return agent.ModelInfo{}, false
+	return runtime.ModelInfo{}, false
 }
 
-func (r *Router) LookupModel(ctx context.Context, spec string) (agent.ModelInfo, bool) {
+func (r *Router) LookupModel(ctx context.Context, spec string) (runtime.ModelInfo, bool) {
 	if info, ok := r.LookupPresetModel(spec); ok && info.ContextWindow > 0 {
 		return info, true
 	}
 	models, err := r.ListModels(ctx)
 	if err != nil {
-		return agent.ModelInfo{}, false
+		return runtime.ModelInfo{}, false
 	}
 	for _, m := range models {
 		if m.ID == spec {
 			return m, true
 		}
 	}
-	return agent.ModelInfo{}, false
+	return runtime.ModelInfo{}, false
 }

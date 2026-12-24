@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -51,23 +51,23 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 		Client:  client,
 	})
 
-	stream, err := ds.Stream(context.Background(), agent.ModelRequest{
+	stream, err := ds.Stream(context.Background(), runtime.ModelRequest{
 		Model:     "deepseek-reasoner",
 		MaxTokens: 2048,
-		Reasoning: agent.ReasoningHigh,
-		Messages: []agent.Message{
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("hi")}},
+		Reasoning: runtime.ReasoningHigh,
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}},
 			{
-				Role: agent.RoleAssistant,
-				Blocks: []agent.ContentBlock{
-					agent.ThoughtBlock("prior thought"),
-					{Type: agent.BlockToolCall, ToolCall: &agent.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.md"}`)}},
+				Role: runtime.RoleAssistant,
+				Blocks: []runtime.ContentBlock{
+					runtime.ThoughtBlock("prior thought"),
+					{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.md"}`)}},
 				},
 			},
 			{
-				Role: agent.RoleTool,
-				Blocks: []agent.ContentBlock{
-					{Type: agent.BlockToolResult, ToolResult: &agent.ToolResult{ToolCallID: "c1", Name: "read", Content: "ok"}},
+				Role: runtime.RoleTool,
+				Blocks: []runtime.ContentBlock{
+					{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "read", Content: "ok"}},
 				},
 			},
 		},
@@ -78,7 +78,7 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 	defer stream.Close()
 
 	var thought, text string
-	var usage agent.Usage
+	var usage runtime.Usage
 	for {
 		ev, err := stream.Next()
 		if errors.Is(err, io.EOF) {
@@ -88,11 +88,11 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 			t.Fatalf("Next: %v", err)
 		}
 		switch ev.Type {
-		case agent.ModelEventThoughtDelta:
+		case runtime.ModelEventThoughtDelta:
 			thought += ev.Delta
-		case agent.ModelEventTextDelta:
+		case runtime.ModelEventTextDelta:
 			text += ev.Delta
-		case agent.ModelEventUsage:
+		case runtime.ModelEventUsage:
 			if ev.Usage != nil {
 				usage.Add(*ev.Usage)
 			}
@@ -142,9 +142,9 @@ func TestDeepSeekThinkTagsLeakedIntoContent(t *testing.T) {
 		BaseURL: "https://api.deepseek.test",
 		Client:  client,
 	})
-	stream, err := ds.Stream(context.Background(), agent.ModelRequest{
+	stream, err := ds.Stream(context.Background(), runtime.ModelRequest{
 		Model:    "deepseek-flash",
-		Messages: []agent.Message{{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("hello")}}},
+		Messages: []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hello")}}},
 	})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -161,9 +161,9 @@ func TestDeepSeekThinkTagsLeakedIntoContent(t *testing.T) {
 			t.Fatalf("Next: %v", err)
 		}
 		switch ev.Type {
-		case agent.ModelEventThoughtDelta:
+		case runtime.ModelEventThoughtDelta:
 			thought += ev.Delta
-		case agent.ModelEventTextDelta:
+		case runtime.ModelEventTextDelta:
 			text += ev.Delta
 		}
 	}
@@ -194,7 +194,7 @@ func TestAPIErrorClassification(t *testing.T) {
 		})
 	}
 
-	_, err := makeProv("rate").Stream(context.Background(), agent.ModelRequest{Model: "m"})
+	_, err := makeProv("rate").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
 	if !provider.IsErrorKind(err, provider.ErrRateLimit) {
 		t.Fatalf("expected ErrRateLimit, got %v", err)
 	}
@@ -203,12 +203,12 @@ func TestAPIErrorClassification(t *testing.T) {
 		t.Fatalf("expected retryable APIError, got %v", err)
 	}
 
-	_, err = makeProv("ctx").Stream(context.Background(), agent.ModelRequest{Model: "m"})
+	_, err = makeProv("ctx").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
 	if !provider.IsErrorKind(err, provider.ErrContextOverflow) {
 		t.Fatalf("expected ErrContextOverflow, got %v", err)
 	}
 
-	_, err = makeProv("auth").Stream(context.Background(), agent.ModelRequest{Model: "m"})
+	_, err = makeProv("auth").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
 	if !provider.IsErrorKind(err, provider.ErrAuth) {
 		t.Fatalf("expected ErrAuth, got %v", err)
 	}
@@ -225,13 +225,13 @@ func TestGeminiUsageIsIncrementalAndKeepsSignature(t *testing.T) {
 		}, nil
 	})
 	g := provider.NewGemini(provider.GeminiConfig{APIKey: "k", BaseURL: "https://gemini.test", Client: client})
-	stream, err := g.Stream(context.Background(), agent.ModelRequest{Model: "gemini-2.5-flash"})
+	stream, err := g.Stream(context.Background(), runtime.ModelRequest{Model: "gemini-2.5-flash"})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
 	defer stream.Close()
 
-	var usage agent.Usage
+	var usage runtime.Usage
 	var sig string
 	var sawTool bool
 	for {
@@ -242,10 +242,10 @@ func TestGeminiUsageIsIncrementalAndKeepsSignature(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Next: %v", err)
 		}
-		if ev.Type == agent.ModelEventUsage && ev.Usage != nil {
+		if ev.Type == runtime.ModelEventUsage && ev.Usage != nil {
 			usage.Add(*ev.Usage)
 		}
-		if ev.Type == agent.ModelEventToolCall {
+		if ev.Type == runtime.ModelEventToolCall {
 			sawTool = true
 			sig = ev.Signature
 		}
@@ -259,14 +259,14 @@ func TestGeminiUsageIsIncrementalAndKeepsSignature(t *testing.T) {
 }
 
 func TestGeminiEncodeReplaysThoughtSignature(t *testing.T) {
-	enc, err := provider.GeminiCodec{}.EncodeRequest(agent.ModelRequest{
+	enc, err := provider.GeminiCodec{}.EncodeRequest(runtime.ModelRequest{
 		Model: "gemini-2.5-flash",
-		Messages: []agent.Message{
+		Messages: []runtime.Message{
 			{
-				Role: agent.RoleAssistant,
-				Blocks: []agent.ContentBlock{
-					{Type: agent.BlockThought, Thought: "plan", Signature: "sig-think"},
-					{Type: agent.BlockToolCall, Signature: "sig-tool", ToolCall: &agent.ToolCall{
+				Role: runtime.RoleAssistant,
+				Blocks: []runtime.ContentBlock{
+					{Type: runtime.BlockThought, Thought: "plan", Signature: "sig-think"},
+					{Type: runtime.BlockToolCall, Signature: "sig-tool", ToolCall: &runtime.ToolCall{
 						ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.md"}`),
 					}},
 				},
@@ -314,7 +314,7 @@ func TestRouterAliasAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
-	ids := map[string]agent.ModelInfo{}
+	ids := map[string]runtime.ModelInfo{}
 	for _, m := range models {
 		ids[m.ID] = m
 	}
@@ -350,24 +350,24 @@ func TestAnthropicUsageNormalizationAndMultimodalToolResult(t *testing.T) {
 	})
 
 	ant := provider.NewAnthropic(provider.AnthropicConfig{APIKey: "ant-key", BaseURL: "https://ant.test", Client: client})
-	stream, err := ant.Stream(context.Background(), agent.ModelRequest{
+	stream, err := ant.Stream(context.Background(), runtime.ModelRequest{
 		Model: "claude-sonnet-4-5",
-		Messages: []agent.Message{
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("summary")}},
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("follow up")}},
-			{Role: agent.RoleAssistant, Blocks: []agent.ContentBlock{
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("summary")}},
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("follow up")}},
+			{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{
 				// Gemini signature must NOT be replayed to Anthropic.
-				{Type: agent.BlockThought, Thought: "gem", Signature: "gem-sig", SignatureProvider: "google"},
-				{Type: agent.BlockToolCall, ToolCall: &agent.ToolCall{ID: "t1", Name: "shot", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.BlockThought, Thought: "gem", Signature: "gem-sig", SignatureProvider: "google"},
+				{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "t1", Name: "shot", Input: json.RawMessage(`{}`)}},
 			}},
-			{Role: agent.RoleTool, Blocks: []agent.ContentBlock{
-				{Type: agent.BlockToolResult, ToolResult: &agent.ToolResult{
+			{Role: runtime.RoleTool, Blocks: []runtime.ContentBlock{
+				{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{
 					ToolCallID: "t1",
 					Name:       "shot",
 					Content:    "[image]",
-					Blocks: []agent.ContentBlock{
-						agent.TextBlock("screenshot"),
-						agent.ImageBase64Block("image/png", "iVBORw0="),
+					Blocks: []runtime.ContentBlock{
+						runtime.TextBlock("screenshot"),
+						runtime.ImageBase64Block("image/png", "iVBORw0="),
 					},
 				}},
 			}},
@@ -378,7 +378,7 @@ func TestAnthropicUsageNormalizationAndMultimodalToolResult(t *testing.T) {
 	}
 	defer stream.Close()
 
-	var usage agent.Usage
+	var usage runtime.Usage
 	for {
 		ev, err := stream.Next()
 		if errors.Is(err, io.EOF) {
@@ -387,7 +387,7 @@ func TestAnthropicUsageNormalizationAndMultimodalToolResult(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Next: %v", err)
 		}
-		if ev.Type == agent.ModelEventUsage && ev.Usage != nil {
+		if ev.Type == runtime.ModelEventUsage && ev.Usage != nil {
 			usage.Add(*ev.Usage)
 		}
 	}
@@ -427,9 +427,9 @@ func TestGeminiHeaderAuthSchemaSanitizationAndResponseFormat(t *testing.T) {
 	})
 
 	g := provider.NewGemini(provider.GeminiConfig{APIKey: "secret-gem-key", BaseURL: "https://gem.test", Client: client})
-	stream, err := g.Stream(context.Background(), agent.ModelRequest{
+	stream, err := g.Stream(context.Background(), runtime.ModelRequest{
 		Model: "gemini-2.5-flash",
-		ResponseFormat: &agent.ResponseFormat{
+		ResponseFormat: &runtime.ResponseFormat{
 			Name:   "result",
 			Schema: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}}}`),
 		},
@@ -443,9 +443,9 @@ func TestGeminiHeaderAuthSchemaSanitizationAndResponseFormat(t *testing.T) {
 		t.Fatalf("expected API key in header only, header=%q query=%q", seenHeader, seenQuery)
 	}
 
-	enc, err := provider.GeminiCodec{}.EncodeRequest(agent.ModelRequest{
+	enc, err := provider.GeminiCodec{}.EncodeRequest(runtime.ModelRequest{
 		Model: "gemini-2.5-flash",
-		ResponseFormat: &agent.ResponseFormat{
+		ResponseFormat: &runtime.ResponseFormat{
 			Name:   "result",
 			Schema: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}}}`),
 		},
@@ -483,21 +483,21 @@ func TestLookupPresetModelMakesZeroNetworkCalls(t *testing.T) {
 
 func TestAnthropicMessageCacheBreakpointSkipsEphemeralReminder(t *testing.T) {
 	codec := provider.AnthropicCodec{}
-	enc, err := codec.EncodeRequest(agent.ModelRequest{
+	enc, err := codec.EncodeRequest(runtime.ModelRequest{
 		Model:  "claude-sonnet-4-5",
-		System: agent.SystemPrompt{StaticPrefix: "Stable instructions"},
-		Messages: []agent.Message{
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("turn 1")}},
-			{Role: agent.RoleAssistant, Blocks: []agent.ContentBlock{
-				{Type: agent.BlockThought, Thought: "hmm", Signature: "sig-1", SignatureProvider: "anthropic"},
-				{Type: agent.BlockToolCall, ToolCall: &agent.ToolCall{ID: "tc1", Name: "read", Input: json.RawMessage(`{}`)}},
+		System: runtime.SystemPrompt{StaticPrefix: "Stable instructions"},
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}},
+			{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{
+				{Type: runtime.BlockThought, Thought: "hmm", Signature: "sig-1", SignatureProvider: "anthropic"},
+				{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "tc1", Name: "read", Input: json.RawMessage(`{}`)}},
 			}},
-			{Role: agent.RoleTool, Blocks: []agent.ContentBlock{
-				{Type: agent.BlockToolResult, ToolResult: &agent.ToolResult{ToolCallID: "tc1", Name: "read", Content: "file body"}},
+			{Role: runtime.RoleTool, Blocks: []runtime.ContentBlock{
+				{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "tc1", Name: "read", Content: "file body"}},
 			}},
 			{
-				Role:   agent.RoleUser,
-				Blocks: []agent.ContentBlock{agent.TextBlock("<system-reminder>\ndynamic memory\n</system-reminder>")},
+				Role:   runtime.RoleUser,
+				Blocks: []runtime.ContentBlock{runtime.TextBlock("<system-reminder>\ndynamic memory\n</system-reminder>")},
 				Meta:   map[string]any{"ephemeral": true},
 			},
 		},

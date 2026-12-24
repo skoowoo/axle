@@ -1,11 +1,11 @@
-package agent_test
+package runtime_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
@@ -20,7 +20,7 @@ func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blocks, err := agent.ImageFileBlocks([]string{inside}, agent.ImageFileOptions{Root: root})
+	blocks, err := runtime.ImageFileBlocks([]string{inside}, runtime.ImageFileOptions{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,10 +28,10 @@ func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
 		t.Fatalf("unexpected blocks: %+v", blocks)
 	}
 
-	if _, err := agent.ImageFileBlocks([]string{outside}, agent.ImageFileOptions{Root: root}); err == nil {
+	if _, err := runtime.ImageFileBlocks([]string{outside}, runtime.ImageFileOptions{Root: root}); err == nil {
 		t.Fatal("expected outside-root image to fail")
 	}
-	skipped, err := agent.ImageFileBlocks([]string{outside, inside}, agent.ImageFileOptions{Root: root, SkipInvalid: true})
+	skipped, err := runtime.ImageFileBlocks([]string{outside, inside}, runtime.ImageFileOptions{Root: root, SkipInvalid: true})
 	if err != nil {
 		t.Fatal(err)
 	}
