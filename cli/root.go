@@ -18,7 +18,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "0.1.0-dev"
+const Version = "0.2.0-dev"
 
 var imageExtMIME = map[string]string{
 	".png":  "image/png",

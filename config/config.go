@@ -8,10 +8,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/session"
-	"github.com/pelletier/go-toml/v2"
 )
 
 type Config struct {
@@ -154,7 +154,7 @@ func mutateConfigTOML(path string, fn func(doc map[string]any)) error {
 	return os.WriteFile(path, out, 0o600)
 }
 
-// DefaultSkillDirs returns the unified skill search directories used by CLI, TUI, ACP, and SDK hosts.
+// DefaultSkillDirs returns the skill search directories used by the CLI reference host.
 func DefaultSkillDirs(cwd string, extra ...string) []string {
 	dirs := append([]string{
 		filepath.Join(cwd, ".agents", "skills"),
