@@ -1,0 +1,205 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/skoowoo/axle/agent"
+)
+
+type promptBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
+	URI      string `json:"uri"`
+	Name     string `json:"name"`
+	Resource *struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType"`
+		Text     string `json:"text"`
+		Blob     string `json:"blob"`
+	} `json:"resource"`
+}
+
+func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		SessionID string        `json:"sessionId"`
+		Prompt    []promptBlock `json:"prompt"`
+		Meta      struct {
+			Instructions   string          `json:"instructions"`
+			Model          string          `json:"model"`
+			Reasoning      string          `json:"reasoning"`
+			NoPersist      bool            `json:"noPersist"`
+			ResponseFormat json.RawMessage `json:"responseFormat"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session: " + p.SessionID})
+		return
+	}
+
+	blocks := contentBlocks(p.Prompt)
+	sess.mu.Lock()
+	runCtx := sess.runCtx
+	if runCtx == nil {
+		runCtx = ctx
+	}
+	model := sess.cfg.Model
+	if p.Meta.Model != "" {
+		model = p.Meta.Model
+	}
+	reasoning := sess.cfg.Reasoning
+	if p.Meta.Reasoning != "" {
+		reasoning = agent.ReasoningEffort(p.Meta.Reasoning)
+	}
+	ag := sess.ag
+	sess.mu.Unlock()
+
+	in := agent.RunInput{
+		SessionID:    p.SessionID,
+		Blocks:       blocks,
+		Model:        model,
+		Reasoning:    reasoning,
+		Instructions: p.Meta.Instructions,
+		NoPersist:    p.Meta.NoPersist,
+	}
+	if format := parseResponseFormat(p.Meta.ResponseFormat); format != nil {
+		in.ResponseFormat = format
+	}
+
+	res, err := ag.Run(runCtx, in)
+	s.markIdle(p.SessionID)
+	s.replyRun(msg.ID, runCtx, res, err)
+}
+
+func (s *Server) handleCancel(msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(msg.Params, &p)
+	if sess := s.getSession(p.SessionID); sess != nil {
+		sess.mu.Lock()
+		if sess.cancelFn != nil {
+			sess.cancelFn()
+		}
+		sess.mu.Unlock()
+	}
+	if len(msg.ID) > 0 {
+		s.reply(msg.ID, map[string]any{}, nil)
+	}
+}
+
+func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *agent.RunResult, err error) {
+	if err != nil {
+		if runCtx != nil && runCtx.Err() != nil {
+			s.reply(id, map[string]any{"stopReason": "cancelled"}, nil)
+			return
+		}
+		if errors.Is(err, agent.ErrSessionSuspended) {
+			s.reply(id, map[string]any{
+				"stopReason": "end_turn",
+				"_meta": map[string]any{
+					"local.axle/stopReason": "suspended",
+				},
+			}, nil)
+			return
+		}
+		s.reply(id, nil, &rpcError{Code: -32000, Message: err.Error()})
+		return
+	}
+	if res == nil {
+		s.reply(id, map[string]any{"stopReason": "end_turn"}, nil)
+		return
+	}
+	meta := map[string]any{
+		"usage":                 res.TotalUsage,
+		"steps":                 res.Steps,
+		"durationMs":            res.Duration.Milliseconds(),
+		"local.axle/stopReason": res.StopReason,
+	}
+	if res.Suspended != nil {
+		meta["local.axle/suspended"] = res.Suspended
+	}
+	s.reply(id, map[string]any{
+		"stopReason": mapStopReason(res.StopReason),
+		"_meta":      meta,
+	}, nil)
+}
+
+func mapStopReason(reason string) string {
+	switch reason {
+	case "cancelled":
+		return "cancelled"
+	case "max_steps":
+		return "max_turn_requests"
+	case "max_tokens", "token_budget":
+		return "max_tokens"
+	case "refusal":
+		return "refusal"
+	default:
+		return "end_turn"
+	}
+}
+
+func contentBlocks(prompt []promptBlock) []agent.ContentBlock {
+	var blocks []agent.ContentBlock
+	for _, b := range prompt {
+		switch b.Type {
+		case "text":
+			blocks = append(blocks, agent.TextBlock(b.Text))
+		case "image":
+			if b.Data != "" {
+				blocks = append(blocks, agent.ImageBase64Block(b.MimeType, b.Data))
+			}
+		case "resource_link":
+			label := b.URI
+			if b.Name != "" {
+				label = b.Name + " (" + b.URI + ")"
+			}
+			if label != "" {
+				blocks = append(blocks, agent.TextBlock("[resource_link "+label+"]"))
+			}
+		case "resource":
+			if b.Resource != nil {
+				if b.Resource.Text != "" {
+					header := ""
+					if b.Resource.URI != "" {
+						header = "[resource " + b.Resource.URI + "]\n"
+					}
+					blocks = append(blocks, agent.TextBlock(header+b.Resource.Text))
+				} else if b.Resource.Blob != "" && strings.HasPrefix(b.Resource.MimeType, "image/") {
+					blocks = append(blocks, agent.ImageBase64Block(b.Resource.MimeType, b.Resource.Blob))
+				}
+			}
+		}
+	}
+	return blocks
+}
+
+func parseResponseFormat(raw json.RawMessage) *agent.ResponseFormat {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var format agent.ResponseFormat
+	if err := json.Unmarshal(raw, &format); err != nil {
+		return nil
+	}
+	if len(format.Schema) == 0 && format.Name == "" {
+		var schema json.RawMessage
+		if err := json.Unmarshal(raw, &schema); err == nil && len(schema) > 0 && schema[0] == '{' {
+			format.Schema = schema
+		}
+	}
+	if len(format.Schema) == 0 {
+		return nil
+	}
+	return &format
+}

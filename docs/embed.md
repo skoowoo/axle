@@ -1,38 +1,118 @@
 # 嵌入 Axle
 
-大多数场景下，用 `runtime.Open` 一步创建可运行的 Agent 即可。你的应用显式传入模型、工作目录、工具、技能和会话存储，拿到一个开箱即用的 `*agent.Agent`。
+Axle 作为 Go SDK 嵌入业务应用。宿主通过 `runtime.Open` 显式传入模型、工作区、工具、技能和会话存储，得到一个可运行的 `*agent.Agent`。
 
-CLI / TUI / ACP 只是参考宿主（会读取 `~/.config/axle` 并扫描默认技能目录），通过 `runtime.Open` 嵌入时不会做这些隐式读取。需要完全从零装配时，也可以直接调用底层 `agent.New`。
+CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描默认技能目录。嵌入 SDK 时，`runtime.Open` 只使用 `Config` 里传入的值。需要完全从零装配时，可以直接调用底层 `agent.New`。
 
----
-
-## `runtime.Config` 常用配置
-
-### 模型与工作区
-- `Provider` / `RouterConfig`：二选一。生产环境填 `provider.RouterConfig` 配置各家 API Key；测试或自定义协议直接注入 `Provider`。启动只查内存预设元数据，不发额外网络请求。需要用标准环境变量补齐空字段时，调用 `RouterConfig.WithEnv()`；它不会读取 `~/.config/axle`。
-- `Model` / `Reasoning`：默认模型 ID（如 `"deepseek/deepseek-flash"`）和思考强度。
-- `Cwd` / `ExtraAllowedDirs` / `ReadOnlyDirs`：工作区根目录，以及额外允许读写或只读的目录。
-- `DisableBuiltins` / `DisableBash`：默认开启 6 个内置工作区工具（`read`/`glob`/`grep`/`edit`/`write`/`bash`）；纯业务 Agent 可按需关闭 `bash` 或关闭全部内置工具。
-- `Env` / `WrapFS`：子进程环境变量与自定义文件系统包装（如路径拦截、审计）。隐藏某个目录树时用 `sandbox.DenyDirs(fs, dirs...)`。
-
-### 指令、上下文与技能
-- `Instructions`：静态角色与业务指令，直接放进 System Prompt 最前面并享受缓存（详见 [Prompt 管理](./prompts.md)）。
-- `ProjectContext` / `DisableProjectContext`：默认自动加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或换成从数据库/内存加载。
-- `SkillSource`：提供按需加载的 Agent Skills（支持磁盘目录 `skills.NewDirSource`、Go 嵌入文件系统 `skills.NewFSSource`、内存 `skills.NewStaticSource`，或宿主已筛选好的磁盘技能 `skills.NewPathSource`）。磁盘技能目录会自动设为只读；无需启用 `read` 工具也能通过内置的 `load_skill` 按需读取技能内容。
-
-### 工具、MCP 与事件
-- `ExtraTools`：自定义 Go 工具（推荐用泛型 `agent.NewFuncTool` 注册，详见 [工具扩展](./tools.md)）。
-- `MCPServers` / `MCPOptions`：直接通过 Go 代码接入 MCP 服务（支持 HTTP / SSE / Stdio / OAuth2，不读写工作区配置文件）。设置 `BestEffort: true` 可在单个 MCP 服务连不上时继续启动。装配后可通过 `rt.MCP` 调用 `Statuses()` / `ListResources()` / `ListPrompts()`，如需让模型直接浏览资源或提示词模板，可把 `rt.MCP.ResourceTools()` / `rt.MCP.PromptTools()` 加入工具列表。
-- `SessionDir` / `SessionStore`：会话持久化目录（本地 JSONL，支持跨进程文件锁和 `Repair()`）或自定义存储。都不填则仅在内存中运行、不落盘。
-- `Permission` / `PermissionPolicy` / `Approver`：权限模式（`bypass` / `safe` / `readonly`）、自定义规则策略 `permission.NewRulePolicy(...)` 与审批回调（支持 `agent.SuspendApprover()` 转为异步审批）。
-- `Sink`：接收运行全过程的流式输出与生命周期事件（`EventRunStart` / `EventStepStart` / `EventStepEnd` / `EventTextDelta` / `EventToolStart` / `EventToolEnd` / `EventCompactStart` / `EventSteer` / `EventSuspended` / `EventRunEnd` 等）。
-- `AgentOptions`：透传任意底层 `agent.Option`（如 `WithContextProvider`、`WithMaxSteps`、`WithMaxTotalTokens`、`WithDoomLoopLimit`、`WithToolTimeout`、`WithCompactor`、`WithToolInterceptor` 等），不用放弃 `runtime.Open`。
-
-> 用完记得调用 `defer rt.Close()`，释放打开的 MCP 连接。
+相关专题见：[Prompt 管理](./prompts.md)、[工具扩展](./tools.md)、[ACP 协议](./acp.md)。
 
 ---
 
-## 最小示例
+## 1. 核心概念
+
+| 概念 | 作用 |
+| :--- | :--- |
+| `runtime.Config` | 宿主装配入口。模型、目录、工具、技能、权限、会话都从这里传入 |
+| `runtime.Runtime` | `Open` 的返回值。持有 `Agent`、可选的 `Router` / `Store` / `MCP` |
+| `*agent.Agent` | 真正执行对话的对象。宿主调用 `Run`、`Steer`、`Resume` |
+| `SessionID` | 一次连续对话的标识。同一 ID 会加载历史；留空则由运行时生成 |
+| `EventSink` | 运行过程中的流式事件出口，用来对接前端、IM 或日志 |
+| `agent.New` | 底层装配 API。适合自定义压缩、拦截器，或完全不用 `runtime.Open` |
+
+嵌入时有三条边界：
+
+1. **配置由宿主提供。** API Key、技能目录、MCP 地址都写在代码或宿主自己的配置里。
+2. **`Open` 启动时不请求模型列表。** 上下文窗口来自内存中的预设元数据。
+3. **用完调用 `rt.Close()`。** 它会释放 `Open` 打开的 MCP 连接。
+
+---
+
+## 2. 集成流程
+
+一次完整嵌入按下面顺序进行：
+
+```text
+准备 Config
+  → runtime.Open
+  → Agent.Run / RunTyped
+  → 通过 Sink 消费事件
+  → 需要时 Steer / Resume
+  → rt.Close
+```
+
+具体步骤：
+
+1. **选模型。** 生产环境填 `provider.RouterConfig`；测试或自定义协议注入 `Provider`。
+2. **定工作区。** 设置 `Cwd`。需要额外可写或只读目录时，再填 `ExtraAllowedDirs` / `ReadOnlyDirs`。
+3. **挂能力。** 按需加入业务工具 `ExtraTools`、技能 `SkillSource`、MCP `MCPServers`。
+4. **定权限和会话。** 选择 `Permission`，需要落盘时设置 `SessionDir` 或 `SessionStore`。
+5. **打开运行时。** `runtime.Open` 返回 `*Runtime`。
+6. **跑一轮对话。** `rt.Agent.Run` 传入 `SessionID` 和用户内容块。
+7. **收尾。** `defer rt.Close()`。
+
+同一 `SessionID` 的后续 `Run` 会接着历史继续。会话若处于挂起状态，先 `Resume` 或 `CancelPending`，再开新一轮。
+
+---
+
+## 3. 最小示例
+
+下面这段代码会创建 Agent、打印流式文本，并完成一轮对话：
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
+)
+
+func main() {
+	ctx := context.Background()
+	rt, err := runtime.Open(ctx, runtime.Config{
+		RouterConfig: provider.RouterConfig{
+			DefaultModel: "deepseek/deepseek-flash",
+			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+		},
+		Cwd:        ".",
+		Permission: permission.ModeBypass,
+		Sink: agent.EventSinkFunc(func(ev agent.Event) {
+			if ev.Type == agent.EventTextDelta {
+				fmt.Print(ev.Delta)
+			}
+		}),
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer rt.Close()
+
+	_, err = rt.Agent.Run(ctx, agent.RunInput{
+		SessionID: "demo",
+		Blocks:    []agent.ContentBlock{agent.TextBlock("用一句话介绍你自己")},
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+```
+
+未设置 `Permission` 时，默认策略会放行只读工具，并对其余工具发起审批。未设置 `Approver` 时，审批默认拒绝。示例里使用 `bypass`，便于本地直接跑通。
+
+需要用标准环境变量补齐空字段时，调用 `RouterConfig.WithEnv()`。它只读取进程环境变量。
+
+---
+
+## 4. 常见集成
+
+### 4.1 业务 Agent：工具、技能、MCP、会话
+
+业务宿主通常会同时接入自定义工具、内嵌技能、MCP 和本地会话：
 
 ```go
 rt, err := runtime.Open(ctx, runtime.Config{
@@ -46,10 +126,11 @@ rt, err := runtime.Open(ctx, runtime.Config{
 	MCPServers:   mcpServers,
 	MCPOptions:   mcpclient.ConnectOptions{BestEffort: true},
 	SessionDir:   sessionDir,
-	Permission:   permission.ModeBypass,
+	Permission:   permission.ModeSafe,
+	Approver:     hostApprover,
 	Instructions: instructions,
 	Sink: agent.EventSinkFunc(func(ev agent.Event) {
-		// 把流式事件转发给你的前端、IM 机器人或日志系统
+		// 转发给前端、IM 或日志
 	}),
 	AgentOptions: []agent.Option{
 		agent.WithMaxTotalTokens(100_000),
@@ -67,34 +148,41 @@ _, err = rt.Agent.Run(ctx, agent.RunInput{
 })
 ```
 
-本地图片可用 `agent.ImageFileBlocks` 转成内容块：CLI 遇到坏图会报错，宿主也可以设 `SkipInvalid: true` 跳过无效文件，并用 `Root` 限制可读目录。
+说明：
 
----
+- `DisableBuiltins: true` 可关闭 6 个内置工作区工具；`DisableBash: true` 只关闭 `bash`。
+- 技能来源可以是磁盘目录 `skills.NewDirSource`、嵌入文件系统 `skills.NewFSSource`、内存 `skills.NewStaticSource`，或宿主已筛选好的 `skills.NewPathSource`。
+- `BestEffort: true` 时，单个 MCP 服务连不上仍会继续启动。之后可用 `rt.MCP.Statuses()` 查看状态。
+- 需要让模型浏览 MCP 资源或提示词时，把 `rt.MCP.ResourceTools()` / `rt.MCP.PromptTools()` 放进 `ExtraTools`。
+- `SessionDir` 使用本地 JSONL；`SessionStore` 可换成自定义存储。未设置这两项时，会话保存在内存中。
 
-## 进阶能力
+本地图片可用 `agent.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
 
-### 1. 结构化输出（`RunTyped[T]`）
+### 4.2 接收运行事件
 
-根据 Go 结构体自动生成 JSON Schema，要求模型按结构返回；如果返回格式不对或自定义校验未通过，会自动把错误反馈给模型重试：
+`Sink` 会收到整轮生命周期事件。宿主通常至少处理这几类：
+
+| 事件 | 用途 |
+| :--- | :--- |
+| `EventTextDelta` / `EventThoughtDelta` | 流式文本与思考 |
+| `EventToolStart` / `EventToolEnd` | 工具调用进度 |
+| `EventCompactStart` / `EventCompactEnd` | 上下文压缩 |
+| `EventSteer` | 运行中被改道或追加了追问 |
+| `EventSuspended` | 审批或异步工具已挂起 |
+| `EventRunEnd` | 本轮结束，含 `StopReason` 与用量 |
+
+### 4.3 权限
+
+| 模式 | 行为 |
+| :--- | :--- |
+| `permission.ModeSafe` | 只读工具直接放行，写入和命令需要审批 |
+| `permission.ModeReadOnly` | 拒绝写入和命令 |
+| `permission.ModeBypass` | 全部放行 |
+
+需要按工具名、命令、路径或 MCP 注解做细粒度控制时，使用 `permission.NewRulePolicy`。规则按顺序匹配，未命中时回退到传入的默认策略：
 
 ```go
-type Decision struct {
-	Action string `json:"action" jsonschema:"approve or reject"`
-	Reason string `json:"reason"`
-}
-
-out, err := agent.RunTyped[Decision](ctx, rt.Agent, agent.RunInput{
-	Blocks: []agent.ContentBlock{agent.TextBlock("审核以下工单...")},
-})
-// out.Value 即强类型的 Decision
-```
-
-### 2. 声明式权限规则（`permission.NewRulePolicy`）
-
-按规则顺序匹配工具名、命令、路径或 MCP 注解，未命中时回退到默认策略：
-
-```go
-pol, _ := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
+pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 	permission.Rule{
 		Decision:     agent.PermissionDeny,
 		Reason:       "禁止强推",
@@ -106,65 +194,157 @@ pol, _ := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 		Tools:           []string{"bash"},
 		CommandPrefixes: []string{"git status", "go test"},
 	},
-	permission.Rule{
-		Decision:     agent.PermissionDeny,
-		Reason:       "保护密钥目录",
-		PathPrefixes: []string{filepath.Join(cwd, "secrets")},
-	},
 	permission.AllowTools("github__list_*"),
 )
 ```
 
-### 3. 子代理工具（`NewSubAgentTool`）
+把 `pol` 赋给 `runtime.Config.PermissionPolicy`。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `agent.SuspendApprover()`。
 
-把一个独立的 `*agent.Agent` 包装成普通工具交给主 Agent 调用。每次调用都在隔离的临时会话里执行，只把最终结论返回给主 Agent，不污染主对话历史：
+---
+
+## 5. 进阶用法
+
+### 5.1 结构化输出
+
+`agent.RunTyped[T]` 会按 Go 结构体生成 JSON Schema，并把最终回复解码成 `T`。JSON 无法解析或自定义校验失败时，错误会回灌给模型重试，默认最多 2 次。
 
 ```go
-sub, _ := agent.New(
+type Decision struct {
+	Action string `json:"action" jsonschema:"approve or reject"`
+	Reason string `json:"reason"`
+}
+
+out, err := agent.RunTyped[Decision](ctx, rt.Agent, agent.RunInput{
+	SessionID: sessionID,
+	Blocks:    []agent.ContentBlock{agent.TextBlock("审核以下工单...")},
+})
+// out.Value 是 Decision
+```
+
+可用 `agent.WithTypedValidator`、`agent.WithTypedRetries`、`agent.WithTypedName` 调整校验和重试。
+
+### 5.2 子代理
+
+`agent.NewSubAgentTool` 把一个独立 `*agent.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
+
+```go
+sub, err := agent.New(
 	agent.WithProvider(cheapProvider),
 	agent.WithTools(readOnlyTools...),
 	agent.WithMaxSteps(12),
 	agent.WithInstructions("仅返回简洁要点。"),
 )
-researcher, _ := agent.NewSubAgentTool(
+researcher, err := agent.NewSubAgentTool(
 	"researcher",
 	"在独立子上下文中调研并仅返回精炼结论",
 	sub,
-	true, // readOnly: 允许与其他只读工具并发执行
+	true, // readOnly：允许与其他只读工具并发
 )
 ```
 
-### 4. 运行中实时干预（`Steer` / `FollowUp`）
+把 `researcher` 放进主 Agent 的 `ExtraTools` 即可。
+
+### 5.3 运行中干预
+
+当前会话正在 `Run` 时，宿主可以改道或排队追问：
 
 ```go
-// 运行中插话改道：当前工具跑完后立刻注入新指令，并跳过同批次未启动的后续工具。
-// 返回 false 表示该会话当前没有正在运行的任务，可直接开启新一轮 Run。
+// 当前工具跑完后立刻注入新指令，并跳过同批次尚未启动的后续工具。
+// 返回 false 表示该会话当前没有正在运行的任务。
 if !rt.Agent.Steer(sessionID, agent.TextBlock("先停下，改成只看 prod 日志")) {
-	// 可直接调用 rt.Agent.Run(...)
+	_, err = rt.Agent.Run(ctx, agent.RunInput{
+		SessionID: sessionID,
+		Blocks:    []agent.ContentBlock{agent.TextBlock("先停下，改成只看 prod 日志")},
+	})
 }
 
-// 排队追问：等当前这轮回复结束后自动接着执行
+// 等当前这轮结束后自动接着执行
 rt.Agent.FollowUp(sessionID, agent.TextBlock("顺便整理一份 Markdown 摘要"))
 ```
 
-### 5. 跨进程异步挂起与恢复（`Suspend` / `Resume`）
+### 5.4 跨进程挂起与恢复
 
-适用于飞书/Slack 卡片审批、Webhook 异步任务或 Serverless 环境——挂起后进程可以直接退出，无需常驻 goroutine 死等：
+审批卡片、Webhook、Serverless 场景可以把一轮运行挂起，进程随后退出。恢复时带上原来的 `token`。
+
+挂起有两种来源：
+
+1. 人工审批：`Approver: agent.SuspendApprover()`
+2. 异步工具：在 `Tool.Execute` 中返回 `agent.Suspend("waiting webhook", map[string]any{"jobId": id})`
 
 ```go
-// 触发挂起的两种方式：
-// 1. 人工审批挂起：配置 Approver: agent.SuspendApprover()
-// 2. 异步工具挂起：在 Tool.Execute 中返回 agent.Suspend("waiting webhook", map[string]any{"jobId": id})
 res, err := rt.Agent.Run(ctx, agent.RunInput{SessionID: sid, Blocks: blocks})
-if res.StopReason == "suspended" && res.Suspended != nil {
-	token := res.Suspended.Token // 发给前端 / 审批卡片 / Webhook 回调方
+if res != nil && res.StopReason == "suspended" && res.Suspended != nil {
+	token := res.Suspended.Token // 发给审批卡片或回调方
 }
 
-// 数小时后或另一进程收到回调时恢复（已完成工具不会重跑，Token 强校验防重放）：
 approved := true
 res, err = rt.Agent.Resume(ctx, agent.ResumeInput{
 	SessionID: sid,
 	Token:     token,
-	Approved:  &approved, // 若为异步工具挂起，则改填 ToolResult: &agent.ToolResult{Content: "..."}
+	Approved:  &approved, // 异步工具挂起时改填 ToolResult
 })
 ```
+
+`Resume` 会校验 token，并从断点继续执行剩余步骤。挂起状态写在会话存储里，因此恢复方需要能读到同一份会话数据。
+
+---
+
+## 6. 配置一览
+
+### 模型与工作区
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `Provider` / `RouterConfig` | 二选一。前者用于测试或自定义协议，后者用于配置各家 API Key |
+| `Model` / `Reasoning` | 默认模型 ID，以及思考强度 |
+| `Cwd` | 工作区根目录。启用内置工具且留空时，使用进程当前目录 |
+| `ExtraAllowedDirs` / `ReadOnlyDirs` | 额外可写目录、只读目录 |
+| `FS` / `WrapFS` / `Exec` / `Env` | 自定义文件系统、包装层、命令执行器和子进程环境 |
+| `DisableBuiltins` / `DisableBash` | 关闭全部内置工具，或只关闭 `bash` |
+
+隐藏某个目录树时，用 `sandbox.DenyDirs(fs, dirs...)` 包一层文件系统。
+
+### 指令、技能与工具
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `Instructions` | 静态角色与业务指令，进入 System Prompt 前缀。详见 [Prompt 管理](./prompts.md) |
+| `ProjectContext` / `DisableProjectContext` | 默认加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或改成从数据库、内存加载 |
+| `SkillSource` | 按需加载的 Agent Skills。磁盘技能目录会自动设为只读 |
+| `ExtraTools` | 自定义 Go 工具。推荐 `agent.NewFuncTool`，详见 [工具扩展](./tools.md) |
+| `MCPServers` / `MCPOptions` | 通过代码接入 HTTP / SSE / Stdio / OAuth2 MCP |
+
+### 会话、权限与扩展
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `SessionDir` / `SessionStore` | 本地 JSONL 目录，或自定义存储 |
+| `Permission` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调 |
+| `Sink` | 流式事件出口 |
+| `AgentOptions` | 透传底层 `agent.Option`，例如 `WithContextProvider`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptor` |
+
+`Open` 默认启用阈值压缩：上下文估计用量达到窗口的 80% 时，用当前 Provider 生成摘要。需要替换时，通过 `AgentOptions` 传入 `WithCompactTrigger` / `WithCompactor`。
+
+---
+
+## 7. 何时直接使用 `agent.New`
+
+`runtime.Open` 覆盖大多数宿主装配。下面这些情况更适合直接调用 `agent.New`：
+
+- 不需要内置工作区工具、MCP 管理和默认压缩
+- 要完全自定义 Prompt 组装、历史投影或 token 估算
+- 在测试里注入假 Provider 和内存文件系统
+
+一个最小底层装配如下：
+
+```go
+ag, err := agent.New(
+	agent.WithProvider(provider),
+	agent.WithModel("deepseek/deepseek-flash"),
+	agent.WithCwd(cwd),
+	agent.WithTools(hostTools...),
+	agent.WithEventSink(sink),
+)
+```
+
+完整可运行示例见仓库中的 [`examples/custom_compactor`](../examples/custom_compactor/main.go)。

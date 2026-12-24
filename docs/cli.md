@@ -123,7 +123,7 @@ axle config set-model deepseek/deepseek-flash
 
 ### `axle acp`
 
-以标准 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）Server 模式运行，供 IDE 或其他 ACP 客户端拉起：
+以标准 ACP v1（Agent Client Protocol，JSON-RPC 2.0 over stdio）Server 模式运行，供 IDE 或其他 ACP 客户端拉起。会话管理、steer、挂起恢复等扩展见 [ACP 协议集成](./acp.md)。
 
 ```sh
 axle acp

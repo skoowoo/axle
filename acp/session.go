@@ -1,0 +1,370 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/skoowoo/axle/agent"
+	"github.com/skoowoo/axle/permission"
+)
+
+type sessionOpenKind int
+
+const (
+	sessionNew sessionOpenKind = iota
+	sessionLoad
+	sessionResume
+)
+
+type sessionOpenParams struct {
+	SessionID             string           `json:"sessionId"`
+	Cwd                   string           `json:"cwd"`
+	MCPServers            []MCPServerSpec  `json:"mcpServers"`
+	AdditionalDirectories []string         `json:"additionalDirectories"`
+	ConfigOptions         []configOptionIn `json:"configOptions"`
+	SystemPrompt          *systemPromptIn  `json:"systemPrompt"`
+	Meta                  sessionMeta      `json:"_meta"`
+}
+
+type sessionMeta struct {
+	SessionID        string   `json:"sessionId"`
+	Model            string   `json:"model"`
+	Reasoning        string   `json:"reasoning"`
+	PermissionMode   string   `json:"permissionMode"`
+	Instructions     string   `json:"instructions"`
+	ExtraAllowedDirs []string `json:"extraAllowedDirs"`
+	SkillsDirs       []string `json:"skillsDirs"`
+	Replay           *bool    `json:"replay"`
+	ApprovalMode     string   `json:"approvalMode"`
+}
+
+type systemPromptIn struct {
+	Mode    string `json:"mode"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+type configOptionIn struct {
+	ConfigID string          `json:"configId"`
+	Type     string          `json:"type"`
+	Value    json.RawMessage `json:"value"`
+}
+
+func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind sessionOpenKind) {
+	var p sessionOpenParams
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sid := p.SessionID
+	if sid == "" {
+		sid = p.Meta.SessionID
+	}
+	if sid == "" {
+		if kind != sessionNew {
+			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: "sessionId is required"})
+			return
+		}
+		sid = uuid.NewString()
+	}
+	cwd := p.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	cfg := SessionConfig{
+		SessionID:        sid,
+		Cwd:              cwd,
+		Model:            p.Meta.Model,
+		Reasoning:        agent.ReasoningEffort(p.Meta.Reasoning),
+		PermissionMode:   permission.Mode(p.Meta.PermissionMode),
+		Instructions:     strings.TrimSpace(p.Meta.Instructions),
+		ExtraAllowedDirs: append([]string{}, p.AdditionalDirectories...),
+		SkillsDirs:       p.Meta.SkillsDirs,
+		MCPServers:       p.MCPServers,
+		ApprovalMode:     p.Meta.ApprovalMode,
+	}
+	if cfg.PermissionMode == "" {
+		cfg.PermissionMode = permission.ModeSafe
+	}
+	cfg.ExtraAllowedDirs = append(cfg.ExtraAllowedDirs, p.Meta.ExtraAllowedDirs...)
+	if text := systemPromptText(p.SystemPrompt); text != "" {
+		cfg.Instructions = applySystemPrompt(p.SystemPrompt.Mode, text)
+	}
+	if err := s.applyConfigOptions(&cfg, p.ConfigOptions, true); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+
+	cfg.Sink = s.newEventSink(sid)
+	if cfg.ApprovalMode == "suspend" {
+		cfg.Approver = agent.SuspendApprover()
+	} else {
+		cfg.Approver = s.newApprover(sid)
+	}
+
+	ag, cleanup, err := s.factory(ctx, cfg)
+	if err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		return
+	}
+
+	s.sessMu.Lock()
+	if prev, ok := s.sessions[sid]; ok {
+		s.closeSessionLocked(prev)
+	}
+	s.sessions[sid] = &activeSession{cfg: cfg, ag: ag, cleanup: cleanup}
+	s.sessMu.Unlock()
+
+	if kind == sessionLoad {
+		replay := p.Meta.Replay == nil || *p.Meta.Replay
+		if replay {
+			if err := s.replaySession(ctx, ag, sid); err != nil {
+				s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+				return
+			}
+		}
+	}
+
+	result := s.sessionStateResult(ctx, cfg)
+	if kind == sessionNew {
+		result["sessionId"] = sid
+	}
+	s.reply(msg.ID, result, nil)
+}
+
+func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		Cwd string `json:"cwd"`
+	}
+	_ = json.Unmarshal(msg.Params, &p)
+
+	var infos []SessionInfo
+	if s.admin != nil {
+		list, err := s.admin.ListSessions(ctx, p.Cwd)
+		if err != nil {
+			s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+			return
+		}
+		infos = list
+	} else {
+		s.sessMu.Lock()
+		for id, sess := range s.sessions {
+			sess.mu.Lock()
+			infos = append(infos, SessionInfo{SessionID: id, Cwd: sess.cfg.Cwd, AdditionalDirectories: sess.cfg.ExtraAllowedDirs})
+			sess.mu.Unlock()
+		}
+		s.sessMu.Unlock()
+	}
+
+	out := make([]map[string]any, 0, len(infos))
+	for _, info := range infos {
+		if p.Cwd != "" && info.Cwd != "" && info.Cwd != p.Cwd {
+			continue
+		}
+		item := map[string]any{
+			"sessionId": info.SessionID,
+			"cwd":       info.Cwd,
+		}
+		if info.Title != "" {
+			item["title"] = info.Title
+		}
+		if !info.UpdatedAt.IsZero() {
+			item["updatedAt"] = info.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+		}
+		if len(info.AdditionalDirectories) > 0 {
+			item["additionalDirectories"] = info.AdditionalDirectories
+		}
+		out = append(out, item)
+	}
+	s.reply(msg.ID, map[string]any{"sessions": out}, nil)
+}
+
+func (s *Server) handleSessionClose(msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	s.sessMu.Lock()
+	if sess, ok := s.sessions[p.SessionID]; ok {
+		s.closeSessionLocked(sess)
+		delete(s.sessions, p.SessionID)
+	}
+	s.sessMu.Unlock()
+	s.reply(msg.ID, map[string]any{}, nil)
+}
+
+func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	s.sessMu.Lock()
+	if sess, ok := s.sessions[p.SessionID]; ok {
+		s.closeSessionLocked(sess)
+		delete(s.sessions, p.SessionID)
+	}
+	s.sessMu.Unlock()
+	if s.admin != nil {
+		if err := s.admin.DeleteSession(ctx, p.SessionID); err != nil && !os.IsNotExist(err) {
+			s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+			return
+		}
+	}
+	s.reply(msg.ID, map[string]any{}, nil)
+}
+
+func (s *Server) handleSessionOptions(ctx context.Context, msg rpcMessage) {
+	cfg := SessionConfig{PermissionMode: permission.ModeSafe}
+	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
+}
+
+func (s *Server) handleSetModel(msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+		ModelID   string `json:"modelId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		return
+	}
+	sess.mu.Lock()
+	sess.cfg.Model = p.ModelID
+	sess.mu.Unlock()
+	s.reply(msg.ID, map[string]any{}, nil)
+}
+
+func (s *Server) handleSetMode(msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+		ModeID    string `json:"modeId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	if err := s.setPermissionMode(p.SessionID, p.ModeID); err != nil {
+		s.reply(msg.ID, nil, err)
+		return
+	}
+	s.notify("session/update", map[string]any{
+		"sessionId": p.SessionID,
+		"update": map[string]any{
+			"sessionUpdate": "current_mode_update",
+			"modeId":        p.ModeID,
+		},
+	})
+	s.reply(msg.ID, map[string]any{}, nil)
+}
+
+func (s *Server) handleSetConfigOption(msg rpcMessage) {
+	var p struct {
+		SessionID string          `json:"sessionId"`
+		ConfigID  string          `json:"configId"`
+		Type      string          `json:"type"`
+		Value     json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		return
+	}
+	sess.mu.Lock()
+	cfg := sess.cfg
+	sess.mu.Unlock()
+	if err := s.applyConfigOptions(&cfg, []configOptionIn{{ConfigID: p.ConfigID, Type: p.Type, Value: p.Value}}, false); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess.mu.Lock()
+	sess.cfg.Model = cfg.Model
+	sess.cfg.Reasoning = cfg.Reasoning
+	sess.cfg.PermissionMode = cfg.PermissionMode
+	ag := sess.ag
+	sess.mu.Unlock()
+	if ag != nil && cfg.PermissionMode != "" {
+		ag.SetPermissionPolicy(permission.New(cfg.PermissionMode))
+	}
+	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(context.Background(), cfg)}, nil)
+}
+
+func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
+	switch permission.Mode(modeID) {
+	case permission.ModeBypass, permission.ModeSafe, permission.ModeReadOnly:
+	default:
+		return &rpcError{Code: -32602, Message: "unknown mode: " + modeID}
+	}
+	sess := s.getSession(sessionID)
+	if sess == nil {
+		return &rpcError{Code: -32004, Message: "unknown session"}
+	}
+	sess.mu.Lock()
+	sess.cfg.PermissionMode = permission.Mode(modeID)
+	ag := sess.ag
+	sess.mu.Unlock()
+	if ag != nil {
+		ag.SetPermissionPolicy(permission.New(permission.Mode(modeID)))
+	}
+	return nil
+}
+
+func (s *Server) sessionStateResult(ctx context.Context, cfg SessionConfig) map[string]any {
+	return map[string]any{
+		"modes":         modeState(cfg.PermissionMode),
+		"configOptions": s.configOptions(ctx, cfg),
+	}
+}
+
+func modeState(mode permission.Mode) map[string]any {
+	if mode == "" {
+		mode = permission.ModeSafe
+	}
+	return map[string]any{
+		"currentModeId": string(mode),
+		"availableModes": []map[string]string{
+			{"id": string(permission.ModeSafe), "name": "Safe", "description": "Ask before writes and shell commands"},
+			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Deny writes and shell commands"},
+			{"id": string(permission.ModeBypass), "name": "Bypass", "description": "Allow all tools without asking"},
+		},
+	}
+}
+
+func systemPromptText(sp *systemPromptIn) string {
+	if sp == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range sp.Content {
+		if strings.TrimSpace(c.Text) != "" {
+			parts = append(parts, c.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func applySystemPrompt(mode, text string) string {
+	if mode == "override" {
+		return text
+	}
+	return strings.TrimSpace(agent.DefaultBaseInstructions + "\n\n" + text)
+}

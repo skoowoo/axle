@@ -221,6 +221,10 @@ func newACPCmd() *cobra.Command {
 						Env:     envMap,
 					})
 				}
+				approver := sc.Approver
+				if sc.ApprovalMode == "suspend" {
+					approver = agent.SuspendApprover()
+				}
 				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{
 					Version:        Version,
 					Config:         cfg,
@@ -232,12 +236,17 @@ func newACPCmd() *cobra.Command {
 					PermissionMode: sc.PermissionMode,
 					Instructions:   sc.Instructions,
 					MCPServers:     mcpList,
-					Approver:       sc.Approver,
+					Approver:       approver,
 					Sink:           sc.Sink,
 				})
 				return ag, cleanup, err
 			}
 			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
+			if store, err := OpenSessionStore(cfg); err == nil {
+				srv.SetSessionAdmin(acpSessionAdmin{store: store})
+			}
+			router := BuildRouter(cfg)
+			srv.SetModelLister(router.ListModels)
 			return srv.Serve(cmd.Context())
 		},
 	}
