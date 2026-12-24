@@ -34,7 +34,7 @@ axle -m deepseek/deepseek-flash
 通过 `-p`、位置参数或管道输入触发，适合脚本与 CI：
 
 ```sh
-# 文本输出（默认 readonly 权限，思考内容默认隐藏）
+# 文本输出（默认 readonly 权限，只打印最终回答）
 axle -p "简述当前仓库的目录结构"
 echo "检查 README 是否有错别字" | axle
 
@@ -48,8 +48,8 @@ axle -p "列出所有 Go 包" --format json
 # 允许编辑或执行命令
 axle -p "修复单元测试并验证通过" --permission-mode bypass
 
-# 显示思考过程（输出到 stderr，不污染 stdout）
-axle -p "分析并发锁竞争风险" --show-thinking
+# 显示推理、工具调用和 usage（输出到 stderr，不污染 stdout）
+axle -p "分析并发锁竞争风险" -v
 
 # 附带图片或不落盘
 axle -p "解释这张报错截图" -i ./error.png --no-session
@@ -82,7 +82,7 @@ axle sessions delete <id>       # 删除会话（支持唯一前缀匹配）
 
 ### `axle skills`
 
-检查当前工作区会被自动注入的 Agent Skills（别名 `skill`）。默认扫描以下目录：`<cwd>/.axle/skills`、`<cwd>/.claude/skills`、`~/.config/axle/skills`、`~/.claude/skills`，并可通过 `--skills-dir` 追加。
+检查当前工作区会被自动注入的 Agent Skills（别名 `skill`）。默认扫描以下目录：`<cwd>/.agents/skills`、`<cwd>/.claude/skills`、`~/.agents/skills`、`~/.claude/skills`，并可通过 `--skills-dir` 追加。
 
 ```sh
 axle skills list                # 列出已发现的 skills（支持 --cwd / --skills-dir / --json）

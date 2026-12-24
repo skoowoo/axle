@@ -15,7 +15,7 @@ import (
 
 // Run executes the core agent loop:
 // Session -> Context/Compact -> Model Stream -> Tool Dispatch (concurrent read-only, sequential write) -> Repeat.
-func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
+func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
 	model := e.model
 	if in.Model != "" && in.Model != "default" {
@@ -25,14 +25,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if in.Reasoning != "" && in.Reasoning != ReasoningDefault {
 		reasoning = in.Reasoning
 	}
-	hostInstr := e.hostInstructions
-	if in.HostInstructions != "" {
-		hostInstr = in.HostInstructions
-	}
-	replaceBase := e.replaceBase
-	if in.ReplaceBase != nil {
-		replaceBase = *in.ReplaceBase
-	}
+	runInstr := strings.TrimSpace(in.Instructions)
 	meta := map[string]any{}
 	maps.Copy(meta, in.Meta)
 
@@ -40,6 +33,17 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if in.NoPersist {
 		store = newMemorySessionStore()
 	}
+
+	var unlock func()
+	if !in.NoPersist && in.SessionID != "" {
+		var lerr error
+		unlock, lerr = e.lockSession(ctx, in.SessionID)
+		if lerr != nil {
+			return nil, lerr
+		}
+		defer unlock()
+	}
+
 	sessionID, err := store.OpenOrCreate(ctx, in.SessionID, SessionMeta{
 		Cwd:   e.cwd,
 		Model: model,
@@ -48,15 +52,50 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !in.NoPersist && unlock == nil {
+		var lerr error
+		unlock, lerr = e.lockSession(ctx, sessionID)
+		if lerr != nil {
+			return nil, lerr
+		}
+		defer unlock()
+	}
+
+	// Snapshot skills and project context once per Run to avoid repeated disk IO
+	// and keep StaticPrefix stable across steps for prompt caching.
+	runSkills := e.collectSkills(ctx)
+	var projectCtx string
+	if e.projectContext != nil {
+		projectCtx = e.projectContext.Load(ctx, e.cwd)
+	}
 
 	records, err := store.Load(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
+	if activeCheckpoint(records) != nil {
+		return nil, ErrSessionSuspended
+	}
 
-	records, err = e.maybeCompact(ctx, store, sessionID, 0, model, records, Usage{}, meta, "")
+	var totalUsage Usage
+
+	prePrompt, err := e.promptComposer.Compose(ctx, PromptState{
+		Cwd:              e.cwd,
+		ExtraAllowedDirs: e.extraDirs,
+		Instructions:     e.instructions,
+		ProjectContext:   projectCtx,
+		Skills:           runSkills,
+		Meta:             meta,
+	})
 	if err != nil {
 		return nil, err
+	}
+	records, compactUsage, err := e.maybeCompact(ctx, store, sessionID, 0, model, prePrompt, nil, records, Usage{}, meta, "")
+	if err != nil {
+		return nil, err
+	}
+	if compactUsage != nil {
+		totalUsage.Add(*compactUsage)
 	}
 
 	userMsg := Message{
@@ -78,12 +117,69 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	}
 
 	e.emit(Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
+	sq := e.registerActiveRun(sessionID)
+	defer e.unregisterActiveRun(sessionID, sq)
 
-	var totalUsage Usage
+	return e.runLoop(ctx, loopState{
+		started:        started,
+		store:          store,
+		sessionID:      sessionID,
+		model:          model,
+		reasoning:      reasoning,
+		runInstr:       runInstr,
+		responseFormat: in.ResponseFormat,
+		projectCtx:     projectCtx,
+		runSkills:      runSkills,
+		meta:           meta,
+		records:        records,
+		userRecID:      userRecID,
+		currentInput:   in.Blocks,
+		totalUsage:     totalUsage,
+		sq:             sq,
+	})
+}
+
+type loopState struct {
+	started        time.Time
+	store          SessionStore
+	sessionID      string
+	model          string
+	reasoning      ReasoningEffort
+	runInstr       string
+	responseFormat *ResponseFormat
+	projectCtx     string
+	runSkills      []SkillMeta
+	meta           map[string]any
+	records        []Record
+	userRecID      string
+	currentInput   []ContentBlock
+	totalUsage     Usage
+	sq             *steerQueue
+}
+
+func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
+	started := st.started
+	store := st.store
+	sessionID := st.sessionID
+	model := st.model
+	reasoning := st.reasoning
+	runInstr := st.runInstr
+	projectCtx := st.projectCtx
+	runSkills := st.runSkills
+	meta := st.meta
+	records := st.records
+	userRecID := st.userRecID
+	currentInput := st.currentInput
+	totalUsage := st.totalUsage
+	sq := st.sq
+
 	var lastUsage Usage
 	var lastAssistant Message
 	stopReason := "end_turn"
 	steps := 0
+	consecutiveToolErrors := 0
+	lastFailSig := ""
+	repeatFailCount := 0
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -94,7 +190,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 				Message:         lastAssistant,
 				Steps:           steps,
 				TotalUsage:      totalUsage,
-				LastInputTokens: lastUsage.InputTokens,
+				LastInputTokens: lastUsage.PromptTokens(),
 				ContextWindow:   e.ContextWindow(),
 				StopReason:      stopReason,
 				Duration:        time.Since(started),
@@ -102,10 +198,11 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		}
 
 		if stop, reason := e.stopCondition.ShouldStop(ctx, StopState{
-			Step:       steps,
-			TotalUsage: totalUsage,
-			Elapsed:    time.Since(started),
-			Meta:       meta,
+			Step:                  steps,
+			TotalUsage:            totalUsage,
+			Elapsed:               time.Since(started),
+			ConsecutiveToolErrors: consecutiveToolErrors,
+			Meta:                  meta,
 		}); stop {
 			stopReason = reason
 			break
@@ -115,7 +212,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 
 		tools, err := e.resolveTools(ctx, steps, meta)
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, err)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		specs := make([]ToolSpec, 0, len(tools))
 		toolMap := make(map[string]Tool, len(tools))
@@ -125,26 +222,45 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			toolMap[sp.Name] = t
 		}
 
-		sysPrompt, msgs, updatedRecs, err := e.prepareContext(ctx, store, sessionID, steps, model, hostInstr, replaceBase, records, lastUsage, specs, meta, userRecID)
+		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runInstr, projectCtx, runSkills, currentInput, records, lastUsage, specs, meta, userRecID)
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, err)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		records = updatedRecs
+		if cUsage != nil {
+			totalUsage.Add(*cUsage)
+		}
 
 		req := ModelRequest{
-			Model:     model,
-			System:    sysPrompt,
-			Messages:  msgs,
-			Tools:     specs,
-			Reasoning: reasoning,
-			MaxTokens: e.maxTokens,
-			Meta:      meta,
+			Model:          model,
+			System:         sysPrompt,
+			Messages:       msgs,
+			Tools:          specs,
+			Reasoning:      reasoning,
+			MaxTokens:      e.maxTokens,
+			ResponseFormat: st.responseFormat,
+			Meta:           meta,
 		}
 
 		stepStarted := time.Now()
 		assistantMsg, stepUsage, sr, err := e.callModel(ctx, sessionID, steps, stepStarted, req)
+		if err != nil && isContextOverflow(err) && e.compactor != nil {
+			// Reactive compaction fallback when the provider rejects the prompt as too long.
+			compactedRecs, rcUsage, cerr := e.forceCompact(ctx, store, sessionID, steps, model, sysPrompt, specs, records, lastUsage, meta, userRecID, "context_overflow")
+			if cerr == nil && len(compactedRecs) > len(records) {
+				records = compactedRecs
+				if rcUsage != nil {
+					totalUsage.Add(*rcUsage)
+				}
+				if newMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
+					req.Messages = appendEphemeralReminder(newMsgs, reminder)
+					stepStarted = time.Now()
+					assistantMsg, stepUsage, sr, err = e.callModel(ctx, sessionID, steps, stepStarted, req)
+				}
+			}
+		}
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, err)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		lastUsage = stepUsage
 		totalUsage.Add(stepUsage)
@@ -160,15 +276,54 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			CreatedAt: time.Now(),
 		})
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, err)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
+		e.emit(Event{
+			Type:      EventStepEnd,
+			SessionID: sessionID,
+			Step:      steps,
+			Message:   &assistantMsg,
+			Usage:     &stepUsage,
+		})
 
 		calls := assistantMsg.ToolCalls()
 		if len(calls) == 0 {
-			break
+			steered := sq.drainOrClose()
+			if len(steered) == 0 {
+				break
+			}
+			for _, sm := range steered {
+				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
+				if err != nil {
+					return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+				}
+				currentInput = sm.Blocks
+			}
+			consecutiveToolErrors = 0
+			lastFailSig = ""
+			repeatFailCount = 0
+			continue
 		}
 
-		resultBlocks, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls)
+		resultBlocks, suspSig, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls, sq)
+		if suspSig != nil {
+			return e.persistSuspend(ctx, store, sessionID, steps, started, lastAssistant, totalUsage, lastUsage, records, suspendPersistInput{
+				Kind:             suspSig.Kind,
+				Call:             suspSig.Call,
+				Err:              suspSig.Err,
+				AssistantMsgID:   assistantMsg.ID,
+				Completed:        suspSig.Completed,
+				Remaining:        suspSig.Remaining,
+				OriginalOrder:    suspSig.OriginalOrder,
+				Model:          model,
+				Reasoning:      reasoning,
+				Instructions:   runInstr,
+				ResponseFormat: st.responseFormat,
+				KeepFrom:         userRecID,
+				Meta:             meta,
+			})
+		}
+
 		toolMsg := Message{
 			ID:        uuid.NewString(),
 			Role:      RoleTool,
@@ -182,11 +337,51 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 			CreatedAt: time.Now(),
 		})
 		if appendErr != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, appendErr)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, appendErr)
 		}
 		records = updated
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.InputTokens, started, err)
+			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+		}
+
+		// Inject any mid-run interrupt steering messages at the tool boundary so the
+		// model sees them on the very next step.
+		if steered := sq.drainInterrupt(); len(steered) > 0 {
+			for _, sm := range steered {
+				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
+				if err != nil {
+					return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+				}
+				currentInput = sm.Blocks
+			}
+			consecutiveToolErrors = 0
+			lastFailSig = ""
+			repeatFailCount = 0
+			continue
+		}
+
+		if allFailed, sig := toolBatchErrorSignature(calls, resultBlocks); allFailed {
+			consecutiveToolErrors++
+			if sig == lastFailSig {
+				repeatFailCount++
+			} else {
+				lastFailSig = sig
+				repeatFailCount = 1
+			}
+			if e.doomLoopLimit > 0 && repeatFailCount >= e.doomLoopLimit {
+				stopReason = "doom_loop"
+				e.emit(Event{
+					Type:      EventStatus,
+					SessionID: sessionID,
+					Step:      steps,
+					Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", repeatFailCount),
+				})
+				break
+			}
+		} else {
+			consecutiveToolErrors = 0
+			lastFailSig = ""
+			repeatFailCount = 0
 		}
 	}
 
@@ -204,7 +399,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 		Message:         lastAssistant,
 		Steps:           steps,
 		TotalUsage:      totalUsage,
-		LastInputTokens: lastUsage.InputTokens,
+		LastInputTokens: lastUsage.PromptTokens(),
 		ContextWindow:   e.ContextWindow(),
 		StopReason:      stopReason,
 		Duration:        time.Since(started),
@@ -216,44 +411,85 @@ func (e *Agent) prepareContext(
 	store SessionStore,
 	sessionID string,
 	step int,
-	model, hostInstr string,
-	replaceBase bool,
+	model, runInstr string,
+	projectCtx string,
+	skills []SkillMeta,
+	inputBlocks []ContentBlock,
 	records []Record,
 	lastUsage Usage,
 	tools []ToolSpec,
 	meta map[string]any,
 	keepFrom string,
-) (SystemPrompt, []Message, []Record, error) {
-	skills := e.collectSkills(ctx)
-	var projectCtx string
-	if e.projectContext != nil {
-		projectCtx = e.projectContext.Load(ctx, e.cwd)
-	}
+) (SystemPrompt, []Message, string, []Record, *Usage, error) {
 	sysPrompt, err := e.promptComposer.Compose(ctx, PromptState{
 		Cwd:              e.cwd,
 		ExtraAllowedDirs: e.extraDirs,
-		BaseInstructions: e.baseInstructions,
-		HostInstructions: hostInstr,
-		ReplaceBase:      replaceBase,
+		Instructions:     e.instructions,
 		ProjectContext:   projectCtx,
 		Skills:           skills,
 		Tools:            tools,
 		Meta:             meta,
 	})
 	if err != nil {
-		return SystemPrompt{}, nil, records, err
+		return SystemPrompt{}, nil, "", records, nil, err
 	}
 
-	records, err = e.maybeCompact(ctx, store, sessionID, step, model, records, lastUsage, meta, keepFrom)
+	var reminderParts []string
+	if trimmed := strings.TrimSpace(runInstr); trimmed != "" {
+		reminderParts = append(reminderParts, trimmed)
+	}
+	if len(e.contextProviders) > 0 {
+		cState := ContextState{
+			SessionID: sessionID,
+			Step:      step,
+			Cwd:       e.cwd,
+			Input:     inputBlocks,
+			Records:   records,
+			Meta:      meta,
+		}
+		for _, cp := range e.contextProviders {
+			chunk, cerr := cp.Provide(ctx, cState)
+			if cerr != nil {
+				return SystemPrompt{}, nil, "", records, nil, cerr
+			}
+			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
+				reminderParts = append(reminderParts, trimmed)
+			}
+		}
+	}
+	var reminder string
+	if len(reminderParts) > 0 {
+		reminder = "<system-reminder>\n" + strings.Join(reminderParts, "\n\n") + "\n</system-reminder>"
+	}
+
+	records, compactUsage, err := e.maybeCompact(ctx, store, sessionID, step, model, sysPrompt, tools, records, lastUsage, meta, keepFrom)
 	if err != nil {
-		return SystemPrompt{}, nil, records, err
+		return SystemPrompt{}, nil, "", records, compactUsage, err
 	}
 
 	msgs, err := e.historyView.Project(ctx, records)
 	if err != nil {
-		return SystemPrompt{}, nil, records, err
+		return SystemPrompt{}, nil, "", records, compactUsage, err
 	}
-	return sysPrompt, msgs, records, nil
+	msgs = appendEphemeralReminder(msgs, reminder)
+	return sysPrompt, msgs, reminder, records, compactUsage, nil
+}
+
+// appendEphemeralReminder attaches per-turn/per-step dynamic context as an ephemeral
+// tail user message so SystemPrompt and all prior persisted Messages remain byte-identical
+// for prompt caching across steps and turns.
+func appendEphemeralReminder(msgs []Message, reminder string) []Message {
+	if reminder == "" {
+		return msgs
+	}
+	out := make([]Message, len(msgs), len(msgs)+1)
+	copy(out, msgs)
+	out = append(out, Message{
+		Role:   RoleUser,
+		Blocks: []ContentBlock{TextBlock(reminder)},
+		Meta:   map[string]any{"ephemeral": true},
+	})
+	return out
 }
 
 func (e *Agent) maybeCompact(
@@ -262,39 +498,33 @@ func (e *Agent) maybeCompact(
 	sessionID string,
 	step int,
 	model string,
+	sysPrompt SystemPrompt,
+	tools []ToolSpec,
 	records []Record,
 	lastUsage Usage,
 	meta map[string]any,
 	keepFrom string,
-) ([]Record, error) {
+) ([]Record, *Usage, error) {
 	if e.compactTrigger == nil || e.compactor == nil {
-		return records, nil
+		return records, nil, nil
 	}
 	prefix := recordsBefore(records, keepFrom)
 	if len(prefix) == 0 {
-		return records, nil
+		return records, nil, nil
 	}
 	msgs, err := e.historyView.Project(ctx, records)
 	if err != nil {
-		return records, err
+		return records, nil, err
 	}
-	sysPrompt, err := e.promptComposer.Compose(ctx, PromptState{
-		Cwd:              e.cwd,
-		ExtraAllowedDirs: e.extraDirs,
-		BaseInstructions: e.baseInstructions,
-		HostInstructions: e.hostInstructions,
-		ReplaceBase:      e.replaceBase,
-		Skills:           e.collectSkills(ctx),
-		Meta:             meta,
-	})
-	if err != nil {
-		return records, err
+	est := e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage)
+	if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
+		est += estimateToolsTokens(tools)
 	}
 	cState := CompactState{
 		SessionID:             sessionID,
 		Model:                 model,
 		ContextWindow:         e.ContextWindow(),
-		EstimatedTokens:       e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage),
+		EstimatedTokens:       est,
 		LastUsage:             lastUsage,
 		Records:               prefix,
 		StepsSinceLastCompact: stepsSinceCompact(records),
@@ -302,20 +532,85 @@ func (e *Agent) maybeCompact(
 	}
 	ok, reason := e.compactTrigger.ShouldCompact(ctx, cState)
 	if !ok {
-		return records, nil
+		return records, nil, nil
 	}
+	return e.runCompact(ctx, store, sessionID, step, records, cState, keepFrom, reason)
+}
+
+func (e *Agent) forceCompact(
+	ctx context.Context,
+	store SessionStore,
+	sessionID string,
+	step int,
+	model string,
+	sysPrompt SystemPrompt,
+	tools []ToolSpec,
+	records []Record,
+	lastUsage Usage,
+	meta map[string]any,
+	keepFrom string,
+	reason string,
+) ([]Record, *Usage, error) {
+	if e.compactor == nil {
+		return records, nil, nil
+	}
+	prefix := recordsBefore(records, keepFrom)
+	effectiveKeepFrom := keepFrom
+	if len(prefix) == 0 {
+		// Nothing before keepFrom; compact everything up to the current records.
+		prefix = records
+		effectiveKeepFrom = ""
+	}
+	if len(prefix) == 0 {
+		return records, nil, nil
+	}
+	msgs, err := e.historyView.Project(ctx, records)
+	if err != nil {
+		return records, nil, err
+	}
+	est := e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage)
+	if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
+		est += estimateToolsTokens(tools)
+	}
+	cState := CompactState{
+		SessionID:             sessionID,
+		Model:                 model,
+		ContextWindow:         e.ContextWindow(),
+		EstimatedTokens:       est,
+		LastUsage:             lastUsage,
+		Records:               prefix,
+		StepsSinceLastCompact: stepsSinceCompact(records),
+		Meta:                  meta,
+	}
+	return e.runCompact(ctx, store, sessionID, step, records, cState, effectiveKeepFrom, reason)
+}
+
+func (e *Agent) runCompact(
+	ctx context.Context,
+	store SessionStore,
+	sessionID string,
+	step int,
+	records []Record,
+	cState CompactState,
+	keepFrom string,
+	reason string,
+) ([]Record, *Usage, error) {
 	e.emit(Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
 	out, cerr := e.compactor.Compact(ctx, cState)
 	if cerr != nil {
 		e.emit(Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error()})
 		e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
-		return records, nil
+		return records, nil, nil
+	}
+	if out.Usage != nil && out.Usage.Total() > 0 {
+		u := *out.Usage
+		e.emit(Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
 	}
 	if strings.TrimSpace(out.Summary) == "" {
 		e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
-		return records, nil
+		return records, out.Usage, nil
 	}
-	records, err = appendRecord(ctx, store, sessionID, records, Record{
+	records, err := appendRecord(ctx, store, sessionID, records, Record{
 		ID:        uuid.NewString(),
 		Kind:      RecordCompact,
 		Summary:   out.Summary,
@@ -324,7 +619,7 @@ func (e *Agent) maybeCompact(
 		Meta:      out.Meta,
 	})
 	e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
-	return records, err
+	return records, out.Usage, err
 }
 
 func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, error) {
@@ -332,6 +627,12 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if sessionID == "" {
 		return "", errors.New("axle: session id is required")
 	}
+	unlock, err := e.lockSession(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	records, err := store.Load(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -373,40 +674,77 @@ func recordsBefore(records []Record, keepFrom string) []Record {
 	return records
 }
 
+func isContextOverflow(err error) bool {
+	var ov interface{ IsContextOverflow() bool }
+	return errors.As(err, &ov) && ov.IsContextOverflow()
+}
+
+func resolveProviderID(providerID, modelSpec string) string {
+	if prov, _, ok := strings.Cut(modelSpec, "/"); ok && prov != "" {
+		return prov
+	}
+	if providerID != "" && providerID != "router" {
+		return providerID
+	}
+	return ""
+}
+
 func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (Message, Usage, string, error) {
 	streamFn := StreamFunc(e.provider.Stream)
 	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
 		streamFn = e.modelInterceptors[i](streamFn)
 	}
 
-	var stream ModelStream
-	var err error
-	for attempt := 0; ; attempt++ {
-		stream, err = streamFn(ctx, req)
-		if err == nil {
-			break
-		}
-		if e.retry == nil || ctx.Err() != nil {
-			return Message{}, Usage{}, "", err
-		}
-		dec := e.retry.Decide(attempt, err)
-		if !dec.Retry {
-			return Message{}, Usage{}, "", err
-		}
-		select {
-		case <-ctx.Done():
-			return Message{}, Usage{}, "", ctx.Err()
-		case <-time.After(dec.Delay):
-		}
-	}
-	defer stream.Close()
+	sigProvider := resolveProviderID(e.provider.ID(), req.Model)
 
+	for attempt := 0; ; attempt++ {
+		stream, err := streamFn(ctx, req)
+		if err != nil {
+			if !e.waitRetry(ctx, attempt, err) {
+				return Message{}, Usage{}, "", err
+			}
+			continue
+		}
+
+		msg, usage, stopReason, emittedAny, serr := e.consumeStream(stream, sessionID, step, stepStarted, req.Model, sigProvider)
+		_ = stream.Close()
+		if serr == nil {
+			return msg, usage, stopReason, nil
+		}
+		// Only retry mid-stream failures if nothing was emitted to the caller yet.
+		if !emittedAny && e.waitRetry(ctx, attempt, serr) {
+			continue
+		}
+		return Message{}, usage, "", serr
+	}
+}
+
+func (e *Agent) waitRetry(ctx context.Context, attempt int, err error) bool {
+	if e.retry == nil || ctx.Err() != nil {
+		return false
+	}
+	dec := e.retry.Decide(attempt, err)
+	if !dec.Retry {
+		return false
+	}
+	timer := time.NewTimer(dec.Delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (e *Agent) consumeStream(stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, bool, error) {
 	var textBuf, thoughtBuf strings.Builder
 	var thoughtSig string
 	var calls []ToolCall
 	var usage Usage
 	var stopReason string
 	firstText := false
+	emittedAny := false
 
 	for {
 		ev, err := stream.Next()
@@ -414,11 +752,12 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			break
 		}
 		if err != nil {
-			return Message{}, usage, "", err
+			return Message{}, usage, "", emittedAny, err
 		}
 		switch ev.Type {
 		case ModelEventTextDelta:
 			if ev.Delta != "" {
+				emittedAny = true
 				if !firstText {
 					firstText = true
 					e.emit(Event{Type: EventStatus, SessionID: sessionID, Step: step, Status: "streaming", TTFTMs: time.Since(stepStarted).Milliseconds()})
@@ -431,6 +770,7 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			}
 		case ModelEventThoughtDelta:
 			if ev.Delta != "" {
+				emittedAny = true
 				thoughtBuf.WriteString(ev.Delta)
 				e.emit(Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
@@ -439,12 +779,16 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			}
 		case ModelEventToolCall:
 			if ev.ToolCall != nil {
+				emittedAny = true
 				c := *ev.ToolCall
 				if ev.Signature != "" {
 					if c.Meta == nil {
 						c.Meta = map[string]any{}
 					}
 					c.Meta["signature"] = ev.Signature
+					if sigProvider != "" {
+						c.Meta["signatureProvider"] = sigProvider
+					}
 				}
 				calls = append(calls, c)
 			}
@@ -465,39 +809,97 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 
 	var blocks []ContentBlock
 	if thoughtBuf.Len() > 0 {
-		blocks = append(blocks, ContentBlock{Type: BlockThought, Thought: thoughtBuf.String(), Signature: thoughtSig})
+		blocks = append(blocks, ContentBlock{
+			Type:              BlockThought,
+			Thought:           thoughtBuf.String(),
+			Signature:         thoughtSig,
+			SignatureProvider: sigProvider,
+		})
 	}
 	if textBuf.Len() > 0 {
 		tb := TextBlock(textBuf.String())
-		if thoughtBuf.Len() == 0 {
+		if thoughtBuf.Len() == 0 && thoughtSig != "" {
 			tb.Signature = thoughtSig
+			tb.SignatureProvider = sigProvider
 		}
 		blocks = append(blocks, tb)
 	}
 	for i := range calls {
 		c := calls[i]
 		sig := ""
+		sp := ""
 		if c.Meta != nil {
 			sig, _ = c.Meta["signature"].(string)
+			sp, _ = c.Meta["signatureProvider"].(string)
 		}
-		blocks = append(blocks, ContentBlock{Type: BlockToolCall, ToolCall: &c, Signature: sig})
+		if sig != "" && sp == "" {
+			sp = sigProvider
+		}
+		blocks = append(blocks, ContentBlock{
+			Type:              BlockToolCall,
+			ToolCall:          &c,
+			Signature:         sig,
+			SignatureProvider: sp,
+		})
 	}
 
 	msg := Message{
 		ID:        uuid.NewString(),
 		Role:      RoleAssistant,
 		Blocks:    blocks,
-		Model:     req.Model,
+		Model:     model,
 		Usage:     &usage,
 		CreatedAt: time.Now(),
 	}
-	return msg, usage, stopReason, nil
+	return msg, usage, stopReason, emittedAny, nil
 }
 
-// dispatchTools runs all-read-only batches concurrently while keeping mutating batches sequential.
-func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall) ([]ContentBlock, error) {
+func (e *Agent) appendSteerMessage(
+	ctx context.Context,
+	store SessionStore,
+	sessionID string,
+	step int,
+	records []Record,
+	sm steerMessage,
+) ([]Record, string, error) {
+	msg := Message{
+		ID:        uuid.NewString(),
+		Role:      RoleUser,
+		Blocks:    sm.Blocks,
+		CreatedAt: time.Now(),
+	}
+	recID := uuid.NewString()
+	updated, err := appendRecord(ctx, store, sessionID, records, Record{
+		ID:        recID,
+		Kind:      RecordMessage,
+		Message:   &msg,
+		CreatedAt: time.Now(),
+		Meta:      map[string]any{"steerMode": string(sm.Mode)},
+	})
+	if err != nil {
+		return records, "", err
+	}
+	e.emit(Event{
+		Type:      EventSteer,
+		SessionID: sessionID,
+		Step:      step,
+		Status:    string(sm.Mode),
+		Message:   &msg,
+	})
+	return updated, recID, nil
+}
+
+// dispatchTools runs all-read-only batches concurrently (bounded by maxToolConcurrency)
+// while keeping mutating batches sequential. If a tool or approver triggers Suspend,
+// dispatchTools returns a non-nil *toolSuspendSignal capturing already-completed results
+// and remaining unstarted calls so Agent.Resume can continue cleanly.
+func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue) ([]ContentBlock, *toolSuspendSignal, error) {
 	results := make([]ToolResult, len(calls))
 	errs := make([]error, len(calls))
+	order := make([]string, len(calls))
+	for i, c := range calls {
+		order[i] = c.ID
+	}
 
 	allReadOnly := len(calls) > 1
 	if allReadOnly {
@@ -511,18 +913,135 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 	}
 
 	if allReadOnly {
+		limit := e.maxToolConcurrency
+		if limit <= 0 {
+			limit = DefaultMaxToolConcurrency
+		}
+		sem := make(chan struct{}, limit)
 		var wg sync.WaitGroup
 		for i, call := range calls {
 			wg.Add(1)
 			go func(idx int, c ToolCall) {
 				defer wg.Done()
-				results[idx], errs[idx] = e.executeTool(ctx, sessionID, step, toolMap, c)
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+					if sq.hasInterrupt() {
+						results[idx] = ToolResult{
+							ToolCallID: c.ID,
+							Name:       c.Name,
+							Content:    "skipped: superseded by user steering message",
+						}
+						return
+					}
+					results[idx], errs[idx] = e.executeTool(ctx, sessionID, step, toolMap, c)
+				case <-ctx.Done():
+					results[idx] = ToolResult{
+						ToolCallID: c.ID,
+						Name:       c.Name,
+						Content:    ctx.Err().Error(),
+						IsError:    true,
+					}
+					errs[idx] = ctx.Err()
+				}
 			}(i, call)
 		}
 		wg.Wait()
+
+		// Check if any concurrent read-only tool suspended.
+		firstSuspIdx := -1
+		var firstSusp *internalSuspend
+		for i, err := range errs {
+			if err == nil {
+				continue
+			}
+			var isusp *internalSuspend
+			if errors.As(err, &isusp) {
+				if firstSuspIdx == -1 {
+					firstSuspIdx = i
+					firstSusp = isusp
+				}
+			} else {
+				// Non-suspend fatal error takes precedence.
+				blocks := make([]ContentBlock, len(results))
+				for k := range results {
+					r := results[k]
+					blocks[k] = ContentBlock{Type: BlockToolResult, ToolResult: &r}
+				}
+				return blocks, nil, err
+			}
+		}
+		if firstSuspIdx >= 0 {
+			var completed []ToolResult
+			var remaining []ToolCall
+			for i := range calls {
+				if i == firstSuspIdx {
+					continue
+				}
+				if errs[i] == nil {
+					completed = append(completed, results[i])
+				} else {
+					remaining = append(remaining, calls[i])
+				}
+			}
+			return nil, &toolSuspendSignal{
+				Kind:          firstSusp.Kind,
+				Call:          calls[firstSuspIdx],
+				Err:           firstSusp.Err,
+				Completed:     completed,
+				Remaining:     remaining,
+				OriginalOrder: order,
+			}, nil
+		}
 	} else {
 		for i, call := range calls {
+			if sq.hasInterrupt() {
+				for j := i; j < len(calls); j++ {
+					results[j] = ToolResult{
+						ToolCallID: calls[j].ID,
+						Name:       calls[j].Name,
+						Content:    "skipped: superseded by user steering message",
+					}
+				}
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				results[i] = ToolResult{
+					ToolCallID: call.ID,
+					Name:       call.Name,
+					Content:    err.Error(),
+					IsError:    true,
+				}
+				errs[i] = err
+				continue
+			}
 			results[i], errs[i] = e.executeTool(ctx, sessionID, step, toolMap, call)
+			if errs[i] != nil {
+				var isusp *internalSuspend
+				if errors.As(errs[i], &isusp) {
+					completed := append([]ToolResult(nil), results[:i]...)
+					remaining := append([]ToolCall(nil), calls[i+1:]...)
+					return nil, &toolSuspendSignal{
+						Kind:          isusp.Kind,
+						Call:          call,
+						Err:           isusp.Err,
+						Completed:     completed,
+						Remaining:     remaining,
+						OriginalOrder: order,
+					}, nil
+				}
+				// Stop running remaining mutating tools after a fatal error (e.g. approver rejection error),
+				// but synthesize paired tool_result entries so session history remains valid.
+				for j := i + 1; j < len(calls); j++ {
+					results[j] = ToolResult{
+						ToolCallID: calls[j].ID,
+						Name:       calls[j].Name,
+						Content:    "skipped: earlier tool call aborted",
+						IsError:    true,
+					}
+				}
+				break
+			}
 		}
 	}
 
@@ -533,10 +1052,10 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 	}
 	for _, err := range errs {
 		if err != nil {
-			return blocks, err
+			return blocks, nil, err
 		}
 	}
-	return blocks, nil
+	return blocks, nil, nil
 }
 
 func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall) (ToolResult, error) {
@@ -565,6 +1084,9 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 	case PermissionAsk:
 		ok, aerr := ap.Approve(ctx, call, verdict.Reason)
 		if aerr != nil {
+			if se, isSusp := AsSuspendError(aerr); isSusp {
+				return ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
+			}
 			return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
 		}
 		if !ok {
@@ -572,13 +1094,38 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 		}
 	}
 
+	return e.executeToolBody(ctx, sessionID, step, started, t, call)
+}
+
+func (e *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall) (ToolResult, error) {
+	started := time.Now()
+	e.emit(Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+
+	t, ok := toolMap[call.Name]
+	if !ok {
+		return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
+	}
+	return e.executeToolBody(ctx, sessionID, step, started, t, call)
+}
+
+func (e *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, call ToolCall) (ToolResult, error) {
 	execFn := ToolExecFunc(t.Execute)
 	for i := len(e.toolInterceptors) - 1; i >= 0; i-- {
 		execFn = e.toolInterceptors[i](execFn)
 	}
 
-	res, err := execFn(ctx, call)
+	toolCtx := ctx
+	var cancel context.CancelFunc
+	if e.toolTimeout > 0 {
+		toolCtx, cancel = context.WithTimeout(ctx, e.toolTimeout)
+		defer cancel()
+	}
+
+	res, err := invokeToolSafely(toolCtx, execFn, call)
 	if err != nil {
+		if se, isSusp := AsSuspendError(err); isSusp {
+			return ToolResult{}, &internalSuspend{Kind: SuspendKindTool, Err: se}
+		}
 		res = ToolResult{ToolCallID: call.ID, Name: call.Name, Content: err.Error(), IsError: true}
 	}
 	if res.ToolCallID == "" {
@@ -588,9 +1135,47 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 		res.Name = call.Name
 	}
 	if e.truncator != nil {
-		res.Content = e.truncator.Truncate(call.Name, res.Content)
+		if res.Content != "" {
+			res.Content = e.truncator.Truncate(call.Name, res.Content)
+		}
+		for i := range res.Blocks {
+			if res.Blocks[i].Type == BlockText && res.Blocks[i].Text != "" {
+				res.Blocks[i].Text = e.truncator.Truncate(call.Name, res.Blocks[i].Text)
+			}
+		}
 	}
 	return e.finishTool(sessionID, step, started, res), nil
+}
+
+func invokeToolSafely(ctx context.Context, fn ToolExecFunc, call ToolCall) (res ToolResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("tool %s panicked: %v", call.Name, r)
+		}
+	}()
+	return fn(ctx, call)
+}
+
+func toolBatchErrorSignature(calls []ToolCall, blocks []ContentBlock) (bool, string) {
+	if len(blocks) == 0 {
+		return false, ""
+	}
+	var parts []string
+	for i, b := range blocks {
+		if b.ToolResult == nil || !b.ToolResult.IsError {
+			return false, ""
+		}
+		var input string
+		if i < len(calls) {
+			input = strings.TrimSpace(string(calls[i].Input))
+		}
+		errMsg := b.ToolResult.TextContent()
+		if len(errMsg) > 200 {
+			errMsg = errMsg[:200]
+		}
+		parts = append(parts, b.ToolResult.Name+"|"+input+"|"+errMsg)
+	}
+	return true, strings.Join(parts, "\n")
 }
 
 func (e *Agent) finishTool(sessionID string, step int, started time.Time, res ToolResult) ToolResult {

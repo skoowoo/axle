@@ -18,6 +18,8 @@ import (
 
 type FS interface {
 	Resolve(path string) (string, error)
+	Open(path string) (io.ReadCloser, error)
+	Stat(path string) (fs.FileInfo, error)
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm fs.FileMode) error
 	Walk(root string, fn func(path string, isDir bool) error) error
@@ -44,8 +46,9 @@ const defaultExecOutputLimit = 1 << 20
 
 // LocalFS restricts file access to cwd and optional extra allowed roots.
 type LocalFS struct {
-	cwd       string
-	allowDirs []string
+	cwd          string
+	allowDirs    []string
+	readOnlyDirs []string
 }
 
 func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
@@ -58,6 +61,19 @@ func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
 		roots = append(roots, realRoot(d))
 	}
 	return &LocalFS{cwd: roots[0], allowDirs: roots}
+}
+
+// WithReadOnlyDirs grants read/stat/walk access to additional directories without allowing writes.
+// Useful for external skill directories or shared reference roots outside the writable workspace.
+func (l *LocalFS) WithReadOnlyDirs(dirs ...string) *LocalFS {
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		l.readOnlyDirs = append(l.readOnlyDirs, realRoot(d))
+	}
+	return l
 }
 
 func realRoot(p string) string {
@@ -119,7 +135,15 @@ func realPath(p string) (string, error) {
 }
 
 func (l *LocalFS) isAllowed(abs string) bool {
-	for _, root := range l.allowDirs {
+	return inAnyRoot(abs, l.allowDirs) || inAnyRoot(abs, l.readOnlyDirs)
+}
+
+func (l *LocalFS) isWritable(abs string) bool {
+	return inAnyRoot(abs, l.allowDirs)
+}
+
+func inAnyRoot(abs string, roots []string) bool {
+	for _, root := range roots {
 		rel, err := filepath.Rel(root, abs)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
@@ -128,12 +152,29 @@ func (l *LocalFS) isAllowed(abs string) bool {
 	return false
 }
 
-func (l *LocalFS) ReadFile(p string) ([]byte, error) {
+func (l *LocalFS) Open(p string) (io.ReadCloser, error) {
 	abs, err := l.Resolve(p)
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(abs)
+	return os.Open(abs)
+}
+
+func (l *LocalFS) Stat(p string) (fs.FileInfo, error) {
+	abs, err := l.Resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(abs)
+}
+
+func (l *LocalFS) ReadFile(p string) ([]byte, error) {
+	f, err := l.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 func (l *LocalFS) WriteFile(p string, data []byte, perm fs.FileMode) error {
@@ -141,15 +182,50 @@ func (l *LocalFS) WriteFile(p string, data []byte, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
+	if !l.isWritable(abs) {
+		return fmt.Errorf("path %q is in a read-only directory", p)
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
 	if resolved, err := l.Resolve(p); err != nil {
 		return err
 	} else {
+		if !l.isWritable(resolved) {
+			return fmt.Errorf("path %q is in a read-only directory", p)
+		}
 		abs = resolved
 	}
-	return os.WriteFile(abs, data, perm)
+	return writeFileAtomic(abs, data, perm)
+}
+
+func writeFileAtomic(abs string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(abs)
+	tmp, err := os.CreateTemp(dir, ".axle-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, abs); err != nil {
+		if runtime.GOOS != "windows" {
+			return err
+		}
+		_ = os.Remove(abs)
+		return os.Rename(tmpName, abs)
+	}
+	return nil
 }
 
 func (l *LocalFS) Walk(root string, fn func(path string, isDir bool) error) error {
@@ -160,6 +236,8 @@ func (l *LocalFS) Walk(root string, fn func(path string, isDir bool) error) erro
 	if err != nil {
 		return err
 	}
+	ig := &ignorer{}
+	l.loadParentIgnores(ig, abs)
 	return filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -179,8 +257,32 @@ func (l *LocalFS) Walk(root string, fn func(path string, isDir bool) error) erro
 				return filepath.SkipDir
 			}
 		}
+		ig.sync(p)
+		if p != abs && ig.ignored(p, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			ig.pushDir(p)
+		}
 		return fn(p, d.IsDir())
 	})
+}
+
+func (l *LocalFS) loadParentIgnores(ig *ignorer, walkRoot string) {
+	var dirs []string
+	for dir := filepath.Dir(walkRoot); l.isAllowed(dir); dir = filepath.Dir(dir) {
+		dirs = append(dirs, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		ig.pushDir(dirs[i])
+	}
 }
 
 // LocalExec executes shell commands using the host OS shell.
@@ -330,6 +432,28 @@ func (m *MemFS) Resolve(p string) (string, error) {
 	return filepath.Clean("/" + strings.TrimPrefix(p, "/")), nil
 }
 
+func (m *MemFS) Open(p string) (io.ReadCloser, error) {
+	data, err := m.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (m *MemFS) Stat(p string) (fs.FileInfo, error) {
+	key, err := m.Resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.files[key]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return memInfo{name: filepath.Base(key), size: int64(len(b))}, nil
+}
+
 func (m *MemFS) ReadFile(p string) ([]byte, error) {
 	key, err := m.Resolve(p)
 	if err != nil {
@@ -389,3 +513,15 @@ func (m *MemFS) Walk(root string, fn func(path string, isDir bool) error) error 
 	}
 	return nil
 }
+
+type memInfo struct {
+	name string
+	size int64
+}
+
+func (m memInfo) Name() string       { return m.name }
+func (m memInfo) Size() int64        { return m.size }
+func (m memInfo) Mode() fs.FileMode  { return 0o644 }
+func (m memInfo) ModTime() time.Time { return time.Time{} }
+func (m memInfo) IsDir() bool        { return false }
+func (m memInfo) Sys() any           { return nil }

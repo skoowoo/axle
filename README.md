@@ -1,15 +1,15 @@
 # Axle
 
-**Axle** 是一个轻量、可集成、代码级可扩展的 Go AI Agent Harness。  
-核心用法是作为 **Go SDK** 嵌入宿主应用。CLI / TUI / ACP 作为参考宿主保留，方便本地试用和协议对接。
+**Axle** 是一个轻量、可嵌入、代码级可扩展的 Go AI Agent 运行时（Agent Harness）。  
+它的核心定位是作为 **Go SDK** 嵌入你的业务应用；同时自带 CLI / TUI / ACP 作为参考实现，方便本地试用和协议对接。
 
 ## 核心特性
 
-- **面向集成**：`runtime.Open` 由宿主提供模型、技能、工具、会话和事件，不读取独立配置、不扫描家目录技能。
-- **轻量**：单二进制、零重型 LLM SDK 依赖、毫秒级启动。
-- **代码级可定制**：Prompt 组装、工具注入、上下文压缩、权限审批、会话存储、模型路由均可直接用 Go 代码替换或包裹默认实现。
-- **开放协议**：原生支持 MCP（HTTP/SSE 与 Stdio，纯内存注入）与 Agent Skills 懒加载。
-- **参考宿主**：交互式终端（Inline TUI）、Headless 单次模式（`-p`）、标准 ACP（JSON-RPC 2.0）Server。
+- **为嵌入而生**：通过 `runtime.Open` 显式传入模型、工具、技能和会话；默认不读取 `~/.config/axle`，也不扫描用户主目录下的技能。
+- **轻量快速**：单二进制、不依赖重型第三方 LLM SDK、启动无多余网络请求。
+- **代码级可定制**：Prompt 组装、工具、权限规则、上下文压缩、会话存储、模型路由都可以直接用 Go 代码替换或扩展。
+- **原生开放协议**：支持 MCP（HTTP / SSE / Stdio，直接通过代码接入）与 Agent Skills 按需加载。
+- **自带参考宿主**：交互式终端（TUI）、脚本单次执行模式（`-p`）、标准 ACP（JSON-RPC 2.0）Server。
 
 ## 作为 Go SDK 嵌入
 
@@ -22,19 +22,19 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle/agent"
-	"github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 )
 
 func main() {
-	cfg := config.Config{DefaultModel: "deepseek/deepseek-flash"}
-	cfg.DeepSeek.APIKey = os.Getenv("DEEPSEEK_API_KEY")
-
 	rt, err := runtime.Open(context.Background(), runtime.Config{
-		ModelConfig: cfg,
-		Cwd:         ".",
-		Permission:  permission.ModeBypass,
+		RouterConfig: provider.RouterConfig{
+			DefaultModel: "deepseek/deepseek-flash",
+			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+		},
+		Cwd:        ".",
+		Permission: permission.ModeBypass,
 		Sink: agent.EventSinkFunc(func(ev agent.Event) {
 			if ev.Type == agent.EventTextDelta {
 				fmt.Print(ev.Delta)
@@ -55,20 +55,20 @@ func main() {
 }
 ```
 
-宿主自己提供 API Key、技能和工具。`runtime.Open` 默认不读 `~/.config/axle`，也不扫描 `~/.claude/skills`。完整字段见 [嵌入说明](./docs/embed.md)。需要完全自己装配时，仍可直接调用 `agent.New`。
+嵌入时由你的应用自己提供 API Key、技能和工具。完整配置见 [嵌入说明](./docs/embed.md)；需要完全从零组装时，可以直接调用底层 `agent.New`。
 
 ## 参考宿主：CLI
 
 ```sh
 go build -o axle ./cmd/axle
 
-# 配置任意一家供应商 API Key（支持 DeepSeek / Anthropic / OpenAI / Gemini / OpenAI-Compat）
+# 配置任意一家供应商 API Key（支持 DeepSeek / Anthropic / OpenAI / Gemini / OpenAI 兼容接口）
 export DEEPSEEK_API_KEY="sk-..."
 
 # 交互式终端（Ctrl+K 切换模型，/ 查看命令）
 ./axle
 
-# Headless 单次执行（默认只读模式）
+# 单次执行模式（默认只读权限）
 ./axle -p "简述当前目录的模块结构"
 ./axle -p "简述当前目录的模块结构" --format json
 
@@ -79,12 +79,12 @@ export DEEPSEEK_API_KEY="sk-..."
 ./axle acp
 ```
 
-CLI 会读取 `~/.config/axle/config.toml`（环境变量优先级高于配置文件），并扫描默认技能目录。这些只属于参考宿主，嵌入时由宿主自己提供。
+CLI 会读取 `~/.config/axle/config.toml`（环境变量优先级更高）并自动扫描默认技能目录。这些行为只属于 CLI，嵌入 SDK 时不会触发。
 
 ## 文档目录
 
-- [嵌入说明](./docs/embed.md) — `runtime.Open` 需要宿主提供什么，技能和工具怎么注入
-- [CLI 使用指南](./docs/cli.md) — 交互式 TUI、Headless `-p`、`sessions` / `skills` / `mcp` / `config` / `models` / `acp` 命令与配置
-- [Prompt 管理与定制](./docs/prompts.md) — 双区缓存布局、默认组装规则、项目上下文、Skills 与自定义 `PromptComposer`
-- [工具注入与扩展](./docs/tools.md) — 内置工具、`NewFuncTool` 泛型注册、同名覆盖、动态 `ToolProvider` 与 MCP
+- [嵌入说明](./docs/embed.md) — `runtime.Open` 常用配置、结构化输出、权限规则、子代理、实时干预与异步挂起恢复
+- [CLI 使用指南](./docs/cli.md) — 交互式 TUI、单次执行 `-p`、子命令与配置文件说明
+- [Prompt 管理与定制](./docs/prompts.md) — 静态系统提示词分段、动态上下文注入、Prompt Cache 机制与自定义组装
+- [工具注入与扩展](./docs/tools.md) — 内置工作区工具、自定义 Go 工具、同名覆盖、动态工具与 MCP 接入
 - *后续规划*：`providers.md`（多模型与自定义协议）、`sessions.md`（会话持久化与自定义压缩）、`acp.md`（ACP 协议集成）

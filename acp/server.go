@@ -39,8 +39,7 @@ type SessionConfig struct {
 	Model            string
 	Reasoning        agent.ReasoningEffort
 	PermissionMode   permission.Mode
-	HostInstructions string
-	ReplaceBase      bool
+	Instructions     string
 	ExtraAllowedDirs []string
 	SkillsDirs       []string
 	MCPServers       []MCPServerSpec
@@ -176,10 +175,12 @@ func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
 			"agentCapabilities": map[string]any{
 				"loadSession": true,
 				"promptCapabilities": map[string]bool{
-					"image": true,
+					"image":           true,
+					"embeddedContext": true,
 				},
 				"mcpCapabilities": map[string]bool{
 					"http": true,
+					"sse":  true,
 				},
 			},
 		}, nil)
@@ -269,7 +270,6 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, isLoad b
 			Reasoning        string   `json:"reasoning"`
 			PermissionMode   string   `json:"permissionMode"`
 			Instructions     string   `json:"instructions"`
-			ReplaceBase      bool     `json:"replaceBase"`
 			ExtraAllowedDirs []string `json:"extraAllowedDirs"`
 			SkillsDirs       []string `json:"skillsDirs"`
 			Replay           *bool    `json:"replay"`
@@ -305,8 +305,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, isLoad b
 		Model:            p.Meta.Model,
 		Reasoning:        agent.ReasoningEffort(p.Meta.Reasoning),
 		PermissionMode:   mode,
-		HostInstructions: p.Meta.Instructions,
-		ReplaceBase:      p.Meta.ReplaceBase,
+		Instructions:     strings.TrimSpace(p.Meta.Instructions),
 		ExtraAllowedDirs: p.Meta.ExtraAllowedDirs,
 		SkillsDirs:       p.Meta.SkillsDirs,
 		MCPServers:       p.MCPServers,
@@ -348,10 +347,15 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 			Text     string `json:"text"`
 			Data     string `json:"data"`
 			MimeType string `json:"mimeType"`
+			Resource *struct {
+				URI      string `json:"uri"`
+				MimeType string `json:"mimeType"`
+				Text     string `json:"text"`
+				Blob     string `json:"blob"`
+			} `json:"resource"`
 		} `json:"prompt"`
 		Meta struct {
 			Instructions string `json:"instructions"`
-			ReplaceBase  *bool  `json:"replaceBase"`
 			Model        string `json:"model"`
 			Reasoning    string `json:"reasoning"`
 		} `json:"_meta"`
@@ -375,6 +379,18 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 			if b.Data != "" {
 				blocks = append(blocks, agent.ImageBase64Block(b.MimeType, b.Data))
 			}
+		case "resource":
+			if b.Resource != nil {
+				if b.Resource.Text != "" {
+					header := ""
+					if b.Resource.URI != "" {
+						header = "[resource " + b.Resource.URI + "]\n"
+					}
+					blocks = append(blocks, agent.TextBlock(header+b.Resource.Text))
+				} else if b.Resource.Blob != "" && strings.HasPrefix(b.Resource.MimeType, "image/") {
+					blocks = append(blocks, agent.ImageBase64Block(b.Resource.MimeType, b.Resource.Blob))
+				}
+			}
 		}
 	}
 
@@ -394,12 +410,11 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 	sess.mu.Unlock()
 
 	res, err := sess.ag.Run(runCtx, agent.RunInput{
-		SessionID:        p.SessionID,
-		Blocks:           blocks,
-		Model:            model,
-		Reasoning:        reasoning,
-		HostInstructions: p.Meta.Instructions,
-		ReplaceBase:      p.Meta.ReplaceBase,
+		SessionID:    p.SessionID,
+		Blocks:       blocks,
+		Model:        model,
+		Reasoning:    reasoning,
+		Instructions: p.Meta.Instructions,
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -589,6 +604,11 @@ func (s *Server) newApprover(sessionID string) agent.Approver {
 		s.pendingMu.Lock()
 		s.pending[id] = ch
 		s.pendingMu.Unlock()
+		defer func() {
+			s.pendingMu.Lock()
+			delete(s.pending, id)
+			s.pendingMu.Unlock()
+		}()
 
 		var rawInput any
 		_ = json.Unmarshal(call.Input, &rawInput)

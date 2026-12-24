@@ -1,17 +1,27 @@
 package tool
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/sandbox"
+)
+
+const (
+	defaultReadLines   = 500
+	maxEditFileBytes   = 8 << 20
+	maxWriteBytes      = 8 << 20
+	maxReadImageBytes  = 5 << 20
 )
 
 func DefaultBuiltins(fs sandbox.FS, exec sandbox.Exec) []agent.Tool {
@@ -49,7 +59,7 @@ func (t *ReadTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *ReadTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *ReadTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
 	var in struct {
 		Path   string `json:"path"`
 		Offset int    `json:"offset"`
@@ -58,54 +68,98 @@ func (t *ReadTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolRe
 	if err := json.Unmarshal(call.Input, &in); err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
-	data, err := t.FS.ReadFile(in.Path)
+	info, err := t.FS.Stat(in.Path)
 	if err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
-	if mime := sniffImageMIME(data); mime != "" {
+	f, err := t.FS.Open(in.Path)
+	if err != nil {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+	}
+	defer f.Close()
+
+	head := make([]byte, 512)
+	n, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+	}
+	head = head[:n]
+	if mime := sniffImageMIME(head); mime != "" {
+		summary := fmt.Sprintf("[image %s, %d bytes]", mime, info.Size())
+		var blocks []agent.ContentBlock
+		if info.Size() <= maxReadImageBytes {
+			rest, rerr := io.ReadAll(io.LimitReader(f, maxReadImageBytes-int64(len(head))+1))
+			if rerr == nil && int64(len(head)+len(rest)) <= maxReadImageBytes {
+				full := append(append([]byte(nil), head...), rest...)
+				blocks = []agent.ContentBlock{
+					agent.TextBlock(summary),
+					agent.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(full)),
+				}
+			}
+		}
 		return agent.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
-			Content:    fmt.Sprintf("[image %s, %d bytes]", mime, len(data)),
+			Content:    summary,
+			Blocks:     blocks,
 			Locations:  []agent.Location{{Path: resolved, Action: "read"}},
 		}, nil
 	}
-	if isBinary(data) {
+	if isBinary(head) {
 		return agent.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
-			Content:    fmt.Sprintf("[binary file, %d bytes]", len(data)),
+			Content:    fmt.Sprintf("[binary file, %d bytes]", info.Size()),
 			Locations:  []agent.Location{{Path: resolved, Action: "read"}},
 		}, nil
 	}
 
-	lines := strings.Split(string(data), "\n")
 	start := 0
 	if in.Offset > 1 {
 		start = in.Offset - 1
 	}
-	if start > len(lines) {
-		start = len(lines)
-	}
 	limit := in.Limit
 	if limit <= 0 {
-		limit = 500
-	}
-	end := start + limit
-	if end > len(lines) {
-		end = len(lines)
+		limit = defaultReadLines
 	}
 
+	r := bufio.NewReader(io.MultiReader(bytes.NewReader(head), f))
 	var sb strings.Builder
-	for i := start; i < end; i++ {
-		fmt.Fprintf(&sb, "%d: %s\n", i+1, lines[i])
+	lineNo := 0
+	shown := 0
+	more := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		}
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSuffix(line, []byte{'\n'})
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			if lineNo >= start && shown < limit {
+				fmt.Fprintf(&sb, "%d: %s\n", lineNo+1, line)
+				shown++
+			} else if lineNo >= start+limit {
+				more++
+			}
+			lineNo++
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return agent.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
+		}
 	}
-	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (%d more lines)\n", len(lines)-end)
+	if more > 0 {
+		fmt.Fprintf(&sb, "... (%d more lines)\n", more)
 	}
 	return agent.ToolResult{
 		ToolCallID: call.ID,
@@ -135,7 +189,7 @@ func (t *GlobTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *GlobTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *GlobTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		Pattern string `json:"pattern"`
@@ -160,6 +214,9 @@ func (t *GlobTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolRe
 
 	var matches []string
 	err = t.FS.Walk(root, func(p string, isDir bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if isDir {
 			return nil
 		}
@@ -239,7 +296,7 @@ func (t *GrepTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *GrepTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *GrepTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
 	var in struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -252,7 +309,7 @@ func (t *GrepTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolRe
 	if strings.TrimSpace(in.Pattern) == "" {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "pattern is required", IsError: true}, nil
 	}
-	re, err := regexp.Compile(in.Pattern)
+	m, err := compileMatcher(in.Pattern)
 	if err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid regex: " + err.Error(), IsError: true}, nil
 	}
@@ -260,54 +317,26 @@ func (t *GrepTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolRe
 	if root == "" {
 		root = "."
 	}
-	base, err := t.FS.Resolve(root)
-	if err != nil {
-		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
-	}
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 100
 	}
-
-	var hits []string
-	var totalHits int
-	err = t.FS.Walk(root, func(p string, isDir bool) error {
-		if isDir {
-			return nil
-		}
-		rel, rerr := filepath.Rel(base, p)
-		if rerr != nil {
-			rel = p
-		}
-		rel = filepath.ToSlash(rel)
-		if in.Glob != "" && !matchGlob(in.Glob, rel) {
-			return nil
-		}
-		data, rerr := t.FS.ReadFile(p)
-		if rerr != nil || len(data) > 2<<20 || isBinary(data) {
-			return nil
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			if re.MatchString(line) {
-				totalHits++
-				if len(hits) < limit {
-					hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, i+1, line))
-				}
-			}
-		}
-		return nil
-	})
+	hits, truncated, err := grepFiles(ctx, t.FS, root, in.Glob, m, limit)
 	if err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
 	}
 	if len(hits) == 0 {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "(no matches)"}, nil
 	}
-	out := strings.Join(hits, "\n")
-	if totalHits > len(hits) {
-		out += fmt.Sprintf("\n... (%d more matches)", totalHits-len(hits))
+	lines := make([]string, len(hits))
+	for i, h := range hits {
+		lines[i] = h.text
 	}
-	out += fmt.Sprintf("\n(%d matches)", totalHits)
+	out := strings.Join(lines, "\n")
+	if truncated {
+		out += "\n... (limit reached)"
+	}
+	out += fmt.Sprintf("\n(%d matches)", len(hits))
 	return agent.ToolResult{ToolCallID: call.ID, Name: "grep", Content: out}, nil
 }
 
@@ -371,7 +400,7 @@ func (t *EditTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *EditTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *EditTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		OldText string `json:"old_text"`
@@ -393,9 +422,19 @@ func (t *EditTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolRe
 	if len(in.Edits) == 0 {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "old_text or edits is required", IsError: true}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+	}
+	info, err := t.FS.Stat(in.Path)
+	if err != nil {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
+	}
+	if info.Size() > maxEditFileBytes {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "file too large to edit", IsError: true}, nil
 	}
 	data, err := t.FS.ReadFile(in.Path)
 	if err != nil {
@@ -442,13 +481,19 @@ func (t *WriteTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t *WriteTool) Execute(_ context.Context, call agent.ToolCall) (agent.ToolResult, error) {
+func (t *WriteTool) Execute(ctx context.Context, call agent.ToolCall) (agent.ToolResult, error) {
 	var in struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
 		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
+	}
+	if len(in.Content) > maxWriteBytes {
+		return agent.ToolResult{ToolCallID: call.ID, Name: "write", Content: "content too large to write", IsError: true}, nil
 	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {

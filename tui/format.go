@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/agent"
 )
 
 // RenderMarkdown performs lightweight, zero-dependency terminal Markdown formatting.
@@ -182,6 +183,18 @@ func lastLinePreview(s string, maxCells int) string {
 		}
 	}
 	return ""
+}
+
+func formatRunUsage(res *agent.RunResult) string {
+	if res == nil {
+		return ""
+	}
+	usage := fmt.Sprintf("in %d", res.TotalUsage.InputTokens)
+	if res.TotalUsage.CacheReadTokens > 0 {
+		usage += fmt.Sprintf(" (cache %d)", res.TotalUsage.CacheReadTokens)
+	}
+	return fmt.Sprintf("%s · out %d · %d step(s) · %.1fs",
+		usage, res.TotalUsage.OutputTokens, res.Steps, res.Duration.Seconds())
 }
 
 func formatTokens(n int) string {

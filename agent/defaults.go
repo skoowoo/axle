@@ -10,69 +10,133 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
 
 const DefaultBaseInstructions = `You are a concise, capable autonomous agent.`
 
-const DefaultWorkspaceDiscipline = `Working discipline:
-- Explore with glob, grep, and read (never shell out to ls, find, cat, head, tail, sed, or grep); batch independent read-only calls in parallel.
-- Make complete, surgical edits: put all changes to the same file (including required imports) into a single edit call with exact, unique old_text; use write only for new files or full rewrites.
-- Fix root causes directly once clear from source and existing tests—do not create throwaway probe scripts when the bug is already evident; verify with the real test suite via bash.
-- Use bash only for builds, tests, git, or commands with no dedicated tool.`
-
-func hasWorkspaceTool(tools []ToolSpec) bool {
+func workspaceDisciplineForTools(tools []ToolSpec) string {
+	var hasRead, hasGlob, hasGrep, hasEdit, hasWrite, hasBash bool
 	for _, t := range tools {
 		switch t.Name {
-		case "read", "edit", "write", "glob", "grep", "bash":
+		case "read":
+			hasRead = true
+		case "glob":
+			hasGlob = true
+		case "grep":
+			hasGrep = true
+		case "edit":
+			hasEdit = true
+		case "write":
+			hasWrite = true
+		case "bash":
+			hasBash = true
+		}
+	}
+	var rules []string
+	var exploreTools []string
+	if hasGlob {
+		exploreTools = append(exploreTools, "glob")
+	}
+	if hasGrep {
+		exploreTools = append(exploreTools, "grep")
+	}
+	if hasRead {
+		exploreTools = append(exploreTools, "read")
+	}
+	if len(exploreTools) > 0 {
+		line := "- Explore files with " + strings.Join(exploreTools, ", ")
+		if hasBash {
+			line += " rather than shelling out to ls, find, cat, head, tail, sed, or grep"
+		}
+		line += "; batch independent read-only calls in parallel."
+		rules = append(rules, line)
+	}
+	if hasEdit && hasWrite {
+		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text; use write only for new files or full rewrites.")
+	} else if hasEdit {
+		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
+	}
+	if hasBash {
+		rules = append(rules, "- Use bash only for commands with no dedicated tool (scripts, builds, tests, git, or system utilities).")
+	}
+	if len(rules) == 0 {
+		return ""
+	}
+	return "<workspace_discipline>\n" + strings.Join(rules, "\n") + "\n</workspace_discipline>"
+}
+
+func hasToolNamed(tools []ToolSpec, name string) bool {
+	for _, t := range tools {
+		if t.Name == name {
 			return true
 		}
 	}
 	return false
 }
 
-// DefaultPromptComposer is a pure function assembling a cache-friendly two-zone SystemPrompt.
-// Callers can wrap it inside a custom PromptComposer to extend rather than rewrite defaults.
-func DefaultPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
-	var staticParts []string
-	if !s.ReplaceBase {
-		if strings.TrimSpace(s.BaseInstructions) != "" {
-			staticParts = append(staticParts, strings.TrimSpace(s.BaseInstructions))
-		}
-		if hasWorkspaceTool(s.Tools) {
-			staticParts = append(staticParts, DefaultWorkspaceDiscipline)
+// Join concatenates non-empty sections in canonical cache-stability order.
+func (ps PromptSections) Join() string {
+	var parts []string
+	for _, p := range []string{ps.Instructions, ps.Discipline, ps.Environment, ps.Project, ps.Skills} {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			parts = append(parts, trimmed)
 		}
 	}
-	if strings.TrimSpace(s.ProjectContext) != "" {
-		staticParts = append(staticParts, strings.TrimSpace(s.ProjectContext))
-	}
-	if len(s.Skills) > 0 {
-		var sb strings.Builder
-		sb.WriteString("<skills>\nAvailable skills (read their SKILL.md on demand when a task matches):\n")
-		for _, sk := range s.Skills {
-			fmt.Fprintf(&sb, "- %s (%s): %s\n", sk.Name, sk.Path, sk.Description)
-		}
-		sb.WriteString("</skills>")
-		staticParts = append(staticParts, sb.String())
-	}
+	return strings.Join(parts, "\n\n")
+}
 
-	var dynamicParts []string
-	if s.Cwd != "" {
+// DefaultPromptSections builds the individual static prompt sections from PromptState.
+// Custom PromptComposers can call this, override or clear any single section, and call Join().
+func DefaultPromptSections(s PromptState) PromptSections {
+	var sec PromptSections
+	sec.Instructions = strings.TrimSpace(s.Instructions)
+	sec.Discipline = workspaceDisciplineForTools(s.Tools)
+
+	if s.Cwd != "" || len(s.ExtraAllowedDirs) > 0 {
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "Working directory: %s", s.Cwd)
+		sb.WriteString("<environment>")
+		if s.Cwd != "" {
+			fmt.Fprintf(&sb, "\nWorking directory: %s", s.Cwd)
+		}
 		if len(s.ExtraAllowedDirs) > 0 {
 			fmt.Fprintf(&sb, "\nAdditional allowed directories: %s", strings.Join(s.ExtraAllowedDirs, ", "))
 		}
-		dynamicParts = append(dynamicParts, sb.String())
-	}
-	if strings.TrimSpace(s.HostInstructions) != "" {
-		dynamicParts = append(dynamicParts, strings.TrimSpace(s.HostInstructions))
+		sb.WriteString("\n</environment>")
+		sec.Environment = sb.String()
 	}
 
+	sec.Project = strings.TrimSpace(s.ProjectContext)
+
+	if len(s.Skills) > 0 {
+		var sb strings.Builder
+		if hasToolNamed(s.Tools, "load_skill") {
+			sb.WriteString("<skills>\nAvailable skills (call load_skill with the skill name on demand when a task matches):\n")
+		} else {
+			sb.WriteString("<skills>\nAvailable skills (read their SKILL.md on demand when a task matches):\n")
+		}
+		for _, sk := range s.Skills {
+			if sk.Path != "" {
+				fmt.Fprintf(&sb, "- %s (%s): %s\n", sk.Name, sk.Path, sk.Description)
+			} else {
+				fmt.Fprintf(&sb, "- %s: %s\n", sk.Name, sk.Description)
+			}
+		}
+		sb.WriteString("</skills>")
+		sec.Skills = sb.String()
+	}
+
+	return sec
+}
+
+// DefaultPromptComposer is a pure function assembling a cache-friendly SystemPrompt.
+// All session-stable sections live in StaticPrefix; per-turn dynamic reminders are
+// attached separately as ephemeral tail messages to keep both SystemPrompt and history cached.
+func DefaultPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
 	return SystemPrompt{
-		StaticPrefix:  strings.Join(staticParts, "\n\n"),
-		DynamicSuffix: strings.Join(dynamicParts, "\n\n"),
+		StaticPrefix: DefaultPromptSections(s).Join(),
 	}, nil
 }
 
@@ -112,7 +176,7 @@ func DefaultHistoryView(_ context.Context, records []Record) ([]Message, error) 
 		for _, r := range records {
 			emit(r)
 		}
-		return out, nil
+		return sanitizeHistory(out), nil
 	}
 
 	emit(records[lastCompact])
@@ -131,30 +195,126 @@ func DefaultHistoryView(_ context.Context, records []Record) ([]Message, error) 
 		}
 		emit(records[i])
 	}
-	return out, nil
+	return sanitizeHistory(out), nil
+}
+
+// sanitizeHistory repairs broken tool_call / tool_result pairings (e.g. after a crash
+// or partial persistence) so providers never reject resumed sessions with 400 errors.
+func sanitizeHistory(msgs []Message) []Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]Message, 0, len(msgs))
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role == RoleTool {
+			// Orphaned tool result without a preceding assistant tool_call turn.
+			continue
+		}
+		out = append(out, m)
+		if m.Role != RoleAssistant {
+			continue
+		}
+		calls := m.ToolCalls()
+		if len(calls) == 0 {
+			continue
+		}
+		expected := make(map[string]ToolCall, len(calls))
+		for _, c := range calls {
+			expected[c.ID] = c
+		}
+		seen := make(map[string]bool, len(calls))
+		var toolBlocks []ContentBlock
+		for i+1 < len(msgs) && msgs[i+1].Role == RoleTool {
+			i++
+			for _, b := range msgs[i].Blocks {
+				if b.Type == BlockToolResult && b.ToolResult != nil {
+					if _, ok := expected[b.ToolResult.ToolCallID]; ok && !seen[b.ToolResult.ToolCallID] {
+						seen[b.ToolResult.ToolCallID] = true
+						toolBlocks = append(toolBlocks, b)
+					}
+				}
+			}
+		}
+		for _, c := range calls {
+			if !seen[c.ID] {
+				tr := ToolResult{
+					ToolCallID: c.ID,
+					Name:       c.Name,
+					Content:    "[tool execution interrupted]",
+					IsError:    true,
+				}
+				toolBlocks = append(toolBlocks, ContentBlock{Type: BlockToolResult, ToolResult: &tr})
+			}
+		}
+		if len(toolBlocks) > 0 {
+			out = append(out, Message{
+				Role:      RoleTool,
+				Blocks:    toolBlocks,
+				CreatedAt: m.CreatedAt,
+			})
+		}
+	}
+	return out
+}
+
+func estimateTextTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	ascii := 0
+	nonASCII := 0
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			ascii++
+			i++
+		} else {
+			_, sz := utf8.DecodeRuneInString(s[i:])
+			nonASCII++
+			i += sz
+		}
+	}
+	// ~4 ASCII chars per token; ~1.5 tokens per CJK/non-ASCII rune.
+	return ascii/4 + (nonASCII*3+1)/2
+}
+
+func estimateToolsTokens(tools []ToolSpec) int {
+	tokens := 0
+	for _, t := range tools {
+		tokens += estimateTextTokens(t.Name) + estimateTextTokens(t.Description) + len(t.InputSchema)/4 + 16
+	}
+	return tokens
 }
 
 func DefaultTokenEstimator(sys SystemPrompt, msgs []Message, last Usage) int {
-	chars := len(sys.StaticPrefix) + len(sys.DynamicSuffix)
+	tokens := estimateTextTokens(sys.StaticPrefix) + estimateTextTokens(sys.DynamicSuffix)
 	for _, m := range msgs {
 		for _, b := range m.Blocks {
-			chars += len(b.Text) + len(b.Thought)
+			tokens += estimateTextTokens(b.Text) + estimateTextTokens(b.Thought)
 			if b.ToolCall != nil {
-				chars += len(b.ToolCall.Name) + len(b.ToolCall.Input)
+				tokens += estimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4 + 8
 			}
 			if b.ToolResult != nil {
-				chars += len(b.ToolResult.Content)
+				if len(b.ToolResult.Blocks) > 0 {
+					for _, tb := range b.ToolResult.Blocks {
+						tokens += estimateTextTokens(tb.Text)
+						if tb.Type == BlockImage {
+							tokens += 1000
+						}
+					}
+				} else {
+					tokens += estimateTextTokens(b.ToolResult.Content)
+				}
 			}
 			if b.Type == BlockImage {
-				chars += 4000
+				tokens += 1000
 			}
 		}
 	}
-	heuristic := chars / 4
-	if last.InputTokens > heuristic {
-		return last.InputTokens
+	if prompt := last.PromptTokens(); prompt > tokens {
+		return prompt
 	}
-	return heuristic
+	return tokens
 }
 
 func loadProjectContext(cwd string) string {

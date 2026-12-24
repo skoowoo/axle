@@ -3,12 +3,80 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/skoowoo/axle/agent"
 )
+
+// EndpointConfig holds API credentials and optional base URL for one LLM provider.
+type EndpointConfig struct {
+	APIKey  string
+	BaseURL string
+	Model   string // optional default model (used by OpenAI-compatible endpoints)
+}
+
+// RouterConfig is a pure-Go provider configuration (independent of CLI TOML files)
+// used by BuildRouter and runtime.Open.
+type RouterConfig struct {
+	DefaultModel string
+	HTTPClient   *http.Client
+	DeepSeek     EndpointConfig
+	Anthropic    EndpointConfig
+	OpenAI       EndpointConfig
+	Google       EndpointConfig
+	Compat       EndpointConfig
+}
+
+// BuildRouter constructs a Router with all providers that have credentials/endpoints set.
+func BuildRouter(cfg RouterConfig) *Router {
+	defaultProv, _, _ := strings.Cut(cfg.DefaultModel, "/")
+	if defaultProv == "" {
+		defaultProv = "deepseek"
+	}
+	r := NewRouter(defaultProv)
+	if cfg.DeepSeek.APIKey != "" {
+		r.Register(NewDeepSeek(DeepSeekConfig{
+			APIKey:  cfg.DeepSeek.APIKey,
+			BaseURL: cfg.DeepSeek.BaseURL,
+			Client:  cfg.HTTPClient,
+		}))
+	}
+	if cfg.Anthropic.APIKey != "" {
+		r.Register(NewAnthropic(AnthropicConfig{
+			APIKey:  cfg.Anthropic.APIKey,
+			BaseURL: cfg.Anthropic.BaseURL,
+			Client:  cfg.HTTPClient,
+		}))
+	}
+	if cfg.OpenAI.APIKey != "" {
+		r.Register(NewOpenAI(OpenAIConfig{
+			ProviderID: "openai",
+			APIKey:     cfg.OpenAI.APIKey,
+			BaseURL:    cfg.OpenAI.BaseURL,
+			Client:     cfg.HTTPClient,
+		}))
+	}
+	if cfg.Google.APIKey != "" {
+		r.Register(NewGemini(GeminiConfig{
+			APIKey:  cfg.Google.APIKey,
+			BaseURL: cfg.Google.BaseURL,
+			Client:  cfg.HTTPClient,
+		}))
+	}
+	if cfg.Compat.BaseURL != "" {
+		r.Register(NewOpenAI(OpenAIConfig{
+			ProviderID:   "compat",
+			APIKey:       cfg.Compat.APIKey,
+			BaseURL:      cfg.Compat.BaseURL,
+			DefaultModel: cfg.Compat.Model,
+			Client:       cfg.HTTPClient,
+		}))
+	}
+	return r
+}
 
 // Router dispatches "provider/model" (and optional aliases) to registered providers.
 type Router struct {
@@ -116,7 +184,38 @@ func (r *Router) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
 	return out, nil
 }
 
+// LookupPresetModel resolves static model metadata without making any network requests.
+func (r *Router) LookupPresetModel(spec string) (agent.ModelInfo, bool) {
+	p, modelID, err := r.Resolve(spec)
+	if err != nil {
+		return agent.ModelInfo{}, false
+	}
+	type presetLister interface {
+		PresetModels() []agent.ModelInfo
+	}
+	pl, ok := p.(presetLister)
+	if !ok {
+		return agent.ModelInfo{}, false
+	}
+	provID := p.ID()
+	for _, m := range pl.PresetModels() {
+		id := m.ID
+		if !strings.Contains(id, "/") {
+			id = provID + "/" + id
+		}
+		if m.ID == modelID || id == spec || id == provID+"/"+modelID {
+			m.ID = id
+			m.Provider = provID
+			return m, true
+		}
+	}
+	return agent.ModelInfo{}, false
+}
+
 func (r *Router) LookupModel(ctx context.Context, spec string) (agent.ModelInfo, bool) {
+	if info, ok := r.LookupPresetModel(spec); ok && info.ContextWindow > 0 {
+		return info, true
+	}
 	models, err := r.ListModels(ctx)
 	if err != nil {
 		return agent.ModelInfo{}, false

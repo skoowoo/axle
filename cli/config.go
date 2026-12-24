@@ -11,6 +11,7 @@ import (
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skills"
 )
 
 type Config = axlecfg.Config
@@ -49,10 +50,9 @@ type BuildAgentParams struct {
 	SkillsDirs       []string
 	Model            string
 	Reasoning        agent.ReasoningEffort
-	PermissionMode   permission.Mode
-	HostInstructions string
-	ReplaceBase      bool
-	MCPServers       []mcpclient.ServerConfig
+	PermissionMode permission.Mode
+	Instructions   string
+	MCPServers     []mcpclient.ServerConfig
 	Approver         agent.Approver
 	Sink             agent.EventSink
 }
@@ -62,22 +62,22 @@ func BuildAgent(ctx context.Context, p BuildAgentParams) (*agent.Agent, *provide
 	if p.Config.DataDir != "" {
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
 	}
+	skillDirs := DefaultSkillDirs(p.Cwd, p.SkillsDirs...)
 	rt, err := runtime.Open(ctx, runtime.Config{
-		Version:              p.Version,
-		ModelConfig:          p.Config,
-		Cwd:                  p.Cwd,
-		ExtraAllowedDirs:     p.ExtraDirs,
-		ScanDefaultSkillDirs: true,
-		SkillDirs:            p.SkillsDirs,
-		Model:                p.Model,
-		Reasoning:            p.Reasoning,
-		Permission:           p.PermissionMode,
-		HostInstructions:     p.HostInstructions,
-		ReplaceBase:          p.ReplaceBase,
-		MCPServers:           MergeMCPServers(p.Config.MCPServers, p.MCPServers),
-		Approver:             p.Approver,
-		Sink:                 p.Sink,
-		SessionDir:           sessionDir,
+		Version:          p.Version,
+		RouterConfig:     p.Config.RouterConfig(nil),
+		Cwd:              p.Cwd,
+		ExtraAllowedDirs: p.ExtraDirs,
+		ReadOnlyDirs:     skillDirs,
+		SkillSource:      skills.NewDirSource(skillDirs...),
+		Model:            p.Model,
+		Reasoning:        p.Reasoning,
+		Permission:   p.PermissionMode,
+		Instructions: p.Instructions,
+		MCPServers:   MergeMCPServers(p.Config.MCPServers, p.MCPServers),
+		Approver:         p.Approver,
+		Sink:             p.Sink,
+		SessionDir:       sessionDir,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, err

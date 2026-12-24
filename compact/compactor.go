@@ -36,9 +36,10 @@ Be concise and factual.`
 
 // SummaryCompactor summarizes history using a configurable Provider and Model.
 type SummaryCompactor struct {
-	Provider agent.Provider
-	Model    string
-	Prompt   string
+	Provider      agent.Provider
+	Model         string
+	Prompt        string
+	MaxInputChars int // optional cap on transcript length sent to the summary model
 }
 
 func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState) (agent.CompactOutput, error) {
@@ -54,36 +55,68 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 		prompt = defaultCompactPrompt
 	}
 
-	var transcript strings.Builder
+	maxChars := c.MaxInputChars
+	if maxChars <= 0 {
+		if state.ContextWindow > 0 {
+			maxChars = state.ContextWindow * 2
+		} else {
+			maxChars = 160_000
+		}
+		if maxChars < 16_000 {
+			maxChars = 16_000
+		}
+		if maxChars > 400_000 {
+			maxChars = 400_000
+		}
+	}
+
+	var sections []string
 	for _, r := range state.Records {
 		if r.Kind == agent.RecordCompact && r.Summary != "" {
-			transcript.WriteString("[Previous summary]\n" + r.Summary + "\n\n")
+			sections = append(sections, "[Previous summary]\n"+r.Summary+"\n")
 			continue
 		}
 		if r.Kind != agent.RecordMessage || r.Message == nil {
 			continue
 		}
-		fmt.Fprintf(&transcript, "[%s]\n", r.Message.Role)
+		var sec strings.Builder
+		fmt.Fprintf(&sec, "[%s]\n", r.Message.Role)
 		for _, b := range r.Message.Blocks {
 			switch b.Type {
 			case agent.BlockText:
-				transcript.WriteString(b.Text + "\n")
+				sec.WriteString(b.Text + "\n")
+			case agent.BlockImage:
+				mime := b.MimeType
+				if mime == "" {
+					mime = "image"
+				}
+				fmt.Fprintf(&sec, "[attached %s]\n", mime)
 			case agent.BlockToolCall:
 				if b.ToolCall != nil {
-					fmt.Fprintf(&transcript, "tool_call %s(%s)\n", b.ToolCall.Name, string(b.ToolCall.Input))
+					inp := string(b.ToolCall.Input)
+					if len(inp) > 1000 {
+						inp = inp[:1000] + "...[truncated]"
+					}
+					fmt.Fprintf(&sec, "tool_call %s(%s)\n", b.ToolCall.Name, inp)
 				}
 			case agent.BlockToolResult:
 				if b.ToolResult != nil {
-					content := b.ToolResult.Content
+					content := b.ToolResult.TextContent()
 					if len(content) > 1000 {
 						content = content[:1000] + "...[truncated]"
 					}
-					fmt.Fprintf(&transcript, "tool_result %s: %s\n", b.ToolResult.Name, content)
+					if b.ToolResult.HasImages() {
+						content += " [with image output]"
+					}
+					fmt.Fprintf(&sec, "tool_result %s: %s\n", b.ToolResult.Name, content)
 				}
 			}
 		}
-		transcript.WriteByte('\n')
+		sections = append(sections, sec.String())
 	}
+
+	// Keep the most recent sections within maxChars (preserving any leading previous summary if present).
+	transcript := fitTranscriptBudget(sections, maxChars)
 
 	stream, err := c.Provider.Stream(ctx, agent.ModelRequest{
 		Model: model,
@@ -91,7 +124,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 			StaticPrefix: prompt,
 		},
 		Messages: []agent.Message{
-			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock(transcript.String())}},
+			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock(transcript)}},
 		},
 		MaxTokens: 2048,
 	})
@@ -101,6 +134,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 	defer stream.Close()
 
 	var sb strings.Builder
+	var usage agent.Usage
 	for {
 		ev, err := stream.Next()
 		if errors.Is(err, io.EOF) {
@@ -109,12 +143,52 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state agent.CompactState
 		if err != nil {
 			return agent.CompactOutput{}, err
 		}
-		if ev.Type == agent.ModelEventTextDelta {
+		switch ev.Type {
+		case agent.ModelEventTextDelta:
 			sb.WriteString(ev.Delta)
+		case agent.ModelEventUsage:
+			if ev.Usage != nil {
+				usage.Add(*ev.Usage)
+			}
 		}
+	}
+	var usagePtr *agent.Usage
+	if usage.Total() > 0 {
+		u := usage
+		usagePtr = &u
 	}
 	return agent.CompactOutput{
 		Summary: strings.TrimSpace(sb.String()),
+		Usage:   usagePtr,
 		Meta:    map[string]any{"compactor": "summary", "model": model},
 	}, nil
+}
+
+func fitTranscriptBudget(sections []string, maxChars int) string {
+	total := 0
+	for _, s := range sections {
+		total += len(s) + 1
+	}
+	if total <= maxChars {
+		return strings.Join(sections, "\n")
+	}
+	// Preserve most recent sections within budget, adding an omission marker at the front.
+	var kept []string
+	used := 64
+	for i := len(sections) - 1; i >= 0; i-- {
+		s := sections[i]
+		if len(s) > maxChars-used {
+			if len(kept) == 0 {
+				kept = append(kept, s[len(s)-(maxChars-used):])
+			}
+			break
+		}
+		kept = append(kept, s)
+		used += len(s) + 1
+	}
+	// Reverse kept back to chronological order.
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	return "[Earlier messages omitted to fit compaction budget]\n\n" + strings.Join(kept, "\n")
 }

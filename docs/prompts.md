@@ -1,112 +1,103 @@
 # Prompt 管理与定制
 
-Axle 将 System Prompt 划分为 **稳定前缀** 与 **动态后缀** 两个区域，在保证高可定制性的同时，最大化 Anthropic / DeepSeek / OpenAI / Gemini 的 Prompt Caching 命中率。
+Axle 把发给模型的指令分成两类，分别放在不同位置，目的是**最大化 Prompt Cache 命中率**：
+
+- **静态系统提示词（`SystemPrompt.StaticPrefix`）**：整个会话保持不变的内容，放进 System Prompt，跨轮次复用缓存。
+- **动态上下文（`<system-reminder>`）**：每轮可能变化的内容（如本轮临时要求、记忆/RAG 召回），作为一条**不落盘的临时消息**附在请求末尾——既让模型看到，又不会把前面的 System Prompt 和历史对话缓存冲掉。
 
 ---
 
-## 1. 双区结构（Prompt Cache 友好）
+## 1. 静态 System Prompt 的 5 个段落
 
-`agent.SystemPrompt` 包含两个字段：
+默认组装器 `agent.DefaultPromptComposer` 会调用 `agent.DefaultPromptSections(state)`，按稳定度从高到低依次拼出 5 个**彼此独立**的段落，全部放入 `StaticPrefix`（哪一项有配置就生成哪一段，互不依赖）：
 
-```go
-type SystemPrompt struct {
-    StaticPrefix  string // 跨轮次稳定内容（自动标记缓存断点）
-    DynamicSuffix string // 每轮可能变化的内容（放在缓存断点之后）
-}
-```
-
-使用默认组装器 `agent.DefaultPromptComposer` 时，各段内容按固定顺序拼装：
-
-| 区域 | 段落 | 来源 | 说明 |
+| 顺序 | 段落（`PromptSections` 字段） | 决定因素 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **`StaticPrefix`** | 1. 基础指令 | `WithBaseInstructions`（默认 `agent.DefaultBaseInstructions`） | `ReplaceBase=true` 时跳过 |
-| | 2. 工作区工具纪律 | `agent.DefaultWorkspaceDiscipline` | **仅当注册了内置文件/shell 工具**且 `ReplaceBase=false` 时自动注入 |
-| | 3. 项目上下文 | `WithProjectContext`（默认读取 `cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`） | 传 `WithProjectContext(nil)` 可关闭 |
-| | 4. Skills 索引 | `WithSkillSource` | 仅注入 `name`、`path`、`description`（懒加载，按需读取 `SKILL.md`） |
-| **`DynamicSuffix`** | 5. 工作目录声明 | `WithCwd` / `WithExtraAllowedDirs` | 仅在设置了 `cwd` 时注入 |
-| | 6. 宿主指令 | `WithHostInstructions` 或每轮 `RunInput.HostInstructions` | 适合每轮动态变化的业务指令 |
+| 1 | `Instructions` | `WithInstructions` | 角色与静态业务指令（默认 `agent.DefaultBaseInstructions`） |
+| 2 | `Discipline` | 已注册的内置工作区工具 | 按已注册的 `read`/`glob`/`grep`/`edit`/`write`/`bash` 生成 `<workspace_discipline>`；未注册则为空 |
+| 3 | `Environment` | `WithCwd` / `WithExtraAllowedDirs` | 生成 `<environment>` 声明工作目录与额外目录；未配置目录则为空 |
+| 4 | `Project` | `WithProjectContext` | 项目级上下文（默认在设置了 `Cwd` 时读取 `AGENTS.md` 或 `CLAUDE.md`）；传 `WithProjectContext(nil)` 可关闭 |
+| 5 | `Skills` | `WithSkillSource` | 生成 `<skills>` 列出可用技能名称与简介，按需读取完整 `SKILL.md`；未配置则为空 |
 
-> 如果你构建的是纯业务 Agent（未注册 `read`/`edit`/`write`/`glob`/`grep`/`bash`），Axle **不会**注入无关的文件工具纪律。
+### 为什么动态上下文不写进 System Prompt？
+
+大模型的前缀缓存按 `Tools → System → 历史消息` 的顺序匹配。如果每轮都在 System Prompt 里塞入不同的时间或记忆召回，排在后面的整段历史消息缓存都会全部失效。
+
+因此 Axle 默认将 `RunInput.Instructions`（单轮临时要求）和 `WithContextProvider`（动态记忆/RAG）合并为 `<system-reminder>`，只在发请求时临时挂在消息列表最后：
+- **不写入会话存储**，下一轮不会残留过期提醒；
+- **保护缓存前缀**：前面的 `Tools + System + 历史消息` 保持字节级一致（Anthropic 也会自动把消息缓存断点打在 `<system-reminder>` 之前）。
 
 ---
 
 ## 2. 常见使用方式
 
-### 方式 A：追加或替换指令（最常用）
+### 方式 A：设置静态角色与业务指令（最常用）
 
 ```go
-// 保留默认基础指令，追加宿主/业务说明（推荐）
+// 替换默认的极简基础指令（DefaultBaseInstructions），放入 StaticPrefix 首位。
+// 工具使用规范、工作目录、项目上下文和 Skills 会继续按需自动保留。
 ag, _ := agent.New(
     agent.WithProvider(router),
-    agent.WithHostInstructions("你是一名 Go 代码审查助手，只指出实际 bug 与并发风险。", false),
-)
-
-// 完全替换默认基础指令与工具纪律
-ag, _ := agent.New(
-    agent.WithProvider(router),
-    agent.WithHostInstructions("你只输出 JSON。", true),
+    agent.WithInstructions("你是一名 Go 代码审查助手，只指出实际 bug 与并发风险。"),
 )
 ```
 
-CLI 对应参数：
-- `--append-system-prompt-file <path>`：追加宿主指令（保留默认基础指令）。
-- `--system-prompt-file <path>`：完全替换基础指令。
+在 `runtime.Config` 中对应 `Instructions`；CLI 中对应 `--system-prompt-file`。
 
-### 方式 B：按轮动态更新指令（无需重建 Agent）
-
-在多轮对话或长连接宿主（如 ACP）中，可在每轮 `RunInput` 单独覆盖本轮的宿主指令：
+### 方式 B：注入动态记忆与单轮临时要求
 
 ```go
-replace := false
+// 动态记忆 / RAG / 实时状态（自动作为临时 <system-reminder> 挂在请求末尾）
+ag, _ := agent.New(
+    agent.WithProvider(router),
+    agent.WithContextProvider(agent.ContextProviderFunc(func(ctx context.Context, st agent.ContextState) (string, error) {
+        return "<memory>\n用户偏好简洁中文回答。\n</memory>", nil
+    })),
+)
+
+// 单轮临时要求（仅本轮生效，不落盘，不改变 System Prompt）
 _, err := ag.Run(ctx, agent.RunInput{
-    SessionID:        sid,
-    Blocks:           []agent.ContentBlock{agent.TextBlock("检查当前变更")},
-    HostInstructions: "本轮任务仅输出 3 条以内要点。",
-    ReplaceBase:      &replace,
+    SessionID:    sid,
+    Blocks:       []agent.ContentBlock{agent.TextBlock("检查当前变更")},
+    Instructions: "本轮回答控制在 3 条以内。",
 })
 ```
 
-ACP 协议中同样支持在 `session/new`、`session/load` 与 `session/prompt` 的 `_meta.instructions` / `_meta.replaceBase` 中传入。
-
 ### 方式 C：关闭或自定义项目上下文（`AGENTS.md`）
 
-默认会自动读取 `cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`。在无磁盘/纯内存/多租户服务端场景下，可以关闭或替换为自定义来源：
-
 ```go
-// 彻底关闭磁盘读取
+// 关闭自动读取磁盘上的 AGENTS.md / CLAUDE.md
 agent.WithProjectContext(nil)
 
-// 从数据库或内存注入项目上下文
+// 改为从数据库或内存加载
 agent.WithProjectContext(agent.ProjectContextFunc(func(ctx context.Context, cwd string) string {
     return "<project_context>\nRepo rules from DB...\n</project_context>"
 }))
 ```
 
-### 方式 D：包裹默认组装器（Decorator 模式）
+### 方式 D：单独修改或关闭某一段（`DefaultPromptSections`）
 
-`agent.DefaultPromptComposer` 是公开的纯函数（无隐式磁盘 IO）。你可以直接包裹它来扩展，而无需重写整套逻辑：
+不需要重写整套组装逻辑，拿到默认 5 个段落后直接改写或清空其中任意一段即可：
 
 ```go
-agent.WithPromptComposer(agent.PromptComposerFunc(func(ctx context.Context, s agent.PromptState) (agent.SystemPrompt, error) {
-    sp, err := agent.DefaultPromptComposer(ctx, s)
-    if err != nil {
-        return sp, err
-    }
-    // 把动态时间放在 DynamicSuffix，不破坏 StaticPrefix 缓存
-    sp.DynamicSuffix += "\n\nCurrent time: " + time.Now().Format(time.RFC3339)
-    return sp, nil
+agent.WithPromptComposer(agent.PromptComposerFunc(func(_ context.Context, s agent.PromptState) (agent.SystemPrompt, error) {
+    sec := agent.DefaultPromptSections(s)
+    sec.Discipline = "" // 仅关闭内置工具使用规范，其余段落保持不变
+    return agent.SystemPrompt{
+        StaticPrefix: sec.Join(),
+    }, nil
 }))
 ```
 
 ### 方式 E：完全接管组装
 
-如果默认分层不适合你的场景，直接传入自定义 `PromptComposer` 即可完全掌控 `StaticPrefix` 和 `DynamicSuffix` 的生成逻辑；`PromptState` 中会提供 `Tools`、`Skills`、`ProjectContext`、`Cwd` 与 `Meta` 供任意组合。
+如果默认分段不符合你的需求，直接传入自定义 `PromptComposer` 返回任意 `SystemPrompt` 即可。
 
 ---
 
 ## 3. Agent Skills（按需加载）
 
-Skills 用于存放“做特定任务才需要”的指令与脚本，避免撑爆常驻 System Prompt：
+Skills 用来存放“只有特定任务才用得到”的操作指南和脚本，避免把所有说明一次性塞进 System Prompt：
 
 ```go
 agent.WithSkillSource(
@@ -114,4 +105,4 @@ agent.WithSkillSource(
 )
 ```
 
-启动时只将每个 `SKILL.md` 的 frontmatter（`name` / `description`）注入 `StaticPrefix`；当任务匹配时，模型再按需读取完整 `SKILL.md`。你也可以实现 `agent.SkillSource` 接口，从 `embed.FS` 或数据库提供 Skills。
+启动时只把每个 `SKILL.md` 的 `name` 和 `description` 写进 `<skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取完整 `SKILL.md` 和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")` 或 `skills.NewStaticSource(...)` 直接从内存或二进制内嵌文件加载，无需本地磁盘目录。

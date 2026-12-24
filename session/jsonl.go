@@ -2,10 +2,12 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,6 +76,10 @@ func (s *JSONLStore) appendUnlocked(sessionID string, rec agent.Record) error {
 		return err
 	}
 	defer f.Close()
+	if err := lockFile(f); err != nil {
+		return err
+	}
+	defer unlockFile(f)
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -94,22 +100,86 @@ func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]agent.Record, 
 		return nil, err
 	}
 	defer f.Close()
+	if err := lockFile(f); err != nil {
+		return nil, err
+	}
+	defer unlockFile(f)
 
 	var out []agent.Record
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		lineBytes, err := r.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			line := bytes.TrimSpace(lineBytes)
+			if len(line) > 0 {
+				var rec agent.Record
+				if uerr := json.Unmarshal(line, &rec); uerr != nil {
+					return nil, fmt.Errorf("corrupt session %s: %w", sessionID, uerr)
+				}
+				out = append(out, rec)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Repair drops any unparseable lines (e.g. a truncated trailing line after a crash)
+// and rewrites the session file atomically, returning how many lines were removed.
+func (s *JSONLStore) Repair(sessionID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.path(sessionID)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return 0, err
+	}
+	var kept [][]byte
+	dropped := 0
+	for _, raw := range bytes.Split(data, []byte{'\n'}) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
 			continue
 		}
 		var rec agent.Record
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("corrupt session %s: %w", sessionID, err)
+		if json.Unmarshal(line, &rec) != nil {
+			dropped++
+			continue
 		}
-		out = append(out, rec)
+		kept = append(kept, line)
 	}
-	return out, sc.Err()
+	if dropped == 0 {
+		return 0, nil
+	}
+	var out bytes.Buffer
+	for _, line := range kept {
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	tmp, err := os.CreateTemp(s.dir, ".axle-repair-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(out.Bytes()); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, err
+	}
+	return dropped, os.Rename(tmpName, p)
 }
 
 type SessionSummary struct {
@@ -171,20 +241,24 @@ func (s *JSONLStore) firstUserPreview(sessionID string) string {
 		return ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 16*1024), 4<<20)
-	for sc.Scan() {
-		var rec agent.Record
-		if json.Unmarshal(sc.Bytes(), &rec) != nil {
-			continue
-		}
-		if rec.Kind == agent.RecordMessage && rec.Message != nil && rec.Message.Role == agent.RoleUser {
-			text := strings.Join(strings.Fields(rec.Message.Text()), " ")
-			r := []rune(text)
-			if len(r) > 64 {
-				return string(r[:64]) + "…"
+	r := bufio.NewReaderSize(f, 16*1024)
+	for {
+		lineBytes, err := r.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			var rec agent.Record
+			if json.Unmarshal(bytes.TrimSpace(lineBytes), &rec) == nil {
+				if rec.Kind == agent.RecordMessage && rec.Message != nil && rec.Message.Role == agent.RoleUser {
+					text := strings.Join(strings.Fields(rec.Message.Text()), " ")
+					runes := []rune(text)
+					if len(runes) > 64 {
+						return string(runes[:64]) + "…"
+					}
+					return text
+				}
 			}
-			return text
+		}
+		if err != nil {
+			break
 		}
 	}
 	return ""

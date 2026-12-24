@@ -7,53 +7,64 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/skoowoo/axle/agent"
 	"github.com/skoowoo/axle/compact"
-	"github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/sandbox"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/skills"
 	"github.com/skoowoo/axle/tool"
 )
 
 // Config is the host-facing assembly input for one Agent.
 type Config struct {
-	Version     string
-	Provider    agent.Provider
-	ModelConfig config.Config
-	HTTPClient  *http.Client
-	Model       string
-	Reasoning   agent.ReasoningEffort
+	Version      string
+	Provider     agent.Provider
+	RouterConfig provider.RouterConfig
+	Model        string
+	Reasoning    agent.ReasoningEffort
 
 	Cwd              string
 	ExtraAllowedDirs []string
+	ReadOnlyDirs     []string
 	FS               sandbox.FS
 	WrapFS           func(sandbox.FS) sandbox.FS
 	Exec             sandbox.Exec
 	Env              []string
 
-	SkillSource          agent.SkillSource
-	ScanDefaultSkillDirs bool
-	SkillDirs            []string
-	ExtraTools           []agent.Tool
-	MCPServers           []mcpclient.ServerConfig
+	// Built-in workspace tools (read, glob, grep, edit, write, bash) are enabled by default.
+	DisableBuiltins bool
+	DisableBash     bool
+
+	// ProjectContext controls AGENTS.md / CLAUDE.md loading from Cwd (enabled by default).
+	// Set DisableProjectContext to true to skip automatic disk reads, or supply ProjectContext
+	// to load instructions from a custom source (e.g. DB or memory).
+	ProjectContext        agent.ProjectContextSource
+	DisableProjectContext bool
+
+	SkillSource agent.SkillSource
+	ExtraTools  []agent.Tool
+	MCPServers  []mcpclient.ServerConfig
+	MCPOptions  mcpclient.ConnectOptions
 
 	SessionStore agent.SessionStore
 	SessionDir   string
 
 	Permission       permission.Mode
+	PermissionPolicy agent.PermissionPolicy // if set, takes precedence over Permission mode
 	Approver         agent.Approver
-	HostInstructions string
-	ReplaceBase      bool
+	Instructions     string // if non-empty, replaces DefaultBaseInstructions in StaticPrefix
 	Sink             agent.EventSink
+
+	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
+	// any low-level agent.Option (e.g. WithContextProvider, WithCompactor, WithStopCondition,
+	// WithToolInterceptor) without abandoning runtime.Open.
+	AgentOptions []agent.Option
 }
 
 // Runtime is an assembled Agent plus the resources Open created.
@@ -61,6 +72,7 @@ type Runtime struct {
 	Agent  *agent.Agent
 	Router *provider.Router
 	Store  agent.SessionStore
+	MCP    *mcpclient.Manager
 	jsonl  *session.JSONLStore
 	close  func()
 }
@@ -81,17 +93,18 @@ func (r *Runtime) Close() {
 }
 
 // Open builds an Agent from host-supplied config. It does not read
-// ~/.config/axle or scan home skill directories unless asked.
+// ~/.config/axle or scan home skill directories, and performs no network
+// model-list requests during startup.
 func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 	cwd := strings.TrimSpace(cfg.Cwd)
-	if cwd == "" {
+	if cwd == "" && !cfg.DisableBuiltins {
 		cwd, _ = os.Getwd()
 	}
 
 	prov := cfg.Provider
 	var router *provider.Router
 	if prov == nil {
-		router = config.BuildRouterWithClient(cfg.ModelConfig, cfg.HTTPClient)
+		router = provider.BuildRouter(cfg.RouterConfig)
 		prov = router
 	} else if r, ok := cfg.Provider.(*provider.Router); ok {
 		router = r
@@ -99,11 +112,12 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" || model == "default" {
-		model = cfg.ModelConfig.DefaultModel
+		model = cfg.RouterConfig.DefaultModel
 	}
 	contextWindow := 200_000
 	if router != nil {
-		if info, ok := router.LookupModel(ctx, model); ok && info.ContextWindow > 0 {
+		// Use static preset lookup (zero network latency on startup).
+		if info, ok := router.LookupPresetModel(model); ok && info.ContextWindow > 0 {
 			contextWindow = info.ContextWindow
 		}
 	}
@@ -119,33 +133,35 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		store = jsonl
 	}
 
-	allowDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
-	skillSrc := cfg.SkillSource
-	if cfg.ScanDefaultSkillDirs {
-		skillDirs := config.DefaultSkillDirs(cwd, cfg.SkillDirs...)
-		allowDirs = append(allowDirs, skillDirs...)
-		if skillSrc == nil {
-			skillSrc = skills.NewDirSource(skillDirs...)
+	rwDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
+	var tools []agent.Tool
+	if !cfg.DisableBuiltins {
+		roDirs := append([]string(nil), cfg.ReadOnlyDirs...)
+		if cfg.SkillSource != nil {
+			roDirs = append(roDirs, skillDirsFromSource(ctx, cfg.SkillSource)...)
 		}
-	}
-	if skillSrc != nil {
-		allowDirs = append(allowDirs, skillDirsFromSource(ctx, skillSrc)...)
-	}
 
-	var fs sandbox.FS = cfg.FS
-	if fs == nil {
-		fs = sandbox.NewLocalFS(cwd, allowDirs...)
-	}
-	if cfg.WrapFS != nil {
-		fs = cfg.WrapFS(fs)
-	}
+		var fs sandbox.FS = cfg.FS
+		if fs == nil {
+			localFS := sandbox.NewLocalFS(cwd, rwDirs...)
+			if len(roDirs) > 0 {
+				localFS.WithReadOnlyDirs(roDirs...)
+			}
+			fs = localFS
+		}
+		if cfg.WrapFS != nil {
+			fs = cfg.WrapFS(fs)
+		}
 
-	execRunner := cfg.Exec
-	if execRunner == nil {
-		execRunner = &sandbox.LocalExec{DefaultCwd: cwd, BaseEnv: cfg.Env}
+		var bashExec sandbox.Exec
+		if !cfg.DisableBash {
+			bashExec = cfg.Exec
+			if bashExec == nil {
+				bashExec = &sandbox.LocalExec{DefaultCwd: cwd, BaseEnv: cfg.Env}
+			}
+		}
+		tools = tool.DefaultBuiltins(fs, bashExec)
 	}
-
-	tools := tool.DefaultBuiltins(fs, execRunner)
 	if len(cfg.ExtraTools) > 0 {
 		tools = append(tools, cfg.ExtraTools...)
 	}
@@ -156,17 +172,26 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		agent.WithContextWindow(contextWindow),
 		agent.WithReasoning(cfg.Reasoning),
 		agent.WithCwd(cwd),
-		agent.WithExtraAllowedDirs(allowDirs...),
-		agent.WithHostInstructions(cfg.HostInstructions, cfg.ReplaceBase),
+		agent.WithExtraAllowedDirs(rwDirs...),
 		agent.WithTools(tools...),
 		agent.WithCompactTrigger(compact.ThresholdTrigger(0.80)),
 		agent.WithCompactor(&compact.SummaryCompactor{Provider: prov}),
 	}
-	if cfg.Permission != "" {
+	if strings.TrimSpace(cfg.Instructions) != "" {
+		opts = append(opts, agent.WithInstructions(cfg.Instructions))
+	}
+	if cfg.DisableProjectContext {
+		opts = append(opts, agent.WithProjectContext(nil))
+	} else if cfg.ProjectContext != nil {
+		opts = append(opts, agent.WithProjectContext(cfg.ProjectContext))
+	}
+	if cfg.PermissionPolicy != nil {
+		opts = append(opts, agent.WithPermissionPolicy(cfg.PermissionPolicy))
+	} else if cfg.Permission != "" {
 		opts = append(opts, agent.WithPermissionPolicy(permission.New(cfg.Permission)))
 	}
-	if skillSrc != nil {
-		opts = append(opts, agent.WithSkillSource(skillSrc))
+	if cfg.SkillSource != nil {
+		opts = append(opts, agent.WithSkillSource(cfg.SkillSource))
 	}
 	if store != nil {
 		opts = append(opts, agent.WithSessionStore(store))
@@ -180,12 +205,27 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 
 	var mcpMgr *mcpclient.Manager
 	if len(cfg.MCPServers) > 0 {
-		mgr, err := mcpclient.Connect(ctx, cfg.Version, cfg.MCPServers)
+		mcpOpts := cfg.MCPOptions
+		if mcpOpts.OnProgress == nil && cfg.Sink != nil {
+			sink := cfg.Sink
+			mcpOpts.OnProgress = func(server string, progress, total float64, message string) {
+				status := fmt.Sprintf("mcp:%s %.0f/%.0f", server, progress, total)
+				if message != "" {
+					status += " " + message
+				}
+				sink.Emit(agent.Event{Type: agent.EventStatus, Status: status})
+			}
+		}
+		mgr, err := mcpclient.Connect(ctx, cfg.Version, cfg.MCPServers, mcpOpts)
 		if err != nil {
 			return nil, err
 		}
 		mcpMgr = mgr
 		opts = append(opts, agent.WithToolProvider(mgr))
+	}
+
+	if len(cfg.AgentOptions) > 0 {
+		opts = append(opts, cfg.AgentOptions...)
 	}
 
 	ag, err := agent.New(opts...)
@@ -199,6 +239,7 @@ func Open(ctx context.Context, cfg Config) (*Runtime, error) {
 		Agent:  ag,
 		Router: router,
 		Store:  store,
+		MCP:    mcpMgr,
 		jsonl:  jsonl,
 		close: func() {
 			if mcpMgr != nil {

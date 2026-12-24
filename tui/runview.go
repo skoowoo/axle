@@ -17,20 +17,20 @@ type activeTool struct {
 
 // runView tracks in-flight agent run state, tool activity, streaming buffers, and approval prompts.
 type runView struct {
-	running     bool
-	cancel      context.CancelFunc
-	started     time.Time
-	statusText  string
-	activeTools map[string]activeTool
-	activeOrder []string
+	running       bool
+	cancel        context.CancelFunc
+	started       time.Time
+	statusText    string
+	activeTools   map[string]activeTool
+	activeOrder   []string
 	thoughtBuf    strings.Builder
 	textBuf       strings.Builder
 	needTextBreak bool
 	lastThought   string
-	showThought bool
-	lastTool    string
-	showTool    bool
-	pending     *approvalReqMsg
+	showThought   bool
+	lastTool      string
+	showTool      bool
+	pending       *approvalReqMsg
 }
 
 func newRunView() runView {
@@ -147,14 +147,7 @@ func (r *runView) Finish(res *agent.RunResult, err error, th Theme, width int) s
 	if err != nil {
 		blocks = append(blocks, th.Danger.Render("✗ "+err.Error()))
 	} else if res != nil && res.TotalUsage.Total() > 0 {
-		blocks = append(blocks, th.Muted.Render(fmt.Sprintf(
-			"in %d (cache %d) · out %d · %d step(s) · %.1fs",
-			res.TotalUsage.InputTokens,
-			res.TotalUsage.CacheReadTokens,
-			res.TotalUsage.OutputTokens,
-			res.Steps,
-			res.Duration.Seconds(),
-		)))
+		blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
 	}
 	r.thoughtBuf.Reset()
 	r.textBuf.Reset()

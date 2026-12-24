@@ -53,21 +53,68 @@ type ToolResult struct {
 	ToolCallID string         `json:"toolCallId"`
 	Name       string         `json:"name,omitempty"`
 	Content    string         `json:"content"`
+	Blocks     []ContentBlock `json:"blocks,omitempty"`
 	IsError    bool           `json:"isError,omitempty"`
 	Locations  []Location     `json:"locations,omitempty"`
 	Meta       map[string]any `json:"meta,omitempty"`
 }
 
+// TextContent returns the textual representation of the tool result.
+func (r ToolResult) TextContent() string {
+	if r.Content != "" {
+		return r.Content
+	}
+	var out string
+	for _, b := range r.Blocks {
+		if b.Type == BlockText && b.Text != "" {
+			if out != "" {
+				out += "\n"
+			}
+			out += b.Text
+		}
+	}
+	return out
+}
+
+// ContentBlocks returns multimodal blocks for the tool result, falling back to a single text block.
+func (r ToolResult) ContentBlocks() []ContentBlock {
+	if len(r.Blocks) > 0 {
+		return r.Blocks
+	}
+	if r.Content != "" {
+		return []ContentBlock{TextBlock(r.Content)}
+	}
+	return nil
+}
+
+// HasImages reports whether this tool result contains at least one image block.
+func (r ToolResult) HasImages() bool {
+	for _, b := range r.Blocks {
+		if b.Type == BlockImage && b.ImageData != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ResponseFormat constrains the model's output to a JSON Schema.
+type ResponseFormat struct {
+	Name   string          `json:"name,omitempty"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+	Strict bool            `json:"strict,omitempty"`
+}
+
 type ContentBlock struct {
-	Type       BlockType   `json:"type"`
-	Text       string      `json:"text,omitempty"`
-	Thought    string      `json:"thought,omitempty"`
-	Signature  string      `json:"signature,omitempty"` // provider thinking signature
-	MimeType   string      `json:"mimeType,omitempty"`
-	ImageData  string      `json:"imageData,omitempty"` // base64
-	ImagePath  string      `json:"imagePath,omitempty"`
-	ToolCall   *ToolCall   `json:"toolCall,omitempty"`
-	ToolResult *ToolResult `json:"toolResult,omitempty"`
+	Type              BlockType   `json:"type"`
+	Text              string      `json:"text,omitempty"`
+	Thought           string      `json:"thought,omitempty"`
+	Signature         string      `json:"signature,omitempty"`         // provider thinking signature
+	SignatureProvider string      `json:"signatureProvider,omitempty"` // provider ID that issued Signature
+	MimeType          string      `json:"mimeType,omitempty"`
+	ImageData         string      `json:"imageData,omitempty"` // base64
+	ImagePath         string      `json:"imagePath,omitempty"`
+	ToolCall          *ToolCall   `json:"toolCall,omitempty"`
+	ToolResult        *ToolResult `json:"toolResult,omitempty"`
 }
 
 func TextBlock(text string) ContentBlock {
@@ -89,8 +136,18 @@ type Usage struct {
 	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
 }
 
+// PromptTokens returns total input tokens for a step without double-counting cached tokens.
+// All built-in providers normalize InputTokens to total prompt tokens (including cache hits/writes).
+func (u Usage) PromptTokens() int {
+	cached := u.CacheReadTokens + u.CacheWriteTokens
+	if u.InputTokens >= cached {
+		return u.InputTokens
+	}
+	return cached
+}
+
 func (u Usage) Total() int {
-	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
+	return u.PromptTokens() + u.OutputTokens
 }
 
 func (u *Usage) Add(o Usage) {
@@ -136,18 +193,22 @@ const (
 	RecordMessage RecordKind = "message"
 	RecordCompact RecordKind = "compact"
 	RecordMeta    RecordKind = "meta"
+	RecordSuspend RecordKind = "suspend"
+	RecordResume  RecordKind = "resume"
 )
 
 // Record is one immutable node in an append-only session log.
 type Record struct {
-	ID        string         `json:"id"`
-	ParentID  string         `json:"parentId,omitempty"`
-	Kind      RecordKind     `json:"kind"`
-	Message   *Message       `json:"message,omitempty"`
-	Summary   string         `json:"summary,omitempty"`
-	KeepFrom  string         `json:"keepFrom,omitempty"` // live-tail record that must stay visible after compact
-	CreatedAt time.Time      `json:"createdAt"`
-	Meta      map[string]any `json:"meta,omitempty"`
+	ID          string             `json:"id"`
+	ParentID    string             `json:"parentId,omitempty"`
+	Kind        RecordKind         `json:"kind"`
+	Message     *Message           `json:"message,omitempty"`
+	Summary     string             `json:"summary,omitempty"`
+	KeepFrom    string             `json:"keepFrom,omitempty"` // live-tail record that must stay visible after compact
+	Suspend     *SuspendCheckpoint `json:"suspend,omitempty"`
+	ResumeToken string             `json:"resumeToken,omitempty"`
+	CreatedAt   time.Time          `json:"createdAt"`
+	Meta        map[string]any     `json:"meta,omitempty"`
 }
 
 type EventType string
@@ -155,6 +216,7 @@ type EventType string
 const (
 	EventRunStart     EventType = "run_start"
 	EventStepStart    EventType = "step_start"
+	EventStepEnd      EventType = "step_end"
 	EventTextDelta    EventType = "text_delta"
 	EventThoughtDelta EventType = "thought_delta"
 	EventToolStart    EventType = "tool_start"
@@ -163,6 +225,8 @@ const (
 	EventCompactEnd   EventType = "compact_end"
 	EventUsage        EventType = "usage"
 	EventStatus       EventType = "status"
+	EventSteer        EventType = "steer"
+	EventSuspended    EventType = "suspended"
 	EventError        EventType = "error"
 	EventRunEnd       EventType = "run_end"
 )
@@ -173,8 +237,10 @@ type Event struct {
 	Step       int            `json:"step,omitempty"`
 	Delta      string         `json:"delta,omitempty"`
 	Status     string         `json:"status,omitempty"`
+	Message    *Message       `json:"message,omitempty"`
 	ToolCall   *ToolCall      `json:"toolCall,omitempty"`
 	ToolResult *ToolResult    `json:"toolResult,omitempty"`
+	Pending    *PendingAction `json:"pending,omitempty"`
 	Usage      *Usage         `json:"usage,omitempty"`
 	DurationMs int64          `json:"durationMs,omitempty"`
 	TTFTMs     int64          `json:"ttftMs,omitempty"`

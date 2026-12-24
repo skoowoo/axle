@@ -106,6 +106,13 @@ func NewHTTPProvider(spec Spec) *HTTPProvider {
 
 func (p *HTTPProvider) ID() string { return p.spec.ID }
 
+// PresetModels returns statically known model metadata without making network requests.
+func (p *HTTPProvider) PresetModels() []agent.ModelInfo {
+	out := make([]agent.ModelInfo, len(p.spec.Models))
+	copy(out, p.spec.Models)
+	return out
+}
+
 func (p *HTTPProvider) ListModels(ctx context.Context) ([]agent.ModelInfo, error) {
 	fallback := make([]agent.ModelInfo, len(p.spec.Models))
 	copy(fallback, p.spec.Models)

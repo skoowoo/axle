@@ -16,7 +16,10 @@ type OpenAIDialect struct {
 	MaxTokensField           string // "max_tokens" or "max_completion_tokens"
 	IncludeStreamUsage       bool
 	SendReasoningEffort      bool
-	EchoReasoningInToolTurns bool // required by DeepSeek reasoner during multi-step tool calls
+	SendThinkingToggle       bool // DeepSeek thinking.type enabled/disabled
+	EchoReasoningInToolTurns bool // required by DeepSeek when the request carries tools
+	SplitThinkTags           bool // peel <think> spans leaked into delta.content
+	SupportsJSONSchema       bool // true for OpenAI json_schema response_format; false falls back to json_object
 }
 
 var (
@@ -25,18 +28,22 @@ var (
 		MaxTokensField:      "max_completion_tokens",
 		IncludeStreamUsage:  true,
 		SendReasoningEffort: true,
+		SupportsJSONSchema:  true,
 	}
 	DialectDeepSeek = OpenAIDialect{
 		Path:                     "/chat/completions",
 		MaxTokensField:           "max_tokens",
 		IncludeStreamUsage:       true,
-		SendReasoningEffort:      false,
+		SendReasoningEffort:      true,
+		SendThinkingToggle:       true,
 		EchoReasoningInToolTurns: true,
+		SplitThinkTags:           true,
 	}
 	DialectCompat = OpenAIDialect{
 		Path:               "/chat/completions",
 		MaxTokensField:     "max_tokens",
 		IncludeStreamUsage: true,
+		SplitThinkTags:     true,
 	}
 )
 
@@ -56,7 +63,7 @@ func (c OpenAICodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, erro
 	payload := map[string]any{
 		"model":    req.Model,
 		"stream":   true,
-		"messages": encodeOpenAIMessages(req.System, req.Messages, d),
+		"messages": encodeOpenAIMessages(req.System, req.Messages, d, len(req.Tools) > 0),
 	}
 	if d.IncludeStreamUsage {
 		payload["stream_options"] = map[string]any{"include_usage": true}
@@ -82,9 +89,41 @@ func (c OpenAICodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, erro
 		}
 		payload["tools"] = tools
 	}
+	if d.SendThinkingToggle {
+		thinkingType := "enabled"
+		if req.Reasoning == agent.ReasoningOff {
+			thinkingType = "disabled"
+		}
+		payload["thinking"] = map[string]any{"type": thinkingType}
+	}
 	if d.SendReasoningEffort {
-		if eff := mapOpenAIReasoning(req.Reasoning); eff != "" {
+		eff := mapOpenAIReasoning(req.Reasoning)
+		if d.SendThinkingToggle {
+			eff = mapDeepSeekReasoning(req.Reasoning)
+		}
+		if eff != "" {
 			payload["reasoning_effort"] = eff
+		}
+	}
+	if req.ResponseFormat != nil {
+		if d.SupportsJSONSchema && len(req.ResponseFormat.Schema) > 0 {
+			var schema any
+			if json.Unmarshal(req.ResponseFormat.Schema, &schema) == nil {
+				name := req.ResponseFormat.Name
+				if name == "" {
+					name = "output"
+				}
+				payload["response_format"] = map[string]any{
+					"type": "json_schema",
+					"json_schema": map[string]any{
+						"name":   name,
+						"schema": schema,
+						"strict": req.ResponseFormat.Strict,
+					},
+				}
+			}
+		} else {
+			payload["response_format"] = map[string]any{"type": "json_object"}
 		}
 	}
 
@@ -97,9 +136,10 @@ func (c OpenAICodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, erro
 
 func (c OpenAICodec) DecodeStream(body io.ReadCloser) agent.ModelStream {
 	return &openaiStream{
-		body:      body,
-		sse:       newSSEScanner(body),
-		toolCalls: map[int]*partialOpenAITool{},
+		body:       body,
+		sse:        newSSEScanner(body),
+		toolCalls:  map[int]*partialOpenAITool{},
+		thinkSplit: thinkSplitter{enabled: c.Dialect.SplitThinkTags},
 	}
 }
 
@@ -128,7 +168,7 @@ func (c OpenAICodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 	return out, nil
 }
 
-func encodeOpenAIMessages(sys agent.SystemPrompt, msgs []agent.Message, d OpenAIDialect) []map[string]any {
+func encodeOpenAIMessages(sys agent.SystemPrompt, msgs []agent.Message, d OpenAIDialect, hasTools bool) []map[string]any {
 	var out []map[string]any
 	sysText := strings.TrimSpace(strings.TrimSpace(sys.StaticPrefix) + "\n\n" + strings.TrimSpace(sys.DynamicSuffix))
 	if sysText != "" {
@@ -137,14 +177,31 @@ func encodeOpenAIMessages(sys agent.SystemPrompt, msgs []agent.Message, d OpenAI
 	for _, m := range msgs {
 		switch m.Role {
 		case agent.RoleTool:
+			var imageParts []map[string]any
 			for _, b := range m.Blocks {
 				if b.Type == agent.BlockToolResult && b.ToolResult != nil {
 					out = append(out, map[string]any{
 						"role":         "tool",
 						"tool_call_id": b.ToolResult.ToolCallID,
-						"content":      b.ToolResult.Content,
+						"content":      b.ToolResult.TextContent(),
 					})
+					if b.ToolResult.HasImages() {
+						for _, tb := range b.ToolResult.Blocks {
+							if tb.Type == agent.BlockImage && tb.ImageData != "" {
+								imageParts = append(imageParts, map[string]any{
+									"type": "image_url",
+									"image_url": map[string]string{
+										"url": "data:" + tb.MimeType + ";base64," + tb.ImageData,
+									},
+								})
+							}
+						}
+					}
 				}
+			}
+			if len(imageParts) > 0 {
+				parts := append([]map[string]any{{"type": "text", "text": "Images returned by tool call:"}}, imageParts...)
+				out = append(out, map[string]any{"role": "user", "content": parts})
 			}
 		case agent.RoleAssistant:
 			entry := map[string]any{"role": "assistant"}
@@ -182,7 +239,9 @@ func encodeOpenAIMessages(sys agent.SystemPrompt, msgs []agent.Message, d OpenAI
 			} else if len(tcs) > 0 {
 				entry["content"] = ""
 			}
-			if d.EchoReasoningInToolTurns && len(tcs) > 0 && len(thoughtParts) > 0 {
+			if d.EchoReasoningInToolTurns && (hasTools || len(tcs) > 0) {
+				// DeepSeek requires reasoning_content on every assistant turn when tools are present,
+				// including an empty string when the model emitted no visible chain-of-thought.
 				entry["reasoning_content"] = strings.Join(thoughtParts, "")
 			}
 			if len(tcs) > 0 {
@@ -238,6 +297,21 @@ func mapOpenAIReasoning(r agent.ReasoningEffort) string {
 	}
 }
 
+func mapDeepSeekReasoning(r agent.ReasoningEffort) string {
+	switch r {
+	case agent.ReasoningMinimal, agent.ReasoningLow:
+		return "low"
+	case agent.ReasoningMedium, agent.ReasoningHigh, agent.ReasoningXHigh:
+		return "high"
+	case agent.ReasoningMax:
+		return "max"
+	case agent.ReasoningOff:
+		return "none"
+	default:
+		return ""
+	}
+}
+
 type partialOpenAITool struct {
 	id   string
 	name string
@@ -245,16 +319,35 @@ type partialOpenAITool struct {
 }
 
 type openaiStream struct {
-	body      io.ReadCloser
-	sse       *sseScanner
-	toolCalls map[int]*partialOpenAITool
-	pending   []agent.ModelEvent
-	flushed   bool
+	body       io.ReadCloser
+	sse        *sseScanner
+	toolCalls  map[int]*partialOpenAITool
+	pending    []agent.ModelEvent
+	flushed    bool
+	thinkSplit thinkSplitter
 }
 
 func (s *openaiStream) Close() error { return s.body.Close() }
 
+func (s *openaiStream) flushThink() {
+	for _, piece := range s.thinkSplit.Flush() {
+		s.emitThinkPiece(piece)
+	}
+}
+
+func (s *openaiStream) emitThinkPiece(piece thinkPiece) {
+	if piece.text == "" {
+		return
+	}
+	if piece.thought {
+		s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Delta: piece.text})
+		return
+	}
+	s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventTextDelta, Delta: piece.text})
+}
+
 func (s *openaiStream) flushTools() {
+	s.flushThink()
 	if s.flushed || len(s.toolCalls) == 0 {
 		return
 	}
@@ -326,11 +419,15 @@ func (s *openaiStream) Next() (agent.ModelEvent, error) {
 		if choices, ok := doc["choices"].([]any); ok && len(choices) > 0 {
 			ch, _ := choices[0].(map[string]any)
 			delta, _ := ch["delta"].(map[string]any)
-			if r, _ := delta["reasoning_content"].(string); r != "" {
+			if r := deltaText(delta["reasoning_content"]); r != "" {
+				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Delta: r})
+			} else if r := deltaText(delta["reasoning"]); r != "" {
 				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventThoughtDelta, Delta: r})
 			}
-			if c, _ := delta["content"].(string); c != "" {
-				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventTextDelta, Delta: c})
+			if c := deltaText(delta["content"]); c != "" {
+				for _, piece := range s.thinkSplit.Push(c) {
+					s.emitThinkPiece(piece)
+				}
 			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
 				for _, item := range tcs {

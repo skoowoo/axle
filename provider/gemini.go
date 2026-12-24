@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,17 +26,9 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 		ID:           "google",
 		BaseURL:      base,
 		DefaultModel: "gemini-2.5-pro",
-		Auth: AuthFunc(func(_ context.Context, req *http.Request) error {
-			if cfg.APIKey == "" {
-				return &APIError{Provider: "google", Kind: ErrAuth, Message: "GEMINI_API_KEY is not configured"}
-			}
-			q := req.URL.Query()
-			q.Set("key", cfg.APIKey)
-			req.URL.RawQuery = q.Encode()
-			return nil
-		}),
-		Codec:      GeminiCodec{},
-		HTTPClient: cfg.Client,
+		Auth:         HeaderAuth("google", "x-goog-api-key", cfg.APIKey),
+		Codec:        GeminiCodec{},
+		HTTPClient:   cfg.Client,
 		Models: []agent.ModelInfo{
 			{ID: "gemini-2.5-pro", Provider: "google", Label: "Gemini 2.5 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "gemini-2.5-flash", Provider: "google", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
@@ -67,6 +58,14 @@ func (GeminiCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, error)
 			"includeThoughts": budget > 0,
 		}
 	}
+	if req.ResponseFormat != nil {
+		genCfg["responseMimeType"] = "application/json"
+		if len(req.ResponseFormat.Schema) > 0 {
+			if cleaned := sanitizeGeminiSchema(req.ResponseFormat.Schema); cleaned != nil {
+				genCfg["responseSchema"] = cleaned
+			}
+		}
+	}
 	if len(genCfg) > 0 {
 		payload["generationConfig"] = genCfg
 	}
@@ -75,7 +74,9 @@ func (GeminiCodec) EncodeRequest(req agent.ModelRequest) (EncodedRequest, error)
 		for _, t := range req.Tools {
 			var params any = map[string]any{"type": "OBJECT", "properties": map[string]any{}}
 			if len(t.InputSchema) > 0 {
-				_ = json.Unmarshal(t.InputSchema, &params)
+				if cleaned := sanitizeGeminiSchema(t.InputSchema); cleaned != nil {
+					params = cleaned
+				}
 			}
 			decls = append(decls, map[string]any{
 				"name":        t.Name,
@@ -149,6 +150,60 @@ func (GeminiCodec) DecodeListModels(body []byte) ([]agent.ModelInfo, error) {
 	return out, nil
 }
 
+func sanitizeGeminiSchema(raw json.RawMessage) any {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	return cleanGeminiNode(parsed)
+}
+
+func cleanGeminiNode(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			switch k {
+			case "$schema", "$id", "additionalProperties", "default", "title", "$defs", "definitions", "examples":
+				continue
+			case "type":
+				// Handle JSON Schema nullable union like ["string", "null"].
+				if arr, ok := val.([]any); ok {
+					for _, item := range arr {
+						if s, ok := item.(string); ok && s != "null" {
+							out["type"] = s
+							break
+						}
+					}
+					for _, item := range arr {
+						if s, ok := item.(string); ok && s == "null" {
+							out["nullable"] = true
+							break
+						}
+					}
+					continue
+				}
+				out[k] = val
+			default:
+				out[k] = cleanGeminiNode(val)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cleanGeminiNode(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func allowGeminiSignature(provider string) bool {
+	return provider == "" || provider == "google"
+}
+
 func buildGeminiContents(msgs []agent.Message) []map[string]any {
 	var out []map[string]any
 	for _, m := range msgs {
@@ -162,15 +217,15 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 			case agent.BlockText:
 				if b.Text != "" {
 					part := map[string]any{"text": b.Text}
-					if b.Signature != "" {
+					if b.Signature != "" && allowGeminiSignature(b.SignatureProvider) {
 						part["thoughtSignature"] = b.Signature
 					}
 					parts = append(parts, part)
 				}
 			case agent.BlockThought:
-				if b.Thought != "" || b.Signature != "" {
+				if b.Thought != "" || (b.Signature != "" && allowGeminiSignature(b.SignatureProvider)) {
 					part := map[string]any{"text": b.Thought, "thought": true}
-					if b.Signature != "" {
+					if b.Signature != "" && allowGeminiSignature(b.SignatureProvider) {
 						part["thoughtSignature"] = b.Signature
 					}
 					parts = append(parts, part)
@@ -197,10 +252,12 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 						},
 					}
 					sig := b.Signature
+					sp := b.SignatureProvider
 					if sig == "" && b.ToolCall.Meta != nil {
 						sig, _ = b.ToolCall.Meta["signature"].(string)
+						sp, _ = b.ToolCall.Meta["signatureProvider"].(string)
 					}
-					if sig != "" {
+					if sig != "" && allowGeminiSignature(sp) {
 						part["thoughtSignature"] = sig
 					}
 					parts = append(parts, part)
@@ -215,17 +272,36 @@ func buildGeminiContents(msgs []agent.Message) []map[string]any {
 						"functionResponse": map[string]any{
 							"name": name,
 							"response": map[string]any{
-								"result":   b.ToolResult.Content,
+								"result":   b.ToolResult.TextContent(),
 								"is_error": b.ToolResult.IsError,
 							},
 						},
 					})
+					if b.ToolResult.HasImages() {
+						for _, tb := range b.ToolResult.Blocks {
+							if tb.Type == agent.BlockImage && tb.ImageData != "" {
+								parts = append(parts, map[string]any{
+									"inlineData": map[string]string{
+										"mimeType": tb.MimeType,
+										"data":     tb.ImageData,
+									},
+								})
+							}
+						}
+					}
 				}
 			}
 		}
-		if len(parts) > 0 {
-			out = append(out, map[string]any{"role": role, "parts": parts})
+		if len(parts) == 0 {
+			continue
 		}
+		// Merge adjacent same-role contents (e.g. compact summary followed by user message).
+		if len(out) > 0 && out[len(out)-1]["role"] == role {
+			prev := out[len(out)-1]["parts"].([]map[string]any)
+			out[len(out)-1]["parts"] = append(prev, parts...)
+			continue
+		}
+		out = append(out, map[string]any{"role": role, "parts": parts})
 	}
 	return out
 }

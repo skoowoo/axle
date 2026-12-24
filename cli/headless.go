@@ -41,77 +41,100 @@ func headlessRunError(res *agent.RunResult) error {
 	}
 }
 
-func newHeadlessTextSink(showThinking bool) agent.EventSink {
+func newHeadlessTextSink(verbose bool) agent.EventSink {
+	return newHeadlessTextSinkTo(os.Stdout, os.Stderr, verbose)
+}
+
+func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) agent.EventSink {
 	var mu sync.Mutex
 	inThought := false
 	hasText := false
 	needBreak := false
 	lastChar := byte(0)
+	ensureStdoutNL := func() {
+		if hasText && lastChar != '\n' {
+			fmt.Fprint(stdout, "\n")
+			lastChar = '\n'
+		}
+	}
+	endThought := func() {
+		if inThought {
+			inThought = false
+			fmt.Fprintln(stderr)
+		}
+	}
 	return agent.EventSinkFunc(func(ev agent.Event) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch ev.Type {
 		case agent.EventThoughtDelta:
-			if !showThinking {
+			if !verbose {
 				return
 			}
 			if !inThought {
 				inThought = true
-				fmt.Fprint(os.Stderr, "\n[thinking] ")
+				fmt.Fprint(stderr, "[thinking] ")
 			}
-			fmt.Fprint(os.Stderr, ev.Delta)
+			fmt.Fprint(stderr, ev.Delta)
 		case agent.EventTextDelta:
-			if inThought {
-				inThought = false
-				fmt.Fprintln(os.Stderr)
+			if verbose {
+				endThought()
 			}
 			if needBreak && ev.Delta != "" {
 				needBreak = false
 				if lastChar == '\n' {
-					fmt.Fprint(os.Stdout, "\n")
+					fmt.Fprint(stdout, "\n")
 				} else {
-					fmt.Fprint(os.Stdout, "\n\n")
+					fmt.Fprint(stdout, "\n\n")
 				}
 			}
-			fmt.Fprint(os.Stdout, ev.Delta)
+			fmt.Fprint(stdout, ev.Delta)
 			if len(ev.Delta) > 0 {
 				hasText = true
 				lastChar = ev.Delta[len(ev.Delta)-1]
 			}
 		case agent.EventToolStart:
-			if inThought {
-				inThought = false
-				fmt.Fprintln(os.Stderr)
-			}
 			if hasText {
 				needBreak = true
 			}
+			if !verbose {
+				return
+			}
+			endThought()
 			if ev.ToolCall != nil {
-				fmt.Fprintf(os.Stderr, "[tool] %s %s\n", ev.ToolCall.Name, truncateInline(string(ev.ToolCall.Input), 140))
+				fmt.Fprintf(stderr, "[tool] %s %s\n", ev.ToolCall.Name, truncateInline(string(ev.ToolCall.Input), 140))
 			}
 		case agent.EventToolEnd:
-			if ev.ToolResult == nil {
+			if !verbose || ev.ToolResult == nil {
 				return
 			}
 			if ev.ToolResult.IsError {
-				fmt.Fprintf(os.Stderr, "  ✗ %s (%dms): %s\n", ev.ToolResult.Name, ev.DurationMs, truncateInline(ev.ToolResult.Content, 180))
+				fmt.Fprintf(stderr, "  ✗ %s (%dms): %s\n", ev.ToolResult.Name, ev.DurationMs, truncateInline(ev.ToolResult.Content, 180))
 			} else {
-				fmt.Fprintf(os.Stderr, "  ✓ %s (%dms, %d bytes)\n", ev.ToolResult.Name, ev.DurationMs, len(ev.ToolResult.Content))
+				fmt.Fprintf(stderr, "  ✓ %s (%dms, %d bytes)\n", ev.ToolResult.Name, ev.DurationMs, len(ev.ToolResult.Content))
+			}
+		case agent.EventCompactStart:
+			if verbose {
+				endThought()
+				fmt.Fprintf(stderr, "[compact] %s\n", ev.Status)
 			}
 		case agent.EventError:
-			if inThought {
-				inThought = false
-				fmt.Fprintln(os.Stderr)
+			if verbose {
+				endThought()
+				fmt.Fprintf(stderr, "[error] %s\n", ev.Error)
 			}
-			fmt.Fprintf(os.Stderr, "[error] %s\n", ev.Error)
 		case agent.EventRunEnd:
-			if inThought {
-				inThought = false
-				fmt.Fprintln(os.Stderr)
+			if verbose {
+				endThought()
 			}
-			if ev.Usage != nil {
-				fmt.Fprintf(os.Stderr, "[usage] in %d cache %d out %d · %d steps · %.1fs\n",
-					ev.Usage.InputTokens, ev.Usage.CacheReadTokens, ev.Usage.OutputTokens, ev.Step, float64(ev.DurationMs)/1000)
+			ensureStdoutNL()
+			if verbose && ev.Usage != nil && ev.Usage.Total() > 0 {
+				fmt.Fprintf(stderr, "· in %d", ev.Usage.InputTokens)
+				if ev.Usage.CacheReadTokens > 0 {
+					fmt.Fprintf(stderr, " (cache %d)", ev.Usage.CacheReadTokens)
+				}
+				fmt.Fprintf(stderr, " · out %d · %d step(s) · %.1fs\n",
+					ev.Usage.OutputTokens, ev.Step, float64(ev.DurationMs)/1000)
 			}
 		}
 	})

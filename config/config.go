@@ -344,55 +344,25 @@ func (c Config) HasProvider() bool {
 		c.Compat.BaseURL != ""
 }
 
+// RouterConfig converts a CLI Config into a pure-Go provider.RouterConfig.
+func (c Config) RouterConfig(client *http.Client) provider.RouterConfig {
+	return provider.RouterConfig{
+		DefaultModel: c.DefaultModel,
+		HTTPClient:   client,
+		DeepSeek:     provider.EndpointConfig{APIKey: c.DeepSeek.APIKey, BaseURL: c.DeepSeek.BaseURL},
+		Anthropic:    provider.EndpointConfig{APIKey: c.Anthropic.APIKey, BaseURL: c.Anthropic.BaseURL},
+		OpenAI:       provider.EndpointConfig{APIKey: c.OpenAI.APIKey, BaseURL: c.OpenAI.BaseURL},
+		Google:       provider.EndpointConfig{APIKey: c.Google.APIKey, BaseURL: c.Google.BaseURL},
+		Compat:       provider.EndpointConfig{APIKey: c.Compat.APIKey, BaseURL: c.Compat.BaseURL, Model: c.Compat.Model},
+	}
+}
+
 func BuildRouter(cfg Config) *provider.Router {
 	return BuildRouterWithClient(cfg, nil)
 }
 
 func BuildRouterWithClient(cfg Config, client *http.Client) *provider.Router {
-	defaultProv, _, _ := strings.Cut(cfg.DefaultModel, "/")
-	if defaultProv == "" {
-		defaultProv = "deepseek"
-	}
-	r := provider.NewRouter(defaultProv)
-	if cfg.DeepSeek.APIKey != "" {
-		r.Register(provider.NewDeepSeek(provider.DeepSeekConfig{
-			APIKey:  cfg.DeepSeek.APIKey,
-			BaseURL: cfg.DeepSeek.BaseURL,
-			Client:  client,
-		}))
-	}
-	if cfg.Anthropic.APIKey != "" {
-		r.Register(provider.NewAnthropic(provider.AnthropicConfig{
-			APIKey:  cfg.Anthropic.APIKey,
-			BaseURL: cfg.Anthropic.BaseURL,
-			Client:  client,
-		}))
-	}
-	if cfg.OpenAI.APIKey != "" {
-		r.Register(provider.NewOpenAI(provider.OpenAIConfig{
-			ProviderID: "openai",
-			APIKey:     cfg.OpenAI.APIKey,
-			BaseURL:    cfg.OpenAI.BaseURL,
-			Client:     client,
-		}))
-	}
-	if cfg.Google.APIKey != "" {
-		r.Register(provider.NewGemini(provider.GeminiConfig{
-			APIKey:  cfg.Google.APIKey,
-			BaseURL: cfg.Google.BaseURL,
-			Client:  client,
-		}))
-	}
-	if cfg.Compat.BaseURL != "" {
-		r.Register(provider.NewOpenAI(provider.OpenAIConfig{
-			ProviderID:   "compat",
-			APIKey:       cfg.Compat.APIKey,
-			BaseURL:      cfg.Compat.BaseURL,
-			DefaultModel: cfg.Compat.Model,
-			Client:       client,
-		}))
-	}
-	return r
+	return provider.BuildRouter(cfg.RouterConfig(client))
 }
 
 func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {

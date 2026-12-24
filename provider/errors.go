@@ -39,6 +39,10 @@ func (e *APIError) Retryable() bool {
 	return e.Kind == ErrRateLimit || e.Kind == ErrServer || e.Kind == ErrNetwork
 }
 
+func (e *APIError) IsContextOverflow() bool {
+	return e.Kind == ErrContextOverflow
+}
+
 func IsErrorKind(err error, kind ErrorKind) bool {
 	var ae *APIError
 	return errors.As(err, &ae) && ae.Kind == kind

@@ -148,11 +148,14 @@ func buildAnthropicSystem(sys agent.SystemPrompt) []map[string]any {
 
 func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 	var out []map[string]any
+	lastPersistedMsg := -1
+	lastPersistedBlock := -1
 	for _, m := range msgs {
 		role := "user"
 		if m.Role == agent.RoleAssistant {
 			role = "assistant"
 		}
+		isEphemeral, _ := m.Meta["ephemeral"].(bool)
 		var blocks []map[string]any
 		for _, b := range m.Blocks {
 			switch b.Type {
@@ -161,7 +164,7 @@ func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 					blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
 				}
 			case agent.BlockThought:
-				if b.Thought != "" && b.Signature != "" {
+				if b.Thought != "" && b.Signature != "" && (b.SignatureProvider == "" || b.SignatureProvider == "anthropic") {
 					blocks = append(blocks, map[string]any{"type": "thinking", "thinking": b.Thought, "signature": b.Signature})
 				}
 			case agent.BlockImage:
@@ -190,18 +193,69 @@ func buildAnthropicMessages(msgs []agent.Message) []map[string]any {
 				}
 			case agent.BlockToolResult:
 				if b.ToolResult != nil {
+					var content any = b.ToolResult.TextContent()
+					if b.ToolResult.HasImages() {
+						var contentBlocks []map[string]any
+						for _, tb := range b.ToolResult.ContentBlocks() {
+							switch tb.Type {
+							case agent.BlockText:
+								if tb.Text != "" {
+									contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": tb.Text})
+								}
+							case agent.BlockImage:
+								if tb.ImageData != "" {
+									contentBlocks = append(contentBlocks, map[string]any{
+										"type": "image",
+										"source": map[string]any{
+											"type":       "base64",
+											"media_type": tb.MimeType,
+											"data":       tb.ImageData,
+										},
+									})
+								}
+							}
+						}
+						if len(contentBlocks) > 0 {
+							content = contentBlocks
+						}
+					}
 					blocks = append(blocks, map[string]any{
 						"type":        "tool_result",
 						"tool_use_id": b.ToolResult.ToolCallID,
-						"content":     b.ToolResult.Content,
+						"content":     content,
 						"is_error":    b.ToolResult.IsError,
 					})
 				}
 			}
 		}
-		if len(blocks) > 0 {
+		if len(blocks) == 0 {
+			continue
+		}
+		// Anthropic requires strictly alternating user/assistant messages.
+		targetIdx := len(out)
+		if len(out) > 0 && out[len(out)-1]["role"] == role {
+			targetIdx = len(out) - 1
+			prev := out[targetIdx]["content"].([]map[string]any)
+			out[targetIdx]["content"] = append(prev, blocks...)
+		} else {
 			out = append(out, map[string]any{"role": role, "content": blocks})
 		}
+		if !isEphemeral {
+			merged := out[targetIdx]["content"].([]map[string]any)
+			for bi := len(merged) - 1; bi >= 0; bi-- {
+				if merged[bi]["type"] != "thinking" {
+					lastPersistedMsg = targetIdx
+					lastPersistedBlock = bi
+					break
+				}
+			}
+		}
+	}
+	// Mark the tail of persisted conversation history with an ephemeral cache breakpoint
+	// so multi-step tool loops and multi-turn chats reuse cached history on Anthropic.
+	if lastPersistedMsg >= 0 && lastPersistedBlock >= 0 {
+		content := out[lastPersistedMsg]["content"].([]map[string]any)
+		content[lastPersistedBlock]["cache_control"] = map[string]string{"type": "ephemeral"}
 	}
 	return out
 }
@@ -234,9 +288,34 @@ type anthropicStream struct {
 	sse       *sseScanner
 	toolCalls map[int]*partialAnthropicTool
 	pending   []agent.ModelEvent
+	lastUsage agent.Usage
 }
 
 func (s *anthropicStream) Close() error { return s.body.Close() }
+
+func (s *anthropicStream) emitUsageDelta(cur agent.Usage) (agent.Usage, bool) {
+	merged := s.lastUsage
+	if cur.InputTokens > merged.InputTokens {
+		merged.InputTokens = cur.InputTokens
+	}
+	if cur.OutputTokens > merged.OutputTokens {
+		merged.OutputTokens = cur.OutputTokens
+	}
+	if cur.CacheReadTokens > merged.CacheReadTokens {
+		merged.CacheReadTokens = cur.CacheReadTokens
+	}
+	if cur.CacheWriteTokens > merged.CacheWriteTokens {
+		merged.CacheWriteTokens = cur.CacheWriteTokens
+	}
+	delta := agent.Usage{
+		InputTokens:      merged.InputTokens - s.lastUsage.InputTokens,
+		OutputTokens:     merged.OutputTokens - s.lastUsage.OutputTokens,
+		CacheReadTokens:  merged.CacheReadTokens - s.lastUsage.CacheReadTokens,
+		CacheWriteTokens: merged.CacheWriteTokens - s.lastUsage.CacheWriteTokens,
+	}
+	s.lastUsage = merged
+	return delta, delta.Total() > 0
+}
 
 func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 	if len(s.pending) > 0 {
@@ -260,8 +339,8 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 		switch typ {
 		case "message_start":
 			if msg, ok := doc["message"].(map[string]any); ok {
-				if u := parseAnthropicUsage(msg["usage"]); u.Total() > 0 {
-					return agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &u}, nil
+				if delta, has := s.emitUsageDelta(parseAnthropicUsage(msg["usage"])); has {
+					return agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &delta}, nil
 				}
 			}
 		case "content_block_start":
@@ -313,8 +392,8 @@ func (s *anthropicStream) Next() (agent.ModelEvent, error) {
 				}, nil
 			}
 		case "message_delta":
-			if u := parseAnthropicUsage(doc["usage"]); u.Total() > 0 {
-				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &u})
+			if delta, has := s.emitUsageDelta(parseAnthropicUsage(doc["usage"])); has {
+				s.pending = append(s.pending, agent.ModelEvent{Type: agent.ModelEventUsage, Usage: &delta})
 			}
 			if d, ok := doc["delta"].(map[string]any); ok {
 				if sr, _ := d["stop_reason"].(string); sr != "" {
@@ -340,11 +419,16 @@ func parseAnthropicUsage(v any) agent.Usage {
 	if m == nil {
 		return agent.Usage{}
 	}
+	nonCached := int(jsonNum(m["input_tokens"]))
+	cacheRead := int(jsonNum(m["cache_read_input_tokens"]))
+	cacheWrite := int(jsonNum(m["cache_creation_input_tokens"]))
+	// Normalize InputTokens to total prompt tokens (uncached + cache read + cache write)
+	// so Usage.InputTokens has identical semantics across Anthropic, OpenAI, DeepSeek, and Gemini.
 	return agent.Usage{
-		InputTokens:      int(jsonNum(m["input_tokens"])),
+		InputTokens:      nonCached + cacheRead + cacheWrite,
 		OutputTokens:     int(jsonNum(m["output_tokens"])),
-		CacheReadTokens:  int(jsonNum(m["cache_read_input_tokens"])),
-		CacheWriteTokens: int(jsonNum(m["cache_creation_input_tokens"])),
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
 	}
 }
 

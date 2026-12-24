@@ -43,9 +43,8 @@ func NewRootCmd() *cobra.Command {
 		skillsDirs       []string
 		imagePaths       []string
 		mcpConfigJSON    string
-		appendPromptFile string
 		systemPromptFile string
-		showThinking     bool
+		verbose          bool
 	)
 
 	cmd := &cobra.Command{
@@ -59,21 +58,13 @@ func NewRootCmd() *cobra.Command {
 				model = cfg.DefaultModel
 			}
 
-			var hostInstr string
-			replaceBase := false
+			var instructions string
 			if systemPromptFile != "" {
 				b, err := os.ReadFile(systemPromptFile)
 				if err != nil {
 					return err
 				}
-				hostInstr = string(b)
-				replaceBase = true
-			} else if appendPromptFile != "" {
-				b, err := os.ReadFile(appendPromptFile)
-				if err != nil {
-					return err
-				}
-				hostInstr = string(b)
+				instructions = strings.TrimSpace(string(b))
 			}
 
 			mcpServers, err := ParseMCPConfigJSON(mcpConfigJSON)
@@ -111,7 +102,7 @@ func NewRootCmd() *cobra.Command {
 				sink = js
 				flush = js.Flush
 			} else {
-				sink = newHeadlessTextSink(showThinking)
+				sink = newHeadlessTextSink(verbose)
 			}
 			if isOneShot && mode == permission.ModeSafe {
 				approver = headlessSafeApprover()
@@ -131,19 +122,18 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			ag, router, store, cleanup, err := BuildAgent(cmd.Context(), BuildAgentParams{
-				Version:          Version,
-				Config:           cfg,
-				Cwd:              resolvedCwd,
-				ExtraDirs:        extraDirs,
-				SkillsDirs:       skillsDirs,
-				Model:            model,
-				Reasoning:        agent.ReasoningEffort(reasoning),
-				PermissionMode:   mode,
-				HostInstructions: hostInstr,
-				ReplaceBase:      replaceBase,
-				MCPServers:       mcpServers,
-				Approver:         approver,
-				Sink:             sink,
+				Version:        Version,
+				Config:         cfg,
+				Cwd:            resolvedCwd,
+				ExtraDirs:      extraDirs,
+				SkillsDirs:     skillsDirs,
+				Model:          model,
+				Reasoning:      agent.ReasoningEffort(reasoning),
+				PermissionMode: mode,
+				Instructions:   instructions,
+				MCPServers:     mcpServers,
+				Approver:       approver,
+				Sink:           sink,
 			})
 			if err != nil {
 				return err
@@ -182,9 +172,6 @@ func NewRootCmd() *cobra.Command {
 			if flush != nil {
 				flush()
 			}
-			if err == nil && format != "json" {
-				fmt.Fprintln(os.Stdout)
-			}
 			if err != nil {
 				return err
 			}
@@ -206,9 +193,8 @@ func NewRootCmd() *cobra.Command {
 	f.StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional Agent Skills directories")
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
 	f.StringVar(&mcpConfigJSON, "mcp-config", "", "Inline JSON MCP server configuration")
-	f.StringVar(&appendPromptFile, "append-system-prompt-file", "", "Append host instructions from file")
-	f.StringVar(&systemPromptFile, "system-prompt-file", "", "Replace base system prompt from file")
-	f.BoolVar(&showThinking, "show-thinking", false, "Print model thinking to stderr in -p text mode")
+	f.StringVar(&systemPromptFile, "system-prompt-file", "", "Load static system instructions from file")
+	f.BoolVarP(&verbose, "verbose", "v", false, "Print reasoning, tools, and usage to stderr in -p text mode")
 
 	cmd.AddCommand(
 		newACPCmd(),
@@ -246,19 +232,18 @@ func newACPCmd() *cobra.Command {
 					})
 				}
 				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{
-					Version:          Version,
-					Config:           cfg,
-					Cwd:              sc.Cwd,
-					ExtraDirs:        sc.ExtraAllowedDirs,
-					SkillsDirs:       sc.SkillsDirs,
-					Model:            sc.Model,
-					Reasoning:        sc.Reasoning,
-					PermissionMode:   sc.PermissionMode,
-					HostInstructions: sc.HostInstructions,
-					ReplaceBase:      sc.ReplaceBase,
-					MCPServers:       mcpList,
-					Approver:         sc.Approver,
-					Sink:             sc.Sink,
+					Version:        Version,
+					Config:         cfg,
+					Cwd:            sc.Cwd,
+					ExtraDirs:      sc.ExtraAllowedDirs,
+					SkillsDirs:     sc.SkillsDirs,
+					Model:          sc.Model,
+					Reasoning:      sc.Reasoning,
+					PermissionMode: sc.PermissionMode,
+					Instructions:   sc.Instructions,
+					MCPServers:     mcpList,
+					Approver:       sc.Approver,
+					Sink:           sc.Sink,
 				})
 				return ag, cleanup, err
 			}

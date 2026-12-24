@@ -20,6 +20,7 @@ type ToolSpec struct {
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
 	ReadOnly    bool            `json:"readOnly,omitempty"`
+	Meta        map[string]any  `json:"meta,omitempty"`
 }
 
 // SystemPrompt separates stable cacheable prefix from per-turn dynamic suffix.
@@ -29,13 +30,14 @@ type SystemPrompt struct {
 }
 
 type ModelRequest struct {
-	Model     string
-	System    SystemPrompt
-	Messages  []Message
-	Tools     []ToolSpec
-	Reasoning ReasoningEffort
-	MaxTokens int
-	Meta      map[string]any
+	Model          string
+	System         SystemPrompt
+	Messages       []Message
+	Tools          []ToolSpec
+	Reasoning      ReasoningEffort
+	MaxTokens      int
+	ResponseFormat *ResponseFormat
+	Meta           map[string]any
 }
 
 type ModelEventType string
@@ -88,13 +90,21 @@ func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f
 type PromptState struct {
 	Cwd              string
 	ExtraAllowedDirs []string
-	BaseInstructions string
-	HostInstructions string
-	ReplaceBase      bool
+	Instructions     string // static identity/business instructions (defaults to DefaultBaseInstructions)
 	ProjectContext   string
 	Skills           []SkillMeta
 	Tools            []ToolSpec
 	Meta             map[string]any
+}
+
+// PromptSections breaks the default StaticPrefix into individually customizable sections.
+// Call DefaultPromptSections(state), edit any field, and call Join() inside a custom PromptComposer.
+type PromptSections struct {
+	Instructions string // static identity & business instructions
+	Discipline   string // built-in workspace tool discipline (auto-derived from Tools)
+	Environment  string // workspace directory declaration (only when workspace tools are registered)
+	Project      string // project context (e.g. AGENTS.md / CLAUDE.md or custom source)
+	Skills       string // <skills> lazy-load index
 }
 
 type ProjectContextSource interface {
@@ -158,6 +168,7 @@ func (f CompactTriggerFunc) ShouldCompact(ctx context.Context, state CompactStat
 
 type CompactOutput struct {
 	Summary string
+	Usage   *Usage
 	Meta    map[string]any
 }
 
@@ -226,10 +237,11 @@ func (f ApproverFunc) Approve(ctx context.Context, call ToolCall, reason string)
 }
 
 type StopState struct {
-	Step       int
-	TotalUsage Usage
-	Elapsed    time.Duration
-	Meta       map[string]any
+	Step                  int
+	TotalUsage            Usage
+	Elapsed               time.Duration
+	ConsecutiveToolErrors int
+	Meta                  map[string]any
 }
 
 type StopCondition interface {
@@ -255,13 +267,22 @@ type SessionStore interface {
 }
 
 type SkillMeta struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Path        string `json:"path"`
+	Name         string            `json:"name"`
+	Description  string            `json:"description"`
+	Path         string            `json:"path,omitempty"`
+	AllowedTools []string          `json:"allowedTools,omitempty"`
+	License      string            `json:"license,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
 type SkillSource interface {
 	List(ctx context.Context) ([]SkillMeta, error)
+}
+
+// SkillReader is an optional SkillSource extension that serves SKILL.md and
+// companion resources (e.g. references/*, scripts/*) without requiring a local disk read tool.
+type SkillReader interface {
+	ReadSkill(ctx context.Context, name, relPath string) (string, error)
 }
 
 type EventSink interface {
@@ -271,3 +292,26 @@ type EventSink interface {
 type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
+
+// ContextState carries read-only context passed to ContextProvider.Provide.
+type ContextState struct {
+	SessionID string
+	Step      int
+	Cwd       string
+	Input     []ContentBlock
+	Records   []Record
+	Meta      map[string]any
+}
+
+// ContextProvider dynamically injects per-run or per-step context (such as recalled memories,
+// user preferences, or live external state) as an ephemeral <system-reminder> at the tail
+// of the request messages so both StaticPrefix and prior conversation history stay cache-hot.
+type ContextProvider interface {
+	Provide(ctx context.Context, state ContextState) (string, error)
+}
+
+type ContextProviderFunc func(ctx context.Context, state ContextState) (string, error)
+
+func (f ContextProviderFunc) Provide(ctx context.Context, state ContextState) (string, error) {
+	return f(ctx, state)
+}

@@ -39,6 +39,53 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 }
 
+func TestHeadlessTextSinkPrintsOnlyAnswerByDefault(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	sink := newHeadlessTextSinkTo(&stdout, &stderr, false)
+	sink.Emit(agent.Event{Type: agent.EventThoughtDelta, Delta: "plan the greeting"})
+	sink.Emit(agent.Event{Type: agent.EventToolStart, ToolCall: &agent.ToolCall{Name: "read", Input: []byte(`{"path":"README.md"}`)}})
+	sink.Emit(agent.Event{Type: agent.EventToolEnd, ToolResult: &agent.ToolResult{Name: "read", Content: "ok"}, DurationMs: 2})
+	sink.Emit(agent.Event{Type: agent.EventTextDelta, Delta: "Hello! What can I help you with?"})
+	sink.Emit(agent.Event{
+		Type:       agent.EventRunEnd,
+		Step:       1,
+		DurationMs: 900,
+		Usage:      &agent.Usage{InputTokens: 6332, CacheReadTokens: 6144, OutputTokens: 33},
+	})
+
+	if got := stdout.String(); got != "Hello! What can I help you with?\n" {
+		t.Fatalf("stdout = %q", got)
+	}
+	if got := stderr.String(); got != "" {
+		t.Fatalf("default stderr should be empty, got %q", got)
+	}
+}
+
+func TestHeadlessTextSinkVerbosePrintsProcess(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	sink := newHeadlessTextSinkTo(&stdout, &stderr, true)
+	sink.Emit(agent.Event{Type: agent.EventThoughtDelta, Delta: "plan the greeting"})
+	sink.Emit(agent.Event{Type: agent.EventToolStart, ToolCall: &agent.ToolCall{Name: "read", Input: []byte(`{"path":"README.md"}`)}})
+	sink.Emit(agent.Event{Type: agent.EventToolEnd, ToolResult: &agent.ToolResult{Name: "read", Content: "ok"}, DurationMs: 2})
+	sink.Emit(agent.Event{Type: agent.EventTextDelta, Delta: "Hello! What can I help you with?"})
+	sink.Emit(agent.Event{
+		Type:       agent.EventRunEnd,
+		Step:       1,
+		DurationMs: 900,
+		Usage:      &agent.Usage{InputTokens: 6332, CacheReadTokens: 6144, OutputTokens: 33},
+	})
+
+	if got := stdout.String(); got != "Hello! What can I help you with?\n" {
+		t.Fatalf("stdout = %q", got)
+	}
+	got := stderr.String()
+	for _, want := range []string{"[thinking] plan the greeting", "[tool] read", "✓ read", "in 6332 (cache 6144) · out 33 · 1 step(s) · 0.9s"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("verbose stderr missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestHeadlessJSONSinkCoalescesDeltas(t *testing.T) {
 	var buf bytes.Buffer
 	sink := newHeadlessJSONSink(&buf, true)

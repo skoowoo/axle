@@ -7,17 +7,22 @@ import (
 	"time"
 )
 
-const DefaultMaxSteps = 64
+const (
+	DefaultMaxSteps           = 64
+	DefaultToolTimeout        = 5 * time.Minute
+	DefaultMaxToolConcurrency = 8
+	DefaultDoomLoopLimit      = 3
+)
 
 type RunInput struct {
-	SessionID        string
-	Blocks           []ContentBlock
-	Model            string
-	Reasoning        ReasoningEffort
-	HostInstructions string
-	ReplaceBase      *bool
-	NoPersist        bool
-	Meta             map[string]any
+	SessionID      string
+	Blocks         []ContentBlock
+	Model          string
+	Reasoning      ReasoningEffort
+	Instructions   string // optional per-turn ephemeral instructions (<system-reminder>)
+	ResponseFormat *ResponseFormat
+	NoPersist      bool
+	Meta           map[string]any
 }
 
 type RunResult struct {
@@ -28,49 +33,70 @@ type RunResult struct {
 	LastInputTokens int
 	ContextWindow   int
 	StopReason      string
+	Suspended       *PendingAction // non-nil when StopReason == "suspended"
 	Duration        time.Duration
 }
 
+type sessionLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 type Agent struct {
-	mu                sync.RWMutex
-	emitMu            sync.Mutex
-	provider          Provider
-	model             string
-	contextWindow     int
-	reasoning         ReasoningEffort
-	maxTokens         int
-	cwd               string
-	extraDirs         []string
-	baseInstructions  string
-	hostInstructions  string
-	replaceBase       bool
-	retry             RetryPolicy
-	modelInterceptors []ModelInterceptor
-	promptComposer    PromptComposer
-	projectContext    ProjectContextSource
-	projectContextSet bool
-	historyView       HistoryView
-	tokenEstimator    TokenEstimator
-	compactTrigger    CompactTrigger
-	compactor         Compactor
-	staticTools       []Tool
-	toolProviders     []ToolProvider
-	toolInterceptors  []ToolInterceptor
-	truncator         OutputTruncator
-	permission        PermissionPolicy
-	approver          Approver
-	stopCondition     StopCondition
-	sessions          SessionStore
-	skillSources      []SkillSource
-	sinks             []EventSink
+	mu                 sync.RWMutex
+	emitMu             sync.Mutex
+	sessionLocksMu     sync.Mutex
+	sessionLocks       map[string]*sessionLock
+	activeMu           sync.Mutex
+	activeRuns         map[string]*steerQueue
+	provider           Provider
+	model              string
+	contextWindow      int
+	reasoning          ReasoningEffort
+	maxTokens          int
+	cwd                string
+	extraDirs          []string
+	instructions       string
+	retry              RetryPolicy
+	modelInterceptors  []ModelInterceptor
+	promptComposer     PromptComposer
+	projectContext     ProjectContextSource
+	projectContextSet  bool
+	historyView        HistoryView
+	tokenEstimator     TokenEstimator
+	compactTrigger     CompactTrigger
+	compactor          Compactor
+	staticTools        []Tool
+	toolProviders      []ToolProvider
+	toolInterceptors   []ToolInterceptor
+	truncator          OutputTruncator
+	permission         PermissionPolicy
+	approver           Approver
+	stopCondition      StopCondition
+	stopConditions     []StopCondition
+	maxSteps           int
+	toolTimeout        time.Duration
+	toolTimeoutSet     bool
+	maxToolConcurrency int
+	doomLoopLimit      int
+	doomLoopSet        bool
+	sessions           SessionStore
+	skillSources       []SkillSource
+	sinks              []EventSink
+	contextProviders   []ContextProvider
 }
 
 func New(opts ...Option) (*Agent, error) {
 	e := &Agent{
-		contextWindow:    200_000,
-		reasoning:        ReasoningDefault,
-		maxTokens:        8192,
-		baseInstructions: DefaultBaseInstructions,
+		sessionLocks:       map[string]*sessionLock{},
+		contextWindow:      200_000,
+		reasoning:          ReasoningDefault,
+		maxTokens:          8192,
+		instructions:       DefaultBaseInstructions,
+		maxSteps:           DefaultMaxSteps,
+		toolTimeout:        DefaultToolTimeout,
+		maxToolConcurrency: DefaultMaxToolConcurrency,
+		doomLoopLimit:      DefaultDoomLoopLimit,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -138,23 +164,63 @@ func (e *Agent) fillDefaults() {
 			return false, nil
 		})
 	}
-	if e.stopCondition == nil {
-		e.stopCondition = StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
-			if s.Step >= DefaultMaxSteps {
-				return true, "max_steps"
-			}
-			return false, ""
-		})
+	var conds []StopCondition
+	if e.maxSteps > 0 {
+		conds = append(conds, MaxSteps(e.maxSteps))
+	}
+	conds = append(conds, e.stopConditions...)
+	if len(conds) == 0 {
+		e.stopCondition = StopConditionFunc(func(context.Context, StopState) (bool, string) { return false, "" })
+	} else {
+		e.stopCondition = ComposeStopConditions(conds...)
 	}
 	if e.sessions == nil {
 		e.sessions = newMemorySessionStore()
 	}
 }
 
+func (e *Agent) lockSession(ctx context.Context, sessionID string) (func(), error) {
+	if sessionID == "" {
+		return func() {}, nil
+	}
+	e.sessionLocksMu.Lock()
+	lk := e.sessionLocks[sessionID]
+	if lk == nil {
+		lk = &sessionLock{ch: make(chan struct{}, 1)}
+		e.sessionLocks[sessionID] = lk
+	}
+	lk.refs++
+	e.sessionLocksMu.Unlock()
+
+	releaseRef := func() {
+		e.sessionLocksMu.Lock()
+		lk.refs--
+		if lk.refs == 0 && e.sessionLocks[sessionID] == lk {
+			delete(e.sessionLocks, sessionID)
+		}
+		e.sessionLocksMu.Unlock()
+	}
+
+	select {
+	case lk.ch <- struct{}{}:
+		return func() {
+			<-lk.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
 // resolveTools collects static and dynamic tools, deduplicating by name so later
 // registrations cleanly override earlier ones (e.g. overriding a built-in tool).
 func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any) ([]Tool, error) {
-	raw := append([]Tool(nil), e.staticTools...)
+	var raw []Tool
+	if readerTool := e.buildSkillTool(); readerTool != nil {
+		raw = append(raw, readerTool)
+	}
+	raw = append(raw, e.staticTools...)
 	for _, tp := range e.toolProviders {
 		ts, err := tp.Tools(ctx, step, meta)
 		if err != nil {
@@ -179,11 +245,50 @@ func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any)
 	return out, nil
 }
 
+func (e *Agent) buildSkillTool() Tool {
+	var readers []SkillReader
+	for _, src := range e.skillSources {
+		if r, ok := src.(SkillReader); ok {
+			readers = append(readers, r)
+		}
+	}
+	if len(readers) == 0 {
+		return nil
+	}
+	type loadSkillIn struct {
+		Name string `json:"name" jsonschema:"Name of the skill to load"`
+		Path string `json:"path,omitempty" jsonschema:"Optional relative path inside the skill directory (defaults to SKILL.md)"`
+	}
+	return NewFuncTool("load_skill", "Load a skill's SKILL.md instructions or one of its companion resource files by name.", func(ctx context.Context, in loadSkillIn) (string, error) {
+		var lastErr error
+		for _, r := range readers {
+			content, err := r.ReadSkill(ctx, in.Name, in.Path)
+			if err == nil {
+				return content, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", errors.New("skill not found: " + in.Name)
+	}, FuncToolReadOnly())
+}
+
 func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {
+	seen := map[string]struct{}{}
 	var out []SkillMeta
 	for _, src := range e.skillSources {
-		if list, err := src.List(ctx); err == nil {
-			out = append(out, list...)
+		list, err := src.List(ctx)
+		if err != nil {
+			continue
+		}
+		for _, sk := range list {
+			if _, dup := seen[sk.Name]; dup {
+				continue
+			}
+			seen[sk.Name] = struct{}{}
+			out = append(out, sk)
 		}
 	}
 	return out

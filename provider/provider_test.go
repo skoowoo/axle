@@ -105,8 +105,12 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 	if usage.InputTokens != 100 || usage.OutputTokens != 25 || usage.CacheReadTokens != 80 {
 		t.Fatalf("unexpected usage: %+v", usage)
 	}
-	if _, hasEffort := captured["reasoning_effort"]; hasEffort {
-		t.Fatalf("deepseek should not receive reasoning_effort")
+	if captured["reasoning_effort"] != "high" {
+		t.Fatalf("expected deepseek reasoning_effort=high, got %v", captured["reasoning_effort"])
+	}
+	thinking, _ := captured["thinking"].(map[string]any)
+	if thinking["type"] != "enabled" {
+		t.Fatalf("expected deepseek thinking enabled, got %v", captured["thinking"])
 	}
 	if captured["max_tokens"] != float64(2048) {
 		t.Fatalf("expected max_tokens=2048, got %v", captured["max_tokens"])
@@ -118,6 +122,53 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 	assist, _ := msgs[1].(map[string]any)
 	if assist["reasoning_content"] != "prior thought" {
 		t.Fatalf("expected reasoning_content echoed on assistant tool turn, got %v", assist["reasoning_content"])
+	}
+}
+
+func TestDeepSeekThinkTagsLeakedIntoContent(t *testing.T) {
+	client := newMockClient(func(r *http.Request) (*http.Response, error) {
+		sse := "data: {\"choices\":[{\"delta\":{\"content\":\"<think>plan the greeting</think>\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{\"content\":\"Hello!\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+	ds := provider.NewDeepSeek(provider.DeepSeekConfig{
+		APIKey:  "ds-test-key",
+		BaseURL: "https://api.deepseek.test",
+		Client:  client,
+	})
+	stream, err := ds.Stream(context.Background(), agent.ModelRequest{
+		Model:    "deepseek-flash",
+		Messages: []agent.Message{{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("hello")}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var thought, text string
+	for {
+		ev, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		switch ev.Type {
+		case agent.ModelEventThoughtDelta:
+			thought += ev.Delta
+		case agent.ModelEventTextDelta:
+			text += ev.Delta
+		}
+	}
+	if thought != "plan the greeting" || text != "Hello!" {
+		t.Fatalf("leaked think tags: thought=%q text=%q", thought, text)
 	}
 }
 
@@ -279,5 +330,203 @@ func TestRouterAliasAndLookup(t *testing.T) {
 	flash, ok := r.LookupModel(context.Background(), "deepseek/deepseek-flash")
 	if !ok || flash.ContextWindow != 1_000_000 {
 		t.Fatalf("expected preset flash to remain lookupable, got: %+v ok=%v", flash, ok)
+	}
+}
+
+func TestAnthropicUsageNormalizationAndMultimodalToolResult(t *testing.T) {
+	var captured map[string]any
+	client := newMockClient(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &captured)
+
+		sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":100,\"output_tokens\":2}}}\n\n" +
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" +
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+
+	ant := provider.NewAnthropic(provider.AnthropicConfig{APIKey: "ant-key", BaseURL: "https://ant.test", Client: client})
+	stream, err := ant.Stream(context.Background(), agent.ModelRequest{
+		Model: "claude-sonnet-4-5",
+		Messages: []agent.Message{
+			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("summary")}},
+			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("follow up")}},
+			{Role: agent.RoleAssistant, Blocks: []agent.ContentBlock{
+				// Gemini signature must NOT be replayed to Anthropic.
+				{Type: agent.BlockThought, Thought: "gem", Signature: "gem-sig", SignatureProvider: "google"},
+				{Type: agent.BlockToolCall, ToolCall: &agent.ToolCall{ID: "t1", Name: "shot", Input: json.RawMessage(`{}`)}},
+			}},
+			{Role: agent.RoleTool, Blocks: []agent.ContentBlock{
+				{Type: agent.BlockToolResult, ToolResult: &agent.ToolResult{
+					ToolCallID: "t1",
+					Name:       "shot",
+					Content:    "[image]",
+					Blocks: []agent.ContentBlock{
+						agent.TextBlock("screenshot"),
+						agent.ImageBase64Block("image/png", "iVBORw0="),
+					},
+				}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var usage agent.Usage
+	for {
+		ev, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if ev.Type == agent.ModelEventUsage && ev.Usage != nil {
+			usage.Add(*ev.Usage)
+		}
+	}
+
+	// InputTokens normalized to 200 + 800 + 100 = 1100; OutputTokens incremental = 25 (NOT 2 + 25 = 27!).
+	if usage.InputTokens != 1100 || usage.CacheReadTokens != 800 || usage.CacheWriteTokens != 100 || usage.OutputTokens != 25 {
+		t.Fatalf("unexpected normalized anthropic usage: %+v", usage)
+	}
+	if usage.Total() != 1125 {
+		t.Fatalf("expected Total()=1125 without double-counting cache, got %d", usage.Total())
+	}
+
+	// Verify consecutive user messages were merged, Gemini signature skipped, and tool_result has image block.
+	msgs, _ := captured["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 merged alternating messages (user, assistant, user/tool), got %d: %v", len(msgs), msgs)
+	}
+	rawBody, _ := json.Marshal(captured)
+	if strings.Contains(string(rawBody), "gem-sig") {
+		t.Fatalf("cross-provider gemini signature leaked to anthropic: %s", string(rawBody))
+	}
+	if !strings.Contains(string(rawBody), `"media_type":"image/png"`) {
+		t.Fatalf("expected multimodal image block in anthropic tool_result: %s", string(rawBody))
+	}
+}
+
+func TestGeminiHeaderAuthSchemaSanitizationAndResponseFormat(t *testing.T) {
+	var seenHeader, seenQuery string
+	client := newMockClient(func(r *http.Request) (*http.Response, error) {
+		seenHeader = r.Header.Get("x-goog-api-key")
+		seenQuery = r.URL.RawQuery
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{}\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
+		}, nil
+	})
+
+	g := provider.NewGemini(provider.GeminiConfig{APIKey: "secret-gem-key", BaseURL: "https://gem.test", Client: client})
+	stream, err := g.Stream(context.Background(), agent.ModelRequest{
+		Model: "gemini-2.5-flash",
+		ResponseFormat: &agent.ResponseFormat{
+			Name:   "result",
+			Schema: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}}}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	_ = stream.Close()
+
+	if seenHeader != "secret-gem-key" || strings.Contains(seenQuery, "secret-gem-key") {
+		t.Fatalf("expected API key in header only, header=%q query=%q", seenHeader, seenQuery)
+	}
+
+	enc, err := provider.GeminiCodec{}.EncodeRequest(agent.ModelRequest{
+		Model: "gemini-2.5-flash",
+		ResponseFormat: &agent.ResponseFormat{
+			Name:   "result",
+			Schema: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"ok":{"type":"boolean"}}}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest: %v", err)
+	}
+	body := string(enc.Body)
+	if strings.Contains(body, `"$schema"`) || strings.Contains(body, `"additionalProperties"`) {
+		t.Fatalf("expected unsupported schema keywords stripped for Gemini: %s", body)
+	}
+	if !strings.Contains(body, `"responseMimeType":"application/json"`) || !strings.Contains(body, `"responseSchema"`) {
+		t.Fatalf("expected Gemini responseMimeType/responseSchema: %s", body)
+	}
+}
+
+func TestLookupPresetModelMakesZeroNetworkCalls(t *testing.T) {
+	called := false
+	client := newMockClient(func(_ *http.Request) (*http.Response, error) {
+		called = true
+		return nil, errors.New("network should not be called")
+	})
+	r := provider.NewRouter("anthropic", provider.NewAnthropic(provider.AnthropicConfig{
+		APIKey: "k",
+		Client: client,
+	}))
+	info, ok := r.LookupPresetModel("anthropic/claude-sonnet-4-5")
+	if !ok || info.ContextWindow != 200_000 {
+		t.Fatalf("LookupPresetModel = %+v, ok=%v", info, ok)
+	}
+	if called {
+		t.Fatal("LookupPresetModel unexpectedly made an HTTP request")
+	}
+}
+
+func TestAnthropicMessageCacheBreakpointSkipsEphemeralReminder(t *testing.T) {
+	codec := provider.AnthropicCodec{}
+	enc, err := codec.EncodeRequest(agent.ModelRequest{
+		Model:  "claude-sonnet-4-5",
+		System: agent.SystemPrompt{StaticPrefix: "Stable instructions"},
+		Messages: []agent.Message{
+			{Role: agent.RoleUser, Blocks: []agent.ContentBlock{agent.TextBlock("turn 1")}},
+			{Role: agent.RoleAssistant, Blocks: []agent.ContentBlock{
+				{Type: agent.BlockThought, Thought: "hmm", Signature: "sig-1", SignatureProvider: "anthropic"},
+				{Type: agent.BlockToolCall, ToolCall: &agent.ToolCall{ID: "tc1", Name: "read", Input: json.RawMessage(`{}`)}},
+			}},
+			{Role: agent.RoleTool, Blocks: []agent.ContentBlock{
+				{Type: agent.BlockToolResult, ToolResult: &agent.ToolResult{ToolCallID: "tc1", Name: "read", Content: "file body"}},
+			}},
+			{
+				Role:   agent.RoleUser,
+				Blocks: []agent.ContentBlock{agent.TextBlock("<system-reminder>\ndynamic memory\n</system-reminder>")},
+				Meta:   map[string]any{"ephemeral": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest: %v", err)
+	}
+
+	var payload struct {
+		Messages []struct {
+			Role    string           `json:"role"`
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(enc.Body, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if len(payload.Messages) != 3 {
+		t.Fatalf("expected 3 merged messages (user, assistant, user[tool_result+reminder]), got %d", len(payload.Messages))
+	}
+	lastContent := payload.Messages[2].Content
+	if len(lastContent) != 2 {
+		t.Fatalf("expected 2 blocks in final user message, got %+v", lastContent)
+	}
+	// cache_control MUST be on tool_result (block 0), NOT on the ephemeral <system-reminder> (block 1)!
+	if lastContent[0]["cache_control"] == nil {
+		t.Fatalf("expected cache_control on last persisted block (tool_result), got %+v", lastContent[0])
+	}
+	if lastContent[1]["cache_control"] != nil {
+		t.Fatalf("ephemeral <system-reminder> must not carry cache_control, got %+v", lastContent[1])
 	}
 }

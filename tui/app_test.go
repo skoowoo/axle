@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/skoowoo/axle/agent"
@@ -103,6 +105,41 @@ func TestFormatToolSummary(t *testing.T) {
 	}
 	if got := formatToolSummary("grep", []byte(`{"pattern":"NewDeepSeek","path":"/repo/provider"}`), "/repo"); got != `"NewDeepSeek" in provider` {
 		t.Fatalf("grep summary = %q", got)
+	}
+}
+
+func TestRunViewFinishCollapsesThinking(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+	rv.ApplyEvent(agent.Event{Type: agent.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
+	rv.ApplyEvent(agent.Event{Type: agent.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
+
+	live := rv.View(NewApp(Config{}).spin, "", th, 80)
+	if !strings.Contains(live, "Hello! What can I help you with?") {
+		t.Fatalf("live view should stream the answer, got %q", live)
+	}
+	if strings.Contains(live, "The user said hello.") {
+		t.Fatalf("live view should hide thinking once the answer starts, got %q", live)
+	}
+
+	out := rv.Finish(&agent.RunResult{
+		Steps:    1,
+		Duration: 900 * time.Millisecond,
+		TotalUsage: agent.Usage{
+			InputTokens:     6332,
+			CacheReadTokens: 6144,
+			OutputTokens:    33,
+		},
+	}, nil, th, 80)
+	if strings.Contains(out, "The user said hello.") {
+		t.Fatalf("finished transcript should collapse thinking, got %q", out)
+	}
+	if !strings.Contains(out, "Thinking") || !strings.Contains(out, "Hello! What can I help you with?") {
+		t.Fatalf("finished transcript missing collapsed thinking or answer: %q", out)
+	}
+	if !strings.Contains(out, "in 6332 (cache 6144) · out 33") {
+		t.Fatalf("finished usage line = %q", out)
 	}
 }
 

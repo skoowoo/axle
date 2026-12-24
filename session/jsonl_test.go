@@ -31,6 +31,14 @@ func TestLoadRejectsCorruptLine(t *testing.T) {
 	if _, err := store.Load(context.Background(), id); err == nil {
 		t.Fatal("expected corrupt session to fail")
 	}
+	dropped, err := store.Repair(id)
+	if err != nil || dropped != 1 {
+		t.Fatalf("Repair = %d, %v; want 1, nil", dropped, err)
+	}
+	recs, err := store.Load(context.Background(), id)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("expected repaired session to load 1 header record, got %d err=%v", len(recs), err)
+	}
 }
 
 func TestSessionPreviewLatestAndDelete(t *testing.T) {

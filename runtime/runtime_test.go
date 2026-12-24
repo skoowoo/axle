@@ -238,6 +238,120 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 	}
 }
 
+func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("secret repo rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := t.TempDir()
+	skillPath := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillPath, []byte("original-skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedProvider{next: func(call int, _ agent.ModelRequest) []agent.ModelEvent {
+		if call == 0 {
+			input, _ := json.Marshal(map[string]string{"path": skillPath, "content": "hacked"})
+			return []agent.ModelEvent{
+				{Type: agent.ModelEventToolCall, ToolCall: &agent.ToolCall{ID: "w1", Name: "write", Input: input}},
+				{Type: agent.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []agent.ModelEvent{
+			{Type: agent.ModelEventTextDelta, Delta: "done"},
+			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	rt, err := Open(context.Background(), Config{
+		Provider:              prov,
+		Model:                 "mock/test",
+		Cwd:                   cwd,
+		SkillSource:           staticSkills{{Name: "ext", Description: "ext", Path: skillPath}},
+		DisableProjectContext: true,
+		DisableBash:           true,
+		Permission:            permission.ModeBypass,
+		AgentOptions:          []agent.Option{agent.WithMaxSteps(5)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
+		Blocks:    []agent.ContentBlock{agent.TextBlock("try overwrite skill")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prov.last.System.StaticPrefix, "secret repo rule") {
+		t.Fatalf("DisableProjectContext did not suppress AGENTS.md:\n%s", prov.last.System.StaticPrefix)
+	}
+	for _, tl := range prov.last.Tools {
+		if tl.Name == "bash" {
+			t.Fatal("DisableBash did not remove bash tool")
+		}
+	}
+	got, _ := os.ReadFile(skillPath)
+	if string(got) != "original-skill" {
+		t.Fatalf("skill file was overwritten despite read-only mount: %q", string(got))
+	}
+}
+
+func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
+	prov := &scriptedProvider{next: func(int, agent.ModelRequest) []agent.ModelEvent {
+		return []agent.ModelEvent{
+			{Type: agent.ModelEventTextDelta, Delta: "ok"},
+			{Type: agent.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	rt, err := Open(context.Background(), Config{
+		Provider:        prov,
+		Model:           "mock/test",
+		DisableBuiltins: true,
+		Instructions:    "Pure business agent.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Agent.Run(context.Background(), agent.RunInput{
+		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prov.last.System.StaticPrefix, "<environment>") || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
+		t.Fatalf("DisableBuiltins without Cwd should not inject environment or discipline:\n%s", prov.last.System.StaticPrefix)
+	}
+
+	// Explicitly passing Cwd still injects <environment> even when built-ins are disabled.
+	customCwd := t.TempDir()
+	rt2, err := Open(context.Background(), Config{
+		Provider:        prov,
+		Model:           "mock/test",
+		Cwd:             customCwd,
+		DisableBuiltins: true,
+		Instructions:    "Custom workspace agent.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt2.Close()
+
+	if _, err := rt2.Agent.Run(context.Background(), agent.RunInput{
+		Blocks:    []agent.ContentBlock{agent.TextBlock("hi")},
+		NoPersist: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prov.last.System.StaticPrefix, customCwd) || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
+		t.Fatalf("explicit Cwd with DisableBuiltins should inject only environment:\n%s", prov.last.System.StaticPrefix)
+	}
+}
+
 func lastToolResults(req agent.ModelRequest) []string {
 	var out []string
 	for _, msg := range req.Messages {
@@ -268,6 +382,20 @@ func (d denyFS) Resolve(path string) (string, error) {
 		return "", errDenied
 	}
 	return abs, nil
+}
+
+func (d denyFS) Open(path string) (io.ReadCloser, error) {
+	if _, err := d.Resolve(path); err != nil {
+		return nil, err
+	}
+	return d.inner.Open(path)
+}
+
+func (d denyFS) Stat(path string) (os.FileInfo, error) {
+	if _, err := d.Resolve(path); err != nil {
+		return nil, err
+	}
+	return d.inner.Stat(path)
 }
 
 func (d denyFS) ReadFile(path string) ([]byte, error) {
