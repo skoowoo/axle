@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
@@ -30,9 +31,11 @@ type (
 	}
 
 	approvalReqMsg struct {
-		Call    runtime.ToolCall
-		Reason  string
-		ReplyCh chan approvalDecision
+		Call       runtime.ToolCall
+		Reason     string
+		ScopeKey   string
+		ScopeLabel string
+		ReplyCh    chan approvalDecision
 	}
 
 	modelsLoadedMsg struct {
@@ -139,10 +142,22 @@ func (b *Bridge) flushDeltas() {
 	}
 }
 
+func approvalScope(call runtime.ToolCall) (key, label string, ok bool) {
+	if call.Name == "bash" {
+		return permission.BashApprovalScopeFromInput(call.Input)
+	}
+	if call.Name == "" {
+		return "", "", false
+	}
+	return call.Name, call.Name, true
+}
+
 func (b *Bridge) Approver() runtime.Approver {
 	return runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
+		scopeKey, scopeLabel, hasScope := approvalScope(call)
+
 		b.mu.Lock()
-		if b.allowedSession[call.Name] {
+		if hasScope && b.allowedSession[scopeKey] {
 			b.mu.Unlock()
 			return true, nil
 		}
@@ -153,15 +168,21 @@ func (b *Bridge) Approver() runtime.Approver {
 		}
 
 		replyCh := make(chan approvalDecision, 1)
-		p.Send(approvalReqMsg{Call: call, Reason: reason, ReplyCh: replyCh})
+		p.Send(approvalReqMsg{
+			Call:       call,
+			Reason:     reason,
+			ScopeKey:   scopeKey,
+			ScopeLabel: scopeLabel,
+			ReplyCh:    replyCh,
+		})
 
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case dec := <-replyCh:
-			if dec.AllowSession {
+			if dec.AllowSession && hasScope {
 				b.mu.Lock()
-				b.allowedSession[call.Name] = true
+				b.allowedSession[scopeKey] = true
 				b.mu.Unlock()
 			}
 			return dec.Allowed, nil

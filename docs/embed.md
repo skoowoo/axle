@@ -175,8 +175,8 @@ _, err = rt.Agent.Run(ctx, runtime.RunInput{
 
 | 模式 | 行为 |
 | :--- | :--- |
-| `permission.ModeSafe` | 只读工具直接放行，写入和命令需要审批 |
-| `permission.ModeReadOnly` | 拒绝写入和命令 |
+| `permission.ModeSafe` | 只读工具与经 Shell AST 判定为纯只读的 `bash` 命令（如 `git log`/`git status`）直接放行，写入和有副作用的命令需要审批 |
+| `permission.ModeReadOnly` | 只放行只读工具与纯只读 `bash` 命令，拒绝写入和有副作用的命令 |
 | `permission.ModeBypass` | 全部放行 |
 
 需要按工具名、命令、路径或 MCP 注解做细粒度控制时，使用 `permission.NewRulePolicy`。规则按顺序匹配，未命中时回退到传入的默认策略：
@@ -198,7 +198,7 @@ pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
 )
 ```
 
-把 `pol` 赋给 `harness.Config.PermissionPolicy`。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `runtime.SuspendApprover()`。
+把 `pol` 赋给 `harness.Config.PermissionPolicy`。`CommandPrefixes` 基于 Shell AST 匹配：对 `Allow` 规则要求命令中每一段都命中允许前缀（或本身只读）且无写重定向、命令替换；对 `Deny`/`Ask` 规则只要 AST 中任意命令（含嵌套替换）命中即触发。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `runtime.SuspendApprover()`。
 
 ---
 

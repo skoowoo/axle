@@ -342,8 +342,8 @@ func modeState(mode permission.Mode) map[string]any {
 	return map[string]any{
 		"currentModeId": string(mode),
 		"availableModes": []map[string]string{
-			{"id": string(permission.ModeSafe), "name": "Safe", "description": "Ask before writes and shell commands"},
-			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Deny writes and shell commands"},
+			{"id": string(permission.ModeSafe), "name": "Safe", "description": "Allow read-only tools and read-only shell commands; ask before writes or mutating commands"},
+			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Allow read-only tools and read-only shell commands; deny writes or mutating commands"},
 			{"id": string(permission.ModeBypass), "name": "Bypass", "description": "Allow all tools without asking"},
 		},
 	}

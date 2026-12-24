@@ -166,8 +166,10 @@ func (r *runView) HandleApprovalKey(key string) bool {
 		r.pending.ReplyCh <- approvalDecision{Allowed: true}
 		r.pending = nil
 	case "a":
-		r.pending.ReplyCh <- approvalDecision{Allowed: true, AllowSession: true}
-		r.pending = nil
+		if r.pending.ScopeLabel != "" {
+			r.pending.ReplyCh <- approvalDecision{Allowed: true, AllowSession: true}
+			r.pending = nil
+		}
 	case "n", "esc":
 		r.pending.ReplyCh <- approvalDecision{Allowed: false}
 		r.pending = nil
@@ -228,13 +230,28 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) string {
 		}
 		body.WriteString(th.Bold.Render(prefix+truncateDisplay(summary, innerW-len(prefix))) + "\n")
 	}
-	body.WriteString("\n" + th.Muted.Render(fmt.Sprintf(
-		"%s once   %s allow %s (session)   %s deny",
-		th.Accent.Render("[y]"),
-		th.Accent.Render("[a]"),
-		r.pending.Call.Name,
-		th.Muted.Render("[n/Esc]"),
-	)))
+	if r.pending.Reason != "" && r.pending.Call.Name == "bash" {
+		body.WriteString(th.Muted.Render("  "+truncateDisplay(r.pending.Reason, innerW-2)) + "\n")
+	}
+	if r.pending.ScopeLabel != "" {
+		scopeDisplay := r.pending.ScopeLabel
+		if r.pending.Call.Name == "bash" {
+			scopeDisplay = fmt.Sprintf("%q", scopeDisplay)
+		}
+		body.WriteString("\n" + th.Muted.Render(fmt.Sprintf(
+			"%s once   %s allow %s (session)   %s deny",
+			th.Accent.Render("[y]"),
+			th.Accent.Render("[a]"),
+			scopeDisplay,
+			th.Muted.Render("[n/Esc]"),
+		)))
+	} else {
+		body.WriteString("\n" + th.Muted.Render(fmt.Sprintf(
+			"%s once   %s deny",
+			th.Accent.Render("[y]"),
+			th.Muted.Render("[n/Esc]"),
+		)))
+	}
 	return th.ApprovalBox.Width(boxW).Render(body.String())
 }
 

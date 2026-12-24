@@ -55,7 +55,7 @@ axle -p "分析并发锁竞争风险" -v
 axle -p "解释这张报错截图" -i ./error.png --no-session
 ```
 
-> **权限默认值差异**：交互式 TUI 默认 `safe`（修改/命令需审批）；Headless 模式默认 `readonly`（拒绝任何写操作与 shell 命令），需要写入时显式传 `--permission-mode bypass`。
+> **权限默认值差异**：交互式 TUI 默认 `safe`（只读工具及经 Shell AST 判定为纯只读的命令如 `git log` 直接放行，写入和有副作用的命令需审批）；Headless 模式默认 `readonly`（只允许只读工具与纯只读命令，拒绝任何写操作与副作用命令），需要写入时显式传 `--permission-mode bypass`。
 
 ---
 

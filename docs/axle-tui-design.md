@@ -88,7 +88,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `FocusComposer`（默认） | 正常空闲或流式生成中 | 字符输入进入多行框；`Enter` 发送；`Shift+Enter` / `Alt+Enter` 换行；历史回看交给终端原生滚轮 |
 | `FocusSlashMenu` | 输入框以 `/` 开头 | `↑`/`↓` 选命令，`Tab`/`Enter` 补全或执行，`Esc` 关闭浮层 |
-| `FocusApproval` | 收到 `approvalReqMsg` | 锁定焦点到内联审批条：`y` 单次放行、`a` 本会话放行该工具、`n`/`Esc` 拒绝 |
+| `FocusApproval` | 收到 `approvalReqMsg` | 锁定焦点到内联审批条：`y` 单次放行、`a` 本会话放行同类命令/工具（高危或含重定向/命令替换的 `bash` 仅支持单次）、`n`/`Esc` 拒绝 |
 | `FocusPicker` | 触发 `/model`、`Ctrl+K`、`/resume`、`Ctrl+R`、`/reasoning` | 焦点进入居中模糊搜索弹层：输入关键字过滤、`↑`/`↓` 选择、`Enter` 确认、`Esc` 取消 |
 
 ### 3.2 全局快捷键
@@ -130,8 +130,9 @@ axle  ~/hardhacker/hylo/axle  SAFE
 ╭──────────────────────────────────────────────────────────────────────────╮
 │ Allow bash?                                                              │
 │   $ git status && go test ./...                                          │
+│   go test requires approval                                              │
 │                                                                          │
-│ [y] once   [a] allow bash (session)   [n/Esc] deny                       │
+│ [y] once   [a] allow "go test" (session)   [n/Esc] deny                  │
 ╰──────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────╮
 │ › Message axle…                                                          │
