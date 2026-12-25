@@ -233,6 +233,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		}
 
 		req := ModelRequest{
+			SessionID:      sessionID,
 			Model:          model,
 			System:         sysPrompt,
 			Messages:       msgs,

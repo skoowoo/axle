@@ -6,11 +6,20 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type DeepSeekConfig struct {
+// ClientConfig holds standard credentials and transport options for built-in official providers.
+// BaseURL is optional and primarily intended for Go SDK callers (custom gateways or test mocks).
+type ClientConfig struct {
 	APIKey  string
 	BaseURL string
 	Client  *http.Client
 }
+
+type (
+	DeepSeekConfig  = ClientConfig
+	AnthropicConfig = ClientConfig
+	OpenAIConfig    = ClientConfig
+	GeminiConfig    = ClientConfig
+)
 
 // NewDeepSeek creates a DeepSeek official API provider.
 func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
@@ -34,54 +43,56 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 	})
 }
 
-type OpenAIConfig struct {
-	ProviderID   string // defaults to "openai"
-	APIKey       string
-	BaseURL      string // defaults to "https://api.openai.com/v1"
+// NewOpenAI creates an OpenAI official API provider.
+func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
+	base := cfg.BaseURL
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	return NewHTTPProvider(Spec{
+		ID:           "openai",
+		BaseURL:      base,
+		DefaultModel: "gpt-5",
+		Auth:         BearerAuth("openai", cfg.APIKey),
+		Codec:        OpenAICodec{Dialect: DialectOpenAI},
+		HTTPClient:   cfg.Client,
+		Models: []runtime.ModelInfo{
+			{ID: "gpt-5", Provider: "openai", Label: "GPT-5", ContextWindow: 200_000, Vision: true, Reasoning: true},
+			{ID: "gpt-5-mini", Provider: "openai", Label: "GPT-5 Mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
+			{ID: "o4-mini", Provider: "openai", Label: "o4-mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
+		},
+	})
+}
+
+// OpenAICompatConfig configures an arbitrary OpenAI-compatible HTTP endpoint
+// (such as Ollama, vLLM, LiteLLM, or a corporate LLM gateway).
+type OpenAICompatConfig struct {
+	ProviderID   string // defaults to "compat"
+	APIKey       string // optional; omitted when empty
+	BaseURL      string
 	DefaultModel string
 	Dialect      *OpenAIDialect
 	Client       *http.Client
 	Models       []runtime.ModelInfo
 }
 
-func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
+// NewOpenAICompat creates a provider for an arbitrary OpenAI-compatible endpoint.
+func NewOpenAICompat(cfg OpenAICompatConfig) *HTTPProvider {
 	id := cfg.ProviderID
 	if id == "" {
-		id = "openai"
+		id = "compat"
 	}
-	base := cfg.BaseURL
-	if base == "" {
-		base = "https://api.openai.com/v1"
-	}
-	dm := cfg.DefaultModel
-	if dm == "" {
-		dm = "gpt-5"
-	}
-	dialect := DialectOpenAI
+	dialect := DialectCompat
 	if cfg.Dialect != nil {
 		dialect = *cfg.Dialect
-	} else if id != "openai" {
-		dialect = DialectCompat
-	}
-	auth := BearerAuth(id, cfg.APIKey)
-	if id != "openai" {
-		auth = OptionalBearerAuth(cfg.APIKey)
-	}
-	models := cfg.Models
-	if len(models) == 0 && id == "openai" {
-		models = []runtime.ModelInfo{
-			{ID: "gpt-5", Provider: "openai", Label: "GPT-5", ContextWindow: 200_000, Vision: true, Reasoning: true},
-			{ID: "gpt-5-mini", Provider: "openai", Label: "GPT-5 Mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
-			{ID: "o4-mini", Provider: "openai", Label: "o4-mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
-		}
 	}
 	return NewHTTPProvider(Spec{
 		ID:           id,
-		BaseURL:      base,
-		DefaultModel: dm,
-		Auth:         auth,
+		BaseURL:      cfg.BaseURL,
+		DefaultModel: cfg.DefaultModel,
+		Auth:         OptionalBearerAuth(cfg.APIKey),
 		Codec:        OpenAICodec{Dialect: dialect},
 		HTTPClient:   cfg.Client,
-		Models:       models,
+		Models:       cfg.Models,
 	})
 }

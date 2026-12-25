@@ -2,7 +2,6 @@ package provider
 
 import (
 	"bufio"
-	"bytes"
 	"io"
 	"strings"
 )
@@ -57,9 +56,4 @@ func (s *sseScanner) Next() (sseEvent, error) {
 		return ev, nil
 	}
 	return sseEvent{}, io.EOF
-}
-
-func readErrorBody(r io.Reader) string {
-	b, _ := io.ReadAll(io.LimitReader(r, 8192))
-	return strings.TrimSpace(string(bytes.TrimSpace(b)))
 }

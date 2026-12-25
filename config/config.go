@@ -16,29 +16,19 @@ import (
 	"github.com/skoowoo/axle/session"
 )
 
+type ProviderKeyConfig struct {
+	APIKey string `toml:"api_key"`
+}
+
 type Config struct {
 	DefaultModel string `toml:"default_model"`
 	DataDir      string `toml:"data_dir"`
 
-	DeepSeek struct {
-		APIKey  string `toml:"api_key"`
-		BaseURL string `toml:"base_url"`
-	} `toml:"deepseek"`
-
-	Anthropic struct {
-		APIKey  string `toml:"api_key"`
-		BaseURL string `toml:"base_url"`
-	} `toml:"anthropic"`
-
-	OpenAI struct {
-		APIKey  string `toml:"api_key"`
-		BaseURL string `toml:"base_url"`
-	} `toml:"openai"`
-
-	Google struct {
-		APIKey  string `toml:"api_key"`
-		BaseURL string `toml:"base_url"`
-	} `toml:"google"`
+	DeepSeek   ProviderKeyConfig `toml:"deepseek"`
+	Anthropic  ProviderKeyConfig `toml:"anthropic"`
+	OpenAI     ProviderKeyConfig `toml:"openai"`
+	Google     ProviderKeyConfig `toml:"google"`
+	OpenCodeGo ProviderKeyConfig `toml:"opencode-go"`
 
 	Compat struct {
 		APIKey  string `toml:"api_key"`
@@ -320,99 +310,31 @@ func LoadWithBase(base Config, overrides map[string]string) Config {
 		}
 		return os.Getenv(key)
 	}
-	if v := getEnv("DEEPSEEK_API_KEY"); v != "" {
-		cfg.DeepSeek.APIKey = v
-	}
-	if v := getEnv("DEEPSEEK_BASE_URL"); v != "" {
-		cfg.DeepSeek.BaseURL = v
-	}
-	if v := getEnv("ANTHROPIC_API_KEY"); v != "" {
-		cfg.Anthropic.APIKey = v
-	}
-	if v := getEnv("ANTHROPIC_BASE_URL"); v != "" {
-		cfg.Anthropic.BaseURL = v
-	}
-	if v := getEnv("OPENAI_API_KEY"); v != "" {
-		cfg.OpenAI.APIKey = v
-	}
-	if v := getEnv("OPENAI_BASE_URL"); v != "" {
-		cfg.OpenAI.BaseURL = v
-	}
-	if v := getEnv("GEMINI_API_KEY"); v != "" {
-		cfg.Google.APIKey = v
-	}
-	if v := getEnv("AXLE_COMPAT_BASE_URL"); v != "" {
-		cfg.Compat.BaseURL = v
-	}
-	if v := getEnv("AXLE_COMPAT_API_KEY"); v != "" {
-		cfg.Compat.APIKey = v
-	}
-	if v := getEnv("AXLE_MODEL"); v != "" {
-		cfg.DefaultModel = v
-	}
+	rc := cfg.RouterConfig(nil).OverlayEnv(getEnv)
+	cfg.applyRouterConfig(rc)
 	if cfg.DefaultModel == "" {
-		switch {
-		case cfg.DeepSeek.APIKey != "":
-			cfg.DefaultModel = "deepseek/deepseek-flash"
-		case cfg.Anthropic.APIKey != "":
-			cfg.DefaultModel = "anthropic/claude-sonnet-4-5"
-		case cfg.OpenAI.APIKey != "":
-			cfg.DefaultModel = "openai/gpt-5"
-		case cfg.Google.APIKey != "":
-			cfg.DefaultModel = "google/gemini-2.5-pro"
-		case cfg.Compat.BaseURL != "":
-			m := cfg.Compat.Model
-			if m == "" {
-				m = "default"
-			}
-			cfg.DefaultModel = "compat/" + m
-		default:
-			cfg.DefaultModel = "deepseek/deepseek-flash"
-		}
+		cfg.DefaultModel = "deepseek/deepseek-flash"
 	}
 	return cfg
 }
 
+func (c *Config) applyRouterConfig(rc provider.RouterConfig) {
+	c.DefaultModel = rc.DefaultModel
+	c.DeepSeek.APIKey = rc.DeepSeek.APIKey
+	c.Anthropic.APIKey = rc.Anthropic.APIKey
+	c.OpenAI.APIKey = rc.OpenAI.APIKey
+	c.Google.APIKey = rc.Google.APIKey
+	c.OpenCodeGo.APIKey = rc.OpenCodeGo.APIKey
+	c.Compat.APIKey = rc.Compat.APIKey
+	c.Compat.BaseURL = rc.Compat.BaseURL
+	c.Compat.Model = rc.Compat.Model
+}
+
 func mergeConfig(dst *Config, src Config) {
-	if src.DefaultModel != "" {
-		dst.DefaultModel = src.DefaultModel
-	}
 	if src.DataDir != "" {
 		dst.DataDir = src.DataDir
 	}
-	if src.DeepSeek.APIKey != "" {
-		dst.DeepSeek.APIKey = src.DeepSeek.APIKey
-	}
-	if src.DeepSeek.BaseURL != "" {
-		dst.DeepSeek.BaseURL = src.DeepSeek.BaseURL
-	}
-	if src.Anthropic.APIKey != "" {
-		dst.Anthropic.APIKey = src.Anthropic.APIKey
-	}
-	if src.Anthropic.BaseURL != "" {
-		dst.Anthropic.BaseURL = src.Anthropic.BaseURL
-	}
-	if src.OpenAI.APIKey != "" {
-		dst.OpenAI.APIKey = src.OpenAI.APIKey
-	}
-	if src.OpenAI.BaseURL != "" {
-		dst.OpenAI.BaseURL = src.OpenAI.BaseURL
-	}
-	if src.Google.APIKey != "" {
-		dst.Google.APIKey = src.Google.APIKey
-	}
-	if src.Google.BaseURL != "" {
-		dst.Google.BaseURL = src.Google.BaseURL
-	}
-	if src.Compat.APIKey != "" {
-		dst.Compat.APIKey = src.Compat.APIKey
-	}
-	if src.Compat.BaseURL != "" {
-		dst.Compat.BaseURL = src.Compat.BaseURL
-	}
-	if src.Compat.Model != "" {
-		dst.Compat.Model = src.Compat.Model
-	}
+	dst.applyRouterConfig(dst.RouterConfig(nil).Merge(src.RouterConfig(nil)))
 	if len(src.MCPServers) > 0 {
 		if dst.MCPServers == nil {
 			dst.MCPServers = map[string]mcpclient.ServerConfig{}
@@ -425,11 +347,7 @@ func mergeConfig(dst *Config, src Config) {
 
 // HasProvider reports whether at least one model provider is configured.
 func (c Config) HasProvider() bool {
-	return c.DeepSeek.APIKey != "" ||
-		c.Anthropic.APIKey != "" ||
-		c.OpenAI.APIKey != "" ||
-		c.Google.APIKey != "" ||
-		c.Compat.BaseURL != ""
+	return c.RouterConfig(nil).HasProvider()
 }
 
 // RouterConfig converts a CLI Config into a pure-Go provider.RouterConfig.
@@ -437,10 +355,11 @@ func (c Config) RouterConfig(client *http.Client) provider.RouterConfig {
 	return provider.RouterConfig{
 		DefaultModel: c.DefaultModel,
 		HTTPClient:   client,
-		DeepSeek:     provider.EndpointConfig{APIKey: c.DeepSeek.APIKey, BaseURL: c.DeepSeek.BaseURL},
-		Anthropic:    provider.EndpointConfig{APIKey: c.Anthropic.APIKey, BaseURL: c.Anthropic.BaseURL},
-		OpenAI:       provider.EndpointConfig{APIKey: c.OpenAI.APIKey, BaseURL: c.OpenAI.BaseURL},
-		Google:       provider.EndpointConfig{APIKey: c.Google.APIKey, BaseURL: c.Google.BaseURL},
+		DeepSeek:     provider.EndpointConfig{APIKey: c.DeepSeek.APIKey},
+		Anthropic:    provider.EndpointConfig{APIKey: c.Anthropic.APIKey},
+		OpenAI:       provider.EndpointConfig{APIKey: c.OpenAI.APIKey},
+		Google:       provider.EndpointConfig{APIKey: c.Google.APIKey},
+		OpenCodeGo:   provider.EndpointConfig{APIKey: c.OpenCodeGo.APIKey},
 		Compat:       provider.EndpointConfig{APIKey: c.Compat.APIKey, BaseURL: c.Compat.BaseURL, Model: c.Compat.Model},
 	}
 }

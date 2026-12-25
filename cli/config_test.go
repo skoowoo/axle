@@ -39,6 +39,7 @@ func TestLoadConfigDefaultsDeepSeekFlash(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("OPENCODE_API_KEY", "")
 	t.Setenv("AXLE_COMPAT_BASE_URL", "")
 	cfg := LoadConfig()
 	if cfg.DefaultModel != "deepseek/deepseek-flash" {

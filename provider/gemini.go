@@ -4,18 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/runtime"
 )
-
-type GeminiConfig struct {
-	APIKey  string
-	BaseURL string
-	Client  *http.Client
-}
 
 func NewGemini(cfg GeminiConfig) *HTTPProvider {
 	base := cfg.BaseURL
@@ -334,6 +327,30 @@ type geminiStream struct {
 
 func (s *geminiStream) Close() error { return s.body.Close() }
 
+type geminiSSEChunk struct {
+	Candidates []struct {
+		Content *struct {
+			Parts []struct {
+				Text              string `json:"text"`
+				Thought           bool   `json:"thought"`
+				ThoughtSignature  string `json:"thoughtSignature"`
+				ThoughtSignature2 string `json:"thought_signature"`
+				FunctionCall      *struct {
+					Name string          `json:"name"`
+					Args json.RawMessage `json:"args"`
+				} `json:"functionCall"`
+			} `json:"parts"`
+		} `json:"content"`
+		FinishReason string `json:"finishReason"`
+	} `json:"candidates"`
+	UsageMetadata *struct {
+		PromptTokenCount        int `json:"promptTokenCount"`
+		CandidatesTokenCount    int `json:"candidatesTokenCount"`
+		ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+		CachedContentTokenCount int `json:"cachedContentTokenCount"`
+	} `json:"usageMetadata"`
+}
+
 func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 	if len(s.pending) > 0 {
 		ev := s.pending[0]
@@ -348,53 +365,51 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 		if raw.Data == "" {
 			continue
 		}
-		var doc map[string]any
+		var doc geminiSSEChunk
 		if json.Unmarshal([]byte(raw.Data), &doc) != nil {
 			continue
 		}
-		if cands, ok := doc["candidates"].([]any); ok && len(cands) > 0 {
-			cand, _ := cands[0].(map[string]any)
-			if content, ok := cand["content"].(map[string]any); ok {
-				if parts, ok := content["parts"].([]any); ok {
-					for _, p := range parts {
-						pm, _ := p.(map[string]any)
-						sig, _ := pm["thoughtSignature"].(string)
-						if sig == "" {
-							sig, _ = pm["thought_signature"].(string)
+		if len(doc.Candidates) > 0 {
+			cand := doc.Candidates[0]
+			if cand.Content != nil {
+				for _, p := range cand.Content.Parts {
+					sig := p.ThoughtSignature
+					if sig == "" {
+						sig = p.ThoughtSignature2
+					}
+					if p.Text != "" || sig != "" {
+						if p.Thought || (p.Text == "" && sig != "" && p.FunctionCall == nil) {
+							s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: p.Text, Signature: sig})
+						} else if p.Text != "" {
+							s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: p.Text, Signature: sig})
 						}
-						txt, _ := pm["text"].(string)
-						if txt != "" || sig != "" {
-							if thought, _ := pm["thought"].(bool); thought || (txt == "" && sig != "" && pm["functionCall"] == nil) {
-								s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: txt, Signature: sig})
-							} else if txt != "" {
-								s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: txt, Signature: sig})
-							}
+					}
+					if p.FunctionCall != nil {
+						args := p.FunctionCall.Args
+						if len(args) == 0 {
+							args = json.RawMessage("{}")
 						}
-						if fc, ok := pm["functionCall"].(map[string]any); ok {
-							name, _ := fc["name"].(string)
-							argsBytes, _ := json.Marshal(fc["args"])
-							s.pending = append(s.pending, runtime.ModelEvent{
-								Type:      runtime.ModelEventToolCall,
-								Signature: sig,
-								ToolCall: &runtime.ToolCall{
-									ID:    uuid.NewString(),
-									Name:  name,
-									Input: argsBytes,
-								},
-							})
-						}
+						s.pending = append(s.pending, runtime.ModelEvent{
+							Type:      runtime.ModelEventToolCall,
+							Signature: sig,
+							ToolCall: &runtime.ToolCall{
+								ID:    uuid.NewString(),
+								Name:  p.FunctionCall.Name,
+								Input: args,
+							},
+						})
 					}
 				}
 			}
-			if fr, _ := cand["finishReason"].(string); fr != "" {
-				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: strings.ToLower(fr)})
+			if cand.FinishReason != "" {
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: strings.ToLower(cand.FinishReason)})
 			}
 		}
-		if um, ok := doc["usageMetadata"].(map[string]any); ok {
+		if doc.UsageMetadata != nil {
 			cur := runtime.Usage{
-				InputTokens:     int(jsonNum(um["promptTokenCount"])),
-				OutputTokens:    int(jsonNum(um["candidatesTokenCount"])) + int(jsonNum(um["thoughtsTokenCount"])),
-				CacheReadTokens: int(jsonNum(um["cachedContentTokenCount"])),
+				InputTokens:     doc.UsageMetadata.PromptTokenCount,
+				OutputTokens:    doc.UsageMetadata.CandidatesTokenCount + doc.UsageMetadata.ThoughtsTokenCount,
+				CacheReadTokens: doc.UsageMetadata.CachedContentTokenCount,
 			}
 			delta := usageDelta(s.lastUsage, cur)
 			s.lastUsage = cur

@@ -444,7 +444,7 @@ func (a *App) openPicker(p *Picker) {
 
 func (a *App) openModelPicker() tea.Cmd {
 	if len(a.cachedModels) == 0 {
-		return a.println(a.theme.Warning.Render("· no configured providers found; set DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY"))
+		return a.println(a.theme.Warning.Render("· no configured providers found; set " + strings.Join(provider.APIKeyEnvNames(), " / ")))
 	}
 	items := make([]PickerItem, 0, len(a.cachedModels))
 	for _, m := range a.cachedModels {

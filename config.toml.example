@@ -1,0 +1,62 @@
+# Axle CLI 配置文件示例
+# 复制到 ~/.config/axle/config.toml 使用（同名环境变量优先级高于本文件）：
+#   mkdir -p ~/.config/axle
+#   cp config.toml.example ~/.config/axle/config.toml
+
+# 默认模型，格式为 "<provider>/<model>"（对应环境变量：AXLE_MODEL）
+# 示例："deepseek/deepseek-flash"、"anthropic/claude-sonnet-4-5"、"openai/gpt-5"、"google/gemini-2.5-pro"、"opencode-go/kimi-k3"
+default_model = "deepseek/deepseek-flash"
+
+# 本地会话与运行数据目录（默认 ~/.local/share/axle）
+# data_dir = "~/.local/share/axle"
+
+# ---------------------------------------------------------------------------
+# 模型供应商配置（按需取消注释对应区块）
+# ---------------------------------------------------------------------------
+
+# DeepSeek（环境变量：DEEPSEEK_API_KEY）
+# [deepseek]
+# api_key = "sk-..."
+
+# Anthropic（环境变量：ANTHROPIC_API_KEY）
+# [anthropic]
+# api_key = "sk-ant-..."
+
+# OpenAI（环境变量：OPENAI_API_KEY）
+# [openai]
+# api_key = "sk-..."
+
+# Google Gemini（环境变量：GEMINI_API_KEY）
+# [google]
+# api_key = "AIza..."
+
+# OpenCode Go（环境变量：OPENCODE_API_KEY）
+# [opencode-go]
+# api_key = "sk-..."
+
+# 任意 OpenAI 兼容接口（环境变量：AXLE_COMPAT_BASE_URL、AXLE_COMPAT_API_KEY）
+# [compat]
+# base_url = "http://localhost:11434/v1"
+# api_key = ""
+# model = "qwen2.5-coder:32b"
+
+# ---------------------------------------------------------------------------
+# MCP Servers（按需取消注释；也可用 `axle mcp add` 管理）
+# ---------------------------------------------------------------------------
+
+# HTTP / SSE MCP Server 示例
+# [mcp_servers.docs]
+# type = "http" # "http" | "sse" | "auto"
+# url = "https://mcp.example.com"
+# headers = { Authorization = "Bearer xxx" }
+# allow_tools = []
+# deny_tools = []
+# timeout_seconds = 60
+
+# Stdio MCP Server 示例
+# [mcp_servers.fs]
+# type = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { ROOT = "/tmp" }
+# timeout_seconds = 60

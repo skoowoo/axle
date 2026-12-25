@@ -4,17 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
 )
-
-type AnthropicConfig struct {
-	APIKey  string
-	BaseURL string
-	Client  *http.Client
-}
 
 func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 	base := cfg.BaseURL
@@ -82,6 +75,16 @@ func (AnthropicCodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, e
 		payload["thinking"] = map[string]any{
 			"type":          "enabled",
 			"budget_tokens": budget,
+		}
+	}
+	if req.ResponseFormat != nil && len(req.ResponseFormat.Schema) > 0 {
+		if schema := prepareAnthropicSchema(req.ResponseFormat.Schema); schema != nil {
+			payload["output_config"] = map[string]any{
+				"format": map[string]any{
+					"type":   "json_schema",
+					"schema": schema,
+				},
+			}
 		}
 	}
 	body, err := json.Marshal(payload)
@@ -317,6 +320,87 @@ func (s *anthropicStream) emitUsageDelta(cur runtime.Usage) (runtime.Usage, bool
 	return delta, delta.Total() > 0
 }
 
+func prepareAnthropicSchema(raw json.RawMessage) any {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	return normalizeAnthropicSchemaNode(parsed)
+}
+
+func normalizeAnthropicSchemaNode(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x)+1)
+		for k, val := range x {
+			if k == "$schema" {
+				continue
+			}
+			out[k] = normalizeAnthropicSchemaNode(val)
+		}
+		if typ, _ := out["type"].(string); typ == "object" {
+			if _, exists := out["additionalProperties"]; !exists {
+				out["additionalProperties"] = false
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeAnthropicSchemaNode(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+type anthropicUsageWire struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+func (u *anthropicUsageWire) toUsage() runtime.Usage {
+	if u == nil {
+		return runtime.Usage{}
+	}
+	// Normalize InputTokens to total prompt tokens (uncached + cache read + cache write)
+	// so Usage.InputTokens has identical semantics across Anthropic, OpenAI, DeepSeek, and Gemini.
+	return runtime.Usage{
+		InputTokens:      u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens,
+		OutputTokens:     u.OutputTokens,
+		CacheReadTokens:  u.CacheReadInputTokens,
+		CacheWriteTokens: u.CacheCreationInputTokens,
+	}
+}
+
+type anthropicSSEEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message *struct {
+		Usage *anthropicUsageWire `json:"usage"`
+	} `json:"message"`
+	ContentBlock *struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *anthropicUsageWire `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 	if len(s.pending) > 0 {
 		ev := s.pending[0]
@@ -331,53 +415,49 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 		if raw.Data == "" || raw.Data == "[DONE]" {
 			continue
 		}
-		var doc map[string]any
+		var doc anthropicSSEEvent
 		if json.Unmarshal([]byte(raw.Data), &doc) != nil {
 			continue
 		}
-		typ, _ := doc["type"].(string)
-		switch typ {
+		switch doc.Type {
 		case "message_start":
-			if msg, ok := doc["message"].(map[string]any); ok {
-				if delta, has := s.emitUsageDelta(parseAnthropicUsage(msg["usage"])); has {
+			if doc.Message != nil && doc.Message.Usage != nil {
+				if delta, has := s.emitUsageDelta(doc.Message.Usage.toUsage()); has {
 					return runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta}, nil
 				}
 			}
 		case "content_block_start":
-			idx := int(jsonNum(doc["index"]))
-			if cb, ok := doc["content_block"].(map[string]any); ok && cb["type"] == "tool_use" {
-				id, _ := cb["id"].(string)
-				name, _ := cb["name"].(string)
-				s.toolCalls[idx] = &partialAnthropicTool{id: id, name: name}
+			if doc.ContentBlock != nil && doc.ContentBlock.Type == "tool_use" {
+				s.toolCalls[doc.Index] = &partialAnthropicTool{
+					id:   doc.ContentBlock.ID,
+					name: doc.ContentBlock.Name,
+				}
 			}
 		case "content_block_delta":
-			idx := int(jsonNum(doc["index"]))
-			delta, _ := doc["delta"].(map[string]any)
-			dt, _ := delta["type"].(string)
-			switch dt {
+			if doc.Delta == nil {
+				continue
+			}
+			switch doc.Delta.Type {
 			case "text_delta":
-				if txt, _ := delta["text"].(string); txt != "" {
-					return runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: txt}, nil
+				if doc.Delta.Text != "" {
+					return runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: doc.Delta.Text}, nil
 				}
 			case "thinking_delta":
-				if th, _ := delta["thinking"].(string); th != "" {
-					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: th}, nil
+				if doc.Delta.Thinking != "" {
+					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: doc.Delta.Thinking}, nil
 				}
 			case "signature_delta":
-				if sig, _ := delta["signature"].(string); sig != "" {
-					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Signature: sig}, nil
+				if doc.Delta.Signature != "" {
+					return runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Signature: doc.Delta.Signature}, nil
 				}
 			case "input_json_delta":
-				if pt, ok := s.toolCalls[idx]; ok {
-					if pj, _ := delta["partial_json"].(string); pj != "" {
-						pt.buf.WriteString(pj)
-					}
+				if pt, ok := s.toolCalls[doc.Index]; ok && doc.Delta.PartialJSON != "" {
+					pt.buf.WriteString(doc.Delta.PartialJSON)
 				}
 			}
 		case "content_block_stop":
-			idx := int(jsonNum(doc["index"]))
-			if pt, ok := s.toolCalls[idx]; ok {
-				delete(s.toolCalls, idx)
+			if pt, ok := s.toolCalls[doc.Index]; ok {
+				delete(s.toolCalls, doc.Index)
 				rawInput := strings.TrimSpace(pt.buf.String())
 				if rawInput == "" {
 					rawInput = "{}"
@@ -392,13 +472,13 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 				}, nil
 			}
 		case "message_delta":
-			if delta, has := s.emitUsageDelta(parseAnthropicUsage(doc["usage"])); has {
-				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
-			}
-			if d, ok := doc["delta"].(map[string]any); ok {
-				if sr, _ := d["stop_reason"].(string); sr != "" {
-					s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: sr})
+			if doc.Usage != nil {
+				if delta, has := s.emitUsageDelta(doc.Usage.toUsage()); has {
+					s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
 				}
+			}
+			if doc.Delta != nil && doc.Delta.StopReason != "" {
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: doc.Delta.StopReason})
 			}
 			if len(s.pending) > 0 {
 				ev := s.pending[0]
@@ -406,35 +486,9 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 				return ev, nil
 			}
 		case "error":
-			if errObj, ok := doc["error"].(map[string]any); ok {
-				msg, _ := errObj["message"].(string)
-				return runtime.ModelEvent{}, errors.New("anthropic stream error: " + msg)
+			if doc.Error != nil {
+				return runtime.ModelEvent{}, errors.New("anthropic stream error: " + doc.Error.Message)
 			}
 		}
 	}
-}
-
-func parseAnthropicUsage(v any) runtime.Usage {
-	m, _ := v.(map[string]any)
-	if m == nil {
-		return runtime.Usage{}
-	}
-	nonCached := int(jsonNum(m["input_tokens"]))
-	cacheRead := int(jsonNum(m["cache_read_input_tokens"]))
-	cacheWrite := int(jsonNum(m["cache_creation_input_tokens"]))
-	// Normalize InputTokens to total prompt tokens (uncached + cache read + cache write)
-	// so Usage.InputTokens has identical semantics across Anthropic, OpenAI, DeepSeek, and Gemini.
-	return runtime.Usage{
-		InputTokens:      nonCached + cacheRead + cacheWrite,
-		OutputTokens:     int(jsonNum(m["output_tokens"])),
-		CacheReadTokens:  cacheRead,
-		CacheWriteTokens: cacheWrite,
-	}
-}
-
-func jsonNum(v any) float64 {
-	if f, ok := v.(float64); ok {
-		return f
-	}
-	return 0
 }

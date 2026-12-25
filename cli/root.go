@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tui"
@@ -315,9 +317,16 @@ func newModelsCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := LoadConfig()
 			router := BuildRouter(cfg)
-			list, err := router.ListModels(cmd.Context())
-			if err != nil {
-				return err
+			list, fetchErrs := router.ListModelsReport(cmd.Context())
+			if len(fetchErrs) > 0 {
+				ids := make([]string, 0, len(fetchErrs))
+				for id := range fetchErrs {
+					ids = append(ids, id)
+				}
+				sort.Strings(ids)
+				for _, id := range ids {
+					fmt.Fprintf(os.Stderr, "warning: failed to fetch live models from %s (%v); showing static presets\n", id, fetchErrs[id])
+				}
 			}
 			if asJSON {
 				if list == nil {
@@ -331,7 +340,7 @@ func newModelsCmd() *cobra.Command {
 				return nil
 			}
 			if len(list) == 0 {
-				fmt.Fprintln(os.Stderr, "No configured providers found. Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or ~/.config/axle/config.toml.")
+				fmt.Fprintf(os.Stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(provider.APIKeyEnvNames(), ", "))
 				return nil
 			}
 			for _, m := range list {

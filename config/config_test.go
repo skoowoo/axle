@@ -1,10 +1,12 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/provider"
 )
 
 func TestSaveAgshAllowRoundTrip(t *testing.T) {
@@ -37,5 +39,53 @@ func TestSaveAgshAllowRoundTrip(t *testing.T) {
 	}
 	if len(fc.Path.AllowWrite) != 1 || fc.Path.AllowWrite[0] != "." {
 		t.Fatalf("unexpected path.allow_write: %+v", fc.Path.AllowWrite)
+	}
+}
+
+func TestLoadOpenCodeGoTOMLAndEnv(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, key := range []string{
+		"DEEPSEEK_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"OPENCODE_API_KEY",
+		"AXLE_COMPAT_BASE_URL", "AXLE_COMPAT_API_KEY",
+		"AXLE_MODEL",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfgDir := filepath.Join(home, ".config", "axle")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	tomlBody := "[opencode-go]\napi_key = \"sk-from-toml\"\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(tomlBody), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	cfg := Load()
+	if cfg.OpenCodeGo.APIKey != "sk-from-toml" {
+		t.Fatalf("unexpected TOML load: %+v", cfg.OpenCodeGo)
+	}
+	if !cfg.HasProvider() {
+		t.Fatal("expected HasProvider")
+	}
+	wantDefault := "opencode-go/" + provider.DefaultOpenCodeGoModel
+	if cfg.DefaultModel != wantDefault {
+		t.Fatalf("DefaultModel = %q, want %q", cfg.DefaultModel, wantDefault)
+	}
+
+	// Environment variable overrides config.toml.
+	t.Setenv("OPENCODE_API_KEY", "sk-from-env")
+	cfgEnv := Load()
+	if cfgEnv.OpenCodeGo.APIKey != "sk-from-env" {
+		t.Fatalf("env override failed: %q", cfgEnv.OpenCodeGo.APIKey)
+	}
+	rc := cfgEnv.RouterConfig(nil)
+	if rc.OpenCodeGo.APIKey != "sk-from-env" {
+		t.Fatalf("RouterConfig OpenCodeGo.APIKey = %q", rc.OpenCodeGo.APIKey)
 	}
 }

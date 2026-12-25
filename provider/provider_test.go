@@ -530,3 +530,296 @@ func TestAnthropicMessageCacheBreakpointSkipsEphemeralReminder(t *testing.T) {
 		t.Fatalf("ephemeral <system-reminder> must not carry cache_control, got %+v", lastContent[1])
 	}
 }
+
+func TestOpenCodeGoHeadersEndpointsAndModels(t *testing.T) {
+	var seenAuth, seenUA, seenSession, seenChatPath, seenModelsPath string
+	client := newMockClient(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			seenModelsPath = r.URL.Path
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(strings.NewReader(`{
+					"data": [
+						{
+							"id": "glm-5.3",
+							"name": "GLM 5.3 Live",
+							"type": "chat",
+							"reasoning": true,
+							"limit": {"context": 1000000, "output": 65536},
+							"modalities": {"input": ["text", "image"], "output": ["text"]}
+						},
+						{
+							"id": "embed-v1",
+							"name": "Embed V1",
+							"type": "embedding",
+							"limit": {"context": 8192}
+						}
+					]
+				}`)),
+			}, nil
+		}
+		seenChatPath = r.URL.Path
+		seenAuth = r.Header.Get("Authorization")
+		seenUA = r.Header.Get("User-Agent")
+		seenSession = r.Header.Get("x-opencode-session")
+		sse := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10}}\n\n" +
+			"data: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+
+	// Passing the OpenAI-prefixed base URL should normalize so /v1/models and /openai/v1/chat/completions both work.
+	p := provider.NewOpenCodeGo(provider.OpenCodeGoConfig{
+		APIKey:    "oc-key",
+		BaseURL:   "https://opencode.test/inference/go/openai/v1",
+		UserAgent: "axle/1.2.3",
+		Client:    client,
+	})
+
+	stream, err := p.Stream(context.Background(), runtime.ModelRequest{
+		SessionID: "abc123",
+		Model:     "glm-5.3",
+		Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var thought, text string
+	for {
+		ev, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		switch ev.Type {
+		case runtime.ModelEventThoughtDelta:
+			thought += ev.Delta
+		case runtime.ModelEventTextDelta:
+			text += ev.Delta
+		}
+	}
+	_ = stream.Close()
+
+	if thought != "plan" || text != "done" {
+		t.Fatalf("unexpected stream output: thought=%q text=%q", thought, text)
+	}
+	if seenChatPath != "/inference/go/openai/v1/chat/completions" {
+		t.Fatalf("chat path = %q", seenChatPath)
+	}
+	if seenAuth != "Bearer oc-key" {
+		t.Fatalf("auth = %q", seenAuth)
+	}
+	if seenUA != "axle/1.2.3" {
+		t.Fatalf("user-agent = %q", seenUA)
+	}
+	if seenSession != "ses_abc123" {
+		t.Fatalf("x-opencode-session = %q, want ses_abc123", seenSession)
+	}
+
+	// Already-prefixed SessionID must not be double-prefixed.
+	stream2, err := p.Stream(context.Background(), runtime.ModelRequest{
+		SessionID: "ses_already",
+		Model:     "glm-5.3",
+		Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream 2: %v", err)
+	}
+	_ = stream2.Close()
+	if seenSession != "ses_already" {
+		t.Fatalf("x-opencode-session = %q, want ses_already", seenSession)
+	}
+
+	// Empty SessionID still gets a valid ses_ header.
+	stream3, err := p.Stream(context.Background(), runtime.ModelRequest{
+		Model:    "glm-5.3",
+		Messages: []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream 3: %v", err)
+	}
+	_ = stream3.Close()
+	if !strings.HasPrefix(seenSession, "ses_") || len(seenSession) <= 4 {
+		t.Fatalf("expected fallback ses_ header, got %q", seenSession)
+	}
+
+	models, err := p.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if seenModelsPath != "/inference/go/v1/models" {
+		t.Fatalf("models path = %q", seenModelsPath)
+	}
+	byID := map[string]runtime.ModelInfo{}
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	if _, hasEmbed := byID["embed-v1"]; hasEmbed {
+		t.Fatalf("non-chat embedding model should be filtered out: %+v", models)
+	}
+	glm, ok := byID["glm-5.3"]
+	if !ok || glm.Label != "GLM 5.3 Live" || glm.ContextWindow != 1_000_000 || !glm.Vision || !glm.Reasoning {
+		t.Fatalf("unexpected decoded model metadata: %+v ok=%v", glm, ok)
+	}
+}
+
+func TestOpenCodeGoLegacyV1BaseURL(t *testing.T) {
+	var chatPath, modelsPath string
+	client := newMockClient(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			modelsPath = r.URL.Path
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"kimi-k3"}]}`)),
+			}, nil
+		}
+		chatPath = r.URL.Path
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+		}, nil
+	})
+	p := provider.NewOpenCodeGo(provider.OpenCodeGoConfig{
+		APIKey:  "oc-key",
+		BaseURL: "https://opencode.test/zen/go/v1",
+		Client:  client,
+	})
+	stream, err := p.Stream(context.Background(), runtime.ModelRequest{SessionID: "s1", Model: "kimi-k3"})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	_ = stream.Close()
+	if _, err := p.ListModels(context.Background()); err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if chatPath != "/zen/go/v1/chat/completions" || modelsPath != "/zen/go/v1/models" {
+		t.Fatalf("unexpected legacy paths: chat=%q models=%q", chatPath, modelsPath)
+	}
+}
+
+func TestOpenAICodecToolCallsSameIndexDistinctIDs(t *testing.T) {
+	client := newMockClient(func(_ *http.Request) (*http.Response, error) {
+		sse := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.go\\\"}\"}}]}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.go\\\"}\"}}]}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+			"data: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+
+	p := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		BaseURL: "https://compat.test/v1",
+		Client:  client,
+	})
+	stream, err := p.Stream(context.Background(), runtime.ModelRequest{
+		Model:    "local-model",
+		Messages: []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	var calls []*runtime.ToolCall
+	for {
+		ev, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if ev.Type == runtime.ModelEventToolCall && ev.ToolCall != nil {
+			calls = append(calls, ev.ToolCall)
+		}
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 separate tool calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].ID != "call_1" || string(calls[0].Input) != `{"path":"a.go"}` {
+		t.Fatalf("unexpected call 0: %+v input=%s", calls[0], calls[0].Input)
+	}
+	if calls[1].ID != "call_2" || string(calls[1].Input) != `{"path":"b.go"}` {
+		t.Fatalf("unexpected call 1: %+v input=%s", calls[1], calls[1].Input)
+	}
+}
+
+func TestAnthropicStructuredOutputResponseFormat(t *testing.T) {
+	enc, err := (provider.AnthropicCodec{}).EncodeRequest(runtime.ModelRequest{
+		Model: "claude-sonnet-4-5",
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("extract")}},
+		},
+		ResponseFormat: &runtime.ResponseFormat{
+			Name:   "contact",
+			Strict: true,
+			Schema: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"name":{"type":"string"},"meta":{"type":"object","properties":{"id":{"type":"integer"}}}}}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRequest: %v", err)
+	}
+	var payload struct {
+		OutputConfig struct {
+			Format struct {
+				Type   string         `json:"type"`
+				Schema map[string]any `json:"schema"`
+			} `json:"format"`
+		} `json:"output_config"`
+	}
+	if err := json.Unmarshal(enc.Body, &payload); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if payload.OutputConfig.Format.Type != "json_schema" {
+		t.Fatalf("output_config.format.type = %q, want json_schema", payload.OutputConfig.Format.Type)
+	}
+	schema := payload.OutputConfig.Format.Schema
+	if _, hasDollarSchema := schema["$schema"]; hasDollarSchema {
+		t.Fatalf("expected $schema stripped: %+v", schema)
+	}
+	if ap, ok := schema["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("expected root additionalProperties=false, got %+v", schema)
+	}
+	props := schema["properties"].(map[string]any)
+	meta := props["meta"].(map[string]any)
+	if ap, ok := meta["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("expected nested object additionalProperties=false, got %+v", meta)
+	}
+}
+
+func TestRouterListModelsReportSurfacesErrorsWithPresetFallback(t *testing.T) {
+	client := newMockClient(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Body:       io.NopCloser(strings.NewReader(`{"error":"invalid api key"}`)),
+		}, nil
+	})
+	r := provider.BuildRouter(provider.RouterConfig{
+		HTTPClient: client,
+		DeepSeek:   provider.EndpointConfig{APIKey: "bad-key", BaseURL: "https://ds.test"},
+	})
+	models, errs := r.ListModelsReport(context.Background())
+	if len(models) == 0 {
+		t.Fatal("expected static preset models as fallback on live fetch error")
+	}
+	err, ok := errs["deepseek"]
+	if !ok || !provider.IsErrorKind(err, provider.ErrAuth) {
+		t.Fatalf("expected ErrAuth in ListModelsReport errs, got %+v", errs)
+	}
+	// ListModels remains graceful for callers like TUI startup.
+	fallbackOnly, lerr := r.ListModels(context.Background())
+	if lerr != nil || len(fallbackOnly) != len(models) {
+		t.Fatalf("ListModels = %d, %v", len(fallbackOnly), lerr)
+	}
+}

@@ -89,7 +89,7 @@ func defaultHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			ResponseHeaderTimeout: 60 * time.Second,
+			ResponseHeaderTimeout: 180 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 		},
@@ -113,9 +113,20 @@ func (p *HTTPProvider) PresetModels() []runtime.ModelInfo {
 	return out
 }
 
+// ListModels returns live models merged with static presets, falling back to
+// PresetModels on network or authentication failures so callers like TUI startup never fail.
 func (p *HTTPProvider) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
-	fallback := make([]runtime.ModelInfo, len(p.spec.Models))
-	copy(fallback, p.spec.Models)
+	models, err := p.FetchModels(ctx)
+	if err != nil {
+		return p.PresetModels(), nil
+	}
+	return models, nil
+}
+
+// FetchModels queries the provider's live model catalog and merges it with PresetModels.
+// Unlike ListModels, it surfaces authentication, HTTP, and network errors to the caller.
+func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, error) {
+	fallback := p.PresetModels()
 
 	lister, ok := p.spec.Codec.(ModelListCodec)
 	if !ok {
@@ -136,7 +147,7 @@ func (p *HTTPProvider) ListModels(ctx context.Context) ([]runtime.ModelInfo, err
 	}
 	httpReq, err := http.NewRequestWithContext(listCtx, method, url, nil)
 	if err != nil {
-		return fallback, nil
+		return nil, err
 	}
 	for k, v := range p.spec.Headers {
 		httpReq.Header.Set(k, v)
@@ -146,24 +157,27 @@ func (p *HTTPProvider) ListModels(ctx context.Context) ([]runtime.ModelInfo, err
 	}
 	if p.spec.Auth != nil {
 		if err := p.spec.Auth.Apply(listCtx, httpReq); err != nil {
-			return fallback, nil
+			return nil, err
 		}
 	}
 
 	resp, err := p.spec.HTTPClient.Do(httpReq)
 	if err != nil {
-		return fallback, nil
+		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fallback, nil
+		return nil, classifyHTTPError(p.spec.ID, resp.StatusCode, readErrorBody(resp.Body))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return fallback, nil
+		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
 	}
 	live, err := lister.DecodeListModels(body)
-	if err != nil || len(live) == 0 {
+	if err != nil {
+		return nil, err
+	}
+	if len(live) == 0 {
 		return fallback, nil
 	}
 

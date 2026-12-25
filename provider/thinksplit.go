@@ -110,21 +110,3 @@ func partialTagSuffix(s string, tags ...string) string {
 	}
 	return s[len(s)-max:]
 }
-
-func deltaText(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case []any:
-		var b strings.Builder
-		for _, item := range t {
-			m, _ := item.(map[string]any)
-			if s, _ := m["text"].(string); s != "" {
-				b.WriteString(s)
-			}
-		}
-		return b.String()
-	default:
-		return ""
-	}
-}

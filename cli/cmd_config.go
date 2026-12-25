@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/skoowoo/axle/provider"
 	"github.com/spf13/cobra"
 )
 
@@ -43,12 +44,14 @@ func newConfigShowCmd() *cobra.Command {
 			fmt.Fprintf(os.Stdout, "data_dir:      %s\n", cfg.DataDir)
 			fmt.Fprintf(os.Stdout, "default_model: %s\n", cfg.DefaultModel)
 			fmt.Fprintln(os.Stdout, "\nproviders:")
-			printProviderLine("deepseek", cfg.DeepSeek.APIKey, cfg.DeepSeek.BaseURL, os.Getenv("DEEPSEEK_API_KEY") != "")
-			printProviderLine("anthropic", cfg.Anthropic.APIKey, cfg.Anthropic.BaseURL, os.Getenv("ANTHROPIC_API_KEY") != "")
-			printProviderLine("openai", cfg.OpenAI.APIKey, cfg.OpenAI.BaseURL, os.Getenv("OPENAI_API_KEY") != "")
-			printProviderLine("google", cfg.Google.APIKey, cfg.Google.BaseURL, os.Getenv("GEMINI_API_KEY") != "")
-			if cfg.Compat.BaseURL != "" {
-				printProviderLine("compat", cfg.Compat.APIKey, cfg.Compat.BaseURL, os.Getenv("AXLE_COMPAT_API_KEY") != "")
+			rc := cfg.RouterConfig(nil)
+			for _, bp := range provider.BuiltinProviders() {
+				ep, _ := rc.Endpoint(bp.ID)
+				if bp.NeedsBaseURL && ep.BaseURL == "" {
+					continue
+				}
+				fromEnv := bp.APIKeyEnv != "" && os.Getenv(bp.APIKeyEnv) != ""
+				printProviderLine(bp.ID, ep.APIKey, ep.BaseURL, fromEnv)
 			}
 			servers := MergeMCPServers(cfg.MCPServers, nil)
 			if len(servers) > 0 {

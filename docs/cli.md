@@ -144,7 +144,7 @@ axle acp
 
 ## 3. 配置文件示例
 
-`~/.config/axle/config.toml`（环境变量优先级高于文件）：
+`~/.config/axle/config.toml`（可直接从仓库根目录的 [config.toml.example](../config.toml.example) 复制修改，环境变量优先级高于文件）：
 
 ```toml
 default_model = "deepseek/deepseek-flash"
@@ -161,6 +161,9 @@ api_key = "sk-..."
 [google]
 api_key = "AIza..."
 
+[opencode-go]
+api_key = "sk-..."
+
 [mcp_servers.docs]
 type = "http"
 url = "https://mcp.example.com"
@@ -171,4 +174,4 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
-常用环境变量：`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`AXLE_MODEL`、`AXLE_DATA_DIR`、`AXLE_COMPAT_BASE_URL`、`AXLE_COMPAT_API_KEY`。
+常用环境变量：`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`OPENCODE_API_KEY`、`AXLE_MODEL`、`AXLE_DATA_DIR`、`AXLE_COMPAT_BASE_URL`、`AXLE_COMPAT_API_KEY`。

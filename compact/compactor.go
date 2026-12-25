@@ -119,7 +119,8 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 	transcript := fitTranscriptBudget(sections, maxChars)
 
 	stream, err := c.Provider.Stream(ctx, runtime.ModelRequest{
-		Model: model,
+		SessionID: state.SessionID,
+		Model:     model,
 		System: runtime.SystemPrompt{
 			StaticPrefix: prompt,
 		},

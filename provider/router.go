@@ -12,122 +12,283 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// EndpointConfig holds API credentials and optional base URL for one LLM provider.
+// EndpointConfig holds API credentials and optional overrides for one LLM provider.
+// BaseURL and Model are primarily used by Compat (or programmatically by Go SDK callers).
 type EndpointConfig struct {
 	APIKey  string
 	BaseURL string
-	Model   string // optional default model (used by OpenAI-compatible endpoints)
+	Model   string
+}
+
+// BuiltinProvider describes one built-in LLM provider registered by BuildRouter.
+type BuiltinProvider struct {
+	ID           string
+	APIKeyEnv    string
+	BaseURLEnv   string // non-empty only for providers that require a user-configured base URL (compat)
+	DefaultModel string // bare model ID without "provider/" prefix
+	NeedsBaseURL bool
+}
+
+type builtinSpec struct {
+	BuiltinProvider
+	endpoint func(*RouterConfig) *EndpointConfig
+	build    func(ep EndpointConfig, client *http.Client, ua string) runtime.Provider
+}
+
+var builtinSpecs = []builtinSpec{
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "deepseek",
+			APIKeyEnv:    "DEEPSEEK_API_KEY",
+			DefaultModel: "deepseek-flash",
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.DeepSeek },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+			return NewDeepSeek(DeepSeekConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+		},
+	},
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "anthropic",
+			APIKeyEnv:    "ANTHROPIC_API_KEY",
+			DefaultModel: "claude-sonnet-4-5",
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Anthropic },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+			return NewAnthropic(AnthropicConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+		},
+	},
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "openai",
+			APIKeyEnv:    "OPENAI_API_KEY",
+			DefaultModel: "gpt-5",
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenAI },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+			return NewOpenAI(OpenAIConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+		},
+	},
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "google",
+			APIKeyEnv:    "GEMINI_API_KEY",
+			DefaultModel: "gemini-2.5-pro",
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Google },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+			return NewGemini(GeminiConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+		},
+	},
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "opencode-go",
+			APIKeyEnv:    "OPENCODE_API_KEY",
+			DefaultModel: DefaultOpenCodeGoModel,
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenCodeGo },
+		build: func(ep EndpointConfig, client *http.Client, ua string) runtime.Provider {
+			return NewOpenCodeGo(OpenCodeGoConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, UserAgent: ua, Client: client})
+		},
+	},
+	{
+		BuiltinProvider: BuiltinProvider{
+			ID:           "compat",
+			APIKeyEnv:    "AXLE_COMPAT_API_KEY",
+			BaseURLEnv:   "AXLE_COMPAT_BASE_URL",
+			DefaultModel: "default",
+			NeedsBaseURL: true,
+		},
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Compat },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+			return NewOpenAICompat(OpenAICompatConfig{
+				ProviderID:   "compat",
+				APIKey:       ep.APIKey,
+				BaseURL:      ep.BaseURL,
+				DefaultModel: ep.Model,
+				Client:       client,
+			})
+		},
+	},
+}
+
+func (s builtinSpec) configured(ep EndpointConfig) bool {
+	if s.NeedsBaseURL {
+		return strings.TrimSpace(ep.BaseURL) != ""
+	}
+	return strings.TrimSpace(ep.APIKey) != ""
+}
+
+func (s builtinSpec) defaultModel(ep EndpointConfig) string {
+	m := strings.TrimSpace(ep.Model)
+	if m == "" {
+		m = s.DefaultModel
+	}
+	return s.ID + "/" + m
+}
+
+// BuiltinProviders returns metadata for all built-in providers in default precedence order.
+func BuiltinProviders() []BuiltinProvider {
+	out := make([]BuiltinProvider, len(builtinSpecs))
+	for i, s := range builtinSpecs {
+		out[i] = s.BuiltinProvider
+	}
+	return out
+}
+
+// APIKeyEnvNames returns the standard API key environment variable names for official built-in providers.
+func APIKeyEnvNames() []string {
+	out := make([]string, 0, len(builtinSpecs))
+	for _, s := range builtinSpecs {
+		if !s.NeedsBaseURL && s.APIKeyEnv != "" {
+			out = append(out, s.APIKeyEnv)
+		}
+	}
+	return out
 }
 
 // RouterConfig is a pure-Go provider configuration (independent of CLI TOML files)
 // used by BuildRouter and harness.Open.
 type RouterConfig struct {
 	DefaultModel string
+	UserAgent    string
 	HTTPClient   *http.Client
 	DeepSeek     EndpointConfig
 	Anthropic    EndpointConfig
 	OpenAI       EndpointConfig
 	Google       EndpointConfig
+	OpenCodeGo   EndpointConfig
 	Compat       EndpointConfig
+}
+
+// Endpoint returns the EndpointConfig for a built-in provider ID.
+func (c RouterConfig) Endpoint(id string) (EndpointConfig, bool) {
+	for _, s := range builtinSpecs {
+		if s.ID == id {
+			return *s.endpoint(&c), true
+		}
+	}
+	return EndpointConfig{}, false
+}
+
+// Merge overlays non-empty fields from src onto c and returns the merged config.
+func (c RouterConfig) Merge(src RouterConfig) RouterConfig {
+	if strings.TrimSpace(src.DefaultModel) != "" {
+		c.DefaultModel = src.DefaultModel
+	}
+	if strings.TrimSpace(src.UserAgent) != "" {
+		c.UserAgent = src.UserAgent
+	}
+	if src.HTTPClient != nil {
+		c.HTTPClient = src.HTTPClient
+	}
+	for _, s := range builtinSpecs {
+		dstEp := s.endpoint(&c)
+		srcEp := s.endpoint(&src)
+		if srcEp.APIKey != "" {
+			dstEp.APIKey = srcEp.APIKey
+		}
+		if srcEp.BaseURL != "" {
+			dstEp.BaseURL = srcEp.BaseURL
+		}
+		if srcEp.Model != "" {
+			dstEp.Model = srcEp.Model
+		}
+	}
+	return c
 }
 
 // WithEnv fills empty RouterConfig fields from standard provider environment
 // variables. Explicit values already set on the config are left unchanged.
 // This does not read ~/.config/axle.
 func (c RouterConfig) WithEnv() RouterConfig {
-	fill := func(dst *string, key string) {
-		if strings.TrimSpace(*dst) == "" {
-			if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-				*dst = v
-			}
+	return c.applyEnv(os.Getenv, false)
+}
+
+// OverlayEnv overlays non-empty standard provider environment variables on top of c
+// (used by CLI config loading where environment variables override config.toml).
+func (c RouterConfig) OverlayEnv(lookup func(string) string) RouterConfig {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	return c.applyEnv(lookup, true)
+}
+
+func (c RouterConfig) applyEnv(lookup func(string) string, overwrite bool) RouterConfig {
+	apply := func(dst *string, key string) {
+		if key == "" {
+			return
+		}
+		if !overwrite && strings.TrimSpace(*dst) != "" {
+			return
+		}
+		if v := strings.TrimSpace(lookup(key)); v != "" {
+			*dst = v
 		}
 	}
-	fill(&c.DeepSeek.APIKey, "DEEPSEEK_API_KEY")
-	fill(&c.DeepSeek.BaseURL, "DEEPSEEK_BASE_URL")
-	fill(&c.Anthropic.APIKey, "ANTHROPIC_API_KEY")
-	fill(&c.Anthropic.BaseURL, "ANTHROPIC_BASE_URL")
-	fill(&c.OpenAI.APIKey, "OPENAI_API_KEY")
-	fill(&c.OpenAI.BaseURL, "OPENAI_BASE_URL")
-	fill(&c.Google.APIKey, "GEMINI_API_KEY")
-	fill(&c.Compat.BaseURL, "AXLE_COMPAT_BASE_URL")
-	fill(&c.Compat.APIKey, "AXLE_COMPAT_API_KEY")
-	fill(&c.DefaultModel, "AXLE_MODEL")
+	for _, s := range builtinSpecs {
+		ep := s.endpoint(&c)
+		apply(&ep.APIKey, s.APIKeyEnv)
+		apply(&ep.BaseURL, s.BaseURLEnv)
+	}
+	apply(&c.DefaultModel, "AXLE_MODEL")
 	if strings.TrimSpace(c.DefaultModel) == "" {
-		switch {
-		case c.DeepSeek.APIKey != "":
-			c.DefaultModel = "deepseek/deepseek-flash"
-		case c.Anthropic.APIKey != "":
-			c.DefaultModel = "anthropic/claude-sonnet-4-5"
-		case c.OpenAI.APIKey != "":
-			c.DefaultModel = "openai/gpt-5"
-		case c.Google.APIKey != "":
-			c.DefaultModel = "google/gemini-2.5-pro"
-		case c.Compat.BaseURL != "":
-			m := c.Compat.Model
-			if m == "" {
-				m = "default"
-			}
-			c.DefaultModel = "compat/" + m
-		}
+		c.DefaultModel = c.InferDefaultModel()
 	}
 	return c
 }
 
+// InferDefaultModel returns DefaultModel when set, or the default model for the
+// highest-precedence configured built-in provider.
+func (c RouterConfig) InferDefaultModel() string {
+	if dm := strings.TrimSpace(c.DefaultModel); dm != "" {
+		return dm
+	}
+	for _, s := range builtinSpecs {
+		ep := *s.endpoint(&c)
+		if s.configured(ep) {
+			return s.defaultModel(ep)
+		}
+	}
+	return ""
+}
+
 // HasProvider reports whether at least one model provider is configured.
 func (c RouterConfig) HasProvider() bool {
-	return c.DeepSeek.APIKey != "" ||
-		c.Anthropic.APIKey != "" ||
-		c.OpenAI.APIKey != "" ||
-		c.Google.APIKey != "" ||
-		c.Compat.BaseURL != ""
+	for _, s := range builtinSpecs {
+		if s.configured(*s.endpoint(&c)) {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildRouter constructs a Router with all providers that have credentials/endpoints set.
 func BuildRouter(cfg RouterConfig) *Router {
-	defaultProv, _, _ := strings.Cut(cfg.DefaultModel, "/")
+	sharedClient := cfg.HTTPClient
+	if sharedClient == nil {
+		sharedClient = defaultHTTPClient()
+	}
+
+	var registered []runtime.Provider
+	for _, s := range builtinSpecs {
+		ep := *s.endpoint(&cfg)
+		if s.configured(ep) {
+			registered = append(registered, s.build(ep, sharedClient, cfg.UserAgent))
+		}
+	}
+
+	defaultProv := ""
+	if p, _, ok := strings.Cut(strings.TrimSpace(cfg.DefaultModel), "/"); ok && p != "" {
+		defaultProv = p
+	}
+	if defaultProv == "" && len(registered) > 0 {
+		defaultProv = registered[0].ID()
+	}
 	if defaultProv == "" {
 		defaultProv = "deepseek"
 	}
-	r := NewRouter(defaultProv)
-	if cfg.DeepSeek.APIKey != "" {
-		r.Register(NewDeepSeek(DeepSeekConfig{
-			APIKey:  cfg.DeepSeek.APIKey,
-			BaseURL: cfg.DeepSeek.BaseURL,
-			Client:  cfg.HTTPClient,
-		}))
-	}
-	if cfg.Anthropic.APIKey != "" {
-		r.Register(NewAnthropic(AnthropicConfig{
-			APIKey:  cfg.Anthropic.APIKey,
-			BaseURL: cfg.Anthropic.BaseURL,
-			Client:  cfg.HTTPClient,
-		}))
-	}
-	if cfg.OpenAI.APIKey != "" {
-		r.Register(NewOpenAI(OpenAIConfig{
-			ProviderID: "openai",
-			APIKey:     cfg.OpenAI.APIKey,
-			BaseURL:    cfg.OpenAI.BaseURL,
-			Client:     cfg.HTTPClient,
-		}))
-	}
-	if cfg.Google.APIKey != "" {
-		r.Register(NewGemini(GeminiConfig{
-			APIKey:  cfg.Google.APIKey,
-			BaseURL: cfg.Google.BaseURL,
-			Client:  cfg.HTTPClient,
-		}))
-	}
-	if cfg.Compat.BaseURL != "" {
-		r.Register(NewOpenAI(OpenAIConfig{
-			ProviderID:   "compat",
-			APIKey:       cfg.Compat.APIKey,
-			BaseURL:      cfg.Compat.BaseURL,
-			DefaultModel: cfg.Compat.Model,
-			Client:       cfg.HTTPClient,
-		}))
-	}
-	return r
+	return NewRouter(defaultProv, registered...)
 }
 
 // Router dispatches "provider/model" (and optional aliases) to registered providers.
@@ -198,6 +359,22 @@ func (r *Router) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.
 }
 
 func (r *Router) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
+	models, _ := r.ListModelsReport(ctx)
+	return models, nil
+}
+
+type modelFetcher interface {
+	FetchModels(ctx context.Context) ([]runtime.ModelInfo, error)
+}
+
+type presetLister interface {
+	PresetModels() []runtime.ModelInfo
+}
+
+// ListModelsReport queries all registered providers concurrently, returning the
+// combined model list (falling back to static presets per provider on failure)
+// alongside any per-provider fetch errors for diagnostics.
+func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map[string]error) {
 	r.mu.RLock()
 	ids := make([]string, 0, len(r.providers))
 	provs := make(map[string]runtime.Provider, len(r.providers))
@@ -209,14 +386,28 @@ func (r *Router) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
 
 	sort.Strings(ids)
 	results := make([][]runtime.ModelInfo, len(ids))
+	fetchErrs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
 		go func(idx int, provID string, p runtime.Provider) {
 			defer wg.Done()
-			list, err := p.ListModels(ctx)
-			if err != nil {
-				return
+			var list []runtime.ModelInfo
+			var err error
+			if fetcher, ok := p.(modelFetcher); ok {
+				list, err = fetcher.FetchModels(ctx)
+				if err != nil {
+					fetchErrs[idx] = err
+					if pl, ok := p.(presetLister); ok {
+						list = pl.PresetModels()
+					}
+				}
+			} else {
+				list, err = p.ListModels(ctx)
+				if err != nil {
+					fetchErrs[idx] = err
+					return
+				}
 			}
 			for j := range list {
 				if !strings.Contains(list[j].ID, "/") {
@@ -230,10 +421,17 @@ func (r *Router) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
 	wg.Wait()
 
 	var out []runtime.ModelInfo
-	for _, list := range results {
+	var errs map[string]error
+	for i, list := range results {
 		out = append(out, list...)
+		if fetchErrs[i] != nil {
+			if errs == nil {
+				errs = make(map[string]error)
+			}
+			errs[ids[i]] = fetchErrs[i]
+		}
 	}
-	return out, nil
+	return out, errs
 }
 
 // LookupPresetModel resolves static model metadata without making any network requests.
@@ -241,9 +439,6 @@ func (r *Router) LookupPresetModel(spec string) (runtime.ModelInfo, bool) {
 	p, modelID, err := r.Resolve(spec)
 	if err != nil {
 		return runtime.ModelInfo{}, false
-	}
-	type presetLister interface {
-		PresetModels() []runtime.ModelInfo
 	}
 	pl, ok := p.(presetLister)
 	if !ok {

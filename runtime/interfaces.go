@@ -32,6 +32,7 @@ type SystemPrompt struct {
 }
 
 type ModelRequest struct {
+	SessionID      string
 	Model          string
 	System         SystemPrompt
 	Messages       []Message

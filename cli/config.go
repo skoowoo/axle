@@ -43,8 +43,12 @@ func MergeMCPServers(base map[string]mcpclient.ServerConfig, overrides []mcpclie
 func OpenSessionStore(cfg Config) (*session.JSONLStore, error) {
 	return axlecfg.OpenSessionStore(cfg)
 }
-func LoadConfig() Config                      { return axlecfg.Load() }
-func BuildRouter(cfg Config) *provider.Router { return axlecfg.BuildRouter(cfg) }
+func LoadConfig() Config { return axlecfg.Load() }
+func BuildRouter(cfg Config) *provider.Router {
+	rc := cfg.RouterConfig(nil)
+	rc.UserAgent = "axle/" + Version
+	return provider.BuildRouter(rc)
+}
 func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {
 	return axlecfg.ParseMCPConfigJSON(raw)
 }

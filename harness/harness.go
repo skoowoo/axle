@@ -119,7 +119,11 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	prov := cfg.Provider
 	var router *provider.Router
 	if prov == nil {
-		router = provider.BuildRouter(cfg.RouterConfig)
+		routerCfg := cfg.RouterConfig
+		if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(cfg.Version) != "" {
+			routerCfg.UserAgent = "axle/" + strings.TrimSpace(cfg.Version)
+		}
+		router = provider.BuildRouter(routerCfg)
 		prov = router
 	} else if r, ok := cfg.Provider.(*provider.Router); ok {
 		router = r

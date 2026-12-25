@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -79,4 +81,9 @@ func classifyHTTPError(providerID string, status int, body string) *APIError {
 		Message:    msg,
 		RawBody:    body,
 	}
+}
+
+func readErrorBody(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, 8192))
+	return strings.TrimSpace(string(bytes.TrimSpace(b)))
 }

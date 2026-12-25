@@ -62,7 +62,7 @@ func main() {
 ```sh
 go build -o axle ./cmd/axle
 
-# 配置任意一家供应商 API Key（支持 DeepSeek / Anthropic / OpenAI / Gemini / OpenAI 兼容接口）
+# 配置任意一家供应商 API Key（支持 DeepSeek / Anthropic / OpenAI / Gemini / OpenCode Go / OpenAI 兼容接口）
 export DEEPSEEK_API_KEY="sk-..."
 
 # 交互式终端（Ctrl+K 切换模型，/ 查看命令）

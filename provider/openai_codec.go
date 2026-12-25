@@ -136,10 +136,10 @@ func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, er
 
 func (c OpenAICodec) DecodeStream(body io.ReadCloser) runtime.ModelStream {
 	return &openaiStream{
-		body:       body,
-		sse:        newSSEScanner(body),
-		toolCalls:  map[int]*partialOpenAITool{},
-		thinkSplit: thinkSplitter{enabled: c.Dialect.SplitThinkTags},
+		body:          body,
+		sse:           newSSEScanner(body),
+		toolCallByIdx: map[int]*partialOpenAITool{},
+		thinkSplit:    thinkSplitter{enabled: c.Dialect.SplitThinkTags},
 	}
 }
 
@@ -313,18 +313,81 @@ func mapDeepSeekReasoning(r runtime.ReasoningEffort) string {
 }
 
 type partialOpenAITool struct {
+	idx  int
+	seq  int
 	id   string
 	name string
 	buf  strings.Builder
 }
 
+type flexText string
+
+func (f *flexText) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || string(data) == "null" {
+		*f = ""
+		return nil
+	}
+	if data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*f = flexText(s)
+		return nil
+	}
+	if data[0] == '[' {
+		var parts []struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(data, &parts); err != nil {
+			return err
+		}
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		*f = flexText(b.String())
+		return nil
+	}
+	return nil
+}
+
+type openaiSSEChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content          flexText `json:"content"`
+			ReasoningContent flexText `json:"reasoning_content"`
+			Reasoning        flexText `json:"reasoning"`
+			ToolCalls        []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens           int `json:"prompt_tokens"`
+		CompletionTokens       int `json:"completion_tokens"`
+		PromptCacheHitTokens   int `json:"prompt_cache_hit_tokens"`
+		CacheCreationInputToks int `json:"cache_creation_input_tokens"`
+		PromptTokensDetails    *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+}
+
 type openaiStream struct {
-	body       io.ReadCloser
-	sse        *sseScanner
-	toolCalls  map[int]*partialOpenAITool
-	pending    []runtime.ModelEvent
-	flushed    bool
-	thinkSplit thinkSplitter
+	body          io.ReadCloser
+	sse           *sseScanner
+	toolCallList  []*partialOpenAITool
+	toolCallByIdx map[int]*partialOpenAITool
+	pending       []runtime.ModelEvent
+	flushed       bool
+	thinkSplit    thinkSplitter
 }
 
 func (s *openaiStream) Close() error { return s.body.Close() }
@@ -348,17 +411,19 @@ func (s *openaiStream) emitThinkPiece(piece thinkPiece) {
 
 func (s *openaiStream) flushTools() {
 	s.flushThink()
-	if s.flushed || len(s.toolCalls) == 0 {
+	if s.flushed || len(s.toolCallList) == 0 {
 		return
 	}
 	s.flushed = true
-	idxs := make([]int, 0, len(s.toolCalls))
-	for i := range s.toolCalls {
-		idxs = append(idxs, i)
-	}
-	sort.Ints(idxs)
-	for _, i := range idxs {
-		pt := s.toolCalls[i]
+	ordered := make([]*partialOpenAITool, len(s.toolCallList))
+	copy(ordered, s.toolCallList)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].idx != ordered[j].idx {
+			return ordered[i].idx < ordered[j].idx
+		}
+		return ordered[i].seq < ordered[j].seq
+	})
+	for _, pt := range ordered {
 		args := strings.TrimSpace(pt.buf.String())
 		if args == "" {
 			args = "{}"
@@ -406,54 +471,61 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 			}
 			return runtime.ModelEvent{}, io.EOF
 		}
-		var doc map[string]any
+		var doc openaiSSEChunk
 		if json.Unmarshal([]byte(raw.Data), &doc) != nil {
 			continue
 		}
-		if uMap, ok := doc["usage"].(map[string]any); ok {
-			u := parseOpenAIUsage(uMap)
+		if doc.Usage != nil {
+			u := runtime.Usage{
+				InputTokens:      doc.Usage.PromptTokens,
+				OutputTokens:     doc.Usage.CompletionTokens,
+				CacheWriteTokens: doc.Usage.CacheCreationInputToks,
+			}
+			if doc.Usage.PromptTokensDetails != nil {
+				u.CacheReadTokens = doc.Usage.PromptTokensDetails.CachedTokens
+			}
+			// DeepSeek reports cache hit tokens directly at top level.
+			if doc.Usage.PromptCacheHitTokens > 0 {
+				u.CacheReadTokens = doc.Usage.PromptCacheHitTokens
+			}
 			if u.Total() > 0 {
 				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &u})
 			}
 		}
-		if choices, ok := doc["choices"].([]any); ok && len(choices) > 0 {
-			ch, _ := choices[0].(map[string]any)
-			delta, _ := ch["delta"].(map[string]any)
-			if r := deltaText(delta["reasoning_content"]); r != "" {
+		if len(doc.Choices) > 0 {
+			ch := doc.Choices[0]
+			if r := string(ch.Delta.ReasoningContent); r != "" {
 				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: r})
-			} else if r := deltaText(delta["reasoning"]); r != "" {
+			} else if r := string(ch.Delta.Reasoning); r != "" {
 				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventThoughtDelta, Delta: r})
 			}
-			if c := deltaText(delta["content"]); c != "" {
+			if c := string(ch.Delta.Content); c != "" {
 				for _, piece := range s.thinkSplit.Push(c) {
 					s.emitThinkPiece(piece)
 				}
 			}
-			if tcs, ok := delta["tool_calls"].([]any); ok {
-				for _, item := range tcs {
-					tm, _ := item.(map[string]any)
-					idx := int(jsonNum(tm["index"]))
-					pt := s.toolCalls[idx]
-					if pt == nil {
-						pt = &partialOpenAITool{}
-						s.toolCalls[idx] = pt
-					}
-					if id, _ := tm["id"].(string); id != "" {
-						pt.id = id
-					}
-					if fn, ok := tm["function"].(map[string]any); ok {
-						if name, _ := fn["name"].(string); name != "" {
-							pt.name = name
-						}
-						if args, _ := fn["arguments"].(string); args != "" {
-							pt.buf.WriteString(args)
-						}
-					}
+			for _, tc := range ch.Delta.ToolCalls {
+				pt := s.toolCallByIdx[tc.Index]
+				// Some OpenAI-compatible gateways emit multiple tool calls with index=0
+				// and distinct IDs; open a fresh slot instead of corrupting the previous call.
+				if pt == nil || (tc.ID != "" && pt.id != "" && pt.id != tc.ID) {
+					pt = &partialOpenAITool{idx: tc.Index, seq: len(s.toolCallList)}
+					s.toolCallList = append(s.toolCallList, pt)
+					s.toolCallByIdx[tc.Index] = pt
+				}
+				if tc.ID != "" {
+					pt.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					pt.name = tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					pt.buf.WriteString(tc.Function.Arguments)
 				}
 			}
-			if fr, _ := ch["finish_reason"].(string); fr != "" {
+			if ch.FinishReason != "" {
 				s.flushTools()
-				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: fr})
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: ch.FinishReason})
 			}
 		}
 		if len(s.pending) > 0 {
@@ -462,19 +534,4 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 			return ev, nil
 		}
 	}
-}
-
-func parseOpenAIUsage(uMap map[string]any) runtime.Usage {
-	u := runtime.Usage{
-		InputTokens:  int(jsonNum(uMap["prompt_tokens"])),
-		OutputTokens: int(jsonNum(uMap["completion_tokens"])),
-	}
-	if details, ok := uMap["prompt_tokens_details"].(map[string]any); ok {
-		u.CacheReadTokens = int(jsonNum(details["cached_tokens"]))
-	}
-	// DeepSeek reports cache hit tokens directly at top level.
-	if hit := int(jsonNum(uMap["prompt_cache_hit_tokens"])); hit > 0 {
-		u.CacheReadTokens = hit
-	}
-	return u
 }
