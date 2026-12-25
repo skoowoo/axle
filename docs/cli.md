@@ -30,14 +30,14 @@ axle -m deepseek/deepseek-flash
 | `/reasoning` | 切换思考深度（`default` / `off` / `low` / `medium` / `high` 等） |
 | `/help` / `/exit` | 查看帮助 / 退出 |
 
-> **运行中交互**：Agent 执行期间输入框保持可用，输入文字并回车会通过 `Steer` 在下一个工具边界立即纠偏。审批卡片支持 `[y]` 单次放行、`[a]` 会话内直接注入 `agsh` 引擎放行、`[p]` 永久写入当前 `agsh.json`（`.axle/agsh.json` 或 `~/.config/axle/agsh.json`）、`[r]` 拒绝并附带反馈、`[n/Esc]` 直接拒绝（高危命令如 `git reset --hard`、`git restore .`、`rm` 仅允许单次放行）。
+> **运行中交互**：Agent 执行期间输入框保持可用，输入文字并回车会通过 `Steer` 在下一个工具边界立即纠偏。审批卡片支持 `[y]` 单次放行、`[a]` 会话内直接注入 `agsh` 引擎放行、`[p]` 永久写入当前 `agsh.json`（`.axle/agsh.json` 或 `~/.config/axle/agsh.json`）、`[r]` 拒绝并附带反馈、`[n/Esc]` 直接拒绝（高危命令如 `git reset --hard`、`git restore .`、`rm -rf` 仅允许单次放行）。
 
 ### Headless 单次执行
 
 通过 `-p`、位置参数或管道输入触发，适合脚本与 CI：
 
 ```sh
-# 文本输出（默认 readonly 权限，只打印最终回答）
+# 文本输出（只打印最终回答到 stdout）
 axle -p "简述当前仓库的目录结构"
 echo "检查 README 是否有错别字" | axle
 
@@ -63,7 +63,10 @@ axle -p "分析并发锁竞争风险" -vvv   # 完整原始 [thinking] 流 + 原
 axle -p "解释这张报错截图" -i ./error.png --no-session
 ```
 
-> **统一 `agsh` 声明式安全边界**：CLI 按优先级自动加载专属策略文件：`--shell-config <path>` → `<cwd>/.axle/agsh.json`（项目级标准配置）→ `~/.config/axle/agsh.json`（用户级兜底），统一约束 `read`/`edit`/`write` 与 `bash` 的 path、command、env 与 OS sandbox 边界（且默认禁止 agent 修改 `.axle/agsh.json` 自身）。若均不存在：Headless 模式启用内置自治安全基线（工作区内读写与非破坏性命令自动放行，硬拒绝 `destructive`、`git push`、`.git/hooks`、`.git/config` 与敏感路径/环境变量，未放行的 `ask` 项自动 fail-closed 绝不挂起）；交互式 TUI 模式启用 `safe` 并在灰色地带弹审批卡片。
+> **统一 `agsh` 声明式安全边界**：CLI 按优先级自动加载专属策略文件：`--shell-config <path>` → `<cwd>/.axle/agsh.json`（项目级标准配置）→ `~/.config/axle/agsh.json`（用户级兜底），统一约束 `read`/`edit`/`write` 与 `bash` 的 path、command、env 与 OS sandbox 边界（且默认禁止 agent 修改 `.axle/agsh.json` 自身）。若均不存在，TUI、Headless 与 ACP 共享同一套内置通用 Agent 安全基线（开箱即用）：
+> - **工作区内自由执行**：工作区读写、构建/测试、脚本解释器、网络请求与单文件 `rm` 默认放行；
+> - **系统级硬底线（Deny）**：OS Sandbox 锁死工作区外写入（自动放行系统缓存目录）、禁止 `sudo`/`rm -rf /`/`.git/hooks`/`.git/config`/`.axle/agsh.json` 写入，自动拦截敏感文件读取与敏感环境变量泄露；
+> - **高影响操作确认（Ask）**：`rm -rf`、`git reset --hard`、`git push`、`npm/cargo/docker publish` 等在 TUI 弹审批卡片、在 Headless 自动 fail-closed 绝不挂起。
 
 ---
 

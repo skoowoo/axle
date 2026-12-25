@@ -82,7 +82,7 @@ func NewRootCmd() *cobra.Command {
 				resolvedCwd, _ = os.Getwd()
 			}
 
-			shellFC, modeLabel, loadedShellPath, err := resolveShellConfig(shellConfigPath, resolvedCwd, isOneShot)
+			shellFC, modeLabel, loadedShellPath, err := resolveShellConfig(shellConfigPath, resolvedCwd)
 			if err != nil {
 				return err
 			}
@@ -262,19 +262,21 @@ func newACPCmd() *cobra.Command {
 					approver = runtime.SuspendApprover()
 				}
 				var shellCfg *env.AgshConfig
-				if fc, _, loadedPath, serr := resolveShellConfig("", sc.Cwd, false); serr == nil && loadedPath != "" {
+				if fc, _, loadedPath, serr := resolveShellConfig("", sc.Cwd); serr == nil {
 					if sc.PermissionMode != "" {
 						fc.Mode = string(sc.PermissionMode)
 					}
 					shellCfg = &env.AgshConfig{
 						FileConfig: &fc,
-						PathRules: []agsh.PathRule{{
+					}
+					if loadedPath != "" {
+						shellCfg.PathRules = []agsh.PathRule{{
 							Name:   "deny:write:active-agsh-config",
 							Action: agsh.Deny,
 							Op:     agsh.FileWrite,
 							Path:   loadedPath,
 							Reason: "modifying active agsh policy config is denied",
-						}},
+						}}
 					}
 				}
 				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{

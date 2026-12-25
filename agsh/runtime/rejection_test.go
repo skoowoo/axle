@@ -48,3 +48,38 @@ func TestUserRejectionReasonNotMaskedByCategory(t *testing.T) {
 		t.Fatalf("expected feedback rejection reason, got %+v", res2)
 	}
 }
+
+func TestPreflightBatchApprovalInGuardedBypassMode(t *testing.T) {
+	ws := t.TempDir()
+	var prompts int
+	sh, err := New(Config{
+		Dir: ws,
+		Policy: policy.NewEngine(policy.Config{
+			Mode:      policy.ModeBypass,
+			PathGuard: policy.NewPathGuard(policy.PathGuardConfig{Root: ws}),
+			Rules: []policy.Rule{
+				{Action: policy.Ask, Category: policy.CategoryDestructive},
+			},
+		}),
+		BatchApproval: true,
+		Approver: ApproverFunc(func(_ context.Context, req ApprovalRequest) (bool, error) {
+			prompts++
+			if req.Kind != "batch" {
+				t.Errorf("expected single batch preflight prompt in guarded bypass, got kind=%q", req.Kind)
+			}
+			return true, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+
+	res := sh.Run(context.Background(), "mkdir -p a b && rm -rf a && rm -rf b")
+	if res.ExitCode != 0 {
+		t.Fatalf("expected batch-approved destructive script to succeed, got %+v", res)
+	}
+	if prompts != 1 {
+		t.Fatalf("expected exactly 1 batch approval prompt, got %d", prompts)
+	}
+}

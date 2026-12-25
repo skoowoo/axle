@@ -56,7 +56,8 @@ func joinFileKey(absPath string, op policy.FileOp) string {
 }
 
 // preflightBatchApproval analyzes a static multi-operation script before execution
-// in ModeSafe so all Ask operations are presented in a single approval prompt up front
+// in any non-readonly mode (ModeSafe, ModeAllowlist, or ModeBypass with explicit Ask rules)
+// so all Ask operations are presented in a single approval prompt up front
 // (preventing partial side effects if a later sub-command is rejected).
 // Dynamic scripts or scripts containing directory changes (cd/pushd/popd) fall back
 // cleanly to runtime post-expansion approval.
@@ -64,7 +65,7 @@ func (s *Shell) preflightBatchApproval(ctx context.Context, script, cwd string) 
 	if s.approver == nil {
 		return nil, nil
 	}
-	if eng, ok := s.policy.(interface{ Mode() policy.Mode }); !ok || eng.Mode() != policy.ModeSafe {
+	if eng, ok := s.policy.(interface{ Mode() policy.Mode }); ok && eng.Mode() == policy.ModeReadOnly {
 		return nil, nil
 	}
 

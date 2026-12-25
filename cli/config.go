@@ -70,23 +70,20 @@ type BuildAgentParams struct {
 //  1. Explicit --shell-config path (errors if unreadable/invalid)
 //  2. Workspace-local <cwd>/.axle/agsh.json if present
 //  3. User-level ~/.config/axle/agsh.json if present
-//  4. Built-in defaults: autonomous workspace boundary for headless, safe mode for TUI
-func resolveShellConfig(explicitPath, cwd string, isOneShot bool) (agsh.FileConfig, string, string, error) {
+//  4. Built-in unified 8/10 default (env.DefaultAgshConfig)
+func resolveShellConfig(explicitPath, cwd string) (agsh.FileConfig, string, string, error) {
 	homePath, _ := axlecfg.AgshConfigPath()
-	return resolveShellConfigWithHome(explicitPath, cwd, homePath, isOneShot)
+	return resolveShellConfigWithHome(explicitPath, cwd, homePath)
 }
 
-func resolveShellConfigWithHome(explicitPath, cwd, homePath string, isOneShot bool) (agsh.FileConfig, string, string, error) {
+func resolveShellConfigWithHome(explicitPath, cwd, homePath string) (agsh.FileConfig, string, string, error) {
+	labelFor := env.DescribeAgshFileConfig
 	load := func(p string) (agsh.FileConfig, string, string, error) {
 		fc, err := agsh.LoadConfigFile(p)
 		if err != nil {
 			return agsh.FileConfig{}, "", "", err
 		}
-		label := strings.TrimSpace(fc.Mode)
-		if label == "" {
-			label = "safe"
-		}
-		return fc, label, p, nil
+		return fc, labelFor(fc), p, nil
 	}
 	if p := strings.TrimSpace(explicitPath); p != "" {
 		return load(p)
@@ -101,10 +98,8 @@ func resolveShellConfigWithHome(explicitPath, cwd, homePath string, isOneShot bo
 			return load(hp)
 		}
 	}
-	if isOneShot {
-		return env.DefaultHeadlessAgshConfig(), "agsh", "", nil
-	}
-	return env.DefaultInteractiveAgshConfig(), "safe", "", nil
+	fc := env.DefaultAgshConfig()
+	return fc, labelFor(fc), "", nil
 }
 
 func BuildHarness(ctx context.Context, p BuildAgentParams) (*harness.Harness, error) {

@@ -38,27 +38,35 @@ type AgshConfig struct {
 	Stateful          bool
 }
 
-// DefaultHeadlessAgshConfig returns the default autonomous boundary policy for
-// non-interactive headless runs when no ~/.config/agsh/config.json is present:
-//   - Allows workspace reads/writes (excluding .git/hooks, .git/config, and sensitive paths)
-//   - Allows read-only and known mutating commands (e.g. git add/commit, go build/test)
-//   - Hard-denies destructive commands, git push, package publishing, and credential leaks
-//   - Enforces OS sandbox (Seatbelt/Landlock) and strips sensitive env vars
-func DefaultHeadlessAgshConfig() agsh.FileConfig {
+// DefaultAgshConfig returns axle's unified 8/10 autonomous workspace security baseline
+// shared by Headless, TUI, and ACP when no .axle/agsh.json or ~/.config/axle/agsh.json exists:
+//   - Allows workspace reads/writes, scripts (python/node/sh), network tools (curl/wget),
+//     custom binaries, and single-file rm under OS sandbox + PathGuard containment.
+//   - Hard-denies privilege escalation, system destruction, catastrophic recursive rm targets,
+//     writes outside workspace, .axle/agsh.json, .git/hooks, .git/config, and host credentials.
+//   - Marks destructive operations (rm -r/-rf, git reset --hard, git restore ., git clean -f,
+//     git push --force, etc.) and external publishing (git push, npm/docker/cargo publish) as Ask
+//     so interactive clients confirm them and Headless fails closed.
+func DefaultAgshConfig() agsh.FileConfig {
 	return agsh.FileConfig{
-		Mode: "safe",
+		Mode: "bypass",
 		Command: agsh.CommandFileConfig{
-			AllowCategories: []string{"mutating"},
-			DenyCategories:  []string{"destructive"},
+			DenyCatastrophicRM: true,
 			Deny: []string{
+				"sudo", "su", "doas", "runuser",
+				"mkfs*", "fdisk", "parted", "diskutil", "dd",
+				"shutdown", "reboot", "halt", "poweroff",
+			},
+			AskCategories: []string{"destructive"},
+			Ask: []string{
 				"git push",
 				"npm publish",
 				"docker push",
+				"cargo publish",
 			},
 		},
 		Path: agsh.PathFileConfig{
 			Root:               ".",
-			AllowWrite:         []string{"."},
 			DenyWrite:          []string{".axle/agsh.json", ".git/hooks", ".git/config"},
 			DenySensitivePaths: true,
 		},
@@ -73,25 +81,39 @@ func DefaultHeadlessAgshConfig() agsh.FileConfig {
 	}
 }
 
-// DefaultInteractiveAgshConfig returns the default agsh policy for interactive TUI runs
-// when no ~/.config/agsh/config.json is present (safe mode with workspace boundary guards).
-func DefaultInteractiveAgshConfig() agsh.FileConfig {
-	return agsh.FileConfig{
-		Mode: "safe",
-		Path: agsh.PathFileConfig{
-			Root:               ".",
-			DenyWrite:          []string{".axle/agsh.json", ".git/hooks", ".git/config"},
-			DenySensitivePaths: true,
-		},
-		Env: agsh.EnvFileConfig{
-			NonInteractive: true,
-			DenySensitive:  true,
-		},
-		Sandbox: agsh.SandboxFileConfig{
-			Backend: "auto",
-			Network: "all",
-		},
+// DescribeAgshMode returns the user-facing policy label for a compiled agsh mode
+// and optional FileConfig. Guarded bypass configs (with explicit deny/ask/path
+// guardrails) display as "agsh" so users distinguish guarded autonomy from raw "bypass".
+func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
+	if mode == agsh.ModeBypass && fc != nil && hasAgshGuardrails(*fc) {
+		return "agsh"
 	}
+	return mode.String()
+}
+
+// DescribeAgshFileConfig returns the user-facing policy label for a declarative FileConfig.
+func DescribeAgshFileConfig(fc agsh.FileConfig) string {
+	mode := agsh.ModeSafe
+	if raw := strings.TrimSpace(fc.Mode); raw != "" {
+		if parsed, ok := agsh.ParseMode(raw); ok {
+			mode = parsed
+		} else {
+			return raw
+		}
+	}
+	return DescribeAgshMode(mode, &fc)
+}
+
+func hasAgshGuardrails(fc agsh.FileConfig) bool {
+	return fc.Command.DenyCatastrophicRM ||
+		len(fc.Command.Deny) > 0 ||
+		len(fc.Command.Ask) > 0 ||
+		len(fc.Command.DenyCategories) > 0 ||
+		len(fc.Command.AskCategories) > 0 ||
+		fc.Path.DenySensitivePaths ||
+		len(fc.Path.DenyWrite) > 0 ||
+		len(fc.Path.DenyRead) > 0 ||
+		len(fc.Path.AskWrite) > 0
 }
 
 // AgshExec is axle's built-in env.Exec powered by the independent agsh

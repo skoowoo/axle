@@ -424,7 +424,23 @@ func (g *PathGuard) Eval(req FileRequest) (Decision, bool) {
 	if g == nil {
 		return Decision{Action: Allow}, false
 	}
-	cleaned := filepath.Clean(req.Path)
+	rawPath := expandHome(req.Path)
+	if !filepath.IsAbs(rawPath) {
+		base := expandHome(strings.TrimSpace(req.Cwd))
+		if base == "" {
+			base = g.root
+		} else if !filepath.IsAbs(base) {
+			if g.root != "" {
+				base = filepath.Join(g.root, base)
+			} else if abs, err := filepath.Abs(base); err == nil {
+				base = abs
+			}
+		}
+		if base != "" {
+			rawPath = filepath.Join(base, rawPath)
+		}
+	}
+	cleaned := filepath.Clean(rawPath)
 	if g.allowDevNull && cleaned == "/dev/null" {
 		return Decision{Action: Allow, Reason: "access to /dev/null"}, true
 	}
@@ -486,9 +502,10 @@ func (g *PathGuard) Eval(req FileRequest) (Decision, bool) {
 }
 
 // Check evaluates a filesystem access against workspace bounds and explicit rules.
+// Relative paths are resolved against the PathGuard root when configured.
 // Returns (Allow, "") if permitted, or (Deny/Ask, reason) if constrained.
-func (g *PathGuard) Check(absPath string, op FileOp) (Action, string) {
-	dec, _ := g.Eval(FileRequest{Path: absPath, Op: op})
+func (g *PathGuard) Check(path string, op FileOp) (Action, string) {
+	dec, _ := g.Eval(FileRequest{Path: path, Op: op})
 	if dec.Action == Allow {
 		return Allow, ""
 	}

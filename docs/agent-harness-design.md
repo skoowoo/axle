@@ -118,7 +118,7 @@ hylo/
   - 工具执行事件附带标准化的 `locations` / 文件路径与动作类型（`read` / `write`），让 Hylo 的 `NoteAccessTracker` 等宿主审计机制无需靠正则猜 Shell 命令。
 - **权限策略（PermissionPolicy）**：
   - 规则分级：`allow` / `ask` / `deny`（按工具名、路径前缀、Shell AST 命令分类与规则匹配）；`safe` 与 `readonly` 均自动放行经 Shell AST 判定为纯只读的命令（如 `git log`/`git status`）。
-  - 审批路由：Interactive 模式弹 TUI 确认（`bash` 会话放行采用命令白名单粒度）；ACP 模式若客户端声明支持权限回调则发 `session/request_permission`；Headless 直接以 `axle` 专属 `agsh` 声明式防护配置（`--shell-config` → `<cwd>/.axle/agsh.json` → `~/.config/axle/agsh.json`，未配置时使用内置工作区自治基线）统一管辖文件工具与 `bash`，边界内放手执行，边界外与未放行的 `ask` 自动 fail-closed，**永不挂死**。
+  - 审批路由：Interactive（TUI）、Headless 与 ACP 统一由 `axle` 专属 `agsh` 声明式防护配置（`--shell-config` → `<cwd>/.axle/agsh.json` → `~/.config/axle/agsh.json`，未配置时使用内置统一通用 Agent 安全基线）管辖文件工具与 `bash`；工作区内常规读写与工具自动放行，系统级红线（越界写、提权、敏感密钥、`.git/hooks`/`.git/config`/`.axle/agsh.json`）硬拦截，高影响黄线（`rm -rf`、`git push`、`git reset --hard` 等）在 TUI 弹确认卡、ACP 发 `session/request_permission`、Headless 自动 fail-closed，**永不挂死**。
 
 ### 3.4 会话与上下文引擎（Session & Context）
 

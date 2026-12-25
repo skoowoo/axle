@@ -237,37 +237,84 @@ func TestAgshExecBlocksGitHooksRedirect(t *testing.T) {
 	}
 }
 
-func TestDefaultHeadlessAgshConfigAutonomyAndBoundaries(t *testing.T) {
+func TestDefaultAgshConfigAutonomyAndBoundaries(t *testing.T) {
 	ws := t.TempDir()
-	fc := DefaultHeadlessAgshConfig()
+	fc := DefaultAgshConfig()
 	exec, err := NewAgshExec(AgshConfig{
 		FileConfig: &fc,
 		DefaultCwd: ws,
 		Approver:   agsh.DenyApprover{},
 	})
 	if err != nil {
-		t.Fatalf("NewAgshExec headless config: %v", err)
+		t.Fatalf("NewAgshExec default config: %v", err)
 	}
 	defer exec.Close()
 
-	// Normal mutating command + workspace write redirect succeed autonomously without prompts.
-	res, err := exec.Run(context.Background(), ExecRequest{Command: "mkdir -p sub && echo ok > sub/hello.txt && cat sub/hello.txt"})
+	// Normal workspace writes, single-file rm, and general scripts succeed autonomously.
+	res, err := exec.Run(context.Background(), ExecRequest{Command: "mkdir -p sub && echo ok > sub/hello.txt && cat sub/hello.txt && rm sub/hello.txt"})
 	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "ok" {
-		t.Fatalf("expected autonomous workspace write to succeed, got res=%+v err=%v", res, err)
+		t.Fatalf("expected autonomous workspace write & single-file rm to succeed, got res=%+v err=%v", res, err)
+	}
+	res2, err := exec.Run(context.Background(), ExecRequest{Command: `sh -c "echo script-ok"`})
+	if err != nil || res2.ExitCode != 0 || strings.TrimSpace(res2.Stdout) != "script-ok" {
+		t.Fatalf("expected general sh -c to succeed under 8/10 baseline, got res=%+v err=%v", res2, err)
 	}
 
-	// Destructive commands, git push, .git/config, and .axle/agsh.json self-modification are hard-denied.
-	for _, blocked := range []string{
-		"rm -rf sub",
-		"git reset --hard HEAD",
-		"git push origin main",
+	// Red-line hard denies (privilege escalation, catastrophic rm in any flag spelling,
+	// .git/config, .axle/agsh.json) must stay Denied even under AllowApprover.
+	allowExec, err := NewAgshExec(AgshConfig{
+		FileConfig: &fc,
+		DefaultCwd: ws,
+		Approver:   agsh.AllowApprover{},
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec allow approver: %v", err)
+	}
+	defer allowExec.Close()
+	for _, hardDenied := range []string{
+		"sudo ls",
+		"rm -rf /",
+		"rm -r -f /",
+		"rm --recursive --force /",
+		"rm -rf ./",
+		"rm -Rf ..",
 		"echo bad > .git/config",
 		"echo '{}' > .axle/agsh.json",
 	} {
-		r, err := exec.Run(context.Background(), ExecRequest{Command: blocked})
+		r, err := allowExec.Run(context.Background(), ExecRequest{Command: hardDenied})
 		if err != nil || r.ExitCode != 126 {
-			t.Fatalf("expected %q denied (exit 126), got res=%+v err=%v", blocked, r, err)
+			t.Fatalf("expected %q hard-denied even with AllowApprover (exit 126), got res=%+v err=%v", hardDenied, r, err)
 		}
+	}
+
+	// Yellow-line asks (recursive rm on subdir, git reset --hard, git push) fail closed
+	// under DenyApprover (headless), and succeed when approved.
+	for _, askBlocked := range []string{
+		"rm -rf sub",
+		"git reset --hard HEAD",
+		"git push origin main",
+	} {
+		r, err := exec.Run(context.Background(), ExecRequest{Command: askBlocked})
+		if err != nil || r.ExitCode != 126 {
+			t.Fatalf("expected %q blocked by DenyApprover (exit 126), got res=%+v err=%v", askBlocked, r, err)
+		}
+	}
+	if r, err := allowExec.Run(context.Background(), ExecRequest{Command: "rm -rf sub"}); err != nil || r.ExitCode != 0 {
+		t.Fatalf("expected rm -rf sub allowed once approved, got res=%+v err=%v", r, err)
+	}
+
+	// DescribeAgshMode distinguishes guarded bypass ("agsh") from bare bypass ("bypass").
+	if got := DescribeAgshMode(agsh.ModeBypass, &fc); got != "agsh" {
+		t.Fatalf("expected guarded bypass -> agsh, got %q", got)
+	}
+	bare := agsh.FileConfig{Mode: "bypass"}
+	if got := DescribeAgshMode(agsh.ModeBypass, &bare); got != "bypass" {
+		t.Fatalf("expected bare bypass -> bypass, got %q", got)
+	}
+	ro := fc
+	ro.Mode = "readonly"
+	if got := DescribeAgshMode(agsh.ModeReadOnly, &ro); got != "readonly" {
+		t.Fatalf("expected readonly override -> readonly, got %q", got)
 	}
 }
 

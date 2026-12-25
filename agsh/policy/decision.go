@@ -210,9 +210,9 @@ func (op FileOp) String() string {
 	}
 }
 
-// FileRequest describes a resolved filesystem access from Open/ReadDir/Stat handlers.
+// FileRequest describes a filesystem access from Open/ReadDir/Stat handlers or static explain.
 type FileRequest struct {
-	Path string // absolute cleaned path
+	Path string // absolute path, or relative path resolved against Cwd / PathGuard root
 	Op   FileOp
 	Cwd  string
 }

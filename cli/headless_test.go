@@ -19,17 +19,26 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	projCfg := filepath.Join(ws, ".axle", "agsh.json")
 	explicitCfg := filepath.Join(t.TempDir(), "custom.json")
 
-	// 1. Neither project nor home exists -> built-in default.
-	fc, label, loaded, err := resolveShellConfigWithHome("", ws, homeCfg, true)
-	if err != nil || label != "agsh" || loaded != "" || len(fc.Command.AllowCategories) == 0 {
-		t.Fatalf("expected built-in headless default, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
+	// 1. Neither project nor home exists -> built-in unified 8/10 default.
+	fc, label, loaded, err := resolveShellConfigWithHome("", ws, homeCfg)
+	if err != nil || fc.Mode != "bypass" || label != "agsh" || loaded != "" || !fc.Command.DenyCatastrophicRM || len(fc.Command.AskCategories) == 0 || len(fc.Command.Deny) == 0 {
+		t.Fatalf("expected built-in agsh default, got mode=%q label=%q loaded=%q denyCatRM=%v askCats=%v deny=%d err=%v", fc.Mode, label, loaded, fc.Command.DenyCatastrophicRM, fc.Command.AskCategories, len(fc.Command.Deny), err)
+	}
+
+	// 1b. Bare bypass config without guardrails displays as "bypass", not "agsh".
+	bareBypassCfg := filepath.Join(t.TempDir(), "bare-bypass.json")
+	if err := os.WriteFile(bareBypassCfg, []byte(`{"mode":"bypass"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, bareLabel, _, err := resolveShellConfigWithHome(bareBypassCfg, ws, homeCfg); err != nil || bareLabel != "bypass" {
+		t.Fatalf("expected bare bypass label=%q, got %q err=%v", "bypass", bareLabel, err)
 	}
 
 	// 2. Home ~/.config/axle/agsh.json exists, cwd has no .axle/agsh.json -> loads home.
 	if err := os.WriteFile(homeCfg, []byte(`{"mode":"allowlist","command":{"allow":["go test"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg, true)
+	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg)
 	if err != nil || fc.Mode != "allowlist" || label != "allowlist" || loaded != homeCfg {
 		t.Fatalf("expected home agsh.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
@@ -41,7 +50,7 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	if err := os.WriteFile(projCfg, []byte(`{"mode":"readonly","path":{"root":"."}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg, true)
+	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg)
 	if err != nil || fc.Mode != "readonly" || label != "readonly" || loaded != projCfg {
 		t.Fatalf("expected project .axle/agsh.json precedence, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
@@ -50,13 +59,13 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	if err := os.WriteFile(explicitCfg, []byte(`{"mode":"safe","command":{"allow":["git commit"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome(explicitCfg, ws, homeCfg, true)
+	fc, label, loaded, err = resolveShellConfigWithHome(explicitCfg, ws, homeCfg)
 	if err != nil || fc.Mode != "safe" || loaded != explicitCfg {
 		t.Fatalf("expected explicit --shell-config override, got mode=%q loaded=%q err=%v", fc.Mode, loaded, err)
 	}
 
 	// 5. Missing explicit path fails fast.
-	if _, _, _, err := resolveShellConfigWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg, true); err == nil {
+	if _, _, _, err := resolveShellConfigWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg); err == nil {
 		t.Fatal("expected error for missing explicit --shell-config")
 	}
 }
@@ -133,6 +142,9 @@ func TestHeadlessTextSinkLevel1CompactProgress(t *testing.T) {
 	}
 	if strings.Contains(got, "plan the review") {
 		t.Fatalf("-v should summarize thinking rather than dumping raw monologue:\n%s", got)
+	}
+	if strings.Index(got, "· thinking") > strings.Index(got, "· in 6332") {
+		t.Fatalf("-v should emit thinking summary before final usage footer:\n%s", got)
 	}
 }
 

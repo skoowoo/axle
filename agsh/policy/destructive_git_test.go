@@ -40,6 +40,11 @@ func TestDestructiveGitClassificationAndScope(t *testing.T) {
 		{"git", "checkout", "--force", "main"},
 		{"git", "checkout", "--", "main.go"},
 		{"git", "checkout", "."},
+		{"rm", "-rf", "build"},
+		{"rm", "-r", "build"},
+		{"rm", "-R", "build"},
+		{"rm", "--recursive", "build"},
+		{"rm", "-fr", "build"},
 	}
 	for _, argv := range destructive {
 		cat, reason := ClassifyCommand(argv)
@@ -64,6 +69,8 @@ func TestDestructiveGitClassificationAndScope(t *testing.T) {
 		{[]string{"git", "restore", "--staged", "main.go"}, CategoryMutating, "git restore"},
 		{[]string{"git", "branch", "-d", "merged"}, CategoryMutating, ""},
 		{[]string{"git", "push", "origin", "main"}, CategoryMutating, ""},
+		{[]string{"rm", "tmp.txt"}, CategoryMutating, ""},
+		{[]string{"rm", "-f", "tmp.txt"}, CategoryMutating, ""},
 		{[]string{"gofmt", "-l", "."}, CategoryReadOnly, "gofmt"},
 		{[]string{"gofmt", "-d", "main.go"}, CategoryReadOnly, "gofmt"},
 		{[]string{"gofmt", "-w", "main.go"}, CategoryUnknown, "gofmt"},
@@ -106,5 +113,70 @@ func TestExplainRedirectDecisionJSONAndFormat(t *testing.T) {
 	formatted := FormatExplanation(writeExp)
 	if !strings.Contains(formatted, "redir[0]: ask") {
 		t.Fatalf("FormatExplanation should include redirect decision:\n%s", formatted)
+	}
+
+	// Relative redirect targets must resolve against cwd under PathGuard.
+	pg := NewPathGuard(PathGuardConfig{
+		Root: "/repo",
+		Rules: []PathRule{
+			{Action: Deny, Op: FileWrite, Path: ".git/config"},
+			{Action: Allow, Op: FileWrite, Path: "."},
+		},
+	})
+	pgEng := NewEngine(Config{Mode: ModeBypass, PathGuard: pg})
+	if exp := Explain(pgEng, "echo hi > out.txt", "/repo"); exp.Overall != Allow {
+		t.Fatalf("expected relative in-workspace write allowed, got %+v", exp)
+	}
+	if exp := Explain(pgEng, "echo hi > out.txt", "."); exp.Overall != Allow {
+		t.Fatalf("expected relative cwd '.' in-workspace write allowed, got %+v", exp)
+	}
+	if exp := Explain(pgEng, "echo hi > out.txt", "sub"); exp.Overall != Allow {
+		t.Fatalf("expected relative cwd 'sub' in-workspace write allowed, got %+v", exp)
+	}
+	if exp := Explain(pgEng, "echo bad > .git/config", "/repo"); exp.Overall != Deny || len(exp.Redirects) == 0 || exp.Redirects[0].Decision == nil || !strings.Contains(exp.Redirects[0].Decision.Rule, ".git/config") {
+		t.Fatalf("expected relative .git/config write denied by rule, got %+v", exp)
+	}
+	if exp := Explain(pgEng, "echo bad > /etc/hosts", "/repo"); exp.Overall != Deny {
+		t.Fatalf("expected outside workspace write denied, got %+v", exp)
+	}
+}
+
+func TestIsCatastrophicRM(t *testing.T) {
+	catastrophic := [][]string{
+		{"rm", "-rf", "/"},
+		{"rm", "-r", "-f", "/"},
+		{"rm", "--recursive", "--force", "/"},
+		{"rm", "-r", "--", "/"},
+		{"rm", "-rf", "/*"},
+		{"rm", "-rf", "~"},
+		{"rm", "-rf", "~/"},
+		{"rm", "-rf", "~/*"},
+		{"rm", "-rf", "."},
+		{"rm", "-rf", "./"},
+		{"rm", "-Rf", ".."},
+		{"rm", "-rf", "../other"},
+		{"rm", "-rf", "*"},
+		{"rm", "-rf", "./*"},
+		{"rm", "-rf", "/etc"},
+		{"rm", "-rf", "/Users"},
+	}
+	for _, argv := range catastrophic {
+		if !IsCatastrophicRM(argv) {
+			t.Errorf("expected IsCatastrophicRM(%v) = true", argv)
+		}
+	}
+
+	nonCatastrophic := [][]string{
+		{"rm", "tmp.txt"},
+		{"rm", "-f", "/"},
+		{"rm", "-rf", "build"},
+		{"rm", "-rf", "./build"},
+		{"rm", "-rf", "/tmp/my-build"},
+		{"rm", "--", "-rf"},
+	}
+	for _, argv := range nonCatastrophic {
+		if IsCatastrophicRM(argv) {
+			t.Errorf("expected IsCatastrophicRM(%v) = false", argv)
+		}
 	}
 }

@@ -205,7 +205,7 @@ func TestPermissionHelperFunctions(t *testing.T) {
 
 func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
 	cwd := t.TempDir()
-	fc := env.DefaultHeadlessAgshConfig()
+	fc := env.DefaultAgshConfig()
 	eng, err := fc.BuildPolicy(cwd, "")
 	if err != nil {
 		t.Fatal(err)

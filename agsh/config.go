@@ -28,13 +28,14 @@ type FileConfig struct {
 }
 
 type CommandFileConfig struct {
-	Allow           []string          `json:"allow"`
-	Deny            []string          `json:"deny"`
-	Ask             []string          `json:"ask"`
-	AllowCategories []string          `json:"allow_categories"`
-	DenyCategories  []string          `json:"deny_categories"`
-	AskCategories   []string          `json:"ask_categories"`
-	Classify        map[string]string `json:"classify"`
+	Allow              []string          `json:"allow"`
+	Deny               []string          `json:"deny"`
+	Ask                []string          `json:"ask"`
+	AllowCategories    []string          `json:"allow_categories"`
+	DenyCategories     []string          `json:"deny_categories"`
+	AskCategories      []string          `json:"ask_categories"`
+	Classify           map[string]string `json:"classify"`
+	DenyCatastrophicRM bool              `json:"deny_catastrophic_rm"`
 }
 
 type PathFileConfig struct {
@@ -241,6 +242,16 @@ func (fc FileConfig) BuildPolicy(dir, modeOverride string) (*DefaultEngine, erro
 	}
 
 	var rules []Rule
+	if fc.Command.DenyCatastrophicRM {
+		rules = append(rules, Rule{
+			Name:   "deny:catastrophic-rm",
+			Action: Deny,
+			Match: func(req CommandRequest) bool {
+				return policy.IsCatastrophicRM(req.Argv)
+			},
+			Reason: "catastrophic recursive rm target denied",
+		})
+	}
 	for _, p := range fc.Command.Deny {
 		rules = append(rules, Rule{Action: Deny, Prefix: p})
 	}

@@ -70,22 +70,23 @@ func (g *headlessROGroup) reset() {
 //     2 (-vv):     phase narration, every individual tool call with byte counts, per-step thinking summaries, usage
 //     3 (-vvv):    full raw streamed [thinking], raw JSON tool args, every tool result, usage
 type headlessTextSink struct {
-	mu           sync.Mutex
-	stdout       io.Writer
-	stderr       io.Writer
-	level        int
-	cwd          string
-	policy       agsh.PolicyEngine
-	stepText     strings.Builder
-	inThought    bool
-	stepThought  int
-	totalThought int
-	stepStarted  time.Time
-	thoughtMs    int64
-	currentStep  int
-	activeTools  map[string]headlessActiveTool
-	ro           headlessROGroup
-	flushedFinal bool
+	mu              sync.Mutex
+	stdout          io.Writer
+	stderr          io.Writer
+	level           int
+	cwd             string
+	policy          agsh.PolicyEngine
+	stepText        strings.Builder
+	inThought       bool
+	stepThought     int
+	totalThought    int
+	stepStarted     time.Time
+	thoughtMs       int64
+	currentStep     int
+	activeTools     map[string]headlessActiveTool
+	ro              headlessROGroup
+	emittedProgress bool
+	flushedFinal    bool
 }
 
 func newHeadlessTextSink(verbosity int, cwd string) *headlessTextSink {
@@ -157,6 +158,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 			if narration != "" && s.level >= 1 {
 				s.flushROLocked()
 				fmt.Fprintf(s.stderr, "▸ %s\n", narration)
+				s.emittedProgress = true
 			}
 		}
 		if ev.ToolCall != nil {
@@ -197,6 +199,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		if ev.ToolResult.IsError {
 			s.flushROLocked()
 			fmt.Fprintf(s.stderr, "  ✗ %s  (%dms): %s\n", display, ev.DurationMs, truncateInline(ev.ToolResult.Content, 180))
+			s.emittedProgress = true
 			return
 		}
 
@@ -219,6 +222,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		} else {
 			fmt.Fprintf(s.stderr, "  ✓ %s  (%dms)\n", display, ev.DurationMs)
 		}
+		s.emittedProgress = true
 
 	case runtime.EventCompactStart:
 		if s.level >= 1 {
@@ -235,14 +239,22 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 	case runtime.EventRunEnd:
 		s.endThoughtLocked()
 		s.flushROLocked()
+		if s.level >= 1 && s.level < 3 && s.totalThought > 0 {
+			fmt.Fprintf(s.stderr, "· thinking %s (%d chars)\n", formatDurationBrief(s.thoughtMs), s.totalThought)
+			s.emittedProgress = true
+		}
+		hasFinal := s.stepText.Len() > 0 && !s.flushedFinal
+		if s.level >= 1 && s.emittedProgress && hasFinal {
+			fmt.Fprintln(s.stderr)
+		}
 		s.flushFinalStdoutLocked()
 		if ev.StopReason == "max_tokens" {
 			fmt.Fprintln(s.stderr, "⚠ output truncated (hit max_tokens limit)")
 		}
-		if s.level >= 1 && s.level < 3 && s.totalThought > 0 {
-			fmt.Fprintf(s.stderr, "· thinking %s (%d chars)\n", formatDurationBrief(s.thoughtMs), s.totalThought)
-		}
 		if s.level >= 1 && ev.Usage != nil && ev.Usage.Total() > 0 {
+			if hasFinal {
+				fmt.Fprintln(s.stderr)
+			}
 			fmt.Fprintf(s.stderr, "· in %d", ev.Usage.InputTokens)
 			if ev.Usage.CacheReadTokens > 0 {
 				fmt.Fprintf(s.stderr, " (cache %d)", ev.Usage.CacheReadTokens)
@@ -299,6 +311,7 @@ func (s *headlessTextSink) flushROLocked() {
 			fmt.Fprintf(s.stderr, "  ✓ explored %d items  (%dms)\n", s.ro.count, s.ro.totalMs)
 		}
 	}
+	s.emittedProgress = true
 	s.ro.reset()
 }
 

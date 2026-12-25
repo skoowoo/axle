@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -196,7 +198,113 @@ func classifyBuiltin(name string, args []string) (CommandCategory, string) {
 	return CategoryUnknown, "unclassified command"
 }
 
+// IsCatastrophicRM reports whether argv is a recursive rm command targeting a
+// catastrophic root, home, system directory, or workspace-anchor path (/, /*, ~,
+// ~/*, ., ./, .., ../, *, ./*, /etc, /Users, etc.), regardless of flag ordering
+// or spelling (-r -f, -rf, -fr, --recursive --force, --).
+func IsCatastrophicRM(argv []string) bool {
+	if len(argv) < 2 || commandBaseName(argv[0]) != "rm" {
+		return false
+	}
+	recursive := false
+	var targets []string
+	afterDoubleDash := false
+	for _, a := range argv[1:] {
+		if !afterDoubleDash {
+			if a == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if a == "--recursive" || a == "-r" || a == "-R" {
+				recursive = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+				if strings.ContainsAny(a[1:], "rR") {
+					recursive = true
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "--") {
+				continue
+			}
+		}
+		targets = append(targets, a)
+	}
+	if !recursive {
+		return false
+	}
+	home, _ := os.UserHomeDir()
+	homeClean := ""
+	if home != "" {
+		homeClean = filepath.Clean(home)
+	}
+	for _, t := range targets {
+		if isCatastrophicRMTarget(t, homeClean) {
+			return true
+		}
+	}
+	return false
+}
+
+var catastrophicRMSystemDirs = map[string]struct{}{
+	"/etc": {}, "/usr": {}, "/bin": {}, "/sbin": {}, "/lib": {}, "/lib64": {},
+	"/var": {}, "/boot": {}, "/dev": {}, "/proc": {}, "/sys": {}, "/root": {},
+	"/home": {}, "/Users": {}, "/System": {}, "/Library": {}, "/Applications": {},
+}
+
+func isCatastrophicRMTarget(raw, homeClean string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return false
+	}
+	// Unexpanded tilde or $HOME anchors.
+	switch t {
+	case "~", "~/", "~/*", "~*", "$HOME", "${HOME}", "$HOME/", "${HOME}/", "$HOME/*", "${HOME}/*", "*", "./*":
+		return true
+	}
+	if strings.HasPrefix(t, "~/") {
+		rest := strings.TrimLeft(t[2:], "/")
+		if rest == "" || rest == "*" || rest == "." || rest == "./" {
+			return true
+		}
+	}
+	// Strip trailing glob wildcard to check if removing everything directly under a critical root.
+	base := t
+	if strings.HasSuffix(base, "/*") {
+		base = strings.TrimSuffix(base, "/*")
+		if base == "" {
+			return true // "/*" or "//*"
+		}
+	}
+	c := filepath.Clean(base)
+	if c == "/" || c == "." || c == ".." || strings.HasPrefix(c, "../") || c == "*" {
+		return true
+	}
+	if homeClean != "" && c == homeClean {
+		return true
+	}
+	if _, ok := catastrophicRMSystemDirs[c]; ok {
+		return true
+	}
+	return false
+}
+
 func destructiveSubcommandReason(name string, args []string) (string, bool) {
+	if name == "rm" {
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if a == "--recursive" || a == "-r" || a == "-R" {
+				return "destructive recursive deletion (rm " + a + ")", true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR") {
+				return "destructive recursive deletion (rm " + a + ")", true
+			}
+		}
+		return "", false
+	}
 	if name != "git" {
 		return "", false
 	}
@@ -960,7 +1068,7 @@ var alwaysReadOnlyCommands = map[string]struct{}{
 }
 
 var destructiveCommands = map[string]struct{}{
-	"rm": {}, "rmdir": {}, "shred": {}, "srm": {}, "unlink": {},
+	"rmdir": {}, "shred": {}, "srm": {}, "unlink": {},
 	"mkfs": {}, "fdisk": {}, "parted": {}, "diskutil": {}, "dd": {},
 	"shutdown": {}, "reboot": {}, "halt": {}, "poweroff": {},
 	"kill": {}, "killall": {}, "pkill": {},
@@ -984,7 +1092,7 @@ var execWrapperCommands = map[string]struct{}{
 }
 
 var knownMutatingCommands = map[string]struct{}{
-	"cp": {}, "mv": {}, "mkdir": {}, "touch": {}, "ln": {}, "install": {}, "tee": {}, "truncate": {},
+	"cp": {}, "mv": {}, "rm": {}, "mkdir": {}, "touch": {}, "ln": {}, "install": {}, "tee": {}, "truncate": {},
 	"tar": {}, "zip": {}, "unzip": {}, "gzip": {}, "gunzip": {}, "bzip2": {}, "xz": {}, "patch": {},
 	"git": {}, "go": {}, "cargo": {}, "rustc": {}, "npm": {}, "pnpm": {}, "yarn": {}, "pip": {}, "pip3": {}, "uv": {},
 	"make": {}, "cmake": {}, "ninja": {}, "just": {}, "bazel": {},

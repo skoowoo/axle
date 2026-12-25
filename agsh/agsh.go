@@ -90,12 +90,14 @@ const (
 )
 
 func NewEngine(cfg PolicyConfig) *DefaultEngine               { return policy.NewEngine(cfg) }
+func ParseMode(s string) (Mode, bool)                         { return policy.ParseMode(s) }
 func NewPathGuard(cfg PathGuardConfig) *PathGuard             { return policy.NewPathGuard(cfg) }
 func DefaultClassifier() *Classifier                          { return policy.DefaultClassifier() }
 func NewClassifier() *Classifier                              { return policy.NewClassifier() }
 func DefaultSensitivePaths() []string                         { return policy.DefaultSensitivePaths() }
 func ApprovalScope(argv []string) string                      { return policy.ApprovalScope(argv) }
 func ClassifyCommand(argv []string) (CommandCategory, string) { return policy.ClassifyCommand(argv) }
+func IsCatastrophicRM(argv []string) bool                     { return policy.IsCatastrophicRM(argv) }
 func Explain(eng PolicyEngine, script, cwd string) Explanation {
 	return policy.Explain(eng, script, cwd)
 }

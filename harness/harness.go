@@ -315,13 +315,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 }
 
 func describeAgshPromptMode(mode agsh.Mode, fc *agsh.FileConfig) string {
-	if mode == agsh.ModeReadOnly {
-		return "readonly"
-	}
-	if fc != nil && (len(fc.Command.AllowCategories) > 0 || len(fc.Path.AllowWrite) > 0 || mode == agsh.ModeAllowlist || mode == agsh.ModeBypass) {
-		return "agsh"
-	}
-	return string(mode)
+	return env.DescribeAgshMode(mode, fc)
 }
 
 func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgsh bool) env.AgshConfig {
