@@ -1,0 +1,204 @@
+package runtime_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
+)
+
+func TestEffectiveRecordsRewindPruneAndHistoryProjection(t *testing.T) {
+	big := strings.Repeat("output-line ", 80)
+	recs := []runtime.Record{
+		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}}},
+		{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)}}}}},
+		{ID: "t1", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleTool, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "read", Content: big}}}}},
+		{ID: "p1", Seq: 4, Kind: runtime.RecordPrune, PruneUpTo: "t1"},
+		{ID: "u2", Seq: 5, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("wrong branch")}}},
+		{ID: "rw1", Seq: 6, Kind: runtime.RecordRewind, RewindTo: "p1"},
+		{ID: "u3", Seq: 7, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 2 fixed")}}},
+	}
+
+	msgs, err := runtime.DefaultHistoryView(context.Background(), recs)
+	if err != nil {
+		t.Fatalf("DefaultHistoryView: %v", err)
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 projected messages (u1, a1, pruned t1, u3), got %d", len(msgs))
+	}
+	if !strings.Contains(msgs[2].Blocks[0].ToolResult.Content, "pruned tool output: read") ||
+		!strings.Contains(msgs[2].Blocks[0].ToolResult.Content, `record_id="t1"`) {
+		t.Fatalf("expected L1 pruned placeholder, got: %q", msgs[2].Blocks[0].ToolResult.Content)
+	}
+	if msgs[3].Text() != "turn 2 fixed" {
+		t.Fatalf("expected rewound u2 excluded and u3 kept, got: %q", msgs[3].Text())
+	}
+}
+
+type recallScriptProvider struct {
+	turns [][]runtime.ModelEvent
+	reqs  []runtime.ModelRequest
+	idx   int
+}
+
+func (p *recallScriptProvider) ID() string { return "mock" }
+func (p *recallScriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *recallScriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.reqs = append(p.reqs, req)
+	evs := p.turns[p.idx]
+	p.idx++
+	return &recallSliceStream{evs: evs}, nil
+}
+
+type recallSliceStream struct {
+	evs []runtime.ModelEvent
+	i   int
+}
+
+func (s *recallSliceStream) Next() (runtime.ModelEvent, error) {
+	if s.i >= len(s.evs) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.i]
+	s.i++
+	return ev, nil
+}
+func (s *recallSliceStream) Close() error { return nil }
+
+func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. Fresh session (no compaction/pruning) must NOT expose recall_history tool.
+	provFresh := &recallScriptProvider{
+		turns: [][]runtime.ModelEvent{{
+			{Type: runtime.ModelEventTextDelta, Delta: "hi"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}},
+	}
+	agFresh, err := runtime.New(
+		runtime.WithProvider(provFresh),
+		runtime.WithSessionStore(store),
+		runtime.WithProjectContext(nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agFresh.Run(ctx, runtime.RunInput{
+		SessionID: "fresh-sess",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hello")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range provFresh.reqs[0].Tools {
+		if ts.Name == "recall_history" {
+			t.Fatal("recall_history must NOT be exposed on uncompacted short sessions")
+		}
+	}
+
+	// 2. Seed a compacted session with an offloaded >16 KiB tool output containing a needle.
+	sid, err := store.OpenOrCreate(ctx, "long-sess", runtime.SessionMeta{Cwd: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretPayload := strings.Repeat("padding-line\n", 1400) + "SECRET_PORT=9876\n"
+	if err := store.Append(ctx, sid, runtime.Record{
+		ID:        "rec-tool-secret",
+		Kind:      runtime.RecordMessage,
+		CreatedAt: time.Now(),
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type: runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{
+					ToolCallID: "tc-old",
+					Name:       "bash",
+					Content:    secretPayload,
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, sid, runtime.Record{
+		ID:        "rec-compact-1",
+		Kind:      runtime.RecordCompact,
+		Summary:   "## Goal & Constraints\n- Earlier build checked.",
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	provRecall := &recallScriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "rc1", Name: "recall_history", Input: json.RawMessage(`{"query":"SECRET_PORT"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "rc2", Name: "recall_history", Input: json.RawMessage(`{"record_id":"rec-tool-secret"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "Port is 9876"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	agRecall, err := runtime.New(
+		runtime.WithProvider(provRecall),
+		runtime.WithSessionStore(store),
+		runtime.WithProjectContext(nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agRecall.Run(ctx, runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("what was the secret port?")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hasRecallTool := false
+	for _, ts := range provRecall.reqs[0].Tools {
+		if ts.Name == "recall_history" {
+			hasRecallTool = true
+		}
+	}
+	if !hasRecallTool {
+		t.Fatal("expected recall_history automatically exposed on compacted session")
+	}
+
+	var searchOut, fullOut string
+	for _, m := range provRecall.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult == nil {
+				continue
+			}
+			switch b.ToolResult.ToolCallID {
+			case "rc1":
+				searchOut = b.ToolResult.Content
+			case "rc2":
+				fullOut = b.ToolResult.Content
+			}
+		}
+	}
+	if !strings.Contains(searchOut, "rec-tool-secret") || !strings.Contains(searchOut, "SECRET_PORT=9876") {
+		t.Fatalf("unexpected recall search output:\n%s", searchOut)
+	}
+	if !strings.Contains(fullOut, "SECRET_PORT=9876") {
+		t.Fatalf("expected full blob-hydrated recall record output, got:\n%s", fullOut)
+	}
+}

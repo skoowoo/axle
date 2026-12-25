@@ -96,3 +96,87 @@ func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 		t.Fatalf("expected budget truncation marker, got:\n%s", sent)
 	}
 }
+
+func TestRollingCompactionPreservesPreviousKeptTailAndSkipsAncientTurns(t *testing.T) {
+	prov := &mockCompactProvider{}
+	comp := &compact.SummaryCompactor{Provider: prov}
+
+	// Simulate physical JSONL log after Compact #1 (which kept u2 verbatim via KeepFrom="u2"):
+	//   u1 (already compacted) -> u2 (kept tail) -> Compact#1(KeepFrom="u2") -> u3 (new turn)
+	records := []runtime.Record{
+		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("ancient turn 1")}}},
+		{ID: "u2", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("kept tail turn 2")}}},
+		{ID: "cp1", Seq: 3, Kind: runtime.RecordCompact, Summary: "## Goal & Constraints\n- Ship rolling checkpoint.", KeepFrom: "u2"},
+		{ID: "u3", Seq: 4, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("new turn 3")}}},
+	}
+
+	if _, err := comp.Compact(context.Background(), runtime.CompactState{
+		SessionID:     "s-roll",
+		Model:         "mock/fast",
+		ContextWindow: 100_000,
+		Records:       records,
+	}); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+
+	sent := prov.lastReq.Messages[0].Text()
+	if strings.Contains(sent, "ancient turn 1") {
+		t.Fatalf("already-compacted ancient turn 1 must not be re-summarized:\n%s", sent)
+	}
+	if !strings.Contains(sent, "[Previous checkpoint]") || !strings.Contains(sent, "Ship rolling checkpoint.") {
+		t.Fatalf("expected previous checkpoint included:\n%s", sent)
+	}
+	if !strings.Contains(sent, "kept tail turn 2") {
+		t.Fatalf("expected previous KeepFrom tail (turn 2) included in rolling merge:\n%s", sent)
+	}
+	if !strings.Contains(sent, "new turn 3") {
+		t.Fatalf("expected new turn 3 included in rolling merge:\n%s", sent)
+	}
+	prompt := prov.lastReq.System.StaticPrefix
+	for _, heading := range []string{
+		"## User Preferences & Standing Constraints",
+		"## Active Goal & Current State",
+		"## Key Decisions & Conclusions",
+		"## Key Facts, Entities & Artifacts",
+		"## Open Items & Pitfalls",
+		"## Earlier Topics (Recall Pointers)",
+	} {
+		if !strings.Contains(prompt, heading) {
+			t.Fatalf("default compact prompt missing universal dimension %q", heading)
+		}
+	}
+}
+
+func TestRollingCompactionPreservesPreviousCheckpointWhenOverInputBudget(t *testing.T) {
+	prov := &mockCompactProvider{}
+	comp := &compact.SummaryCompactor{
+		Provider:      prov,
+		MaxInputChars: 300,
+	}
+
+	records := []runtime.Record{
+		{ID: "cp1", Seq: 1, Kind: runtime.RecordCompact, Summary: "## User Preferences & Standing Constraints\n- Always reply in Chinese."},
+		{ID: "u2", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(strings.Repeat("bulky middle turn ", 30))}}},
+		{ID: "u3", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("latest short question")}}},
+	}
+
+	if _, err := comp.Compact(context.Background(), runtime.CompactState{
+		SessionID:     "s-budget",
+		Model:         "mock/fast",
+		ContextWindow: 100_000,
+		Records:       records,
+	}); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+
+	sent := prov.lastReq.Messages[0].Text()
+	if !strings.Contains(sent, "Always reply in Chinese.") {
+		t.Fatalf("expected leading previous checkpoint to survive budget truncation:\n%s", sent)
+	}
+	if !strings.Contains(sent, "latest short question") {
+		t.Fatalf("expected latest turn to be retained:\n%s", sent)
+	}
+	if !strings.Contains(sent, "Earlier messages omitted") {
+		t.Fatalf("expected omission marker between checkpoint and recent turns:\n%s", sent)
+	}
+}

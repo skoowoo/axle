@@ -24,6 +24,7 @@ var readOnlyTools = map[string]bool{
 	"grep":               true,
 	"ask_user":           true,
 	"load_skill":         true,
+	"recall_history":     true,
 	"mcp_list_resources": true,
 	"mcp_read_resource":  true,
 	"mcp_list_prompts":   true,

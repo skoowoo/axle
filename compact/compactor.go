@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
 )
@@ -27,19 +28,43 @@ func ThresholdTrigger(ratio float64) runtime.CompactTrigger {
 	})
 }
 
-const defaultCompactPrompt = `Summarize the conversation history so the agent can seamlessly continue work.
-Preserve:
-1. Current goal and user constraints.
-2. Exact file paths read, modified, or created.
-3. Key decisions, errors encountered, and remaining next steps.
-Be concise and factual.`
+const defaultCompactPrompt = `Produce a concise, structured rolling conversation checkpoint so the agent can seamlessly continue a long-horizon session (covering personal assistant, research, planning, or coding work) without losing precision.
+
+Rolling update & pruning rules:
+- If a [Previous checkpoint] is provided, merge and update it incrementally rather than rewriting from scratch.
+- Keep "User Preferences & Standing Constraints" intact across topic shifts unless explicitly superseded by the user.
+- Keep "Active Goal & Current State" focused on what is actively in progress now; demote completed or parked goals to a one-line pointer under "Earlier Topics (Recall Pointers)".
+- Remove resolved pitfalls/questions from "Open Items & Pitfalls"; keep only lessons or blockers that still matter.
+- Stay compact (aim for under ~1200 tokens); omit any empty section.
+
+Use this exact Markdown structure:
+## User Preferences & Standing Constraints
+- User-stated preferences, formatting/tone rules, boundaries, and do-not-do rules that stay active across topic shifts.
+
+## Active Goal & Current State
+- Current user objective, latest progress, verification status (e.g. builds/tests or external confirmations), and immediate next steps.
+
+## Key Decisions & Conclusions
+- Settled choices, trade-offs, agreements, and verified conclusions (do not revisit unless asked).
+
+## Key Facts, Entities & Artifacts
+- Exact concrete details that must never be paraphrased away: file paths & code changes, URLs, IDs (PR/issue/order/MCP resource), dates/times, numbers/budgets, names, and produced outputs.
+
+## Open Items & Pitfalls
+- Pending questions, awaiting approvals or external inputs, unresolved blockers, and ruled-out paths or pitfalls still relevant.
+
+## Earlier Topics (Recall Pointers)
+- One-line pointers for completed or parked earlier topics with distinctive keywords so recall_history can retrieve full details if revisited.
+
+Be factual, concise, and exact with identifiers, numbers, and paths.`
 
 // SummaryCompactor summarizes history using a configurable Provider and Model.
 type SummaryCompactor struct {
-	Provider      runtime.Provider
-	Model         string
-	Prompt        string
-	MaxInputChars int // optional cap on transcript length sent to the summary model
+	Provider        runtime.Provider
+	Model           string
+	Prompt          string
+	MaxInputChars   int // optional cap on transcript length sent to the summary model
+	MaxOutputTokens int // optional cap on checkpoint output length (defaults to 2048)
 }
 
 func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactState) (runtime.CompactOutput, error) {
@@ -70,10 +95,15 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 		}
 	}
 
+	// Use ActiveWindowRecords so rolling compaction merges:
+	//   [Previous checkpoint] + [previous kept tail] + [newly aged-out turns]
+	// without skipping the previous KeepFrom tail or re-reading already-compacted ancient turns.
+	active := runtime.ActiveWindowRecords(state.Records)
+
 	var sections []string
-	for _, r := range state.Records {
+	for _, r := range active {
 		if r.Kind == runtime.RecordCompact && r.Summary != "" {
-			sections = append(sections, "[Previous summary]\n"+r.Summary+"\n")
+			sections = append(sections, "[Previous checkpoint]\n"+r.Summary+"\n")
 			continue
 		}
 		if r.Kind != runtime.RecordMessage || r.Message == nil {
@@ -118,6 +148,10 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 	// Keep the most recent sections within maxChars (preserving any leading previous summary if present).
 	transcript := fitTranscriptBudget(sections, maxChars)
 
+	maxOut := c.MaxOutputTokens
+	if maxOut <= 0 {
+		maxOut = 2048
+	}
 	stream, err := c.Provider.Stream(ctx, runtime.ModelRequest{
 		SessionID: state.SessionID,
 		Model:     model,
@@ -127,7 +161,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 		Messages: []runtime.Message{
 			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(transcript)}},
 		},
-		MaxTokens: 2048,
+		MaxTokens: maxOut,
 	})
 	if err != nil {
 		return runtime.CompactOutput{}, err
@@ -173,14 +207,38 @@ func fitTranscriptBudget(sections []string, maxChars int) string {
 	if total <= maxChars {
 		return strings.Join(sections, "\n")
 	}
-	// Preserve most recent sections within budget, adding an omission marker at the front.
+
+	const omissionMarker = "[Earlier messages omitted to fit compaction budget]"
+	var prefix string
+	body := sections
+	used := len(omissionMarker) + 2
+
+	// Always preserve a leading rolling checkpoint if it fits within half the budget,
+	// so long active turns never silently discard prior checkpoint state.
+	if len(sections) > 0 && strings.HasPrefix(sections[0], "[Previous checkpoint]\n") {
+		cp := sections[0]
+		if len(cp)+2 < maxChars/2 {
+			prefix = cp
+			body = sections[1:]
+			used += len(cp) + 2
+		}
+	}
+
+	// Preserve most recent sections within the remaining budget.
 	var kept []string
-	used := 64
-	for i := len(sections) - 1; i >= 0; i-- {
-		s := sections[i]
-		if len(s) > maxChars-used {
+	for i := len(body) - 1; i >= 0; i-- {
+		s := body[i]
+		remaining := maxChars - used
+		if remaining <= 0 {
+			break
+		}
+		if len(s) > remaining {
 			if len(kept) == 0 {
-				kept = append(kept, s[len(s)-(maxChars-used):])
+				start := len(s) - remaining
+				for start < len(s) && !utf8.RuneStart(s[start]) {
+					start++
+				}
+				kept = append(kept, s[start:])
 			}
 			break
 		}
@@ -191,5 +249,16 @@ func fitTranscriptBudget(sections []string, maxChars int) string {
 	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
 		kept[i], kept[j] = kept[j], kept[i]
 	}
-	return "[Earlier messages omitted to fit compaction budget]\n\n" + strings.Join(kept, "\n")
+
+	var out strings.Builder
+	if prefix != "" {
+		out.WriteString(prefix)
+		out.WriteString("\n\n")
+	}
+	out.WriteString(omissionMarker)
+	if len(kept) > 0 {
+		out.WriteString("\n\n")
+		out.WriteString(strings.Join(kept, "\n"))
+	}
+	return out.String()
 }

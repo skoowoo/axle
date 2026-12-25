@@ -19,6 +19,8 @@ const (
 	extPending = "_local.axle/session/pending"
 	extCancel  = "_local.axle/session/cancel_pending"
 	extCompact = "_local.axle/session/compact"
+	extFork    = "_local.axle/session/fork"
+	extRewind  = "_local.axle/session/rewind"
 	extSkills  = "_local.axle/session/skills"
 	extMCP     = "_local.axle/session/mcp"
 	extEvent   = "_local.axle/session/event"

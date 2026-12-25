@@ -185,56 +185,7 @@ func DefaultProjectContext(_ context.Context, cwd string) string {
 }
 
 func DefaultHistoryView(_ context.Context, records []Record) ([]Message, error) {
-	lastCompact := -1
-	for i := len(records) - 1; i >= 0; i-- {
-		if records[i].Kind == RecordCompact {
-			lastCompact = i
-			break
-		}
-	}
-
-	var out []Message
-	emit := func(r Record) {
-		switch r.Kind {
-		case RecordCompact:
-			if strings.TrimSpace(r.Summary) != "" {
-				out = append(out, Message{
-					Role:      RoleUser,
-					Blocks:    []ContentBlock{TextBlock("[Conversation summary]\n" + r.Summary)},
-					CreatedAt: r.CreatedAt,
-				})
-			}
-		case RecordMessage:
-			if r.Message != nil {
-				out = append(out, *r.Message)
-			}
-		}
-	}
-
-	if lastCompact < 0 {
-		for _, r := range records {
-			emit(r)
-		}
-		return sanitizeHistory(out), nil
-	}
-
-	emit(records[lastCompact])
-	keepFrom := lastCompact + 1
-	if id := records[lastCompact].KeepFrom; id != "" {
-		for i, r := range records {
-			if r.ID == id {
-				keepFrom = i
-				break
-			}
-		}
-	}
-	for i := keepFrom; i < len(records); i++ {
-		if i == lastCompact {
-			continue
-		}
-		emit(records[i])
-	}
-	return sanitizeHistory(out), nil
+	return projectRecords(records), nil
 }
 
 // sanitizeHistory repairs broken tool_call / tool_result pairings (e.g. after a crash

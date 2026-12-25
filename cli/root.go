@@ -31,6 +31,7 @@ func NewRootCmd() *cobra.Command {
 		cwd              string
 		sessionID        string
 		continueLast     bool
+		forkFrom         string
 		noSession        bool
 		shellConfigPath  string
 		extraDirs        []string
@@ -123,7 +124,23 @@ func NewRootCmd() *cobra.Command {
 				approver = headlessPolicyApprover()
 			}
 
-			if continueLast && sessionID == "" && !noSession {
+			if forkFrom != "" && !noSession {
+				st, serr := OpenSessionStore(cfg)
+				if serr != nil {
+					return serr
+				}
+				if st != nil {
+					srcID, rerr := st.ResolveID(forkFrom)
+					if rerr != nil {
+						return rerr
+					}
+					forkedID, ferr := st.Fork(cmd.Context(), srcID, "", sessionID)
+					if ferr != nil {
+						return ferr
+					}
+					sessionID = forkedID
+				}
+			} else if continueLast && sessionID == "" && !noSession {
 				if st, serr := OpenSessionStore(cfg); serr == nil && st != nil {
 					if latest, lerr := st.LatestSessionID(); lerr == nil && latest != "" {
 						sessionID = latest
@@ -222,6 +239,7 @@ func NewRootCmd() *cobra.Command {
 	f.StringVar(&cwd, "cwd", "", "Working directory")
 	f.StringVar(&sessionID, "session-id", "", "Session ID to open or create")
 	f.BoolVarP(&continueLast, "continue", "c", false, "Continue the most recent saved session")
+	f.StringVar(&forkFrom, "fork", "", "Fork a new independent session from an existing session ID (or unique prefix)")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
 	f.StringVar(&shellConfigPath, "shell-config", "", "Path to agsh JSON security config (default: .axle/agsh.json, then ~/.config/axle/agsh.json)")
 	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional allowed directories")

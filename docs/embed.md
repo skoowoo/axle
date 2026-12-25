@@ -4,7 +4,7 @@ Axle 作为 Go SDK 嵌入业务应用。宿主通过 `harness.Open` 显式传入
 
 CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描默认技能目录。嵌入 SDK 时，`harness.Open` 只使用 `Config` 里传入的值。需要完全从零装配时，可以直接调用底层 `runtime.New`。
 
-相关专题见：[Prompt 管理](./prompts.md)、[工具扩展](./tools.md)、[ACP 协议](./acp.md)。
+相关专题见：[Prompt 管理](./prompts.md)、[工具扩展](./tools.md)、[会话与压缩](./sessions.md)、[多模型与协议](./providers.md)、[ACP 协议](./acp.md)。
 
 ---
 
@@ -323,7 +323,7 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | `Sink` | 流式事件出口 |
 | `AgentOptions` | 透传底层 `runtime.Option`，例如 `WithContextProvider`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptor` |
 
-`Open` 默认启用阈值压缩：上下文估计用量达到窗口的 80% 时，用当前 Provider 生成摘要。需要替换时，通过 `AgentOptions` 传入 `WithCompactTrigger` / `WithCompactor`。
+`Open` 默认启用三层长程压缩：上下文估算达 60% 时自动零成本折叠旧大体积工具输出（L1），达 80% 时用当前 Provider 生成通用 6 维度滚动 Checkpoint 并保留近期完整尾窗（L2），压缩后按需暴露只读工具 `recall_history`（L3）。需要自定义触发器、摘要模型或存储后端时，通过 `AgentOptions` 传入 `WithCompactTrigger` / `WithCompactor` 或自定义 `SessionStore`，详见 [会话架构与长程压缩](./sessions.md)。
 
 ---
 

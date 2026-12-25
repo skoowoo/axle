@@ -294,6 +294,17 @@ type SessionStore interface {
 	Load(ctx context.Context, sessionID string) ([]Record, error)
 }
 
+// BlobReader is an optional SessionStore extension for hydrating externalized
+// large tool outputs or media blobs on demand (e.g. during recall_history).
+type BlobReader interface {
+	ReadBlob(ref string) ([]byte, error)
+}
+
+// SessionForker is an optional SessionStore extension for native session forking.
+type SessionForker interface {
+	Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error)
+}
+
 // ErrSkillNotFound is returned by SkillReader / SkillResourceLister when a skill
 // does not exist in that source (allowing multi-source lookups to try the next source
 // without masking resource-level errors such as path traversal or missing files).

@@ -15,7 +15,7 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 		return err
 	}
 	caps := s.clientCaps()
-	for _, rec := range records {
+	for _, rec := range runtime.EffectiveRecords(records) {
 		if rec.Kind == runtime.RecordCompact && strings.TrimSpace(rec.Summary) != "" {
 			if caps.compaction {
 				s.notify("session/update", map[string]any{
@@ -299,6 +299,22 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 				title = fmt.Sprintf("Load skill: %s (%s)", strings.TrimSpace(in.Name), p)
 			} else {
 				title = "Load skill: " + strings.TrimSpace(in.Name)
+			}
+		}
+	case "recall_history":
+		kind = "read"
+		var in struct {
+			Query    string `json:"query"`
+			RecordID string `json:"record_id"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil {
+			switch {
+			case strings.TrimSpace(in.RecordID) != "":
+				title = "Recall history: " + strings.TrimSpace(in.RecordID)
+			case strings.TrimSpace(in.Query) != "":
+				title = fmt.Sprintf("Recall history: %q", strings.TrimSpace(in.Query))
+			default:
+				title = "Recall session history"
 			}
 		}
 	case "mcp_list_resources":

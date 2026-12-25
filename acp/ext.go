@@ -157,6 +157,61 @@ func (s *Server) handleCompact(ctx context.Context, msg rpcMessage) {
 	s.reply(msg.ID, map[string]any{"summary": summary}, nil)
 }
 
+func (s *Server) handleFork(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		SessionID    string `json:"sessionId"`
+		AtRecordID   string `json:"atRecordId"`
+		NewSessionID string `json:"newSessionId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		return
+	}
+	sess.mu.Lock()
+	ag := sess.ag
+	sess.mu.Unlock()
+	newID, err := ag.Fork(ctx, p.SessionID, p.AtRecordID, p.NewSessionID)
+	if err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		return
+	}
+	s.reply(msg.ID, map[string]any{"sessionId": newID, "forkedFrom": p.SessionID}, nil)
+}
+
+func (s *Server) handleRewind(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		SessionID      string `json:"sessionId"`
+		TargetRecordID string `json:"targetRecordId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		return
+	}
+	sess.mu.Lock()
+	ag := sess.ag
+	busy := sess.busy
+	sess.mu.Unlock()
+	if busy {
+		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: "session is busy"})
+		return
+	}
+	if err := ag.Rewind(ctx, p.SessionID, p.TargetRecordID); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		return
+	}
+	s.reply(msg.ID, map[string]any{"sessionId": p.SessionID, "rewoundTo": p.TargetRecordID}, nil)
+}
+
 func (s *Server) handleSkills(ctx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID string `json:"sessionId"`

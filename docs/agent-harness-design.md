@@ -125,13 +125,14 @@ hylo/
 - **宿主友好的会话标识**：
   - 支持宿主预分配 UUID（存在则加载，不存在则创建，无警告噪音），也支持由 Harness 生成返回。
   - 支持 `--no-session` 无状态执行。
-- **Append-Only JSONL 会话树**：
-  - 每条记录带 `id` 与 `parentId`，天然支持多轮 Resume、任意节点 Fork/Branch、回滚（Rewind）。
-  - 纯文本 JSONL 存储，易于跨工具检查、备份与审计。
-- **分层上下文压缩（Compact）**：
-  - **工具输出裁剪**：超长工具输出按预算截断并保留首尾摘要/落盘引用。
-  - **自动语义压缩**：接近上下文窗口阈值时自动触发摘要压缩，生成新的 compact 节点，保留关键文件路径、约束与未完成事项。用户命令为 `/compact`。
-  - **代码可替换**：`CompactTrigger` 决定何时压缩，`Compactor` 决定如何压缩。
+- **线性 Append-Only JSONL + Blob 外置 + 自愈索引**：
+  - 每条记录带唯一 `id` 与单调 `seq`，保持纯线性不可变日志；大体积工具输出（>16 KiB）与图片自动外置到内容寻址 `blobs/<sha256>`，读取时仅水合活跃窗口，`index.json` 损坏时自动重建。
+  - **无损回滚与独立分叉**：`Rewind` 通过追加 `RecordRewind` 游标回退有效时间线（不删改原日志）；`Fork` 拷贝有效历史前缀派生独立新会话（含 `ForkedFrom` 血缘并零拷贝共享 Blob）。
+- **三层上下文压缩（L1 + L2 + L3）**：
+  - **L1 零成本折叠（60%）**：估算用量达 60% 窗口时追加 `RecordPrune`，将保护尾窗外的大体积旧工具输出折叠为带 `record_id` 的占位提示，不调 LLM。
+  - **L2 滚动 Checkpoint + 尾窗保留（80% / 手动 `/compact` / 溢出兜底）**：按 `RoleUser` 边界保留约 1/6 窗口的近期完整尾窗，用通用 6 维度结构增量更新滚动 Checkpoint。
+  - **L3 按需历史回溯（`recall_history`）**：仅在发生过 L1/L2 压缩后动态注入只读工具 `recall_history`，支持时间线索引、关键词检索与按 `record_id` 读取完整记录（透明水合外置 Blob）。
+  - **代码可替换**：`CompactTrigger` 决定何时压缩，`Compactor` 决定如何压缩；详见 [会话架构与长程压缩](./sessions.md)。
 - **一等公民 System Prompt 管理**：
   - 清晰分层：`Base Prompt（极简工具纪律）` + `Skills 索引` + `Project Context（可选 AGENTS.md）` + `Host Instructions（append 或 replace）`。
   - ACP 会话内支持在**不重启进程**的前提下按轮更新 Host Instructions（满足 Hylo 每轮动态拼装 sections 的需求）。
@@ -244,7 +245,7 @@ flowchart LR
 | # | 扩展点接口 | 职责 | 默认实现 | 代码级定制示例 |
 | :--- | :--- | :--- | :--- | :--- |
 | 4 | `PromptComposer` | 组装每轮的 System Prompt 块 | `Base + Skills 索引 + Project Context + Host Instructions` | 完全接管多段动态拼装（如 Hylo 的 sections 体系）；按角色/时间动态注入状态 |
-| 5 | `HistoryView` | 将不可变 Session 历史投影为发给 LLM 的 `[]Message` | 全量直出（从最近 compact 节点起） | 隐藏 N 轮以前的 `thinking` 块；折叠早期大体积 `tool_result`；注入临时环境提醒；兼容特定厂商的消息格式要求 |
+| 5 | `HistoryView` | 将不可变 Session 历史投影为发给 LLM 的 `[]Message` | 解析 `RecordRewind`、应用最近 `RecordCompact` + `KeepFrom` 尾窗与 L1 `RecordPrune` 折叠 | 隐藏 N 轮以前的 `thinking` 块；自定义工具输出折叠策略；兼容特定厂商的消息格式要求 |
 | 6 | `TokenEstimator` | 估算当前上下文 Token 占用 | 上轮实际 `usage` + 新增字符快速估算 | 接入 `tiktoken` 或调用厂商 `count_tokens` API 做精确预算控制 |
 
 #### 域 3：上下文压缩（Compact — 触发与执行解耦）
@@ -252,7 +253,7 @@ flowchart LR
 | # | 扩展点接口 | 职责 | 默认实现 | 代码级定制示例 |
 | :--- | :--- | :--- | :--- | :--- |
 | 7 | `CompactTrigger` | **何时压缩**：返回是否触发及触发原因 | 超过模型上下文窗口 80% 时触发 | 按固定步数触发；仅在 Run 结束空闲时压缩；按工具输出总字节数触发；或在模型报 overflow 时被动触发 |
-| 8 | `Compactor` | **如何压缩**：输入历史片段，产出新状态/摘要节点 | 调用当前模型生成保留文件路径与关键决策的摘要 | 使用更便宜的小模型做摘要；纯代码裁剪旧工具输出（Micro-compact，零 LLM 调用）；按领域规则保留特定 Markdown/代码片段；生成多级滚动摘要 |
+| 8 | `Compactor` | **如何压缩**：输入历史片段，产出新状态/摘要节点 | 调用当前模型按通用 6 维度结构生成滚动 Checkpoint（增量合并旧摘要与保留尾窗） | 使用更便宜的小模型做摘要；纯代码裁剪旧工具输出；按领域规则自定义 Checkpoint 模板 |
 
 #### 域 4：工具系统与执行环境（Tools & Runtime Environment）
 
@@ -281,7 +282,7 @@ flowchart LR
 
 | # | 扩展点接口 | 职责 | 默认实现 | 代码级定制示例 |
 | :--- | :--- | :--- | :--- | :--- |
-| 17 | `SessionStore` | 会话树节点的读写、分支与查询 | 本地 Append-Only JSONL 文件 | 替换为 SQLite（如直接复用宿主库）、Postgres、Redis、S3 或纯内存 Store |
+| 17 | `SessionStore` | 线性会话记录的读写、外置 Blob（`BlobReader`）与分叉（`SessionForker`） | 本地 Append-Only JSONL + `blobs/` + 自愈 `index.json` | 替换为 SQLite（如直接复用宿主库）、Postgres、Redis、S3 或纯内存 Store |
 | 18 | `SessionCodec` | 会话记录的编码/解码与加密 | 明文 JSONL | 静态加密（AES-GCM）敏感会话；压缩存储；兼容外部系统日志格式 |
 
 #### 域 8：外部能力、发现与凭据（Skills, MCP & Auth）

@@ -869,3 +869,42 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 		t.Fatalf("expected _local.axle/session/mcp reply with 1 server, got:\n%s", raw)
 	}
 }
+
+func TestACPForkAndRewindExtensions(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+
+	c := startACP(t, factory, nil)
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.waitContains(`"local.axle/fork":true`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-orig"}}}`)
+	c.waitContains(`"sessionId":"sess-orig"`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-orig","prompt":[{"type":"text","text":"turn one"}]}}`)
+	c.waitContains(`"id":3`)
+
+	c.write(`{"jsonrpc":"2.0","id":4,"method":"_local.axle/session/fork","params":{"sessionId":"sess-orig","newSessionId":"sess-forked"}}`)
+	c.waitContains(`"sessionId":"sess-forked"`)
+
+	c.write(`{"jsonrpc":"2.0","id":5,"method":"_local.axle/session/rewind","params":{"sessionId":"sess-orig","targetRecordId":""}}`)
+	c.waitContains(`"rewoundTo":""`)
+
+	raw := c.output()
+	if !strings.Contains(raw, `"local.axle/fork":true`) || !strings.Contains(raw, `"local.axle/rewind":true`) {
+		t.Fatalf("expected fork/rewind capabilities advertised: %s", raw)
+	}
+	if !strings.Contains(raw, `"forkedFrom":"sess-orig"`) {
+		t.Fatalf("expected fork reply: %s", raw)
+	}
+}

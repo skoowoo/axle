@@ -16,6 +16,7 @@ const (
 	PickerReasoning PickerKind = "reasoning"
 	PickerSkill     PickerKind = "skill"
 	PickerMCP       PickerKind = "mcp"
+	PickerRewind    PickerKind = "rewind"
 )
 
 type PickerItem struct {

@@ -54,6 +54,8 @@ type ToolResult struct {
 	Name       string         `json:"name,omitempty"`
 	Content    string         `json:"content"`
 	Blocks     []ContentBlock `json:"blocks,omitempty"`
+	BlobRef    string         `json:"blobRef,omitempty"`
+	ByteCount  int            `json:"byteCount,omitempty"`
 	IsError    bool           `json:"isError,omitempty"`
 	Locations  []Location     `json:"locations,omitempty"`
 	Meta       map[string]any `json:"meta,omitempty"`
@@ -113,6 +115,7 @@ type ContentBlock struct {
 	MimeType          string      `json:"mimeType,omitempty"`
 	ImageData         string      `json:"imageData,omitempty"` // base64
 	ImagePath         string      `json:"imagePath,omitempty"`
+	BlobRef           string      `json:"blobRef,omitempty"` // external content-addressed blob reference
 	ToolCall          *ToolCall   `json:"toolCall,omitempty"`
 	ToolResult        *ToolResult `json:"toolResult,omitempty"`
 }
@@ -192,19 +195,30 @@ type RecordKind string
 const (
 	RecordMessage RecordKind = "message"
 	RecordCompact RecordKind = "compact"
+	RecordPrune   RecordKind = "prune"
+	RecordRewind  RecordKind = "rewind"
 	RecordMeta    RecordKind = "meta"
 	RecordSuspend RecordKind = "suspend"
 	RecordResume  RecordKind = "resume"
 )
 
-// Record is one immutable node in an append-only session log.
+// ForkOrigin identifies the parent session and record from which a forked session branched.
+type ForkOrigin struct {
+	SessionID string `json:"sessionId"`
+	RecordID  string `json:"recordId,omitempty"`
+}
+
+// Record is one immutable entry in an append-only linear session log.
 type Record struct {
 	ID          string             `json:"id"`
-	ParentID    string             `json:"parentId,omitempty"`
+	Seq         int64              `json:"seq,omitempty"`
 	Kind        RecordKind         `json:"kind"`
 	Message     *Message           `json:"message,omitempty"`
 	Summary     string             `json:"summary,omitempty"`
-	KeepFrom    string             `json:"keepFrom,omitempty"` // live-tail record that must stay visible after compact
+	KeepFrom    string             `json:"keepFrom,omitempty"`   // live-tail record kept verbatim after compact
+	PruneUpTo   string             `json:"pruneUpTo,omitempty"`  // L1 watermark: fold large tool outputs at or before this record
+	RewindTo    string             `json:"rewindTo,omitempty"`   // append-only rollback target record ID
+	ForkedFrom  *ForkOrigin        `json:"forkedFrom,omitempty"` // lineage metadata when forked from another session
 	Suspend     *SuspendCheckpoint `json:"suspend,omitempty"`
 	ResumeToken string             `json:"resumeToken,omitempty"`
 	CreatedAt   time.Time          `json:"createdAt"`

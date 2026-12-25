@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -142,6 +144,116 @@ func (e *Agent) LoadSession(ctx context.Context, sessionID string) ([]Record, er
 	return e.sessions.Load(ctx, sessionID)
 }
 
+// Rewind appends an immutable RecordRewind rolling the session's active timeline
+// back to targetRecordID (empty string rewinds to before the first message).
+func (e *Agent) Rewind(ctx context.Context, sessionID, targetRecordID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("axle: session id is required")
+	}
+	unlock, err := e.lockSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	records, err := e.sessions.Load(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		return fmt.Errorf("axle: session %q not found", sessionID)
+	}
+	target := strings.TrimSpace(targetRecordID)
+	if target != "" {
+		eff := EffectiveRecords(records)
+		found := false
+		for _, r := range eff {
+			if r.ID == target {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("axle: record %q not found in session %q", target, sessionID)
+		}
+	}
+	_, err = appendRecord(ctx, e.sessions, sessionID, records, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordRewind,
+		RewindTo:  target,
+		CreatedAt: time.Now(),
+	})
+	return err
+}
+
+// Fork branches a new independent linear session from sourceSessionID at atRecordID
+// (or the latest effective record when atRecordID is empty).
+func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error) {
+	if strings.TrimSpace(sourceSessionID) == "" {
+		return "", errors.New("axle: source session id is required")
+	}
+	unlock, err := e.lockSession(ctx, sourceSessionID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	if forker, ok := e.sessions.(SessionForker); ok {
+		return forker.Fork(ctx, sourceSessionID, atRecordID, newSessionID)
+	}
+
+	srcRecs, err := e.sessions.Load(ctx, sourceSessionID)
+	if err != nil {
+		return "", err
+	}
+	eff := EffectiveRecords(srcRecs)
+	cut := len(eff)
+	actualAt := ""
+	if strings.TrimSpace(atRecordID) != "" {
+		found := -1
+		for i, r := range eff {
+			if r.ID == atRecordID {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			return "", fmt.Errorf("axle: record %q not found in session %q", atRecordID, sourceSessionID)
+		}
+		cut = found + 1
+		actualAt = eff[found].ID
+	} else if len(eff) > 0 {
+		actualAt = eff[len(eff)-1].ID
+	}
+
+	newID, err := e.sessions.OpenOrCreate(ctx, newSessionID, SessionMeta{Cwd: e.cwd, Model: e.model})
+	if err != nil {
+		return "", err
+	}
+	newRecs, _ := e.sessions.Load(ctx, newID)
+	newRecs, err = appendRecord(ctx, e.sessions, newID, newRecs, Record{
+		ID:         uuid.NewString(),
+		Kind:       RecordMeta,
+		ForkedFrom: &ForkOrigin{SessionID: sourceSessionID, RecordID: actualAt},
+		CreatedAt:  time.Now(),
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, r := range eff[:cut] {
+		if r.Kind == RecordMeta || r.Kind == RecordSuspend || r.Kind == RecordResume {
+			continue
+		}
+		cp := r
+		cp.Seq = 0
+		newRecs, err = appendRecord(ctx, e.sessions, newID, newRecs, cp)
+		if err != nil {
+			return "", err
+		}
+	}
+	return newID, nil
+}
+
 func (e *Agent) fillDefaults() {
 	if e.promptComposer == nil {
 		e.promptComposer = PromptComposerFunc(DefaultPromptComposer)
@@ -221,11 +333,14 @@ func (e *Agent) lockSession(ctx context.Context, sessionID string) (func(), erro
 
 // resolveTools collects static and dynamic tools, deduplicating by name so later
 // registrations cleanly override earlier ones (e.g. overriding a built-in tool).
-// The built-in load_skill tool is only exposed when at least one skill is available.
-func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any, hasSkills bool) ([]Tool, error) {
+// Built-in load_skill and recall_history tools are only exposed when relevant.
+func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any, hasSkills bool, recallTool Tool) ([]Tool, error) {
 	var raw []Tool
 	if hasSkills && e.skillTool != nil {
 		raw = append(raw, e.skillTool)
+	}
+	if recallTool != nil {
+		raw = append(raw, recallTool)
 	}
 	raw = append(raw, e.staticTools...)
 	for _, tp := range e.toolProviders {

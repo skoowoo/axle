@@ -11,6 +11,7 @@
 ```sh
 axle                    # 启动新会话
 axle -c                 # 继续最近一次保存的会话
+axle --fork <id>        # 从已有会话分叉出独立新会话
 axle --session-id <id>  # 打开或恢复指定会话
 axle -m deepseek/deepseek-flash
 ```
@@ -23,6 +24,9 @@ axle -m deepseek/deepseek-flash
 | `/skills` | 浏览并选用当前工作区已发现的 Agent Skills（支持 `/skills <name>` 查看详情） |
 | `/mcp` | 查看已配置的 MCP Server 状态、工具与能力（支持 `/mcp <server>` 查看详情） |
 | `Ctrl+R` / `/resume` | 选择并恢复历史会话 |
+| `/fork [title]` | 从当前会话分叉出独立新会话并切换过去 |
+| `/rewind` | 交互选择历史轮次并无损回滚当前会话 |
+| `/rename <title>` | 重命名当前会话标题 |
 | `Ctrl+T` | 展开 / 折叠思考过程 |
 | `Ctrl+O` | 展开 / 折叠最近一次工具输出 |
 | `Ctrl+C` | 中止当前运行 / 清空输入 / 连按两次退出 |
@@ -76,7 +80,7 @@ axle -p "解释这张报错截图" -i ./error.png --no-session
 
 ### `axle models`
 
-查询所有已配置供应商的实时可用模型（支持 `--json`）：
+查询所有已配置供应商的实时可用模型（支持 `--json`；内置供应商列表、默认模型与路由规则见 [多模型路由与自定义协议](./providers.md)）：
 
 ```sh
 axle models
@@ -85,12 +89,16 @@ axle models --json
 
 ### `axle sessions`
 
-管理 `~/.local/share/axle/sessions` 中保存的 JSONL 会话（别名 `session`）：
+管理 `~/.local/share/axle/sessions` 中保存的线性 JSONL 会话（含 `blobs/` 大对象外置与自愈 `index.json`，架构与三层压缩机制详见 [会话架构与长程压缩](./sessions.md)，别名 `session`）：
 
 ```sh
-axle sessions list              # 按最近更新时间倒序，展示首条消息摘要（支持 --json）
-axle sessions show <id>         # 回放会话记录（支持唯一前缀匹配与 --json）
-axle sessions delete <id>       # 删除会话（支持唯一前缀匹配）
+axle sessions list                   # 按最近更新时间倒序，展示标题/摘要、轮数、体积与 cwd（支持 --cwd / -n / --json）
+axle sessions show <id>              # 回放有效会话记录（支持唯一前缀匹配、--all 查看含回滚原日志、--json）
+axle sessions fork <id> [--at <rec>] # 从指定会话（或记录点）派生独立新会话
+axle sessions rename <id> <title>    # 设置会话标题
+axle sessions rewind <id> <rec-id>   # 追加回滚游标至指定记录
+axle sessions repair <id>            # 清理损坏的 JSONL 行并重建索引
+axle sessions delete <id>            # 删除会话（支持唯一前缀匹配）
 ```
 
 ### `axle skills`

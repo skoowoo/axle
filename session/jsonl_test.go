@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
@@ -84,5 +85,123 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 	}
 	if latest, err := store.LatestSessionID(); err != nil || latest != "" {
 		t.Fatalf("LatestSessionID after delete = %q, %v", latest, err)
+	}
+}
+
+func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	id, err := store.OpenOrCreate(ctx, "sess-alpha-1234", runtime.SessionMeta{Cwd: "/repo/a", Model: "deepseek/deepseek-flash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Large tool output (>16 KiB) + inline image must offload into blobs/.
+	bigOutput := strings.Repeat("line-of-log-output\n", 1200)
+	if err := store.Append(ctx, id, runtime.Record{
+		ID:   "r-user-1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{
+				runtime.TextBlock("inspect build"),
+				runtime.ImageBase64Block("image/png", "iVBORw0KGgoAAAANSUhEUg=="),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, id, runtime.Record{
+		ID:   "r-tool-1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type: runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{
+					ToolCallID: "tc1",
+					Name:       "bash",
+					Content:    bigOutput,
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, id, runtime.Record{
+		ID:   "r-user-2",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role:   runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{runtime.TextBlock("wrong turn to rewind")},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify JSONL file on disk is much smaller than bigOutput because of blob offloading.
+	info, err := os.Stat(filepath.Join(dir, id+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() >= int64(len(bigOutput)) {
+		t.Fatalf("expected JSONL file (%d bytes) smaller than offloaded output (%d bytes)", info.Size(), len(bigOutput))
+	}
+
+	// Load hydrates active window transparently.
+	loaded, err := store.Load(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded[1].Message.Blocks[1].ImageData != "iVBORw0KGgoAAAANSUhEUg==" || loaded[1].Message.Blocks[1].BlobRef == "" {
+		t.Fatalf("expected hydrated image with BlobRef, got %+v", loaded[1].Message.Blocks[1])
+	}
+	if loaded[2].Message.Blocks[0].ToolResult.Content != bigOutput || loaded[2].Message.Blocks[0].ToolResult.BlobRef == "" {
+		t.Fatalf("expected hydrated big tool output with BlobRef")
+	}
+
+	// Rename + ResolveID prefix + index metadata.
+	if err := store.Rename(ctx, id, "Build Debugging"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	resolved, err := store.ResolveID("sess-alpha")
+	if err != nil || resolved != id {
+		t.Fatalf("ResolveID = %q, %v", resolved, err)
+	}
+	list, err := store.ListSessions()
+	if err != nil || len(list) != 1 || list[0].Title != "Build Debugging" || list[0].Cwd != "/repo/a" || list[0].TurnCount != 2 {
+		t.Fatalf("unexpected indexed summary: %+v err=%v", list, err)
+	}
+
+	// Rewind drops r-user-2 logically while staying append-only.
+	if err := store.Rewind(ctx, id, "r-tool-1"); err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	afterRewind, err := store.Load(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff := runtime.EffectiveRecords(afterRewind)
+	for _, r := range eff {
+		if r.ID == "r-user-2" {
+			t.Fatalf("r-user-2 should be excluded after Rewind")
+		}
+	}
+
+	// Fork creates an independent new linear session preserving lineage.
+	forkedID, err := store.Fork(ctx, id, "", "")
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	forkedRecs, err := store.Load(ctx, forkedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(forkedRecs) < 3 || forkedRecs[0].ForkedFrom == nil || forkedRecs[0].ForkedFrom.SessionID != id {
+		t.Fatalf("expected ForkedFrom lineage on forked session, got %+v", forkedRecs[0])
 	}
 }

@@ -1,0 +1,149 @@
+package session
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/skoowoo/axle/runtime"
+)
+
+const indexFileName = "index.json"
+
+type sessionIndexDoc struct {
+	Version  int                       `json:"version"`
+	Sessions map[string]SessionSummary `json:"sessions"`
+}
+
+func (s *JSONLStore) indexPath() string {
+	return filepath.Join(s.dir, indexFileName)
+}
+
+func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
+	doc := sessionIndexDoc{Version: 1, Sessions: map[string]SessionSummary{}}
+	b, err := os.ReadFile(s.indexPath())
+	if err != nil || len(b) == 0 {
+		return doc
+	}
+	if err := json.Unmarshal(b, &doc); err != nil || doc.Sessions == nil {
+		return sessionIndexDoc{Version: 1, Sessions: map[string]SessionSummary{}}
+	}
+	return doc
+}
+
+func (s *JSONLStore) saveIndexUnlocked(doc sessionIndexDoc) {
+	doc.Version = 1
+	if doc.Sessions == nil {
+		doc.Sessions = map[string]SessionSummary{}
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(s.dir, ".index-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, s.indexPath()); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
+func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.Record) {
+	doc := s.loadIndexUnlocked()
+	sum, exists := doc.Sessions[sessionID]
+	if !exists {
+		sum = SessionSummary{ID: sessionID}
+	}
+	applyRecordToSummary(&sum, rec)
+	if info, err := os.Stat(s.path(sessionID)); err == nil {
+		sum.UpdatedAt = info.ModTime()
+		sum.Bytes = info.Size()
+	} else {
+		sum.UpdatedAt = time.Now()
+	}
+	doc.Sessions[sessionID] = sum
+	s.saveIndexUnlocked(doc)
+}
+
+func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) SessionSummary {
+	sum := SessionSummary{ID: sessionID}
+	p := s.path(sessionID)
+	if info, err := os.Stat(p); err == nil {
+		sum.UpdatedAt = info.ModTime()
+		sum.Bytes = info.Size()
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return sum
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 32*1024)
+	for {
+		lineBytes, err := r.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			var rec runtime.Record
+			if json.Unmarshal(bytes.TrimSpace(lineBytes), &rec) == nil {
+				applyRecordToSummary(&sum, rec)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return sum
+}
+
+func applyRecordToSummary(sum *SessionSummary, rec runtime.Record) {
+	if rec.ForkedFrom != nil && sum.ForkedFrom == nil {
+		cp := *rec.ForkedFrom
+		sum.ForkedFrom = &cp
+	}
+	switch rec.Kind {
+	case runtime.RecordMeta:
+		if rec.Meta != nil {
+			if cwd, ok := rec.Meta["cwd"].(string); ok && strings.TrimSpace(cwd) != "" {
+				sum.Cwd = strings.TrimSpace(cwd)
+			}
+			if model, ok := rec.Meta["model"].(string); ok && strings.TrimSpace(model) != "" {
+				sum.Model = strings.TrimSpace(model)
+			}
+			if title, ok := rec.Meta["title"].(string); ok && strings.TrimSpace(title) != "" {
+				sum.Title = strings.TrimSpace(title)
+			}
+		}
+	case runtime.RecordMessage:
+		if rec.Message != nil && rec.Message.Role == runtime.RoleUser {
+			sum.TurnCount++
+			if sum.Preview == "" {
+				text := strings.Join(strings.Fields(rec.Message.Text()), " ")
+				runes := []rune(text)
+				if len(runes) > 64 {
+					sum.Preview = string(runes[:64]) + "…"
+				} else {
+					sum.Preview = text
+				}
+			}
+		}
+	}
+}

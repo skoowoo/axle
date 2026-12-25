@@ -382,6 +382,12 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.handleMCPSlash(fields[1:])
 	case "/resume":
 		return a.fetchSessionsCmd(true)
+	case "/fork":
+		return a.handleForkSlash(fields[1:])
+	case "/rewind":
+		return a.handleRewindSlash(fields[1:])
+	case "/rename":
+		return a.handleRenameSlash(fields[1:])
 	case "/permissions":
 		return a.handlePermissionsSlash(fields[1:])
 	case "/compact":
@@ -549,6 +555,79 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
+func (a *App) handleForkSlash(args []string) tea.Cmd {
+	if a.cfg.Agent == nil {
+		return a.println(a.theme.Warning.Render("· agent is not configured"))
+	}
+	newID, err := a.cfg.Agent.Fork(context.Background(), a.cfg.SessionID, "", "")
+	if err != nil {
+		return a.println(a.theme.Warning.Render("· fork failed: " + err.Error()))
+	}
+	title := strings.TrimSpace(strings.Join(args, " "))
+	if title != "" && a.cfg.Store != nil {
+		_ = a.cfg.Store.Rename(context.Background(), newID, title)
+	}
+	a.cfg.SessionID = newID
+	short := newID
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return a.println(a.theme.Success.Render("· forked → session " + short))
+}
+
+func (a *App) handleRenameSlash(args []string) tea.Cmd {
+	title := strings.TrimSpace(strings.Join(args, " "))
+	if title == "" {
+		return a.println(a.theme.Warning.Render("· usage: /rename <title>"))
+	}
+	if a.cfg.Store == nil {
+		return a.println(a.theme.Warning.Render("· session persistence is disabled"))
+	}
+	if err := a.cfg.Store.Rename(context.Background(), a.cfg.SessionID, title); err != nil {
+		return a.println(a.theme.Warning.Render("· rename failed: " + err.Error()))
+	}
+	return a.println(a.theme.Muted.Render("· session renamed → " + title))
+}
+
+func (a *App) handleRewindSlash(args []string) tea.Cmd {
+	if a.cfg.Agent == nil {
+		return a.println(a.theme.Warning.Render("· agent is not configured"))
+	}
+	if len(args) > 0 {
+		target := strings.TrimSpace(args[0])
+		if err := a.cfg.Agent.Rewind(context.Background(), a.cfg.SessionID, target); err != nil {
+			return a.println(a.theme.Warning.Render("· rewind failed: " + err.Error()))
+		}
+		return a.println(a.theme.Muted.Render("· rewound session to record " + target))
+	}
+	recs, err := a.cfg.Agent.LoadSession(context.Background(), a.cfg.SessionID)
+	if err != nil {
+		return a.println(a.theme.Warning.Render("· load session failed: " + err.Error()))
+	}
+	eff := runtime.EffectiveRecords(recs)
+	var items []PickerItem
+	for i := len(eff) - 1; i >= 0; i-- {
+		r := eff[i]
+		if r.Kind != runtime.RecordMessage || r.Message == nil || r.Message.Role != runtime.RoleUser {
+			continue
+		}
+		idShort := r.ID
+		if len(idShort) > 8 {
+			idShort = idShort[:8]
+		}
+		items = append(items, PickerItem{
+			ID:    r.ID,
+			Title: fmt.Sprintf("seq %d · %s", r.Seq, idShort),
+			Meta:  strings.Join(strings.Fields(r.Message.Text()), " "),
+		})
+	}
+	if len(items) == 0 {
+		return a.println(a.theme.Muted.Render("· no turns available to rewind"))
+	}
+	a.openPicker(NewPicker(PickerRewind, "Rewind Session (keep up to selected turn)", items))
+	return nil
+}
+
 func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	if a.cfg.Bridge == nil {
 		return a.println(a.theme.Muted.Render("· agsh policy bridge is not active"))
@@ -635,8 +714,11 @@ func (a *App) openSessionPicker(sessions []session.SessionSummary) {
 			short = short[:12]
 		}
 		meta := s.UpdatedAt.Format("01-02 15:04")
-		if s.Preview != "" {
-			meta += " · " + s.Preview
+		if label := s.DisplayTitle(); label != "" && label != "(empty)" {
+			meta += " · " + label
+		}
+		if s.TurnCount > 0 {
+			meta += fmt.Sprintf(" (%d turns)", s.TurnCount)
 		}
 		items = append(items, PickerItem{
 			ID:      s.ID,
@@ -673,6 +755,13 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 	case PickerMCP:
 		if st, ok := item.Payload.(mcpclient.ServerStatus); ok {
 			return a.println(a.renderMCPServerCard(st))
+		}
+	case PickerRewind:
+		if a.cfg.Agent != nil {
+			if err := a.cfg.Agent.Rewind(context.Background(), a.cfg.SessionID, item.ID); err != nil {
+				return a.println(a.theme.Warning.Render("· rewind failed: " + err.Error()))
+			}
+			return a.println(a.theme.Muted.Render("· rewound session → " + item.Title))
 		}
 	}
 	return nil
@@ -738,7 +827,7 @@ func (a *App) compactCmd() tea.Cmd {
 
 func formatHistory(records []runtime.Record, th Theme, width int) string {
 	var blocks []string
-	for _, rec := range records {
+	for _, rec := range runtime.EffectiveRecords(records) {
 		if rec.Kind == runtime.RecordCompact && rec.Summary != "" {
 			blocks = append(blocks, th.Muted.Render("✦ "+rec.Summary))
 			continue

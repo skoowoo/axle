@@ -63,7 +63,9 @@ axle acp
 | `_local.axle/session/pending` | 查询挂起中的审批或异步工具 |
 | `_local.axle/session/resume` | 恢复挂起会话。审批传 `token` + `approved`；异步工具传 `token` + `toolResult` |
 | `_local.axle/session/cancel_pending` | 取消挂起动作 |
-| `_local.axle/session/compact` | 手动压缩当前会话 |
+| `_local.axle/session/compact` | 手动压缩当前会话（保留近期完整尾窗，机制详见 [会话架构与长程压缩](./sessions.md)） |
+| `_local.axle/session/fork` | 从当前会话（或指定 `atRecordId`）分叉出独立新会话 |
+| `_local.axle/session/rewind` | 追加回滚游标将当前会话退回至 `targetRecordId` |
 | `_local.axle/session/skills` | 查询当前会话发现的 Agent Skills 清单 |
 | `_local.axle/session/mcp` | 查询当前会话的 MCP Server 连接状态与工具清单 |
 

@@ -401,6 +401,14 @@ func formatHeadlessToolSummary(name string, rawInput json.RawMessage, cwd string
 			return fmt.Sprintf("%s (%s)", n, p)
 		}
 		return n
+	case "recall_history":
+		if id := str("record_id"); id != "" {
+			return "#" + id
+		}
+		if q := str("query"); q != "" {
+			return fmt.Sprintf("%q", q)
+		}
+		return "timeline"
 	case "mcp_read_resource":
 		return fmt.Sprintf("%s %s", str("server"), str("uri"))
 	case "mcp_get_prompt":
