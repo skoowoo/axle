@@ -240,6 +240,38 @@ func TestStripRedundantCDInBashSummary(t *testing.T) {
 	}
 }
 
+func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
+	if got := formatToolSummary("load_skill", []byte(`{"name":"deploy-app"}`), "/repo"); got != "deploy-app" {
+		t.Fatalf("load_skill summary = %q, want deploy-app", got)
+	}
+	if got := formatToolSummary("load_skill", []byte(`{"name":"deploy-app","path":"references/checklist.md"}`), "/repo"); got != "deploy-app · references/checklist.md" {
+		t.Fatalf("load_skill path summary = %q", got)
+	}
+
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
+	// Verify PickerSkill selection prefills composer cleanly.
+	cmd := app.applyPickerChoice(PickerSkill, PickerItem{
+		ID:      "deploy-app",
+		Title:   "deploy-app",
+		Payload: runtime.SkillMeta{Name: "deploy-app", Description: "Deploy services", Path: "/tmp/deploy-app/SKILL.md"},
+	})
+	if cmd == nil {
+		t.Fatal("expected announcement cmd on skill choice")
+	}
+	if got := app.composer.Value(); got != "Use the deploy-app skill to " {
+		t.Fatalf("composer value = %q, want prefilled skill prompt", got)
+	}
+
+	// Verify long picker meta truncates cleanly without overflowing box width.
+	p := NewPicker(PickerSkill, "Agent Skills", []PickerItem{
+		{ID: "paseo", Title: "paseo", Meta: strings.Repeat("word ", 40)},
+	})
+	view := p.View(DefaultTheme(), 60)
+	if !strings.Contains(view, "…") {
+		t.Fatalf("expected long picker meta truncated with ellipsis:\n%s", view)
+	}
+}
+
 func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
 

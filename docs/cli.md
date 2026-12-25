@@ -20,6 +20,7 @@ axle -m deepseek/deepseek-flash
 | 快捷键 / 命令 | 作用 |
 | --- | --- |
 | `Ctrl+K` / `/model` | 切换模型（自动持久化为 `default_model`） |
+| `/skills` | 浏览并选用当前工作区已发现的 Agent Skills（支持 `/skills <name>` 查看详情） |
 | `Ctrl+R` / `/resume` | 选择并恢复历史会话 |
 | `Ctrl+T` | 展开 / 折叠思考过程 |
 | `Ctrl+O` | 展开 / 折叠最近一次工具输出 |
@@ -93,11 +94,12 @@ axle sessions delete <id>       # 删除会话（支持唯一前缀匹配）
 
 ### `axle skills`
 
-检查当前工作区会被自动注入的 Agent Skills（别名 `skill`）。默认扫描以下目录：`<cwd>/.agents/skills`、`<cwd>/.claude/skills`、`~/.agents/skills`、`~/.claude/skills`，并可通过 `--skills-dir` 追加。
+检查当前工作区会被自动注入的 Agent Skills（别名 `skill`）。默认扫描顺序为：`--skills-dir` 显式传入目录 → `<cwd>/.agents/skills` → `<cwd>/.claude/skills` → `~/.agents/skills` → `~/.claude/skills`（同名按先找到者生效）。
 
 ```sh
-axle skills list                # 列出已发现的 skills（支持 --cwd / --skills-dir / --json）
-axle skills show <name>         # 打印对应 SKILL.md 全文
+axle skills list                     # 按来源分组列出 skills（支持 -v / --cwd / --skills-dir / --json）
+axle skills show <name> [rel-path]   # 格式化查看 SKILL.md 或配套资源文件（--raw 输出原文）
+axle skills validate                 # 按 Agent Skills 规范校验所有 SKILL.md（含损坏文件，支持 --json）
 ```
 
 ### `axle mcp`

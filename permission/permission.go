@@ -19,10 +19,11 @@ const (
 )
 
 var readOnlyTools = map[string]bool{
-	"read":     true,
-	"glob":     true,
-	"grep":     true,
-	"ask_user": true,
+	"read":       true,
+	"glob":       true,
+	"grep":       true,
+	"ask_user":   true,
+	"load_skill": true,
 }
 
 var (
@@ -316,7 +317,7 @@ func IsReadOnlyToolCall(name string, raw json.RawMessage) bool {
 // (safe to group in TUI/headless exploration summaries), honoring any custom
 // command.classify entries configured on pol's agsh engine.
 func IsReadOnlyToolCallWithEngine(pol agsh.PolicyEngine, name string, raw json.RawMessage) bool {
-	if name == "read" || name == "glob" || name == "grep" {
+	if name == "read" || name == "glob" || name == "grep" || name == "load_skill" {
 		return true
 	}
 	if name != "bash" {

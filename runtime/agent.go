@@ -3,6 +3,9 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -83,6 +86,7 @@ type Agent struct {
 	doomLoopSet        bool
 	sessions           SessionStore
 	skillSources       []SkillSource
+	skillTool          Tool
 	sinks              []EventSink
 	contextProviders   []ContextProvider
 }
@@ -178,6 +182,7 @@ func (e *Agent) fillDefaults() {
 	if e.sessions == nil {
 		e.sessions = newMemorySessionStore()
 	}
+	e.skillTool = e.buildSkillTool()
 }
 
 func (e *Agent) lockSession(ctx context.Context, sessionID string) (func(), error) {
@@ -216,10 +221,11 @@ func (e *Agent) lockSession(ctx context.Context, sessionID string) (func(), erro
 
 // resolveTools collects static and dynamic tools, deduplicating by name so later
 // registrations cleanly override earlier ones (e.g. overriding a built-in tool).
-func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any) ([]Tool, error) {
+// The built-in load_skill tool is only exposed when at least one skill is available.
+func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any, hasSkills bool) ([]Tool, error) {
 	var raw []Tool
-	if readerTool := e.buildSkillTool(); readerTool != nil {
-		raw = append(raw, readerTool)
+	if hasSkills && e.skillTool != nil {
+		raw = append(raw, e.skillTool)
 	}
 	raw = append(raw, e.staticTools...)
 	for _, tp := range e.toolProviders {
@@ -247,13 +253,17 @@ func (e *Agent) resolveTools(ctx context.Context, step int, meta map[string]any)
 }
 
 func (e *Agent) buildSkillTool() Tool {
-	var readers []SkillReader
+	type readerEntry struct {
+		source SkillSource
+		reader SkillReader
+	}
+	var entries []readerEntry
 	for _, src := range e.skillSources {
 		if r, ok := src.(SkillReader); ok {
-			readers = append(readers, r)
+			entries = append(entries, readerEntry{source: src, reader: r})
 		}
 	}
-	if len(readers) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
 	type loadSkillIn struct {
@@ -261,19 +271,126 @@ func (e *Agent) buildSkillTool() Tool {
 		Path string `json:"path,omitempty" jsonschema:"Optional relative path inside the skill directory (defaults to SKILL.md)"`
 	}
 	return NewFuncTool("load_skill", "Load a skill's SKILL.md instructions or one of its companion resource files by name.", func(ctx context.Context, in loadSkillIn) (string, error) {
-		var lastErr error
-		for _, r := range readers {
-			content, err := r.ReadSkill(ctx, in.Name, in.Path)
-			if err == nil {
-				return content, nil
+		name := strings.TrimSpace(in.Name)
+		relPath := strings.TrimSpace(in.Path)
+		for _, ent := range entries {
+			content, err := ent.reader.ReadSkill(ctx, name, relPath)
+			if err != nil {
+				if errors.Is(err, ErrSkillNotFound) {
+					continue
+				}
+				return "", err
 			}
-			lastErr = err
+			if relPath == "" || relPath == "SKILL.md" {
+				return formatLoadedSkill(ctx, ent.source, name, content), nil
+			}
+			return content, nil
 		}
-		if lastErr != nil {
-			return "", lastErr
-		}
-		return "", errors.New("skill not found: " + in.Name)
+		return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 	}, FuncToolReadOnly())
+}
+
+type skillMetaLookup interface {
+	LookupSkill(name string) (SkillMeta, bool)
+}
+
+func formatLoadedSkill(ctx context.Context, src SkillSource, name, raw string) string {
+	body := stripSkillFrontmatter(raw)
+	var meta SkillMeta
+	if lk, ok := src.(skillMetaLookup); ok {
+		meta, _ = lk.LookupSkill(name)
+	} else if list, err := src.List(ctx); err == nil {
+		for _, sk := range list {
+			if sk.Name == name {
+				meta = sk
+				break
+			}
+		}
+	}
+	var resources []string
+	if rl, ok := src.(SkillResourceLister); ok {
+		resources, _ = rl.ListSkillResources(ctx, name)
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "<skill name=%q>\n", name)
+	if meta.Path != "" {
+		fmt.Fprintf(&sb, "Base directory: %s\n", filepath.Dir(meta.Path))
+	}
+	if len(meta.AllowedTools) > 0 {
+		fmt.Fprintf(&sb, "Allowed tools: %s\n", strings.Join(meta.AllowedTools, ", "))
+	}
+	if len(resources) > 0 {
+		fmt.Fprintf(&sb, "Companion files (load on demand via load_skill with name and path): %s\n", strings.Join(resources, ", "))
+	}
+	if meta.Path != "" || len(meta.AllowedTools) > 0 || len(resources) > 0 {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(body)
+	if !strings.HasSuffix(body, "\n") && body != "" {
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</skill>")
+	return sb.String()
+}
+
+func stripSkillFrontmatter(content string) string {
+	text := strings.TrimPrefix(content, "\xef\xbb\xbf")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if !strings.HasPrefix(text, "---\n") {
+		return strings.TrimSpace(text)
+	}
+	rest := text[4:]
+	offset := 0
+	for {
+		nl := strings.IndexByte(rest[offset:], '\n')
+		var line string
+		var next int
+		if nl < 0 {
+			line = rest[offset:]
+			next = len(rest)
+		} else {
+			line = rest[offset : offset+nl]
+			next = offset + nl + 1
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" || trimmed == "..." {
+			return strings.TrimSpace(rest[next:])
+		}
+		if nl < 0 {
+			return strings.TrimSpace(text)
+		}
+		offset = next
+	}
+}
+
+// Skills returns the deduplicated list of Agent Skills currently visible to this Agent.
+func (e *Agent) Skills(ctx context.Context) []SkillMeta {
+	return e.collectSkills(ctx)
+}
+
+// SkillResources returns relative companion resource paths for the named skill, if available.
+func (e *Agent) SkillResources(ctx context.Context, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	for _, src := range e.skillSources {
+		rl, ok := src.(SkillResourceLister)
+		if !ok {
+			continue
+		}
+		res, err := rl.ListSkillResources(ctx, name)
+		if err == nil {
+			return res
+		}
+		if errors.Is(err, ErrSkillNotFound) {
+			continue
+		}
+		return nil
+	}
+	return nil
 }
 
 func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {

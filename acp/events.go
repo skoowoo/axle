@@ -82,12 +82,14 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 					if b.ToolCall != nil {
 						var rawInput any
 						_ = json.Unmarshal(b.ToolCall.Input, &rawInput)
+						title, kind := acpToolTitleAndKind(b.ToolCall.Name, b.ToolCall.Input)
 						s.notify("session/update", map[string]any{
 							"sessionId": sessionID,
 							"update": map[string]any{
 								"sessionUpdate": "tool_call",
 								"toolCallId":    b.ToolCall.ID,
-								"title":         b.ToolCall.Name,
+								"title":         title,
+								"kind":          kind,
 								"status":        "completed",
 								"rawInput":      rawInput,
 							},
@@ -149,12 +151,14 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 			if ev.ToolCall != nil {
 				var rawInput any
 				_ = json.Unmarshal(ev.ToolCall.Input, &rawInput)
+				title, kind := acpToolTitleAndKind(ev.ToolCall.Name, ev.ToolCall.Input)
 				s.notify("session/update", map[string]any{
 					"sessionId": sessionID,
 					"update": map[string]any{
 						"sessionUpdate": "tool_call",
 						"toolCallId":    ev.ToolCall.ID,
-						"title":         ev.ToolCall.Name,
+						"title":         title,
+						"kind":          kind,
 						"status":        "in_progress",
 						"rawInput":      rawInput,
 					},
@@ -251,6 +255,58 @@ func (s *Server) emitNotice(sessionID, severity, title, description string) {
 		"sessionId": sessionID,
 		"update":    update,
 	})
+}
+
+func (s *Server) emitAvailableSkillCommands(sessionID string, skills []runtime.SkillMeta) {
+	cmds := make([]map[string]any, 0, len(skills))
+	for _, sk := range skills {
+		if strings.TrimSpace(sk.Name) == "" {
+			continue
+		}
+		cmds = append(cmds, map[string]any{
+			"name":        sk.Name,
+			"description": strings.Join(strings.Fields(sk.Description), " "),
+			"input":       map[string]string{"hint": "Instructions for the " + sk.Name + " skill"},
+		})
+	}
+	if len(cmds) == 0 {
+		return
+	}
+	s.notify("session/update", map[string]any{
+		"sessionId": sessionID,
+		"update": map[string]any{
+			"sessionUpdate":     "available_commands_update",
+			"availableCommands": cmds,
+		},
+	})
+}
+
+func acpToolTitleAndKind(name string, rawInput json.RawMessage) (title, kind string) {
+	title = name
+	switch name {
+	case "load_skill":
+		kind = "read"
+		var in struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(rawInput, &in) == nil && strings.TrimSpace(in.Name) != "" {
+			if p := strings.TrimSpace(in.Path); p != "" && p != "SKILL.md" {
+				title = fmt.Sprintf("Load skill: %s (%s)", strings.TrimSpace(in.Name), p)
+			} else {
+				title = "Load skill: " + strings.TrimSpace(in.Name)
+			}
+		}
+	case "read", "glob", "grep":
+		kind = "read"
+	case "edit", "write":
+		kind = "edit"
+	case "bash":
+		kind = "execute"
+	default:
+		kind = "other"
+	}
+	return title, kind
 }
 
 func suspendedText(p *runtime.PendingAction) string {

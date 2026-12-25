@@ -135,24 +135,39 @@ func DefaultPromptSections(s PromptState) PromptSections {
 	sec.Project = strings.TrimSpace(s.ProjectContext)
 
 	if len(s.Skills) > 0 {
+		useLoadSkill := hasToolNamed(s.Tools, "load_skill")
 		var sb strings.Builder
-		if hasToolNamed(s.Tools, "load_skill") {
-			sb.WriteString("<skills>\nAvailable skills (call load_skill with the skill name on demand when a task matches):\n")
+		sb.WriteString("<available_skills>\n")
+		if useLoadSkill {
+			sb.WriteString("Call load_skill with the skill name on demand when a task matches:\n")
 		} else {
-			sb.WriteString("<skills>\nAvailable skills (read their SKILL.md on demand when a task matches):\n")
+			sb.WriteString("Read a skill's SKILL.md on demand when a task matches:\n")
 		}
 		for _, sk := range s.Skills {
-			if sk.Path != "" {
-				fmt.Fprintf(&sb, "- %s (%s): %s\n", sk.Name, sk.Path, sk.Description)
-			} else {
-				fmt.Fprintf(&sb, "- %s: %s\n", sk.Name, sk.Description)
+			sb.WriteString("<skill>\n")
+			fmt.Fprintf(&sb, "<name>%s</name>\n", escapeXMLInline(sk.Name))
+			fmt.Fprintf(&sb, "<description>%s</description>\n", escapeXMLInline(sk.Description))
+			if sk.Compatibility != "" {
+				fmt.Fprintf(&sb, "<compatibility>%s</compatibility>\n", escapeXMLInline(sk.Compatibility))
 			}
+			if !useLoadSkill && sk.Path != "" {
+				fmt.Fprintf(&sb, "<location>%s</location>\n", escapeXMLInline(sk.Path))
+			}
+			sb.WriteString("</skill>\n")
 		}
-		sb.WriteString("</skills>")
+		sb.WriteString("</available_skills>")
 		sec.Skills = sb.String()
 	}
 
 	return sec
+}
+
+func escapeXMLInline(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
 }
 
 // DefaultPromptComposer is a pure function assembling a cache-friendly SystemPrompt.

@@ -685,3 +685,89 @@ func (c *acpClient) close() {
 	case <-time.After(2 * time.Second):
 	}
 }
+
+type acpStaticSkillSource []runtime.SkillMeta
+
+func (s acpStaticSkillSource) List(context.Context) ([]runtime.SkillMeta, error) { return s, nil }
+func (s acpStaticSkillSource) ReadSkill(_ context.Context, name, _ string) (string, error) {
+	for _, sk := range s {
+		if sk.Name == name {
+			return "Follow checklist.", nil
+		}
+	}
+	return "", runtime.ErrSkillNotFound
+}
+
+type loadSkillOnceProvider struct{ called bool }
+
+func (loadSkillOnceProvider) ID() string { return "mock" }
+func (loadSkillOnceProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *loadSkillOnceProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+	if !p.called {
+		p.called = true
+		return &oneShotStream{evs: []runtime.ModelEvent{
+			{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+				ID:    "sk-1",
+				Name:  "load_skill",
+				Input: json.RawMessage(`{"name":"deploy-app","path":"references/checklist.md"}`),
+			}},
+			{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+		}}, nil
+	}
+	return &oneShotStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventTextDelta, Delta: "loaded"},
+		{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+	}}, nil
+}
+
+func TestACPSkillsDiscoveryAvailableCommandsAndLoadSkillToolMeta(t *testing.T) {
+	src := acpStaticSkillSource{{
+		Name:        "deploy-app",
+		Description: "Deploy services safely",
+	}}
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(&loadSkillOnceProvider{}),
+			runtime.WithSkillSource(src),
+			runtime.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+
+	raw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-sk"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"_local.axle/session/skills","params":{"sessionId":"sess-sk"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-sk","prompt":[{"type":"text","text":"deploy"}]}}`,
+	)
+
+	if !strings.Contains(raw, `"local.axle/skills":true`) {
+		t.Fatalf("expected initialize capability local.axle/skills: %s", raw)
+	}
+	if !strings.Contains(raw, `"available_commands_update"`) || !strings.Contains(raw, `"deploy-app"`) {
+		t.Fatalf("expected available_commands_update for skills: %s", raw)
+	}
+	if !strings.Contains(raw, `"title":"Load skill: deploy-app (references/checklist.md)"`) || !strings.Contains(raw, `"kind":"read"`) {
+		t.Fatalf("expected formatted load_skill tool_call title and kind=read: %s", raw)
+	}
+	// Verify _local.axle/session/skills reply contains skills array.
+	var foundSkillsReply bool
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var msg map[string]any
+		if json.Unmarshal([]byte(line), &msg) != nil {
+			continue
+		}
+		if id, _ := msg["id"].(float64); id == 3 {
+			res, _ := msg["result"].(map[string]any)
+			list, _ := res["skills"].([]any)
+			if len(list) == 1 {
+				foundSkillsReply = true
+			}
+		}
+	}
+	if !foundSkillsReply {
+		t.Fatalf("expected _local.axle/session/skills reply with 1 skill, got:\n%s", raw)
+	}
+}

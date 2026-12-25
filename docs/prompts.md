@@ -17,7 +17,7 @@ Axle 把发给模型的指令分成两类，分别放在不同位置，目的是
 | 2 | `Discipline` | 已注册的内置工作区工具 | 按已注册的 `read`/`glob`/`grep`/`edit`/`write`/`bash` 生成 `<workspace_discipline>`；未注册则为空 |
 | 3 | `Environment` | `WithCwd` / `WithExtraAllowedDirs` | 生成 `<environment>` 声明工作目录与额外目录；未配置目录则为空 |
 | 4 | `Project` | `WithProjectContext` | 项目级上下文（默认在设置了 `Cwd` 时读取 `AGENTS.md` 或 `CLAUDE.md`）；传 `WithProjectContext(nil)` 可关闭 |
-| 5 | `Skills` | `WithSkillSource` | 生成 `<skills>` 列出可用技能名称与简介，按需读取完整 `SKILL.md`；未配置则为空 |
+| 5 | `Skills` | `WithSkillSource` | 生成 `<available_skills>` 列出可用技能名称、简介与兼容性，按需通过 `load_skill`（或 `read`）加载完整 `SKILL.md`；未配置则为空 |
 
 ### 为什么动态上下文不写进 System Prompt？
 
@@ -105,4 +105,4 @@ runtime.WithSkillSource(
 )
 ```
 
-启动时只把每个 `SKILL.md` 的 `name` 和 `description` 写进 `<skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取完整 `SKILL.md` 和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")`、`skills.NewStaticSource(...)` 或宿主已筛选好的 `skills.NewPathSource(...)` 加载，无需让 Axle 自己扫描技能目录。
+启动时只把每个 `SKILL.md` 的 `name`、`description`（及可选 `compatibility`）写进 `<available_skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取剥离 frontmatter 后的完整正文和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")`、`skills.NewStaticSource(...)` 或宿主已筛选好的 `skills.NewPathSource(...)` 加载，无需让 Axle 自己扫描技能目录。

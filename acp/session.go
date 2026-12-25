@@ -135,7 +135,14 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if kind == sessionNew {
 		result["sessionId"] = sid
 	}
+	skillsList := ag.Skills(ctx)
+	if len(skillsList) > 0 {
+		result["_meta"] = map[string]any{"skills": skillsList}
+	}
 	s.reply(msg.ID, result, nil)
+	if len(skillsList) > 0 {
+		s.emitAvailableSkillCommands(sid, skillsList)
+	}
 }
 
 func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {

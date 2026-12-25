@@ -341,7 +341,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	sq := e.registerActiveRun(in.SessionID)
 	defer e.unregisterActiveRun(in.SessionID, sq)
 
-	tools, err := e.resolveTools(ctx, 1, meta)
+	tools, err := e.resolveTools(ctx, 1, meta, len(runSkills) > 0)
 	if err != nil {
 		return e.failRun(in.SessionID, 0, Usage{}, 0, started, err)
 	}

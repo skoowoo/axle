@@ -369,6 +369,8 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 			return a.openModelPicker()
 		}
 		return a.fetchModelsCmd(true)
+	case "/skills":
+		return a.handleSkillsSlash(fields[1:])
 	case "/resume":
 		return a.fetchSessionsCmd(true)
 	case "/permissions":
@@ -390,6 +392,59 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 	default:
 		return a.println(a.theme.Warning.Render("· unknown command: " + fields[0] + " (try /help)"))
 	}
+}
+
+func (a *App) handleSkillsSlash(args []string) tea.Cmd {
+	if a.cfg.Agent == nil {
+		return a.println(a.theme.Muted.Render("· no skills configured"))
+	}
+	list := a.cfg.Agent.Skills(context.Background())
+	if len(list) == 0 {
+		return a.println(a.theme.Muted.Render("· no Agent Skills discovered (add SKILL.md under .agents/skills or ~/.agents/skills)"))
+	}
+	if len(args) > 0 {
+		target := strings.TrimSpace(args[0])
+		for _, sk := range list {
+			if sk.Name == target {
+				return a.println(a.renderSkillCard(sk))
+			}
+		}
+		return a.println(a.theme.Warning.Render("· skill not found: " + target + " (run /skills to browse)"))
+	}
+	items := make([]PickerItem, 0, len(list))
+	for _, sk := range list {
+		items = append(items, PickerItem{
+			ID:      sk.Name,
+			Title:   sk.Name,
+			Meta:    strings.Join(strings.Fields(sk.Description), " "),
+			Payload: sk,
+		})
+	}
+	a.openPicker(NewPicker(PickerSkill, "Agent Skills", items))
+	return nil
+}
+
+func (a *App) renderSkillCard(sk runtime.SkillMeta) string {
+	var sb strings.Builder
+	sb.WriteString(a.theme.Accent.Bold(true).Render(sk.Name) + "\n")
+	for _, line := range wrapLines(strings.Join(strings.Fields(sk.Description), " "), min(max(a.width-6, 40), 84), 4) {
+		sb.WriteString("  " + line + "\n")
+	}
+	if sk.Path != "" {
+		sb.WriteString(a.theme.Muted.Render("  path: ") + a.theme.Muted.Render(shortenHome(sk.Path)) + "\n")
+	}
+	if sk.Compatibility != "" {
+		sb.WriteString(a.theme.Muted.Render("  compatibility: ") + sk.Compatibility + "\n")
+	}
+	if len(sk.AllowedTools) > 0 {
+		sb.WriteString(a.theme.Muted.Render("  allowed-tools: ") + strings.Join(sk.AllowedTools, ", ") + "\n")
+	}
+	if a.cfg.Agent != nil {
+		if res := a.cfg.Agent.SkillResources(context.Background(), sk.Name); len(res) > 0 {
+			sb.WriteString(a.theme.Muted.Render("  resources: ") + strings.Join(res, ", ") + "\n")
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
@@ -506,6 +561,13 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 	case PickerReasoning:
 		a.cfg.Reasoning = runtime.ReasoningEffort(item.ID)
 		return a.println(a.theme.Muted.Render("· reasoning → " + item.ID))
+	case PickerSkill:
+		a.composer.SetValue("Use the " + item.ID + " skill to ")
+		hint := "· skill → " + item.ID
+		if sk, ok := item.Payload.(runtime.SkillMeta); ok && sk.Path != "" {
+			hint += " (" + shortenHome(sk.Path) + ")"
+		}
+		return a.println(a.theme.Muted.Render(hint))
 	}
 	return nil
 }

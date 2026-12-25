@@ -294,13 +294,19 @@ type SessionStore interface {
 	Load(ctx context.Context, sessionID string) ([]Record, error)
 }
 
+// ErrSkillNotFound is returned by SkillReader / SkillResourceLister when a skill
+// does not exist in that source (allowing multi-source lookups to try the next source
+// without masking resource-level errors such as path traversal or missing files).
+var ErrSkillNotFound = errors.New("skill not found")
+
 type SkillMeta struct {
-	Name         string            `json:"name"`
-	Description  string            `json:"description"`
-	Path         string            `json:"path,omitempty"`
-	AllowedTools []string          `json:"allowedTools,omitempty"`
-	License      string            `json:"license,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
+	Name          string            `json:"name"`
+	Description   string            `json:"description"`
+	Path          string            `json:"path,omitempty"`
+	Compatibility string            `json:"compatibility,omitempty"`
+	AllowedTools  []string          `json:"allowedTools,omitempty"`
+	License       string            `json:"license,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 
 type SkillSource interface {
@@ -311,6 +317,12 @@ type SkillSource interface {
 // companion resources (e.g. references/*, scripts/*) without requiring a local disk read tool.
 type SkillReader interface {
 	ReadSkill(ctx context.Context, name, relPath string) (string, error)
+}
+
+// SkillResourceLister is an optional SkillSource extension that enumerates relative
+// companion resource paths inside a skill package (excluding SKILL.md).
+type SkillResourceLister interface {
+	ListSkillResources(ctx context.Context, name string) ([]string, error)
 }
 
 type EventSink interface {

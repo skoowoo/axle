@@ -154,6 +154,12 @@ func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 			return fmt.Sprintf("%q in %s", pat, p)
 		}
 		return fmt.Sprintf("%q", pat)
+	case "load_skill":
+		n, p := str("name"), str("path")
+		if p != "" && p != "SKILL.md" {
+			return fmt.Sprintf("%s · %s", n, p)
+		}
+		return n
 	default:
 		return strings.TrimSpace(string(rawInput))
 	}

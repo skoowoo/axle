@@ -4,19 +4,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/skoowoo/axle/runtime"
 )
 
+const (
+	// MaxSkillFileBytes bounds single-file reads in ReadSkill to prevent accidental OOM
+	// if a model requests a large binary asset under a skill directory.
+	MaxSkillFileBytes = 1 << 20 // 1 MiB
+
+	maxListedResources = 64
+)
+
 // DirSource discovers Agent Skills (SKILL.md) across one or more local directories,
-// following symlinked skill directories safely and supporting SkillReader.
+// following symlinked skill directories safely and supporting SkillReader and SkillResourceLister.
 type DirSource struct {
 	Dirs []string
+
+	mu    sync.RWMutex
+	index map[string]runtime.SkillMeta
 }
 
 func NewDirSource(dirs ...string) *DirSource {
@@ -25,6 +39,7 @@ func NewDirSource(dirs ...string) *DirSource {
 
 func (s *DirSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 	seenNames := map[string]struct{}{}
+	idx := make(map[string]runtime.SkillMeta)
 	var out []runtime.SkillMeta
 
 	for _, dir := range s.Dirs {
@@ -37,7 +52,7 @@ func (s *DirSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 		}
 		visitedDirs := map[string]struct{}{}
 		walkDirFollowSymlinks(dir, visitedDirs, func(filePath string) {
-			data, err := os.ReadFile(filePath)
+			data, err := readBoundedFile(filePath, MaxSkillFileBytes)
 			if err != nil {
 				return
 			}
@@ -49,56 +64,72 @@ func (s *DirSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 				return
 			}
 			seenNames[meta.Name] = struct{}{}
+			idx[meta.Name] = meta
 			out = append(out, meta)
 		})
 	}
+
+	s.mu.Lock()
+	s.index = idx
+	s.mu.Unlock()
 	return out, nil
+}
+
+func (s *DirSource) lookup(ctx context.Context, name string) (runtime.SkillMeta, bool, error) {
+	s.mu.RLock()
+	if s.index != nil {
+		meta, ok := s.index[name]
+		s.mu.RUnlock()
+		if ok {
+			return meta, true, nil
+		}
+	} else {
+		s.mu.RUnlock()
+	}
+
+	if _, err := s.List(ctx); err != nil {
+		return runtime.SkillMeta{}, false, err
+	}
+	s.mu.RLock()
+	meta, ok := s.index[name]
+	s.mu.RUnlock()
+	return meta, ok, nil
+}
+
+// LookupSkill returns cached metadata for name without rescanning disk.
+func (s *DirSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.index == nil {
+		return runtime.SkillMeta{}, false
+	}
+	meta, ok := s.index[name]
+	return meta, ok
 }
 
 // ReadSkill implements runtime.SkillReader so skills and their companion files
 // (references/, scripts/, assets/) can be loaded without a workspace read tool.
 func (s *DirSource) ReadSkill(ctx context.Context, name, relPath string) (string, error) {
-	list, err := s.List(ctx)
+	target, ok, err := s.lookup(ctx, name)
 	if err != nil {
 		return "", err
 	}
-	var target *runtime.SkillMeta
-	for i := range list {
-		if list[i].Name == name {
-			target = &list[i]
-			break
-		}
+	if !ok || target.Path == "" {
+		return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
 	}
-	if target == nil || target.Path == "" {
-		return "", fmt.Errorf("skill %q not found", name)
-	}
-	baseDir := filepath.Dir(target.Path)
-	realBase, err := filepath.EvalSymlinks(baseDir)
-	if err != nil {
-		realBase, _ = filepath.Abs(baseDir)
-	}
+	return readLocalSkillFile(target.Path, relPath)
+}
 
-	rel := strings.TrimSpace(relPath)
-	if rel == "" {
-		rel = "SKILL.md"
-	}
-	if filepath.IsAbs(rel) {
-		return "", fmt.Errorf("skill resource path %q must be relative", relPath)
-	}
-	joined := filepath.Join(realBase, filepath.Clean(rel))
-	realTarget, err := filepath.EvalSymlinks(joined)
+// ListSkillResources implements runtime.SkillResourceLister.
+func (s *DirSource) ListSkillResources(ctx context.Context, name string) ([]string, error) {
+	target, ok, err := s.lookup(ctx, name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	relCheck, err := filepath.Rel(realBase, realTarget)
-	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("skill resource path %q escapes skill directory", relPath)
+	if !ok || target.Path == "" {
+		return nil, fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
 	}
-	data, err := os.ReadFile(realTarget)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return listLocalSkillResources(target.Path)
 }
 
 func walkDirFollowSymlinks(dir string, visited map[string]struct{}, onSkill func(path string)) {
@@ -118,6 +149,27 @@ func walkDirFollowSymlinks(dir string, visited map[string]struct{}, onSkill func
 	if err != nil {
 		return
 	}
+	// If this directory itself is a skill package (contains SKILL.md), emit it and
+	// stop descending so we never walk scripts/, references/, or assets/ subdirectories.
+	for _, entry := range entries {
+		if entry.Name() != "SKILL.md" {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		isDir := entry.IsDir()
+		if entry.Type()&fs.ModeSymlink != 0 {
+			info, serr := os.Stat(full)
+			if serr != nil {
+				continue
+			}
+			isDir = info.IsDir()
+		}
+		if !isDir {
+			onSkill(full)
+			return
+		}
+	}
+
 	for _, entry := range entries {
 		full := filepath.Join(dir, entry.Name())
 		isDir := entry.IsDir()
@@ -133,10 +185,6 @@ func walkDirFollowSymlinks(dir string, visited map[string]struct{}, onSkill func
 				continue
 			}
 			walkDirFollowSymlinks(full, visited, onSkill)
-			continue
-		}
-		if entry.Name() == "SKILL.md" {
-			onSkill(full)
 		}
 	}
 }
@@ -147,7 +195,7 @@ type FSSource struct {
 	Root string
 }
 
-// NewFSSource creates a SkillSource + SkillReader backed by fs.FS (such as //go:embed).
+// NewFSSource creates a SkillSource + SkillReader + SkillResourceLister backed by fs.FS (such as //go:embed).
 // Pass root "." to scan from the root of fsys.
 func NewFSSource(fsys fs.FS, root string) *FSSource {
 	if strings.TrimSpace(root) == "" {
@@ -156,135 +204,372 @@ func NewFSSource(fsys fs.FS, root string) *FSSource {
 	return &FSSource{FS: fsys, Root: path.Clean(root)}
 }
 
-func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
+type fsSkillEntry struct {
+	meta runtime.SkillMeta
+	dir  string
+}
+
+func (s *FSSource) scan() ([]fsSkillEntry, error) {
 	if s.FS == nil {
 		return nil, nil
 	}
 	seen := map[string]struct{}{}
-	var out []runtime.SkillMeta
+	var out []fsSkillEntry
 	err := fs.WalkDir(s.FS, s.Root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() != "SKILL.md" {
+		if err != nil {
 			return nil
 		}
-		data, rerr := fs.ReadFile(s.FS, p)
-		if rerr != nil {
-			return nil
-		}
-		meta, ok := parseFrontmatter(data, "")
-		if !ok {
-			if dirName := path.Base(path.Dir(p)); dirName != "" && dirName != "." {
-				meta.Name = dirName
-				ok = true
+		if d.IsDir() {
+			if p != s.Root && (d.Name() == ".git" || d.Name() == "node_modules") {
+				return fs.SkipDir
+			}
+			skillMD := path.Join(p, "SKILL.md")
+			if info, serr := fs.Stat(s.FS, skillMD); serr == nil && !info.IsDir() {
+				data, rerr := readBoundedFSFile(s.FS, skillMD, MaxSkillFileBytes)
+				if rerr == nil {
+					if meta, ok := parseFrontmatter(data, skillMD); ok {
+						meta.Path = "" // fs.FS skills do not live on the host disk
+						if _, dup := seen[meta.Name]; !dup {
+							seen[meta.Name] = struct{}{}
+							out = append(out, fsSkillEntry{meta: meta, dir: p})
+						}
+					}
+				}
+				return fs.SkipDir
 			}
 		}
-		if !ok {
-			return nil
-		}
-		if _, dup := seen[meta.Name]; dup {
-			return nil
-		}
-		seen[meta.Name] = struct{}{}
-		out = append(out, meta)
 		return nil
 	})
 	return out, err
 }
 
-func (s *FSSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
+func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
+	entries, err := s.scan()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]runtime.SkillMeta, len(entries))
+	for i, e := range entries {
+		out[i] = e.meta
+	}
+	return out, nil
+}
+
+func (s *FSSource) findDir(name string) (string, error) {
 	if s.FS == nil {
 		return "", errors.New("skill fs is nil")
 	}
-	var skillDir string
-	_ = fs.WalkDir(s.FS, s.Root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() != "SKILL.md" || skillDir != "" {
-			return nil
-		}
-		data, rerr := fs.ReadFile(s.FS, p)
-		if rerr != nil {
-			return nil
-		}
-		meta, ok := parseFrontmatter(data, "")
-		if ok && meta.Name == name {
-			skillDir = path.Dir(p)
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if skillDir == "" {
-		return "", fmt.Errorf("skill %q not found", name)
+	entries, err := s.scan()
+	if err != nil {
+		return "", err
 	}
-	rel := strings.TrimSpace(relPath)
-	if rel == "" {
-		rel = "SKILL.md"
+	for _, e := range entries {
+		if e.meta.Name == name {
+			return e.dir, nil
+		}
 	}
-	cleanRel := path.Clean(strings.ReplaceAll(rel, "\\", "/"))
-	if strings.HasPrefix(cleanRel, "/") || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
-		return "", fmt.Errorf("skill resource path %q escapes skill directory", relPath)
+	return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+}
+
+func (s *FSSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
+	skillDir, err := s.findDir(name)
+	if err != nil {
+		return "", err
+	}
+	cleanRel, err := normalizeSkillRelPath(relPath)
+	if err != nil {
+		return "", err
 	}
 	target := path.Join(skillDir, cleanRel)
-	data, err := fs.ReadFile(s.FS, target)
+	data, err := readBoundedFSFile(s.FS, target, MaxSkillFileBytes)
 	if err != nil {
 		return "", err
 	}
 	return string(data), nil
 }
 
-// StaticSkill defines an in-memory skill for code-first SDK integration (DB, API, tests).
-type StaticSkill struct {
-	Name         string
-	Description  string
-	Content      string
-	AllowedTools []string
-	License      string
-	Metadata     map[string]string
-	Resources    map[string]string // relative path -> content
+func (s *FSSource) ListSkillResources(_ context.Context, name string) ([]string, error) {
+	skillDir, err := s.findDir(name)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	_ = fs.WalkDir(s.FS, skillDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != skillDir && (d.Name() == ".git" || d.Name() == "node_modules") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		rel := strings.TrimPrefix(p, skillDir+"/")
+		if skillDir == "." {
+			rel = p
+		}
+		if rel == "" || rel == "SKILL.md" {
+			return nil
+		}
+		out = append(out, rel)
+		if len(out) >= maxListedResources {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, nil
 }
 
-// StaticSource serves in-memory skills via SkillSource + SkillReader.
+// StaticSkill defines an in-memory skill for code-first SDK integration (DB, API, tests).
+type StaticSkill struct {
+	Name          string
+	Description   string
+	Compatibility string
+	Content       string
+	AllowedTools  []string
+	License       string
+	Metadata      map[string]string
+	Resources     map[string]string // relative path -> content
+}
+
+// StaticSource serves in-memory skills via SkillSource + SkillReader + SkillResourceLister.
 type StaticSource struct {
 	skills []StaticSkill
 }
 
 func NewStaticSource(items ...StaticSkill) *StaticSource {
-	return &StaticSource{skills: append([]StaticSkill(nil), items...)}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]StaticSkill, 0, len(items))
+	for _, sk := range items {
+		sk.Name = strings.TrimSpace(sk.Name)
+		if sk.Name == "" {
+			continue
+		}
+		if _, dup := seen[sk.Name]; dup {
+			continue
+		}
+		seen[sk.Name] = struct{}{}
+		if len(sk.Resources) > 0 {
+			norm := make(map[string]string, len(sk.Resources))
+			for k, v := range sk.Resources {
+				if clean, err := normalizeSkillRelPath(k); err == nil {
+					norm[clean] = v
+				}
+			}
+			sk.Resources = norm
+		}
+		out = append(out, sk)
+	}
+	return &StaticSource{skills: out}
 }
 
 func (s *StaticSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 	out := make([]runtime.SkillMeta, 0, len(s.skills))
 	for _, sk := range s.skills {
 		out = append(out, runtime.SkillMeta{
-			Name:         sk.Name,
-			Description:  sk.Description,
-			AllowedTools: sk.AllowedTools,
-			License:      sk.License,
-			Metadata:     sk.Metadata,
+			Name:          sk.Name,
+			Description:   strings.TrimSpace(sk.Description),
+			Compatibility: strings.TrimSpace(sk.Compatibility),
+			AllowedTools:  append([]string(nil), sk.AllowedTools...),
+			License:       strings.TrimSpace(sk.License),
+			Metadata:      sk.Metadata,
 		})
 	}
 	return out, nil
 }
 
+func (s *StaticSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
+	for _, sk := range s.skills {
+		if sk.Name == name {
+			return runtime.SkillMeta{
+				Name:          sk.Name,
+				Description:   strings.TrimSpace(sk.Description),
+				Compatibility: strings.TrimSpace(sk.Compatibility),
+				AllowedTools:  append([]string(nil), sk.AllowedTools...),
+				License:       strings.TrimSpace(sk.License),
+				Metadata:      sk.Metadata,
+			}, true
+		}
+	}
+	return runtime.SkillMeta{}, false
+}
+
 func (s *StaticSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
+	cleanRel, err := normalizeSkillRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
 	for _, sk := range s.skills {
 		if sk.Name != name {
 			continue
 		}
-		rel := strings.TrimSpace(relPath)
-		if rel == "" || rel == "SKILL.md" {
+		if cleanRel == "SKILL.md" {
 			return sk.Content, nil
 		}
-		if content, ok := sk.Resources[rel]; ok {
+		if content, ok := sk.Resources[cleanRel]; ok {
 			return content, nil
 		}
-		return "", fmt.Errorf("resource %q not found in skill %q", rel, name)
+		return "", fmt.Errorf("resource %q not found in skill %q", cleanRel, name)
 	}
-	return "", fmt.Errorf("skill %q not found", name)
+	return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+}
+
+func (s *StaticSource) ListSkillResources(_ context.Context, name string) ([]string, error) {
+	for _, sk := range s.skills {
+		if sk.Name != name {
+			continue
+		}
+		out := make([]string, 0, len(sk.Resources))
+		for k := range sk.Resources {
+			if k != "SKILL.md" {
+				out = append(out, k)
+			}
+		}
+		sort.Strings(out)
+		if len(out) > maxListedResources {
+			out = out[:maxListedResources]
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+}
+
+// normalizeSkillRelPath validates and normalizes a skill-relative resource path.
+// Empty paths default to "SKILL.md". Absolute paths and traversal ("..") are rejected.
+func normalizeSkillRelPath(relPath string) (string, error) {
+	rel := strings.TrimSpace(relPath)
+	if rel == "" {
+		return "SKILL.md", nil
+	}
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
+		return "", fmt.Errorf("skill resource path %q must be relative", relPath)
+	}
+	clean := path.Clean(strings.ReplaceAll(rel, "\\", "/"))
+	if clean == "." || clean == "" {
+		return "SKILL.md", nil
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("skill resource path %q escapes skill directory", relPath)
+	}
+	return clean, nil
+}
+
+func readLocalSkillFile(skillMDPath, relPath string) (string, error) {
+	cleanRel, err := normalizeSkillRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
+	realBase, err := resolveSkillBaseDir(skillMDPath)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(realBase, filepath.FromSlash(cleanRel))
+	realTarget, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", err
+	}
+	relCheck, err := filepath.Rel(realBase, realTarget)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("skill resource path %q escapes skill directory", relPath)
+	}
+	data, err := readBoundedFile(realTarget, MaxSkillFileBytes)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func listLocalSkillResources(skillMDPath string) ([]string, error) {
+	realBase, err := resolveSkillBaseDir(skillMDPath)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	_ = filepath.WalkDir(realBase, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != realBase && (d.Name() == ".git" || d.Name() == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, rerr := filepath.Rel(realBase, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "" || rel == "SKILL.md" {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			realTarget, serr := filepath.EvalSymlinks(p)
+			if serr != nil {
+				return nil
+			}
+			chk, cerr := filepath.Rel(realBase, realTarget)
+			if cerr != nil || chk == ".." || strings.HasPrefix(chk, ".."+string(filepath.Separator)) {
+				return nil
+			}
+		}
+		out = append(out, rel)
+		if len(out) >= maxListedResources {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, nil
+}
+
+func resolveSkillBaseDir(skillMDPath string) (string, error) {
+	baseDir := filepath.Dir(skillMDPath)
+	realBase, err := filepath.EvalSymlinks(baseDir)
+	if err == nil {
+		return realBase, nil
+	}
+	return filepath.Abs(baseDir)
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBounded(f, path, maxBytes)
+}
+
+func readBoundedFSFile(fsys fs.FS, name string, maxBytes int64) ([]byte, error) {
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readBounded(f, name, maxBytes)
+}
+
+func readBounded(r io.Reader, label string, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("skill file %q exceeds maximum size of %d bytes", label, maxBytes)
+	}
+	return data, nil
 }
 
 var (
-	_ runtime.SkillSource = (*DirSource)(nil)
-	_ runtime.SkillReader = (*DirSource)(nil)
-	_ runtime.SkillSource = (*FSSource)(nil)
-	_ runtime.SkillReader = (*FSSource)(nil)
-	_ runtime.SkillSource = (*StaticSource)(nil)
-	_ runtime.SkillReader = (*StaticSource)(nil)
+	_ runtime.SkillSource         = (*DirSource)(nil)
+	_ runtime.SkillReader         = (*DirSource)(nil)
+	_ runtime.SkillResourceLister = (*DirSource)(nil)
+	_ runtime.SkillSource         = (*FSSource)(nil)
+	_ runtime.SkillReader         = (*FSSource)(nil)
+	_ runtime.SkillResourceLister = (*FSSource)(nil)
+	_ runtime.SkillSource         = (*StaticSource)(nil)
+	_ runtime.SkillReader         = (*StaticSource)(nil)
+	_ runtime.SkillResourceLister = (*StaticSource)(nil)
 )

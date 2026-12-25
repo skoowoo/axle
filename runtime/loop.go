@@ -211,7 +211,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		steps++
 		e.emit(Event{Type: EventStepStart, SessionID: sessionID, Step: steps, Status: "thinking"})
 
-		tools, err := e.resolveTools(ctx, steps, meta)
+		tools, err := e.resolveTools(ctx, steps, meta, len(runSkills) > 0)
 		if err != nil {
 			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
