@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,8 +193,8 @@ func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
 		}
 	}
 
-	// Fork creates an independent new linear session preserving lineage.
-	forkedID, err := store.Fork(ctx, id, "", "")
+	// Fork creates an independent new linear session preserving lineage (also accepts unique record prefix).
+	forkedID, err := store.Fork(ctx, id, "r-tool", "")
 	if err != nil {
 		t.Fatalf("Fork: %v", err)
 	}
@@ -201,7 +202,36 @@ func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(forkedRecs) < 3 || forkedRecs[0].ForkedFrom == nil || forkedRecs[0].ForkedFrom.SessionID != id {
+	if len(forkedRecs) < 3 || forkedRecs[0].ForkedFrom == nil || forkedRecs[0].ForkedFrom.SessionID != id || forkedRecs[0].ForkedFrom.RecordID != "r-tool-1" {
 		t.Fatalf("expected ForkedFrom lineage on forked session, got %+v", forkedRecs[0])
+	}
+}
+
+func TestResolveIDPrefixAndSentinels(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	id1 := "fef5d24f-9e7a-4111-aaaa-111111111111"
+	id2 := "fef5d24f-8b00-4222-bbbb-222222222222"
+	if _, err := store.OpenOrCreate(ctx, id1, runtime.SessionMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.OpenOrCreate(ctx, id2, runtime.SessionMeta{}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.ResolveID("fef5d24f-9e7")
+	if err != nil || got != id1 {
+		t.Fatalf("unique prefix ResolveID = (%q, %v), want %q", got, err, id1)
+	}
+	if _, err := store.ResolveID("fef5d24f"); !errors.Is(err, ErrAmbiguousSessionID) {
+		t.Fatalf("expected ErrAmbiguousSessionID, got %v", err)
+	}
+	if _, err := store.ResolveID("nonexistent-id"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound, got %v", err)
 	}
 }

@@ -50,6 +50,12 @@ func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {
 	if !strings.Contains(out, "…") {
 		t.Fatalf("expected long description truncated cleanly with ellipsis:\n%s", out)
 	}
+	// Higher-priority group (first in dirs: Project when listed first) appears at the bottom for terminal ergonomics.
+	idxProject := strings.Index(out, "Project ("+projDir+")")
+	idxCustom := strings.Index(out, "Custom ("+userDir+")")
+	if !(idxCustom >= 0 && idxProject >= 0 && idxCustom < idxProject) {
+		t.Fatalf("expected groups ordered with highest-priority group at bottom, got:\n%s", out)
+	}
 }
 
 func TestHeadlessLoadSkillSummaryAndReadOnly(t *testing.T) {

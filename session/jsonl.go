@@ -19,6 +19,11 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
+var (
+	ErrSessionNotFound    = errors.New("session not found")
+	ErrAmbiguousSessionID = errors.New("ambiguous session prefix")
+)
+
 // JSONLStore persists each session as an append-only linear JSONL log with
 // externalized content-addressed blobs (blobs/<sha256>) and a self-healing
 // metadata index (index.json).
@@ -236,16 +241,11 @@ func (s *JSONLStore) Rewind(_ context.Context, sessionID, targetRecordID string)
 	}
 	if targetRecordID != "" {
 		eff := runtime.EffectiveRecords(recs)
-		found := false
-		for _, r := range eff {
-			if r.ID == targetRecordID {
-				found = true
-				break
-			}
+		idx, rerr := runtime.ResolveRecordID(eff, targetRecordID)
+		if rerr != nil {
+			return fmt.Errorf("session %q: %w", sessionID, rerr)
 		}
-		if !found {
-			return fmt.Errorf("record %q not found in active timeline of session %q", targetRecordID, sessionID)
-		}
+		targetRecordID = eff[idx].ID
 	}
 	rec := runtime.Record{
 		ID:        uuid.NewString(),
@@ -282,18 +282,12 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 	cut := len(eff)
 	actualAt := ""
 	if strings.TrimSpace(atRecordID) != "" {
-		found := -1
-		for i, r := range eff {
-			if r.ID == atRecordID {
-				found = i
-				break
-			}
+		idx, rerr := runtime.ResolveRecordID(eff, atRecordID)
+		if rerr != nil {
+			return "", fmt.Errorf("session %q: %w", sourceSessionID, rerr)
 		}
-		if found < 0 {
-			return "", fmt.Errorf("record %q not found in session %q", atRecordID, sourceSessionID)
-		}
-		cut = found + 1
-		actualAt = eff[found].ID
+		cut = idx + 1
+		actualAt = eff[idx].ID
 	} else if len(eff) > 0 {
 		actualAt = eff[len(eff)-1].ID
 	}
@@ -384,11 +378,11 @@ func (s *JSONLStore) ResolveID(prefix string) (string, error) {
 	}
 	switch len(matches) {
 	case 0:
-		return "", fmt.Errorf("session %q not found", prefix)
+		return "", fmt.Errorf("%w: %q", ErrSessionNotFound, prefix)
 	case 1:
 		return matches[0], nil
 	default:
-		return "", fmt.Errorf("ambiguous session prefix %q (%d matches)", prefix, len(matches))
+		return "", fmt.Errorf("%w: %q (%d matches)", ErrAmbiguousSessionID, prefix, len(matches))
 	}
 }
 

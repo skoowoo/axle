@@ -92,7 +92,7 @@ axle models --json
 管理 `~/.local/share/axle/sessions` 中保存的线性 JSONL 会话（含 `blobs/` 大对象外置与自愈 `index.json`，架构与三层压缩机制详见 [会话架构与长程压缩](./sessions.md)，别名 `session`）：
 
 ```sh
-axle sessions list                   # 按最近更新时间倒序，展示标题/摘要、轮数、体积与 cwd（支持 --cwd / -n / --json）
+axle sessions list                   # 默认取最近 N 条并按时间正序输出（最新在最下方），展示标题/摘要、轮数、体积与 cwd（支持 --cwd / -n / --json）
 axle sessions show <id>              # 回放有效会话记录（支持唯一前缀匹配、--all 查看含回滚原日志、--json）
 axle sessions fork <id> [--at <rec>] # 从指定会话（或记录点）派生独立新会话
 axle sessions rename <id> <title>    # 设置会话标题

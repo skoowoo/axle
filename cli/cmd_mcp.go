@@ -474,8 +474,21 @@ func renderMCPStatuses(w io.Writer, statuses []mcpclient.ServerStatus, styled bo
 		nameW = 24
 	}
 
-	okCount, failCount := 0, 0
+	// Print connected servers first and failed/offline servers at the bottom right above the summary.
+	ordered := make([]mcpclient.ServerStatus, 0, len(statuses))
 	for _, st := range statuses {
+		if st.Connected {
+			ordered = append(ordered, st)
+		}
+	}
+	for _, st := range statuses {
+		if !st.Connected {
+			ordered = append(ordered, st)
+		}
+	}
+
+	okCount, failCount := 0, 0
+	for _, st := range ordered {
 		pad := strings.Repeat(" ", max(nameW-ansi.StringWidth(st.Name)+2, 2))
 		if st.Connected {
 			okCount++

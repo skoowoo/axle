@@ -41,7 +41,7 @@ func newSessionsListCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List saved sessions (most recent first)",
+		Short:   "List saved sessions (oldest first, most recent at bottom)",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			store, err := OpenSessionStore(LoadConfig())
 			if err != nil {
@@ -300,18 +300,18 @@ func renderSessionsList(w io.Writer, list []session.SessionSummary, styled bool,
 	}
 	titleWidth := max(width-6, 36)
 
-	unit := "sessions"
-	if len(list) == 1 {
-		unit = "session"
+	// Display oldest-to-newest so the most recent sessions stay right above the shell prompt.
+	ordered := make([]session.SessionSummary, len(list))
+	for i := range list {
+		ordered[i] = list[len(list)-1-i]
 	}
-	fmt.Fprintln(w, render(th.Muted.Bold(true), fmt.Sprintf("Sessions · %d %s", len(list), unit)))
-	fmt.Fprintln(w)
 
-	for i, s := range list {
+	displayIDs := displaySessionIDs(ordered)
+	for i, s := range ordered {
 		if i > 0 {
 			fmt.Fprintln(w)
 		}
-		idBadge := render(th.Accent.Bold(true), shortID(s.ID))
+		idBadge := render(th.Accent.Bold(true), displayIDs[i])
 		title := truncateInline(s.DisplayTitle(), titleWidth)
 		line := fmt.Sprintf("  %s  %s", idBadge, render(th.Bold, title))
 		if s.ForkedFrom != nil {
@@ -334,6 +334,13 @@ func renderSessionsList(w io.Writer, list []session.SessionSummary, styled bool,
 		}
 		fmt.Fprintln(w, "    "+render(th.Muted, strings.Join(meta, " · ")))
 	}
+
+	unit := "sessions"
+	if len(ordered) == 1 {
+		unit = "session"
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, render(th.Muted.Bold(true), fmt.Sprintf("Sessions · %d %s (newest at bottom)", len(ordered), unit)))
 }
 
 func shortID(id string) string {
@@ -342,6 +349,25 @@ func shortID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+// displaySessionIDs returns compact 12-char IDs for list rendering, expanding
+// any colliding entries to their full ID so two distinct sessions never render identically.
+func displaySessionIDs(list []session.SessionSummary) []string {
+	counts := make(map[string]int, len(list))
+	for _, s := range list {
+		counts[shortID(s.ID)]++
+	}
+	out := make([]string, len(list))
+	for i, s := range list {
+		sh := shortID(s.ID)
+		if counts[sh] > 1 {
+			out[i] = strings.TrimSpace(s.ID)
+		} else {
+			out[i] = sh
+		}
+	}
+	return out
 }
 
 func formatByteSize(b int64) string {

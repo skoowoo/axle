@@ -53,6 +53,33 @@ func EffectiveRecords(records []Record) []Record {
 	return out
 }
 
+// ResolveRecordID matches an exact record ID or unique ID prefix against eff.
+func ResolveRecordID(eff []Record, target string) (int, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return -1, fmt.Errorf("record id is required")
+	}
+	for i := len(eff) - 1; i >= 0; i-- {
+		if eff[i].ID == target {
+			return i, nil
+		}
+	}
+	var matches []int
+	for i, r := range eff {
+		if strings.HasPrefix(r.ID, target) {
+			matches = append(matches, i)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return -1, fmt.Errorf("record %q not found", target)
+	case 1:
+		return matches[0], nil
+	default:
+		return -1, fmt.Errorf("ambiguous record prefix %q (%d matches)", target, len(matches))
+	}
+}
+
 // ActiveWindowRecords returns the logical record sequence currently visible to the LLM:
 // if a RecordCompact exists, it returns [lastCompact] followed by its preserved KeepFrom tail
 // and all subsequent records (in chronological order), excluding already-compacted older records.

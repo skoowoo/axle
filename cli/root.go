@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
@@ -124,27 +126,17 @@ func NewRootCmd() *cobra.Command {
 				approver = headlessPolicyApprover()
 			}
 
-			if forkFrom != "" && !noSession {
+			if !noSession && (forkFrom != "" || sessionID != "" || continueLast) {
 				st, serr := OpenSessionStore(cfg)
 				if serr != nil {
 					return serr
 				}
 				if st != nil {
-					srcID, rerr := st.ResolveID(forkFrom)
+					resolved, rerr := resolveCLISessionID(cmd.Context(), st, sessionID, forkFrom, continueLast)
 					if rerr != nil {
 						return rerr
 					}
-					forkedID, ferr := st.Fork(cmd.Context(), srcID, "", sessionID)
-					if ferr != nil {
-						return ferr
-					}
-					sessionID = forkedID
-				}
-			} else if continueLast && sessionID == "" && !noSession {
-				if st, serr := OpenSessionStore(cfg); serr == nil && st != nil {
-					if latest, lerr := st.LatestSessionID(); lerr == nil && latest != "" {
-						sessionID = latest
-					}
+					sessionID = resolved
 				}
 			}
 
@@ -237,7 +229,7 @@ func NewRootCmd() *cobra.Command {
 	f.StringVarP(&model, "model", "m", "", "Model in provider/model format")
 	f.StringVar(&reasoning, "reasoning", "default", "Reasoning effort: default|off|minimal|low|medium|high|xhigh|max")
 	f.StringVar(&cwd, "cwd", "", "Working directory")
-	f.StringVar(&sessionID, "session-id", "", "Session ID to open or create")
+	f.StringVar(&sessionID, "session-id", "", "Session ID (or unique prefix) to open or create")
 	f.BoolVarP(&continueLast, "continue", "c", false, "Continue the most recent saved session")
 	f.StringVar(&forkFrom, "fork", "", "Fork a new independent session from an existing session ID (or unique prefix)")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
@@ -430,6 +422,34 @@ func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock,
 		return nil, err
 	}
 	return append(blocks, images...), nil
+}
+
+func resolveCLISessionID(ctx context.Context, st *session.JSONLStore, sessionID, forkFrom string, continueLast bool) (string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	forkFrom = strings.TrimSpace(forkFrom)
+	if forkFrom != "" {
+		srcID, err := st.ResolveID(forkFrom)
+		if err != nil {
+			return "", err
+		}
+		return st.Fork(ctx, srcID, "", sessionID)
+	}
+	if sessionID != "" {
+		resolved, err := st.ResolveID(sessionID)
+		if err == nil {
+			return resolved, nil
+		}
+		if errors.Is(err, session.ErrSessionNotFound) {
+			return sessionID, nil
+		}
+		return "", err
+	}
+	if continueLast {
+		if latest, err := st.LatestSessionID(); err == nil && latest != "" {
+			return latest, nil
+		}
+	}
+	return "", nil
 }
 
 func isTerminal(f *os.File) bool {

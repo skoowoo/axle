@@ -208,6 +208,11 @@ func renderSkillsList(w io.Writer, list []runtime.SkillMeta, opts skillListRende
 		width = 88
 	}
 	groups := groupSkillsBySource(list, opts.cwd, opts.extraDirs, opts.dirs)
+	// Print lower-priority groups (e.g. global User) first so higher-priority
+	// Project / Custom skills appear at the bottom right above the shell prompt.
+	for i, j := 0, len(groups)-1; i < j; i, j = i+1, j-1 {
+		groups[i], groups[j] = groups[j], groups[i]
+	}
 
 	var th tui.Theme
 	if opts.styled {
@@ -323,7 +328,20 @@ func renderSkillsValidation(w io.Writer, results []skills.ValidationResult, styl
 		nameWidth = 28
 	}
 
+	// Print valid skills first and failing skills at the bottom right above the summary.
+	ordered := make([]skills.ValidationResult, 0, len(results))
 	for _, r := range results {
+		if r.Valid {
+			ordered = append(ordered, r)
+		}
+	}
+	for _, r := range results {
+		if !r.Valid {
+			ordered = append(ordered, r)
+		}
+	}
+
+	for _, r := range ordered {
 		pad := strings.Repeat(" ", max(nameWidth-ansi.StringWidth(r.Name)+2, 2))
 		shortPath := shortenPathForCLI(r.Path)
 		if r.Valid {

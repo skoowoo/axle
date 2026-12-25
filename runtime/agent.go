@@ -166,16 +166,11 @@ func (e *Agent) Rewind(ctx context.Context, sessionID, targetRecordID string) er
 	target := strings.TrimSpace(targetRecordID)
 	if target != "" {
 		eff := EffectiveRecords(records)
-		found := false
-		for _, r := range eff {
-			if r.ID == target {
-				found = true
-				break
-			}
+		idx, rerr := ResolveRecordID(eff, target)
+		if rerr != nil {
+			return fmt.Errorf("axle: session %q: %w", sessionID, rerr)
 		}
-		if !found {
-			return fmt.Errorf("axle: record %q not found in session %q", target, sessionID)
-		}
+		target = eff[idx].ID
 	}
 	_, err = appendRecord(ctx, e.sessions, sessionID, records, Record{
 		ID:        uuid.NewString(),
@@ -210,18 +205,12 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	cut := len(eff)
 	actualAt := ""
 	if strings.TrimSpace(atRecordID) != "" {
-		found := -1
-		for i, r := range eff {
-			if r.ID == atRecordID {
-				found = i
-				break
-			}
+		idx, rerr := ResolveRecordID(eff, atRecordID)
+		if rerr != nil {
+			return "", fmt.Errorf("axle: session %q: %w", sourceSessionID, rerr)
 		}
-		if found < 0 {
-			return "", fmt.Errorf("axle: record %q not found in session %q", atRecordID, sourceSessionID)
-		}
-		cut = found + 1
-		actualAt = eff[found].ID
+		cut = idx + 1
+		actualAt = eff[idx].ID
 	} else if len(eff) > 0 {
 		actualAt = eff[len(eff)-1].ID
 	}
