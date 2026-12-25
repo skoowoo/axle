@@ -1,0 +1,58 @@
+{
+  "mode": "safe",
+  "timeout": "2m",
+  "command": {
+    "allow": [
+      "go test",
+      "go build",
+      "go vet"
+    ],
+    "deny": [
+      "rm -rf /",
+      "git push --force"
+    ],
+    "ask": [
+      "git push",
+      "npm publish"
+    ],
+    "deny_categories": [
+      "destructive"
+    ],
+    "classify": {}
+  },
+  "path": {
+    "root": ".",
+    "restrict_reads": false,
+    "allow_read": [],
+    "allow_write": [],
+    "deny_read": [],
+    "deny_write": [
+      ".git/hooks",
+      ".git/config"
+    ],
+    "ask_read": [],
+    "ask_write": [],
+    "deny_sensitive_paths": true
+  },
+  "env": {
+    "non_interactive": true,
+    "deny_sensitive": true,
+    "allow": [],
+    "deny": [],
+    "set": {}
+  },
+  "sandbox": {
+    "backend": "auto",
+    "network": "all",
+    "deny_temp_write": false
+  },
+  "output": {
+    "max_bytes": 32768,
+    "max_lines": 500,
+    "artifact_dir": "",
+    "max_spill_bytes": 10485760,
+    "sanitize": true,
+    "disable_marker": false
+  },
+  "audit_log": ""
+}

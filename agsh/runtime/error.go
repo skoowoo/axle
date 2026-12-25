@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/skoowoo/agsh/policy"
+	"github.com/skoowoo/axle/agsh/policy"
 )
 
 // PolicyError is returned (wrapped in interp.Fatal) when runtime policy

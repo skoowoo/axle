@@ -116,7 +116,7 @@ func Explain(engine Engine, script string, cwd string) Explanation {
 				}
 			} else {
 				dec = engine.EvalCommand(CommandRequest{Argv: argv, Cwd: cwd})
-				if dynamic && dec.Action == Allow && !isAlwaysReadOnlyBase(argv[0]) {
+				if dynamic && dec.Action == Allow && !isAlwaysReadOnlyForEngine(engine, argv[0]) {
 					dec.Action = Ask
 					dec.Reason = "dynamic arguments on flag-sensitive command; will be enforced after runtime expansion"
 				}
@@ -198,6 +198,13 @@ func combineAction(a, b Action) Action {
 		return Ask
 	}
 	return Allow
+}
+
+func isAlwaysReadOnlyForEngine(engine Engine, cmd string) bool {
+	if eng, ok := engine.(*DefaultEngine); ok {
+		return eng.classifier.isAlwaysReadOnly(cmd)
+	}
+	return isAlwaysReadOnlyBase(cmd)
 }
 
 func isWriteRedirOp(op syntax.RedirOperator) bool {

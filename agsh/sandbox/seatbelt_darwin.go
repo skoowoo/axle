@@ -21,11 +21,6 @@ var (
 // Seatbelt isolates child processes on macOS using /usr/bin/sandbox-exec.
 type Seatbelt struct{}
 
-// NewSeatbelt returns a macOS Seatbelt sandbox backend.
-func NewSeatbelt() Sandbox {
-	return Seatbelt{}
-}
-
 // Auto selects Seatbelt on macOS if available and enforcing, otherwise falls back to Noop.
 func Auto() Sandbox {
 	sb := Seatbelt{}
@@ -76,7 +71,7 @@ func probeSeatbelt() Capabilities {
 // WrapCommand rewrites cmd to execute inside /usr/bin/sandbox-exec with a
 // dynamically compiled SBPL profile.
 func (Seatbelt) WrapCommand(ctx context.Context, cmd *exec.Cmd, profile Profile) (*exec.Cmd, error) {
-	sbpl, err := CompileSeatbeltProfile(profile)
+	sbpl, err := compileSeatbeltProfile(profile)
 	if err != nil {
 		return nil, err
 	}

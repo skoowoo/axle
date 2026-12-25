@@ -14,11 +14,6 @@ type Landlock struct {
 	TrampolinePath string
 }
 
-// NewLandlock returns a Landlock backend (unavailable on non-Linux hosts).
-func NewLandlock() Sandbox {
-	return Landlock{}
-}
-
 func (Landlock) Capabilities() Capabilities {
 	return Capabilities{
 		Name:      "landlock",

@@ -11,12 +11,12 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/pelletier/go-toml/v2 v2.2.4
-	github.com/skoowoo/agsh v0.0.0
+	github.com/skoowoo/axle/agsh v0.0.0
 	github.com/spf13/cobra v1.10.2
 	gopkg.in/yaml.v3 v3.0.1
 )
 
-replace github.com/skoowoo/agsh => ./agsh
+replace github.com/skoowoo/axle/agsh => ./agsh
 
 require (
 	github.com/atotto/clipboard v0.1.4 // indirect

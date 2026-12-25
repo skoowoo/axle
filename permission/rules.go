@@ -8,8 +8,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/runtime"
-	agshpolicy "github.com/skoowoo/agsh/policy"
 )
 
 // Rule defines one declarative permission rule evaluated in order (first match wins).
@@ -56,7 +56,7 @@ type compiledRule struct {
 	rule      Rule
 	cmdRe     *regexp.Regexp
 	absDirs   []string
-	agshEng   *agshpolicy.DefaultEngine // compiled agsh/policy engine for CommandPrefixes
+	agshEng   *agsh.DefaultEngine // compiled agsh policy engine for CommandPrefixes
 	hasCmdPre bool
 }
 
@@ -112,27 +112,27 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 	}, nil
 }
 
-func buildPrefixEngine(dec runtime.PermissionDecision, prefixes []string) *agshpolicy.DefaultEngine {
-	var act agshpolicy.Action
-	var baseMode agshpolicy.Mode
+func buildPrefixEngine(dec runtime.PermissionDecision, prefixes []string) *agsh.DefaultEngine {
+	var act agsh.Action
+	var baseMode agsh.Mode
 	switch dec {
 	case runtime.PermissionAllow:
-		act = agshpolicy.Allow
-		baseMode = agshpolicy.ModeReadOnly // allow only if every command matches allow prefix or is readonly
+		act = agsh.Allow
+		baseMode = agsh.ModeReadOnly // allow only if every command matches allow prefix or is readonly
 	case runtime.PermissionDeny:
-		act = agshpolicy.Deny
-		baseMode = agshpolicy.ModeBypass
+		act = agsh.Deny
+		baseMode = agsh.ModeBypass
 	default:
-		act = agshpolicy.Ask
-		baseMode = agshpolicy.ModeBypass
+		act = agsh.Ask
+		baseMode = agsh.ModeBypass
 	}
-	agRules := make([]agshpolicy.Rule, 0, len(prefixes))
+	agRules := make([]agsh.Rule, 0, len(prefixes))
 	for _, pref := range prefixes {
 		if p := strings.TrimSpace(pref); p != "" {
-			agRules = append(agRules, agshpolicy.Rule{Action: act, Prefix: p})
+			agRules = append(agRules, agsh.Rule{Action: act, Prefix: p})
 		}
 	}
-	return agshpolicy.NewEngine(agshpolicy.Config{
+	return agsh.NewEngine(agsh.PolicyConfig{
 		Mode:  baseMode,
 		Rules: agRules,
 	})
@@ -223,14 +223,14 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 	return true
 }
 
-func matchCommandPrefixesViaAgsh(dec runtime.PermissionDecision, eng *agshpolicy.DefaultEngine, cmd, cwd string) bool {
-	exp := agshpolicy.Explain(eng, cmd, cwd)
+func matchCommandPrefixesViaAgsh(dec runtime.PermissionDecision, eng *agsh.DefaultEngine, cmd, cwd string) bool {
+	exp := agsh.Explain(eng, cmd, cwd)
 	if exp.ParseError != "" || len(exp.Commands) == 0 {
 		return false
 	}
 	switch dec {
 	case runtime.PermissionAllow:
-		if exp.HasDynamicCode || exp.Overall != agshpolicy.Allow {
+		if exp.HasDynamicCode || exp.Overall != agsh.Allow {
 			return false
 		}
 		// Require at least one command to explicitly match a configured prefix
@@ -242,9 +242,9 @@ func matchCommandPrefixesViaAgsh(dec runtime.PermissionDecision, eng *agshpolicy
 		}
 		return false
 	case runtime.PermissionDeny:
-		return exp.Overall == agshpolicy.Deny
+		return exp.Overall == agsh.Deny
 	default:
-		return exp.Overall == agshpolicy.Ask
+		return exp.Overall == agsh.Ask
 	}
 }
 

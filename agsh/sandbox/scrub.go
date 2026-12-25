@@ -1,27 +1,68 @@
 package sandbox
 
-import "strings"
+import (
+	"path"
+	"strings"
+)
 
-// EnvScrubber strips sensitive credential and agent-socket environment variables
+// EnvScrubber strips denied and/or built-in sensitive environment variables
 // before launching external child processes.
 type EnvScrubber struct {
-	passThrough map[string]struct{}
+	denySensitive bool
+	allowExact    map[string]struct{}
+	allowGlobs    []string
+	denyExact     map[string]struct{}
+	denyGlobs     []string
 }
 
-// NewEnvScrubber creates an EnvScrubber that preserves any keys explicitly listed
-// in passThrough (case-sensitive).
+// NewEnvScrubber creates an EnvScrubber with built-in sensitive key scrubbing enabled,
+// preserving any keys explicitly listed in passThrough (exact name or */? glob).
 func NewEnvScrubber(passThrough []string) *EnvScrubber {
-	var pt map[string]struct{}
-	if len(passThrough) > 0 {
-		pt = make(map[string]struct{}, len(passThrough))
-		for _, k := range passThrough {
-			k = strings.TrimSpace(k)
-			if k != "" {
-				pt[k] = struct{}{}
-			}
+	return NewEnvFilter(true, passThrough, nil)
+}
+
+// NewEnvFilter creates an EnvScrubber with configurable built-in sensitive scrubbing,
+// explicit allowlist (takes precedence over deny/sensitive), and custom denylist.
+// Patterns in allow and deny support exact names or */? globs.
+func NewEnvFilter(denySensitive bool, allow, deny []string) *EnvScrubber {
+	s := &EnvScrubber{denySensitive: denySensitive}
+	s.allowExact, s.allowGlobs = splitEnvPatterns(allow)
+	s.denyExact, s.denyGlobs = splitEnvPatterns(deny)
+	return s
+}
+
+func splitEnvPatterns(patterns []string) (map[string]struct{}, []string) {
+	var exact map[string]struct{}
+	var globs []string
+	for _, p := range patterns {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if strings.IndexAny(p, "*?[") >= 0 {
+			globs = append(globs, p)
+			continue
+		}
+		if exact == nil {
+			exact = make(map[string]struct{})
+		}
+		exact[p] = struct{}{}
+	}
+	return exact, globs
+}
+
+func matchEnvPattern(key string, exact map[string]struct{}, globs []string) bool {
+	if len(exact) > 0 {
+		if _, ok := exact[key]; ok {
+			return true
 		}
 	}
-	return &EnvScrubber{passThrough: pt}
+	for _, g := range globs {
+		if ok, _ := path.Match(g, key); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Scrub filters env (KEY=VALUE entries), returning the cleaned environment and
@@ -36,13 +77,15 @@ func (s *EnvScrubber) Scrub(env []string) (cleaned []string, strippedKeys []stri
 		if !ok || k == "" {
 			continue
 		}
-		if s != nil && len(s.passThrough) > 0 {
-			if _, allowed := s.passThrough[k]; allowed {
-				cleaned = append(cleaned, kv)
-				continue
-			}
+		if s != nil && matchEnvPattern(k, s.allowExact, s.allowGlobs) {
+			cleaned = append(cleaned, kv)
+			continue
 		}
-		if isSensitiveEnvKey(k) {
+		if s != nil && matchEnvPattern(k, s.denyExact, s.denyGlobs) {
+			strippedKeys = append(strippedKeys, k)
+			continue
+		}
+		if (s == nil || s.denySensitive) && isSensitiveEnvKey(k) {
 			strippedKeys = append(strippedKeys, k)
 			continue
 		}

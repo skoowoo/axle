@@ -3,25 +3,26 @@ package sandbox
 import (
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"path/filepath"
 )
 
-// TrampolineArg is the internal argv[1] marker used by the Linux Landlock
+// trampolineArg is the internal argv[1] marker used by the Linux Landlock
 // self-exec trampoline before syscall.Exec replaces the process image.
-const TrampolineArg = "__agsh_landlock_exec"
+const trampolineArg = "__agsh_landlock_exec"
 
-// LandlockSpec is the compact, serializable rule specification passed across
+// landlockSpec is the compact, serializable rule specification passed across
 // the self-exec trampoline on Linux.
-type LandlockSpec struct {
+type landlockSpec struct {
 	ReadPaths  []string    `json:"r,omitempty"`
 	WritePaths []string    `json:"w,omitempty"`
 	Network    NetworkMode `json:"n,omitempty"`
 }
 
-// BuildLandlockSpec converts a generic sandbox.Profile into a concrete
-// LandlockSpec containing explicit read and read-write filesystem roots.
-func BuildLandlockSpec(p Profile) LandlockSpec {
-	spec := LandlockSpec{
+// buildLandlockSpec converts a generic sandbox.Profile into a concrete
+// landlockSpec containing explicit read and read-write filesystem roots.
+func buildLandlockSpec(p Profile) landlockSpec {
+	spec := landlockSpec{
 		Network: p.Network,
 	}
 
@@ -52,6 +53,9 @@ func BuildLandlockSpec(p Profile) LandlockSpec {
 		if p.Dir != "" {
 			addRead(p.Dir)
 		}
+		for _, rp := range p.ReadablePaths {
+			addRead(rp)
+		}
 		for _, wp := range p.WritablePaths {
 			addRead(wp)
 		}
@@ -72,6 +76,10 @@ func BuildLandlockSpec(p Profile) LandlockSpec {
 		if p.WorkspaceRoot != "" {
 			addWrite(p.WorkspaceRoot)
 		}
+		if !p.DenyTempWrite {
+			addWrite(os.TempDir())
+			addWrite("/tmp")
+		}
 		for _, wp := range p.WritablePaths {
 			addWrite(wp)
 		}
@@ -84,8 +92,8 @@ func BuildLandlockSpec(p Profile) LandlockSpec {
 	return spec
 }
 
-// EncodeLandlockSpec encodes spec into URL-safe base64 JSON for trampoline argv.
-func EncodeLandlockSpec(spec LandlockSpec) (string, error) {
+// encodeLandlockSpec encodes spec into URL-safe base64 JSON for trampoline argv.
+func encodeLandlockSpec(spec landlockSpec) (string, error) {
 	raw, err := json.Marshal(spec)
 	if err != nil {
 		return "", err
@@ -93,15 +101,15 @@ func EncodeLandlockSpec(spec LandlockSpec) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// DecodeLandlockSpec decodes a base64url LandlockSpec produced by EncodeLandlockSpec.
-func DecodeLandlockSpec(encoded string) (LandlockSpec, error) {
+// decodeLandlockSpec decodes a base64url landlockSpec produced by encodeLandlockSpec.
+func decodeLandlockSpec(encoded string) (landlockSpec, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
-		return LandlockSpec{}, err
+		return landlockSpec{}, err
 	}
-	var spec LandlockSpec
+	var spec landlockSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
-		return LandlockSpec{}, err
+		return landlockSpec{}, err
 	}
 	return spec, nil
 }

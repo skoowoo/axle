@@ -11,16 +11,16 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 	secretDir := filepath.Join(t.TempDir(), "secrets")
 
 	prof := Profile{
-		WorkspaceRoot:   ws,
-		Dir:             ws,
-		AllowWrite:      true,
-		RestrictReads:   true,
-		DeniedReadPaths: []string{secretDir},
-		ProtectGitHooks: true,
-		Network:         NetworkNone,
+		WorkspaceRoot:    ws,
+		Dir:              ws,
+		AllowWrite:       true,
+		RestrictReads:    true,
+		DeniedReadPaths:  []string{secretDir},
+		DeniedWritePaths: []string{filepath.Join(ws, ".git", "hooks"), filepath.Join(ws, ".git", "config")},
+		Network:          NetworkNone,
 	}
 
-	sbpl, err := CompileSeatbeltProfile(prof)
+	sbpl, err := compileSeatbeltProfile(prof)
 	if err != nil {
 		t.Fatalf("CompileSeatbeltProfile: %v", err)
 	}
@@ -47,12 +47,30 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 
 	// 4. NetworkLocalhost emits localhost-only IP rules.
 	prof.Network = NetworkLocalhost
-	sbplLocal, err := CompileSeatbeltProfile(prof)
+	sbplLocal, err := compileSeatbeltProfile(prof)
 	if err != nil {
 		t.Fatalf("localhost compile: %v", err)
 	}
 	if !strings.Contains(sbplLocal, `remote ip "localhost:*"`) {
 		t.Fatalf("expected localhost network rule:\n%s", sbplLocal)
+	}
+
+	// 5. Permissive defaults: AllowWrite permits /tmp when DenyTempWrite is false,
+	//    and does not inject hardcoded sensitive path denies when DeniedReadPaths is empty.
+	permissive, err := compileSeatbeltProfile(Profile{
+		WorkspaceRoot: ws,
+		Dir:           ws,
+		AllowWrite:    true,
+		Network:       NetworkAll,
+	})
+	if err != nil {
+		t.Fatalf("permissive compile: %v", err)
+	}
+	if !strings.Contains(permissive, `(allow file-write* (subpath "/tmp"))`) && !strings.Contains(permissive, `(allow file-write* (subpath "/private/tmp"))`) {
+		t.Fatalf("expected temp dir writable by default:\n%s", permissive)
+	}
+	if strings.Contains(permissive, "deny file-read-data") {
+		t.Fatalf("permissive profile must not emit hardcoded sensitive read denies:\n%s", permissive)
 	}
 }
 
@@ -111,18 +129,18 @@ func TestEnvScrubber(t *testing.T) {
 
 func TestLandlockSpecRoundTrip(t *testing.T) {
 	ws := t.TempDir()
-	spec := BuildLandlockSpec(Profile{
+	spec := buildLandlockSpec(Profile{
 		WorkspaceRoot: ws,
 		AllowWrite:    true,
 		RestrictReads: true,
 		Network:       NetworkNone,
 	})
 
-	enc, err := EncodeLandlockSpec(spec)
+	enc, err := encodeLandlockSpec(spec)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	dec, err := DecodeLandlockSpec(enc)
+	dec, err := decodeLandlockSpec(enc)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -167,17 +185,17 @@ func BenchmarkEnvScrubber(b *testing.B) {
 
 func BenchmarkCompileSeatbeltProfile(b *testing.B) {
 	prof := Profile{
-		WorkspaceRoot:   "/tmp/ws",
-		Dir:             "/tmp/ws",
-		AllowWrite:      true,
-		ProtectGitHooks: true,
-		DeniedReadPaths: []string{"/Users/dev/.ssh", "/Users/dev/.aws"},
-		Network:         NetworkNone,
+		WorkspaceRoot:    "/tmp/ws",
+		Dir:              "/tmp/ws",
+		AllowWrite:       true,
+		DeniedReadPaths:  []string{"/Users/dev/.ssh", "/Users/dev/.aws"},
+		DeniedWritePaths: []string{"/tmp/ws/.git/hooks"},
+		Network:          NetworkNone,
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s, err := CompileSeatbeltProfile(prof)
+		s, err := compileSeatbeltProfile(prof)
 		if err != nil || len(s) == 0 {
 			b.Fatal(err)
 		}

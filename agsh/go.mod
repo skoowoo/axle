@@ -1,4 +1,4 @@
-module github.com/skoowoo/agsh
+module github.com/skoowoo/axle/agsh
 
 go 1.26.0
 

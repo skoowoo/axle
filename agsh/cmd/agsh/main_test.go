@@ -8,16 +8,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/agsh/policy"
-	"github.com/skoowoo/agsh/runtime"
-	"github.com/skoowoo/agsh/sandbox"
+	"github.com/skoowoo/axle/agsh"
 )
 
 func TestCLIShCompatibleAndJSON(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ws := t.TempDir()
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"--mode=readonly", "--root=" + ws, "--cwd=" + ws, "-c", "echo hi"}, strings.NewReader(""), &stdout, &stderr)
+	code := run([]string{"--mode=readonly", "--cwd=" + ws, "-c", "echo hi"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 0 || strings.TrimSpace(stdout.String()) != "hi" {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -25,11 +24,11 @@ func TestCLIShCompatibleAndJSON(t *testing.T) {
 	// JSON output on policy denial.
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"--mode=readonly", "--root=" + ws, "--cwd=" + ws, "--json", "-c", "CMD=rm; $CMD -rf foo"}, strings.NewReader(""), &stdout, &stderr)
+	code = run([]string{"--mode=readonly", "--cwd=" + ws, "--json", "-c", "CMD=rm; $CMD -rf foo"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 126 {
 		t.Fatalf("expected 126 on policy denial, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 	}
-	var res runtime.Result
+	var res agsh.Result
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal result JSON: %v (raw=%q)", err, stdout.String())
 	}
@@ -38,46 +37,155 @@ func TestCLIShCompatibleAndJSON(t *testing.T) {
 	}
 }
 
-func TestCLIExplainAndAuditLog(t *testing.T) {
+func TestCLIConfigFileAndOverrides(t *testing.T) {
 	ws := t.TempDir()
 	auditPath := filepath.Join(ws, "audit.jsonl")
+	cfgPath := filepath.Join(ws, "agsh.json")
+
+	cfgJSON := `{
+		"mode": "safe",
+		"command": {
+			"allow": ["touch"],
+			"deny_categories": ["destructive"],
+			"classify": { "mycli": "readonly" }
+		},
+		"path": {
+			"allow_write": ["allowed.txt"],
+			"deny_write": [".git/hooks"]
+		},
+		"env": {
+			"deny_sensitive": true,
+			"allow": ["AGSH_TEST_PASS_TOKEN"],
+			"deny": ["CORP_*"],
+			"set": { "AGSH_CUSTOM_VAR": "from-cfg" }
+		},
+		"sandbox": {
+			"backend": "off"
+		},
+		"output": {
+			"max_bytes": 128,
+			"sanitize": true
+		},
+		"audit_log": ` + mustJSON(auditPath) + `
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"explain", "--mode=readonly", "--json", "git status && rm -rf tmp"}, strings.NewReader(""), &stdout, &stderr)
+	// 1. explain uses config file (classify + deny_categories).
+	code := run([]string{"explain", "--config=" + cfgPath, "--cwd=" + ws, "--json", "mycli status && rm -rf tmp"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 126 {
-		t.Fatalf("expected 126 from explain deny, got %d", code)
+		t.Fatalf("expected 126 from explain deny, got %d (stderr=%q)", code, stderr.String())
 	}
-	var exp struct {
-		Overall  string                    `json:"overall"`
-		Commands []policy.ExplainedCommand `json:"commands"`
-	}
+	var exp agsh.Explanation
 	if err := json.Unmarshal(stdout.Bytes(), &exp); err != nil {
 		t.Fatalf("unmarshal explain JSON: %v (raw=%q)", err, stdout.String())
 	}
-	if exp.Overall != "deny" || len(exp.Commands) != 2 {
+	if exp.Overall != agsh.Deny || len(exp.Commands) != 2 || exp.Commands[0].Decision.Action != agsh.Allow {
 		t.Fatalf("unexpected explain payload: %+v", exp)
 	}
 
+	// 2. Config allows `touch`, scrubs sensitive/denied env, preserves allow, injects set, and writes audit log.
+	t.Setenv("AGSH_TEST_SECRET_KEY", "super-secret")
+	t.Setenv("CORP_INTERNAL", "corp-secret")
+	t.Setenv("AGSH_TEST_PASS_TOKEN", "kept-value")
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"--mode=readonly", "--root=" + ws, "--cwd=" + ws, "--audit-log=" + auditPath, "-c", "echo audited"}, strings.NewReader(""), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("code=%d stderr=%q", code, stderr.String())
+	code = run([]string{"--config=" + cfgPath, "--cwd=" + ws, "-c", "touch ok.txt && echo \"$AGSH_TEST_PASS_TOKEN|$AGSH_CUSTOM_VAR\""}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || strings.TrimSpace(stdout.String()) != "kept-value|from-cfg" {
+		t.Fatalf("config run failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(ws, "ok.txt")); err != nil {
+		t.Fatalf("expected ok.txt to be created: %v", err)
 	}
 	raw, err := os.ReadFile(auditPath)
 	if err != nil || !strings.Contains(string(raw), `"run_start"`) {
 		t.Fatalf("expected audit log with run_start, err=%v raw=%q", err, string(raw))
 	}
+
+	// Verify sensitive and custom-denied env vars were scrubbed.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--config=" + cfgPath, "--cwd=" + ws, "-c", "printenv"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || strings.Contains(stdout.String(), "AGSH_TEST_SECRET_KEY") || strings.Contains(stdout.String(), "CORP_INTERNAL") {
+		t.Fatalf("secret/corp env vars should have been scrubbed: code=%d stdout=%q", code, stdout.String())
+	}
+
+	// 3. CLI --mode overrides config mode (`safe` -> `readonly`, blocking `rm` and file writes).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--config=" + cfgPath, "--mode=readonly", "--cwd=" + ws, "-c", "echo hi > blocked.txt"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 126 {
+		t.Fatalf("expected --mode=readonly override to deny write, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 4. Unknown JSON fields are rejected with exit code 2.
+	badCfg := filepath.Join(ws, "bad.json")
+	if err := os.WriteFile(badCfg, []byte(`{"unknown_field": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--config=" + badCfg, "-c", "echo hi"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 on unknown config field, got %d", code)
+	}
 }
 
-func TestCLIDoctorAndScrubEnv(t *testing.T) {
+func TestCLIDefaultHomeConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ws := t.TempDir()
+
+	cfgDir := filepath.Join(home, ".config", "agsh")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homeCfg := `{"mode": "safe", "command": {"allow": ["touch"]}, "sandbox": {"backend": "off"}}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(homeCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Automatically loads ~/.config/agsh/config.json when --config is omitted.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--cwd=" + ws, "-c", "touch from-home-cfg.txt"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected default home config to allow touch, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// `--config -` explicitly skips ~/.config/agsh/config.json.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--config=-", "--cwd=" + ws, "-c", "touch skipped.txt"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 126 {
+		t.Fatalf("expected --config=- to ignore home config and deny touch, got code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestExampleConfigIsValid(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.json")
+	fc, err := agsh.LoadConfigFile(examplePath)
+	if err != nil {
+		t.Fatalf("load config.example.json: %v", err)
+	}
+	cfg, _, err := fc.BuildConfig(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("BuildConfig(config.example.json): %v", err)
+	}
+	if cfg.Audit != nil {
+		_ = cfg.Audit.Close()
+	}
+}
+
+func TestCLIDoctor(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
 	code := run([]string{"doctor", "--json"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("doctor --json failed: code=%d stderr=%q", code, stderr.String())
 	}
-	var rep sandbox.DoctorReport
+	var rep agsh.DoctorReport
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v (raw=%q)", err, stdout.String())
 	}
@@ -85,7 +193,6 @@ func TestCLIDoctorAndScrubEnv(t *testing.T) {
 		t.Fatalf("unexpected doctor report: %+v", rep)
 	}
 
-	// Human-readable doctor output.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"doctor"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
@@ -94,25 +201,9 @@ func TestCLIDoctorAndScrubEnv(t *testing.T) {
 	if !strings.Contains(stdout.String(), "backends:") {
 		t.Fatalf("unexpected doctor text:\n%s", stdout.String())
 	}
+}
 
-	// Verify --scrub-env strips secret keys while --pass-env preserves explicit keys.
-	t.Setenv("AGSH_TEST_SECRET_KEY", "super-secret")
-	t.Setenv("AGSH_TEST_PASS_TOKEN", "kept-value")
-	ws := t.TempDir()
-	stdout.Reset()
-	stderr.Reset()
-	code = run([]string{
-		"--mode=readonly", "--sandbox=off", "--root=" + ws, "--cwd=" + ws,
-		"--scrub-env", "--pass-env=AGSH_TEST_PASS_TOKEN",
-		"-c", "printenv",
-	}, strings.NewReader(""), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("scrub-env run failed: code=%d stderr=%q", code, stderr.String())
-	}
-	if strings.Contains(stdout.String(), "AGSH_TEST_SECRET_KEY") {
-		t.Fatalf("AGSH_TEST_SECRET_KEY should have been scrubbed")
-	}
-	if !strings.Contains(stdout.String(), "AGSH_TEST_PASS_TOKEN=kept-value") {
-		t.Fatalf("AGSH_TEST_PASS_TOKEN should have been preserved")
-	}
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

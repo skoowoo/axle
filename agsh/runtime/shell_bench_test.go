@@ -4,17 +4,16 @@ import (
 	"context"
 	"testing"
 
-	"github.com/skoowoo/agsh/builtin"
-	"github.com/skoowoo/agsh/policy"
+	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/policy"
 )
 
 func BenchmarkShellRunBuiltinEcho(b *testing.B) {
 	ws := b.TempDir()
 	pg := policy.NewPathGuard(policy.PathGuardConfig{Root: ws})
 	sh, err := New(Config{
-		Dir:       ws,
-		PathGuard: pg,
-		Policy:    policy.NewEngine(policy.Config{Mode: policy.ModeReadOnly, PathGuard: pg}),
+		Dir:    ws,
+		Policy: policy.NewEngine(policy.Config{Mode: policy.ModeReadOnly, PathGuard: pg}),
 	})
 	if err != nil {
 		b.Fatal(err)

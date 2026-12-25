@@ -5,16 +5,164 @@ import (
 	"strings"
 )
 
-// ClassifyCommand performs a zero-allocation semantic classification of an already-expanded
-// argv slice (e.g. from mvdan.cc/sh/v3/interp ExecHandler or static AST extraction).
-func ClassifyCommand(argv []string) (CommandCategory, string) {
+// ClassifyFunc classifies a command's arguments (argv[1:]).
+// Return ok=true to claim the classification, or ok=false to fall through to
+// static category tables and built-in rules.
+type ClassifyFunc func(args []string) (cat CommandCategory, reason string, ok bool)
+
+// Classifier maps resolved command argv slices to semantic CommandCategory values.
+// Use DefaultClassifier() to start from agsh's built-in tables, or NewClassifier()
+// to build a classification table from scratch.
+//
+// A Classifier is safe for concurrent Classify calls once configured; do not call
+// Set/SetFunc concurrently with Classify. NewEngine clones the provided Classifier
+// so subsequent caller mutations never race with evaluation.
+type Classifier struct {
+	useBuiltins bool
+	categories  map[string]CommandCategory
+	funcs       map[string]ClassifyFunc
+}
+
+var builtinClassifier = &Classifier{useBuiltins: true}
+
+// DefaultClassifier returns a new Classifier pre-populated with agsh's built-in
+// command classification tables. Call Set or SetFunc to extend or override entries.
+func DefaultClassifier() *Classifier {
+	return &Classifier{useBuiltins: true}
+}
+
+// NewClassifier returns an empty Classifier with no built-in command tables.
+func NewClassifier() *Classifier {
+	return &Classifier{useBuiltins: false}
+}
+
+// Clone returns an independent copy of c that can be customized without affecting c.
+func (c *Classifier) Clone() *Classifier {
+	if c == nil {
+		return DefaultClassifier()
+	}
+	cp := &Classifier{useBuiltins: c.useBuiltins}
+	if len(c.categories) > 0 {
+		cp.categories = make(map[string]CommandCategory, len(c.categories))
+		for k, v := range c.categories {
+			cp.categories[k] = v
+		}
+	}
+	if len(c.funcs) > 0 {
+		cp.funcs = make(map[string]ClassifyFunc, len(c.funcs))
+		for k, v := range c.funcs {
+			cp.funcs[k] = v
+		}
+	}
+	return cp
+}
+
+// Set assigns a static CommandCategory to cmd (matched by command basename),
+// overriding any built-in classification for cmd.
+func (c *Classifier) Set(cmd string, cat CommandCategory) *Classifier {
+	if c == nil || cmd == "" {
+		return c
+	}
+	if c.categories == nil {
+		c.categories = make(map[string]CommandCategory)
+	}
+	c.categories[commandBaseName(cmd)] = cat
+	return c
+}
+
+// SetFunc registers an argument-aware classifier for cmd (matched by command basename).
+// Custom functions take precedence over static Set mappings and built-in tables.
+func (c *Classifier) SetFunc(cmd string, fn ClassifyFunc) *Classifier {
+	if c == nil || cmd == "" {
+		return c
+	}
+	name := commandBaseName(cmd)
+	if fn == nil {
+		delete(c.funcs, name)
+		return c
+	}
+	if c.funcs == nil {
+		c.funcs = make(map[string]ClassifyFunc)
+	}
+	c.funcs[name] = fn
+	return c
+}
+
+// Classify performs a semantic classification of an already-expanded argv slice.
+func (c *Classifier) Classify(argv []string) (CommandCategory, string) {
 	if len(argv) == 0 || argv[0] == "" {
 		return CategoryUnknown, "empty command"
+	}
+	if c == nil {
+		c = builtinClassifier
 	}
 
 	name := commandBaseName(argv[0])
 	args := argv[1:]
 
+	if len(c.funcs) > 0 {
+		if fn, ok := c.funcs[name]; ok {
+			if cat, reason, matched := fn(args); matched {
+				if reason == "" {
+					reason = defaultCategoryReason(cat)
+				}
+				return cat, reason
+			}
+		}
+	}
+
+	if len(c.categories) > 0 {
+		if cat, ok := c.categories[name]; ok {
+			return cat, defaultCategoryReason(cat)
+		}
+	}
+
+	if c.useBuiltins {
+		return classifyBuiltin(name, args)
+	}
+	return CategoryUnknown, "unclassified command"
+}
+
+func (c *Classifier) isAlwaysReadOnly(cmd string) bool {
+	if c == nil {
+		c = builtinClassifier
+	}
+	name := commandBaseName(cmd)
+	if len(c.funcs) > 0 {
+		if _, ok := c.funcs[name]; ok {
+			return false
+		}
+	}
+	if len(c.categories) > 0 {
+		if cat, ok := c.categories[name]; ok {
+			return cat == CategoryReadOnly
+		}
+	}
+	if c.useBuiltins {
+		_, ok := alwaysReadOnlyCommands[name]
+		return ok
+	}
+	return false
+}
+
+func defaultCategoryReason(cat CommandCategory) string {
+	switch cat {
+	case CategoryReadOnly:
+		return "read-only command"
+	case CategoryMutating:
+		return "mutating command"
+	case CategoryDestructive:
+		return "destructive command"
+	case CategoryNetwork:
+		return "network command"
+	case CategoryExecWrapper:
+		return "command wrapper or interpreter"
+	default:
+		return "unclassified command"
+	}
+}
+
+func classifyBuiltin(name string, args []string) (CommandCategory, string) {
 	if _, ok := destructiveCommands[name]; ok {
 		return CategoryDestructive, "destructive command"
 	}
@@ -34,6 +182,12 @@ func ClassifyCommand(argv []string) (CommandCategory, string) {
 	}
 
 	return CategoryUnknown, "unclassified command"
+}
+
+// ClassifyCommand performs a zero-allocation semantic classification of an already-expanded
+// argv slice using the built-in command tables.
+func ClassifyCommand(argv []string) (CommandCategory, string) {
+	return builtinClassifier.Classify(argv)
 }
 
 // ApprovalScope returns a coarse session-level approval key (e.g. "git commit", "go test")

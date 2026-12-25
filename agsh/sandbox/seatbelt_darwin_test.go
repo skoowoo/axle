@@ -11,7 +11,7 @@ import (
 )
 
 func TestSeatbeltKernelEnforcement(t *testing.T) {
-	sb := NewSeatbelt()
+	sb := Seatbelt{}
 	caps := sb.Capabilities()
 	if !caps.Available || !caps.Enforcing {
 		t.Skipf("skipping live Seatbelt kernel test (not enforcing in current environment: %s)", caps.Detail)
@@ -30,13 +30,14 @@ func TestSeatbeltKernelEnforcement(t *testing.T) {
 	}
 
 	prof := Profile{
-		WorkspaceRoot:   ws,
-		Dir:             ws,
-		AllowWrite:      true,
-		RestrictReads:   false,
-		DeniedReadPaths: []string{secretDir},
-		ProtectGitHooks: true,
-		Network:         NetworkNone,
+		WorkspaceRoot:    ws,
+		Dir:              ws,
+		AllowWrite:       true,
+		DenyTempWrite:    true, // explicitly verify workspace-only write containment
+		RestrictReads:    false,
+		DeniedReadPaths:  []string{secretDir},
+		DeniedWritePaths: []string{gitHooksDir, filepath.Join(ws, ".git", "config")},
+		Network:          NetworkNone,
 	}
 
 	runSandboxed := func(bin string, args ...string) ([]byte, error) {

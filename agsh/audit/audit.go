@@ -18,7 +18,6 @@ const (
 	KindRunStart  Kind = "run_start"
 	KindRunEnd    Kind = "run_end"
 	KindExec      Kind = "exec"
-	KindBuiltin   Kind = "builtin"
 	KindFileOpen  Kind = "file_open"
 	KindFileStat  Kind = "file_stat"
 	KindDirChange Kind = "dir_change"
@@ -43,9 +42,8 @@ type Event struct {
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	DurationMs  int64  `json:"duration_ms,omitempty"`
 	Truncated   bool   `json:"truncated,omitempty"`
-	Artifact    string `json:"artifact,omitempty"`
-	Sandbox     string `json:"sandbox,omitempty"`
-	ScrubbedEnv int    `json:"scrubbed_env,omitempty"`
+	Artifact   string `json:"artifact,omitempty"`
+	Sandbox    string `json:"sandbox,omitempty"`
 }
 
 // Sink receives structured audit events. Implementations must be safe for

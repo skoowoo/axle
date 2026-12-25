@@ -9,34 +9,29 @@ import (
 	"sync"
 	"time"
 
-	agshaudit "github.com/skoowoo/agsh/audit"
-	agshoutput "github.com/skoowoo/agsh/output"
-	agshpolicy "github.com/skoowoo/agsh/policy"
-	agshrt "github.com/skoowoo/agsh/runtime"
-	agshsandbox "github.com/skoowoo/agsh/sandbox"
+	"github.com/skoowoo/axle/agsh"
 )
 
 // AgshConfig configures the agsh shell execution engine inside axle.
 type AgshConfig struct {
-	DefaultCwd             string
-	ExtraWritableDirs      []string
-	Mode                   agshpolicy.Mode   // defaults to ModeSafe when ModeSet is false and ReadOnly is false
-	ModeSet                bool              // true when Mode was explicitly configured
-	ReadOnly               bool              // convenience shorthand for ModeReadOnly
-	Rules                  []agshpolicy.Rule // optional explicit command prefix rules
-	Approver               agshrt.Approver   // handles runtime policy.Ask verdicts (defaults to DenyApprover)
-	RestrictReads          bool
-	Sandbox                string // "auto" (default) | "strict" | "seatbelt" | "landlock" | "off"
-	Network                string // "" (auto: "none" when ReadOnly else "all") | "none" | "localhost" | "all"
-	DisableProtectGitHooks bool
-	ScrubEnv               bool
-	PassEnv                []string
-	BaseEnv                []string
-	DefaultTimeout         time.Duration
-	OutputLimit            int
-	ArtifactDir            string
-	AuditLog               string
-	Stateful               bool
+	DefaultCwd        string
+	ExtraWritableDirs []string
+	Mode              agsh.Mode   // defaults to ModeSafe when ModeSet is false and ReadOnly is false
+	ModeSet           bool        // true when Mode was explicitly configured
+	ReadOnly          bool        // convenience shorthand for ModeReadOnly
+	Rules             []agsh.Rule // optional explicit command prefix rules
+	Approver          agsh.Approver
+	RestrictReads     bool
+	Sandbox         string // "auto" (default) | "strict" | "seatbelt" | "landlock" | "off"
+	Network         string // "" (auto: "none" when ReadOnly else "all") | "none" | "localhost" | "all"
+	ScrubEnv        bool
+	PassEnv         []string
+	BaseEnv           []string
+	DefaultTimeout    time.Duration
+	OutputLimit       int
+	ArtifactDir       string
+	AuditLog          string
+	Stateful          bool
 }
 
 // AgshExec is axle's built-in env.Exec powered by the independent agsh
@@ -45,16 +40,16 @@ type AgshConfig struct {
 type AgshExec struct {
 	cfg       AgshConfig
 	cwd       string
-	pol       agshpolicy.Engine
-	pathGuard *agshpolicy.PathGuard
-	osSandbox agshsandbox.Sandbox
-	netMode   agshsandbox.NetworkMode
-	approver  agshrt.Approver
-	auditSink agshaudit.Sink
-	outCfg    agshoutput.BudgetConfig
+	pol       agsh.PolicyEngine
+	pathGuard *agsh.PathGuard
+	osSandbox agsh.Sandbox
+	netMode   agsh.NetworkMode
+	approver  agsh.Approver
+	auditSink agsh.AuditSink
+	outCfg    agsh.OutputConfig
 
 	statefulMu sync.Mutex
-	statefulSh *agshrt.Shell
+	statefulSh *agsh.Shell
 }
 
 // NewAgshExec validates cfg and pre-compiles policy, PathGuard, and OS sandbox
@@ -78,46 +73,46 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	if sbName == "" {
 		sbName = "auto"
 	}
-	sb, err := agshsandbox.Resolve(sbName)
+	sb, err := agsh.ResolveSandbox(sbName)
 	if err != nil {
 		return nil, fmt.Errorf("agsh exec: %w", err)
 	}
 
-	mode := agshpolicy.ModeSafe
+	mode := agsh.ModeSafe
 	if cfg.ReadOnly {
-		mode = agshpolicy.ModeReadOnly
+		mode = agsh.ModeReadOnly
 	} else if cfg.ModeSet {
 		mode = cfg.Mode
 	}
 
-	var netMode agshsandbox.NetworkMode
+	var netMode agsh.NetworkMode
 	if strings.TrimSpace(cfg.Network) != "" {
-		nm, ok := agshsandbox.ParseNetworkMode(cfg.Network)
+		nm, ok := agsh.ParseNetworkMode(cfg.Network)
 		if !ok {
 			return nil, fmt.Errorf("agsh exec: invalid network mode %q", cfg.Network)
 		}
 		netMode = nm
-	} else if mode == agshpolicy.ModeReadOnly {
-		netMode = agshsandbox.NetworkNone
+	} else if mode == agsh.ModeReadOnly {
+		netMode = agsh.NetworkNone
 	} else {
-		netMode = agshsandbox.NetworkAll
+		netMode = agsh.NetworkAll
 	}
 
-	pg := agshpolicy.NewPathGuard(agshpolicy.PathGuardConfig{
+	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
 		Root:          absCwd,
 		RestrictReads: cfg.RestrictReads,
 		WritableExtra: cfg.ExtraWritableDirs,
 	})
 
-	pol := agshpolicy.NewEngine(agshpolicy.Config{
+	pol := agsh.NewEngine(agsh.PolicyConfig{
 		Mode:      mode,
 		Rules:     cfg.Rules,
 		PathGuard: pg,
 	})
 
-	var sink agshaudit.Sink = agshaudit.NopSink{}
+	var sink agsh.AuditSink
 	if strings.TrimSpace(cfg.AuditLog) != "" {
-		s, err := agshaudit.OpenJSONLFile(cfg.AuditLog)
+		s, err := agsh.OpenAuditFile(cfg.AuditLog)
 		if err != nil {
 			return nil, fmt.Errorf("agsh exec: open audit log: %w", err)
 		}
@@ -128,13 +123,9 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	if limit <= 0 {
 		limit = defaultExecOutputLimit
 	}
-	head := limit / 2
-	tail := limit - head
-	outCfg := agshoutput.BudgetConfig{
-		HeadBytes:   head,
-		TailBytes:   tail,
+	outCfg := agsh.OutputConfig{
+		MaxBytes:    limit,
 		ArtifactDir: cfg.ArtifactDir,
-		SpillToFile: true,
 		Sanitize:    true,
 	}
 
@@ -156,9 +147,9 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 }
 
 // SandboxCapabilities reports the resolved OS sandbox capabilities backing this executor.
-func (a *AgshExec) SandboxCapabilities() agshsandbox.Capabilities {
+func (a *AgshExec) SandboxCapabilities() agsh.Capabilities {
 	if a == nil || a.osSandbox == nil {
-		return agshsandbox.Noop{}.Capabilities()
+		return agsh.NoopSandbox{}.Capabilities()
 	}
 	return a.osSandbox.Capabilities()
 }
@@ -195,7 +186,7 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	}
 
 	var (
-		sh  *agshrt.Shell
+		sh  *agsh.Shell
 		err error
 	)
 	if a.cfg.Stateful && strings.TrimSpace(req.Cwd) == "" && len(req.Env) == 0 {
@@ -250,7 +241,7 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	return out, nil
 }
 
-func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration) (*agshrt.Shell, error) {
+func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration) (*agsh.Shell, error) {
 	var env []string
 	switch {
 	case len(a.cfg.BaseEnv) > 0 && len(extraEnv) > 0:
@@ -266,21 +257,21 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 		env = a.cfg.BaseEnv
 	}
 
-	netMode := a.netMode
-	return agshrt.New(agshrt.Config{
-		Dir:                    dir,
-		Env:                    env,
-		Policy:                 a.pol,
-		PathGuard:              a.pathGuard,
-		Approver:               a.approver,
-		Sandbox:                a.osSandbox,
-		NetworkMode:            &netMode,
-		WritablePaths:          a.cfg.ExtraWritableDirs,
-		DisableProtectGitHooks: a.cfg.DisableProtectGitHooks,
-		ScrubEnv:               a.cfg.ScrubEnv,
-		PassEnv:                a.cfg.PassEnv,
-		Audit:                  a.auditSink,
-		Output:                 a.outCfg,
-		Timeout:                timeout,
+	return agsh.New(agsh.Config{
+		Dir:      dir,
+		Policy:   a.pol,
+		Approver: a.approver,
+		Env: agsh.EnvConfig{
+			Base:          env,
+			DenySensitive: a.cfg.ScrubEnv,
+			Allow:         a.cfg.PassEnv,
+		},
+		Sandbox: agsh.SandboxConfig{
+			Backend: a.osSandbox,
+			Network: a.netMode,
+		},
+		Audit:   a.auditSink,
+		Output:  a.outCfg,
+		Timeout: timeout,
 	})
 }

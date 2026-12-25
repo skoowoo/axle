@@ -16,9 +16,9 @@ import (
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 
-	"github.com/skoowoo/agsh/audit"
-	"github.com/skoowoo/agsh/policy"
-	"github.com/skoowoo/agsh/sandbox"
+	"github.com/skoowoo/axle/agsh/audit"
+	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 // runMetaKey attaches per-Run metadata (runID) to the execution context.
@@ -51,9 +51,9 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 
 	switch cmd {
 	case "cd", "pushd":
-		if s.pathGuard != nil && s.pathGuard.Root() != "" {
+		if pg := s.currentPathGuard(); pg != nil {
 			target := resolveCDTarget(hc, args[1:])
-			if act, reason := s.pathGuard.CheckDirChange(target); act != policy.Allow {
+			if act, reason := pg.CheckDirChange(target); act != policy.Allow {
 				dec := policy.Decision{Action: act, Reason: reason, Rule: "path_guard"}
 				s.logAudit(ctx, audit.Event{
 					Kind:   audit.KindDirChange,
@@ -248,7 +248,7 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = hc.Stderr
 
-	configureProcessGroup(cmd, s.killGrace)
+	configureProcessGroup(cmd, defaultKillGrace)
 
 	if s.sandbox != nil {
 		prof := s.buildSandboxProfile(hc.Dir, envList)
@@ -277,22 +277,29 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	return interp.ExitStatus(126)
 }
 
-func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
-	prof := sandbox.Profile{
-		Dir:             dir,
-		Env:             env,
-		ProtectGitHooks: s.protectGitHooks,
-		Network:         s.networkMode,
-	}
-	if s.pathGuard != nil {
-		prof.WorkspaceRoot = s.pathGuard.Root()
-		prof.RestrictReads = s.pathGuard.RestrictReads()
-		if extra := s.pathGuard.WritableExtra(); len(extra) > 0 {
-			prof.WritablePaths = append(prof.WritablePaths, extra...)
+func (s *Shell) currentPathGuard() *policy.PathGuard {
+	if eng, ok := s.policy.(*policy.DefaultEngine); ok {
+		if pg := eng.PathGuard(); pg != nil {
+			return pg
 		}
 	}
-	if len(s.writablePaths) > 0 {
-		prof.WritablePaths = append(prof.WritablePaths, s.writablePaths...)
+	return s.pathGuard
+}
+
+func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
+	prof := sandbox.Profile{
+		Dir:           dir,
+		Env:           env,
+		DenyTempWrite: s.denyTempWrite,
+		Network:       s.networkMode,
+	}
+	if pg := s.currentPathGuard(); pg != nil {
+		prof.WorkspaceRoot = pg.Root()
+		prof.RestrictReads = pg.RestrictReads()
+		prof.ReadablePaths = pg.ReadablePaths()
+		prof.WritablePaths = pg.WritablePaths()
+		prof.DeniedReadPaths = pg.DeniedReadPaths()
+		prof.DeniedWritePaths = pg.DeniedWritePaths()
 	}
 	if eng, ok := s.policy.(*policy.DefaultEngine); ok {
 		prof.AllowWrite = eng.Mode() != policy.ModeReadOnly

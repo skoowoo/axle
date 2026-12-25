@@ -1,0 +1,143 @@
+package agsh_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/skoowoo/axle/agsh"
+)
+
+func TestSingleImportIntegration(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. Custom classifier + PathGuard + Engine + dynamic allow/deny.
+	cls := agsh.DefaultClassifier().Clone()
+	cls.Set("myinfo", agsh.CategoryReadOnly)
+
+	eng := agsh.NewEngine(agsh.PolicyConfig{
+		Mode:       agsh.ModeSafe,
+		Classifier: cls,
+		PathGuard: agsh.NewPathGuard(agsh.PathGuardConfig{
+			Root:        ws,
+			DeniedPaths: agsh.DefaultSensitivePaths(),
+		}),
+	}).Deny("rm -rf *")
+
+	// 2. Approver that remembers approved session scopes via eng.Allow(...).
+	var approvals int
+	approver := agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
+		approvals++
+		if req.Kind == "command" && len(req.Argv) > 0 && req.Argv[0] == "touch" {
+			if req.Decision.Scope != "" {
+				eng.Allow(req.Decision.Scope)
+			}
+			return true, nil
+		}
+		return false, nil
+	})
+
+	// 3. Builtin + Audit + Live streaming + Output budget.
+	reg := agsh.NewBuiltinRegistry()
+	reg.Register("myinfo", func(_ context.Context, io agsh.BuiltinIO, _ []string) (uint8, error) {
+		fmt.Fprintln(io.Stdout, "ok-from-builtin")
+		return 0, nil
+	})
+
+	var audited int
+	var live bytes.Buffer
+	sb, err := agsh.ResolveSandbox("off")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sh, err := agsh.New(agsh.Config{
+		SessionID: "dx-test",
+		Dir:       ws,
+		Policy:    eng,
+		Approver:  approver,
+		Sandbox: agsh.SandboxConfig{
+			Backend: sb,
+			Network: agsh.NetworkAll,
+		},
+		Builtins: reg,
+		Audit: agsh.AuditFunc(func(_ agsh.AuditEvent) {
+			audited++
+		}),
+		Output: agsh.OutputConfig{
+			MaxBytes:    256,
+			ArtifactDir: filepath.Join(ws, "artifacts"),
+			Sanitize:    true,
+		},
+		StreamStdout: &live,
+	})
+	if err != nil {
+		t.Fatalf("agsh.New: %v", err)
+	}
+	defer sh.Close()
+
+	// Static explain reflects custom classifier & deny rules.
+	exp := sh.Explain("myinfo && rm -rf tmp")
+	if exp.Overall != agsh.Deny {
+		t.Fatalf("expected explain Deny, got %s", exp.Overall)
+	}
+
+	// Custom readonly builtin runs directly and mirrors to live stdout.
+	r1 := sh.Run(context.Background(), "myinfo")
+	if r1.ExitCode != 0 || strings.TrimSpace(r1.Stdout.Text) != "ok-from-builtin" {
+		t.Fatalf("builtin failed: %+v", r1)
+	}
+	if !strings.Contains(live.String(), "ok-from-builtin") {
+		t.Fatalf("expected live stream to contain output, got %q", live.String())
+	}
+
+	// First `touch` asks Approver once and caches scope; second `touch` runs without asking again.
+	r2 := sh.Run(context.Background(), "touch a.txt")
+	r3 := sh.Run(context.Background(), "touch b.txt")
+	if r2.ExitCode != 0 || r3.ExitCode != 0 {
+		t.Fatalf("touch runs failed: r2=%+v r3=%+v", r2, r3)
+	}
+	if approvals != 1 {
+		t.Fatalf("expected 1 approval (second cached via eng.Allow), got %d", approvals)
+	}
+	if audited == 0 {
+		t.Fatalf("expected audit events to be recorded")
+	}
+}
+
+func TestSDKLoadConfigFile(t *testing.T) {
+	ws := t.TempDir()
+	raw := []byte(`{
+		"mode": "safe",
+		"command": { "allow": ["touch"], "deny_categories": ["destructive"] },
+		"path": { "root": ".", "deny_write": [".git/hooks"] },
+		"env": { "non_interactive": true, "deny_sensitive": true, "deny": ["CORP_*"], "allow": ["CORP_OK"], "set": { "APP_ENV": "test" } },
+		"sandbox": { "backend": "off" },
+		"output": { "max_bytes": 1024, "sanitize": true }
+	}`)
+
+	fc, err := agsh.ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg, eng, err := fc.BuildConfig(ws, "")
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+	// SDK callers can further customize the loaded engine dynamically.
+	eng.Allow("mkdir")
+
+	sh, err := agsh.New(cfg)
+	if err != nil {
+		t.Fatalf("agsh.New: %v", err)
+	}
+	defer sh.Close()
+
+	res := sh.Run(context.Background(), `mkdir sub && echo "$APP_ENV|$GIT_PAGER"`)
+	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout.Text) != "test|cat" {
+		t.Fatalf("unexpected run result: %+v", res)
+	}
+}

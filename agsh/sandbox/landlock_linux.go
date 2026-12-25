@@ -60,11 +60,6 @@ type Landlock struct {
 	TrampolinePath string
 }
 
-// NewLandlock returns a Linux Landlock sandbox backend.
-func NewLandlock() Sandbox {
-	return Landlock{}
-}
-
 // Auto selects Landlock on Linux if the host kernel supports it, otherwise Noop.
 func Auto() Sandbox {
 	sb := Landlock{}
@@ -129,8 +124,8 @@ func (l Landlock) WrapCommand(ctx context.Context, cmd *exec.Cmd, profile Profil
 		}
 	}
 
-	spec := BuildLandlockSpec(profile)
-	encoded, err := EncodeLandlockSpec(spec)
+	spec := buildLandlockSpec(profile)
+	encoded, err := encodeLandlockSpec(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +137,7 @@ func (l Landlock) WrapCommand(ctx context.Context, cmd *exec.Cmd, profile Profil
 
 	// <exe> __agsh_landlock_exec <encoded-spec> -- <targetPath> <argv0> <argv1...>
 	wrappedArgs := make([]string, 0, 5+len(cmd.Args))
-	wrappedArgs = append(wrappedArgs, TrampolineArg, encoded, "--", targetPath)
+	wrappedArgs = append(wrappedArgs, trampolineArg, encoded, "--", targetPath)
 	if len(cmd.Args) > 0 {
 		wrappedArgs = append(wrappedArgs, cmd.Args...)
 	} else {
@@ -166,10 +161,10 @@ func (l Landlock) WrapCommand(ctx context.Context, cmd *exec.Cmd, profile Profil
 // into the current process and calls syscall.Exec to replace itself with the
 // target command (never returning on success).
 func MaybeRunTrampoline() {
-	if len(os.Args) < 6 || os.Args[1] != TrampolineArg || os.Args[3] != "--" {
+	if len(os.Args) < 6 || os.Args[1] != trampolineArg || os.Args[3] != "--" {
 		return
 	}
-	spec, err := DecodeLandlockSpec(os.Args[2])
+	spec, err := decodeLandlockSpec(os.Args[2])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agsh landlock: decode spec: %v\n", err)
 		os.Exit(126)
@@ -188,7 +183,7 @@ func MaybeRunTrampoline() {
 	}
 }
 
-func applyLandlock(spec LandlockSpec) error {
+func applyLandlock(spec landlockSpec) error {
 	abi, err := probeLandlockABI()
 	if err != nil || abi <= 0 {
 		return fmt.Errorf("landlock unsupported: %w", err)

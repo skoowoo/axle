@@ -9,8 +9,7 @@ import (
 	"testing"
 	"time"
 
-	agshpolicy "github.com/skoowoo/agsh/policy"
-	agshrt "github.com/skoowoo/agsh/runtime"
+	"github.com/skoowoo/axle/agsh"
 )
 
 func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
@@ -63,9 +62,9 @@ func TestAgshExecModeSafeApprover(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agshpolicy.ModeSafe,
+		Mode:       agsh.ModeSafe,
 		ModeSet:    true,
-		Approver: agshrt.ApproverFunc(func(_ context.Context, req agshrt.ApprovalRequest) (bool, error) {
+		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
 			asked = append(asked, append([]string(nil), req.Argv...))
 			return len(req.Argv) > 0 && req.Argv[0] == "touch", nil
 		}),
@@ -91,7 +90,7 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd:  ws,
-		Mode:        agshpolicy.ModeBypass,
+		Mode:        agsh.ModeBypass,
 		ModeSet:     true,
 		OutputLimit: 256,
 		ArtifactDir: filepath.Join(ws, "artifacts"),
@@ -135,7 +134,7 @@ func TestAgshExecStatefulMode(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agshpolicy.ModeBypass,
+		Mode:       agsh.ModeBypass,
 		ModeSet:    true,
 		Stateful:   true,
 	})

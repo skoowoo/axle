@@ -3,6 +3,8 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 )
 
@@ -150,6 +152,18 @@ func TestPathGuardSymlinkAndBounds(t *testing.T) {
 	if act, _ := pg.CheckDirChange(ws); act != Allow {
 		t.Fatalf("cd to root must be allowed")
 	}
+
+	// Default PathGuard does not hardcode sensitive path denials unless opted in.
+	permissivePG := NewPathGuard(PathGuardConfig{Root: ws})
+	if len(permissivePG.DeniedPaths()) != 0 {
+		t.Fatalf("expected zero default denied paths, got %v", permissivePG.DeniedPaths())
+	}
+	if defaults := DefaultSensitivePaths(); len(defaults) > 0 {
+		strictPG := NewPathGuard(PathGuardConfig{Root: ws, DeniedPaths: defaults})
+		if act, _ := strictPG.Check(filepath.Join(defaults[0], "id_rsa"), FileRead); act != Deny {
+			t.Fatalf("expected opt-in DefaultSensitivePaths to deny read of %s", defaults[0])
+		}
+	}
 }
 
 func TestExplainFastPathEquivalence(t *testing.T) {
@@ -199,5 +213,222 @@ func TestExplainFastPathEquivalence(t *testing.T) {
 	expWrite := Explain(eng, "echo hi > out.txt", "/tmp")
 	if expWrite.Overall != Deny {
 		t.Fatalf("readonly explain of write redirect should be Deny, got %s", expWrite.Overall)
+	}
+}
+
+func TestClassifierCustomAndClone(t *testing.T) {
+	cls := DefaultClassifier().Clone()
+	cls.Set("mycli", CategoryReadOnly).
+		Set("ls", CategoryMutating).
+		SetFunc("myctl", func(args []string) (CommandCategory, string, bool) {
+			if len(args) > 0 && args[0] == "get" {
+				return CategoryReadOnly, "myctl read-only", true
+			}
+			if len(args) > 0 && args[0] == "delete" {
+				return CategoryDestructive, "myctl delete", true
+			}
+			return CategoryUnknown, "", false
+		})
+
+	if cat, _ := cls.Classify([]string{"/usr/local/bin/mycli", "status"}); cat != CategoryReadOnly {
+		t.Fatalf("mycli = %s, want readonly", cat)
+	}
+	if cat, _ := cls.Classify([]string{"ls", "-la"}); cat != CategoryMutating {
+		t.Fatalf("overridden ls = %s, want mutating", cat)
+	}
+	if cat, _ := cls.Classify([]string{"myctl", "get", "pods"}); cat != CategoryReadOnly {
+		t.Fatalf("myctl get = %s, want readonly", cat)
+	}
+	if cat, _ := cls.Classify([]string{"myctl", "delete", "pod"}); cat != CategoryDestructive {
+		t.Fatalf("myctl delete = %s, want destructive", cat)
+	}
+	// Built-in global classifier must remain unaffected.
+	if cat, _ := ClassifyCommand([]string{"ls", "-la"}); cat != CategoryReadOnly {
+		t.Fatalf("builtin ls mutated: got %s", cat)
+	}
+
+	// Empty classifier has no builtins.
+	empty := NewClassifier().Set("onlyread", CategoryReadOnly)
+	if cat, _ := empty.Classify([]string{"ls"}); cat != CategoryUnknown {
+		t.Fatalf("empty classifier ls = %s, want unknown", cat)
+	}
+	if cat, _ := empty.Classify([]string{"onlyread"}); cat != CategoryReadOnly {
+		t.Fatalf("empty classifier onlyread = %s, want readonly", cat)
+	}
+
+	// Engine clones classifier so later mutations do not affect it.
+	eng := NewEngine(Config{Mode: ModeReadOnly, Classifier: cls})
+	cls.Set("mycli", CategoryDestructive)
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"mycli"}}); d.Action != Allow {
+		t.Fatalf("engine should use cloned classifier, got %+v", d)
+	}
+
+	// Explain honors engine's custom classifier for dynamic args.
+	if exp := Explain(eng, "mycli $ARG", "/tmp"); exp.Overall != Allow {
+		t.Fatalf("static readonly mycli with dynamic arg should be Allow, got %s", exp.Overall)
+	}
+	if exp := Explain(eng, "myctl get $ARG", "/tmp"); exp.Overall != Ask {
+		t.Fatalf("func-classified myctl with dynamic arg should degrade to Ask, got %s", exp.Overall)
+	}
+}
+
+func TestRuleCategoryAndMatch(t *testing.T) {
+	eng := NewEngine(Config{
+		Mode: ModeSafe,
+		Rules: []Rule{
+			{
+				Name:     "no-destructive",
+				Action:   Deny,
+				Category: CategoryDestructive,
+				Reason:   "destructive commands blocked",
+			},
+			{
+				Name:   "curl-get-only",
+				Action: Allow,
+				Prefix: "curl",
+				Match: func(req CommandRequest) bool {
+					return !slices.Contains(req.Argv[1:], "-X")
+				},
+			},
+		},
+	})
+
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"rm", "-rf", "tmp"}}); d.Action != Deny || d.Rule != "no-destructive" {
+		t.Fatalf("destructive category rule failed: %+v", d)
+	}
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"curl", "https://example.com"}}); d.Action != Allow || d.Rule != "curl-get-only" {
+		t.Fatalf("curl GET should be allowed: %+v", d)
+	}
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"curl", "-X", "POST", "https://example.com"}}); d.Action != Ask {
+		t.Fatalf("curl POST should fall through to Ask: %+v", d)
+	}
+}
+
+func TestDynamicEngineMutationsAndConcurrency(t *testing.T) {
+	eng := NewEngine(Config{Mode: ModeSafe})
+
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "./..."}}); d.Action != Ask {
+		t.Fatalf("before Allow, go test should be Ask, got %+v", d)
+	}
+
+	eng.Allow("go test")
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "./..."}}); d.Action != Allow {
+		t.Fatalf("after Allow, go test should be Allow, got %+v", d)
+	}
+
+	eng.Deny("go test -exec")
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "-exec", "sh"}}); d.Action != Deny {
+		t.Fatalf("Deny should override Allow, got %+v", d)
+	}
+
+	if !eng.RemoveRule("allow:go test") {
+		t.Fatalf("expected RemoveRule to remove allow:go test")
+	}
+	if eng.RemoveRule("nonexistent") {
+		t.Fatalf("expected RemoveRule(nonexistent) to return false")
+	}
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "./..."}}); d.Action != Ask {
+		t.Fatalf("after RemoveRule, go test should return to Ask, got %+v", d)
+	}
+
+	eng.SetMode(ModeReadOnly)
+	if eng.Mode() != ModeReadOnly {
+		t.Fatalf("SetMode failed: got %s", eng.Mode())
+	}
+	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test"}}); d.Action != Deny {
+		t.Fatalf("in readonly mode, go test should be Deny, got %+v", d)
+	}
+
+	// Concurrent reads and writes must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_ = eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "./..."}})
+				_ = eng.EvalFile(FileRequest{Path: "/tmp/a", Op: FileWrite})
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 50; j++ {
+			eng.Allow("go test")
+			eng.RemoveRule("allow:go test")
+			eng.SetMode(ModeSafe)
+			eng.SetMode(ModeReadOnly)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestPathGuardUnifiedRulesAndDynamicUpdates(t *testing.T) {
+	ws := t.TempDir()
+	docsDir := t.TempDir()
+	cacheDir := t.TempDir()
+
+	eng := NewEngine(Config{
+		Mode: ModeSafe,
+		PathGuard: NewPathGuard(PathGuardConfig{
+			Root:          ws,
+			RestrictReads: true,
+		}),
+	})
+
+	// 1. AllowRead grants read-only access outside Root without granting write access!
+	eng.AllowRead(docsDir)
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(docsDir, "guide.md"), Op: FileRead}); d.Action != Allow {
+		t.Fatalf("AllowRead should permit read: %+v", d)
+	}
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(docsDir, "guide.md"), Op: FileWrite}); d.Action != Deny {
+		t.Fatalf("AllowRead must NOT permit write: %+v", d)
+	}
+
+	// 2. DenyWrite blocks writes while still permitting reads (e.g. .git/hooks, .git/config).
+	eng.DenyWrite(".git/hooks", ".git/config")
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(ws, ".git", "hooks", "pre-commit"), Op: FileWrite}); d.Action != Deny {
+		t.Fatalf("DenyWrite must block .git/hooks write: %+v", d)
+	}
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(ws, ".git", "config"), Op: FileRead}); d.Action != Allow {
+		t.Fatalf("DenyWrite must still allow reading .git/config: %+v", d)
+	}
+
+	// 3. Explicit AllowWrite permits writes (even outside Root) and syncs to OS sandbox paths.
+	eng.AllowWrite(cacheDir)
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(cacheDir, "obj.a"), Op: FileWrite}); d.Action != Allow {
+		t.Fatalf("AllowWrite should permit write to cacheDir: %+v", d)
+	}
+
+	// 4. Glob AskWrite and Deny > Ask > Allow precedence.
+	eng.AskWrite(".env*")
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(ws, ".env.local"), Op: FileWrite}); d.Action != Ask {
+		t.Fatalf("AskWrite(.env*) should return Ask: %+v", d)
+	}
+	eng.DenyPath(filepath.Join(ws, ".env.prod"))
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(ws, ".env.prod"), Op: FileWrite}); d.Action != Deny {
+		t.Fatalf("DenyPath must override AskWrite: %+v", d)
+	}
+	if d := eng.EvalFile(FileRequest{Path: filepath.Join(ws, ".env.prod"), Op: FileRead}); d.Action != Deny {
+		t.Fatalf("DenyPath must block reads too: %+v", d)
+	}
+
+	// 5. Sandbox path getters separate readable/writable/denied-read/denied-write cleanly.
+	pg := eng.PathGuard()
+	if !slices.Contains(pg.ReadablePaths(), filepath.Clean(docsDir)) {
+		t.Fatalf("ReadablePaths missing docsDir: %v", pg.ReadablePaths())
+	}
+	if slices.Contains(pg.WritablePaths(), filepath.Clean(docsDir)) {
+		t.Fatalf("WritablePaths must not contain read-only docsDir: %v", pg.WritablePaths())
+	}
+	if !slices.Contains(pg.WritablePaths(), filepath.Clean(cacheDir)) {
+		t.Fatalf("WritablePaths missing cacheDir: %v", pg.WritablePaths())
+	}
+	if !slices.Contains(pg.DeniedWritePaths(), filepath.Join(ws, ".git", "hooks")) {
+		t.Fatalf("DeniedWritePaths missing .git/hooks: %v", pg.DeniedWritePaths())
+	}
+	if slices.Contains(pg.DeniedReadPaths(), filepath.Join(ws, ".git", "hooks")) {
+		t.Fatalf("DeniedReadPaths must not contain write-only deny .git/hooks: %v", pg.DeniedReadPaths())
 	}
 }

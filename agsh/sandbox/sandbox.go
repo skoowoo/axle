@@ -6,23 +6,22 @@ package sandbox
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 )
 
 // NetworkMode controls outbound/inbound network access for sandboxed child processes.
+// The zero value (NetworkAll) permits unrestricted network access.
 type NetworkMode uint8
 
 const (
-	// NetworkNone blocks all IP network access (default in safe/readonly/allowlist modes).
-	NetworkNone NetworkMode = iota
+	// NetworkAll permits unrestricted network access (default).
+	NetworkAll NetworkMode = iota
 	// NetworkLocalhost allows loopback (localhost / 127.0.0.1 / ::1) traffic only.
 	NetworkLocalhost
-	// NetworkAll permits unrestricted network access.
-	NetworkAll
+	// NetworkNone blocks all IP network access.
+	NetworkNone
 )
 
 func (m NetworkMode) String() string {
@@ -43,6 +42,17 @@ func (m NetworkMode) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + m.String() + `"`), nil
 }
 
+// UnmarshalJSON decodes a lowercase JSON string into NetworkMode.
+func (m *NetworkMode) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(string(data), `"`)
+	nm, ok := ParseNetworkMode(s)
+	if !ok {
+		return fmt.Errorf("invalid network mode %q", s)
+	}
+	*m = nm
+	return nil
+}
+
 // ParseNetworkMode parses "none", "localhost", or "all".
 func ParseNetworkMode(s string) (NetworkMode, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
@@ -59,15 +69,17 @@ func ParseNetworkMode(s string) (NetworkMode, bool) {
 
 // Profile describes the requested OS sandbox constraints for a child process.
 type Profile struct {
-	WorkspaceRoot   string
-	Dir             string
-	AllowWrite      bool
-	WritablePaths   []string
-	RestrictReads   bool
-	DeniedReadPaths []string
-	ProtectGitHooks bool
-	Network         NetworkMode
-	Env             []string
+	WorkspaceRoot    string
+	Dir              string
+	AllowWrite       bool
+	ReadablePaths    []string // extra readable paths when RestrictReads is true
+	WritablePaths    []string // extra writable paths when AllowWrite is true
+	DenyTempWrite    bool     // if false (default), AllowWrite also permits os.TempDir() / /tmp
+	RestrictReads    bool
+	DeniedReadPaths  []string // explicit read-denied paths
+	DeniedWritePaths []string // explicit write-denied paths (e.g. .git/hooks, .git/config)
+	Network          NetworkMode
+	Env              []string
 }
 
 // Capabilities advertises what an OS sandbox backend supports on the current host.
@@ -122,15 +134,14 @@ type DoctorReport struct {
 	Recommended       string         `json:"recommended"`
 	Active            Capabilities   `json:"active"`
 	Backends          []Capabilities `json:"backends"`
-	DeniedReadPaths   []string       `json:"denied_read_paths"`
 	ScrubEnvAvailable bool           `json:"scrub_env_available"`
 }
 
 // Doctor probes all known sandbox backends on the current host and produces a
 // structured diagnostic report.
 func Doctor() DoctorReport {
-	seatbeltCaps := NewSeatbelt().Capabilities()
-	landlockCaps := NewLandlock().Capabilities()
+	seatbeltCaps := Seatbelt{}.Capabilities()
+	landlockCaps := Landlock{}.Capabilities()
 	active := Auto().Capabilities()
 
 	return DoctorReport{
@@ -139,7 +150,6 @@ func Doctor() DoctorReport {
 		Recommended:       active.Name,
 		Active:            active,
 		Backends:          []Capabilities{seatbeltCaps, landlockCaps},
-		DeniedReadPaths:   DefaultDeniedReadPaths(),
 		ScrubEnvAvailable: true,
 	}
 }
@@ -165,14 +175,14 @@ func Resolve(name string) (Sandbox, error) {
 		}
 		return sb, nil
 	case "seatbelt":
-		sb := NewSeatbelt()
+		sb := Seatbelt{}
 		caps := sb.Capabilities()
 		if !caps.Available || !caps.Enforcing {
 			return nil, fmt.Errorf("seatbelt sandbox unavailable: %s", caps.Detail)
 		}
 		return sb, nil
 	case "landlock":
-		sb := NewLandlock()
+		sb := Landlock{}
 		caps := sb.Capabilities()
 		if !caps.Available || !caps.Enforcing {
 			return nil, fmt.Errorf("landlock sandbox unavailable: %s", caps.Detail)
@@ -181,33 +191,4 @@ func Resolve(name string) (Sandbox, error) {
 	default:
 		return nil, fmt.Errorf("unknown sandbox backend %q (want auto|strict|seatbelt|landlock|off)", name)
 	}
-}
-
-// DefaultDeniedReadPaths returns sensitive credential/key locations blocked by
-// OS sandboxes by default.
-func DefaultDeniedReadPaths() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil
-	}
-	rels := []string{
-		".ssh",
-		".gnupg",
-		".aws",
-		".kube",
-		".netrc",
-		".npmrc",
-		".pypirc",
-		".docker/config.json",
-		".config/gh",
-		".config/gcloud",
-	}
-	if runtime.GOOS == "darwin" {
-		rels = append(rels, "Library/Keychains")
-	}
-	out := make([]string, 0, len(rels))
-	for _, r := range rels {
-		out = append(out, filepath.Clean(filepath.Join(home, r)))
-	}
-	return out
 }

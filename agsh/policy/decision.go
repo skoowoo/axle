@@ -168,15 +168,28 @@ type CommandRequest struct {
 	Cwd  string
 }
 
-// FileOp describes the kind of filesystem access requested by the shell interpreter.
+// FileOp is a bitmask describing filesystem access operations.
 type FileOp uint8
 
 const (
-	FileRead FileOp = iota
+	FileRead FileOp = 1 << iota
 	FileWrite
 	FileReadDir
 	FileStat
+
+	// FileReadAny matches any read-like operation (read, readdir, stat).
+	FileReadAny = FileRead | FileReadDir | FileStat
+	// FileAny matches both read and write operations.
+	FileAny = FileReadAny | FileWrite
 )
+
+// Matches reports whether op covers target. A zero op matches any operation (FileAny).
+func (op FileOp) Matches(target FileOp) bool {
+	if op == 0 {
+		return true
+	}
+	return (op & target) != 0
+}
 
 func (op FileOp) String() string {
 	switch op {
@@ -188,6 +201,10 @@ func (op FileOp) String() string {
 		return "readdir"
 	case FileStat:
 		return "stat"
+	case FileReadAny:
+		return "read"
+	case 0, FileAny:
+		return "any"
 	default:
 		return "unknown"
 	}

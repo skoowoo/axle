@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/runtime"
-	agshpolicy "github.com/skoowoo/agsh/policy"
 )
 
 type Mode string
@@ -24,8 +24,8 @@ var readOnlyTools = map[string]bool{
 }
 
 var (
-	agshReadOnlyEngine = agshpolicy.NewEngine(agshpolicy.Config{Mode: agshpolicy.ModeReadOnly})
-	agshSafeEngine     = agshpolicy.NewEngine(agshpolicy.Config{Mode: agshpolicy.ModeSafe})
+	agshReadOnlyEngine = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeReadOnly})
+	agshSafeEngine     = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeSafe})
 )
 
 type modePolicy struct {
@@ -79,7 +79,7 @@ func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdi
 	if mode == ModeReadOnly {
 		eng = agshReadOnlyEngine
 	}
-	exp := agshpolicy.Explain(eng, cmd, "")
+	exp := agsh.Explain(eng, cmd, "")
 	if exp.ParseError != "" {
 		if mode == ModeReadOnly {
 			return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
@@ -88,9 +88,9 @@ func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdi
 	}
 
 	switch exp.Overall {
-	case agshpolicy.Allow:
+	case agsh.Allow:
 		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}
-	case agshpolicy.Deny:
+	case agsh.Deny:
 		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids bash command")}
 	default:
 		if mode == ModeReadOnly {
@@ -100,9 +100,9 @@ func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdi
 	}
 }
 
-func firstReason(exp agshpolicy.Explanation, fallback string) string {
+func firstReason(exp agsh.Explanation, fallback string) string {
 	for _, c := range exp.Commands {
-		if c.Decision.Action != agshpolicy.Allow && c.Decision.Reason != "" {
+		if c.Decision.Action != agsh.Allow && c.Decision.Reason != "" {
 			return c.Decision.Reason
 		}
 	}
@@ -135,7 +135,7 @@ func BashApprovalScopeFromInput(raw json.RawMessage) (key, label string, ok bool
 	if cmd == "" {
 		return "", "", false
 	}
-	exp := agshpolicy.Explain(agshSafeEngine, cmd, "")
+	exp := agsh.Explain(agshSafeEngine, cmd, "")
 	if exp.ParseError != "" || exp.HasDynamicCode || len(exp.Commands) == 0 {
 		return "", "", false
 	}
@@ -146,10 +146,10 @@ func BashApprovalScopeFromInput(raw json.RawMessage) (key, label string, ok bool
 	}
 	var scope string
 	for _, c := range exp.Commands {
-		if c.Decision.Category == agshpolicy.CategoryReadOnly {
+		if c.Decision.Category == agsh.CategoryReadOnly {
 			continue
 		}
-		s := agshpolicy.ApprovalScope(c.Argv)
+		s := agsh.ApprovalScope(c.Argv)
 		if s == "" {
 			return "", "", false
 		}

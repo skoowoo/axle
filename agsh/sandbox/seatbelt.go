@@ -2,16 +2,17 @@ package sandbox
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
 
-// CompileSeatbeltProfile generates a macOS Seatbelt (SBPL) policy string from p.
+// compileSeatbeltProfile generates a macOS Seatbelt (SBPL) policy string from p.
 // Pure and cross-platform so SBPL generation and escaping can be unit-tested on any OS.
 //
 // Seatbelt follows last-match-wins semantics: broad allows come first, and
 // explicit denies (sensitive reads, .git/hooks writes) come last so they always win.
-func CompileSeatbeltProfile(p Profile) (string, error) {
+func compileSeatbeltProfile(p Profile) (string, error) {
 	var sb strings.Builder
 	sb.Grow(2048)
 
@@ -54,6 +55,13 @@ func CompileSeatbeltProfile(p Profile) (string, error) {
 				}
 			}
 		}
+		for _, rp := range p.ReadablePaths {
+			for _, expanded := range expandPathVariants(rp) {
+				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
+					return "", err
+				}
+			}
+		}
 		for _, wp := range p.WritablePaths {
 			for _, expanded := range expandPathVariants(wp) {
 				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
@@ -63,20 +71,13 @@ func CompileSeatbeltProfile(p Profile) (string, error) {
 		}
 	}
 
-	// Always deny sensitive credential paths AFTER read allows (last-match-wins).
-	deniedReads := p.DeniedReadPaths
-	if deniedReads == nil {
-		deniedReads = DefaultDeniedReadPaths()
-	}
-	for _, dp := range deniedReads {
+	// Deny explicitly configured read-denied paths AFTER read allows (last-match-wins).
+	for _, dp := range p.DeniedReadPaths {
 		if dp == "" {
 			continue
 		}
 		for _, expanded := range expandPathVariants(dp) {
 			if err := writeSubpathRule(&sb, "deny", "file-read-data", expanded); err != nil {
-				return "", err
-			}
-			if err := writeSubpathRule(&sb, "deny", "file-write*", expanded); err != nil {
 				return "", err
 			}
 		}
@@ -98,13 +99,13 @@ func CompileSeatbeltProfile(p Profile) (string, error) {
 			}
 		}
 
-		// Protect .git/hooks and .git/config from persistence tampering by build/test scripts.
-		if p.ProtectGitHooks && p.WorkspaceRoot != "" {
-			for _, root := range expandPathVariants(p.WorkspaceRoot) {
-				if err := writeSubpathRule(&sb, "deny", "file-write*", filepath.Join(root, ".git", "hooks")); err != nil {
-					return "", err
-				}
-				if err := writeLiteralRule(&sb, "deny", "file-write*", filepath.Join(root, ".git", "config")); err != nil {
+		// Deny explicitly configured write-denied paths AFTER write allows (last-match-wins).
+		for _, dp := range p.DeniedWritePaths {
+			if dp == "" {
+				continue
+			}
+			for _, expanded := range expandPathVariants(dp) {
+				if err := writeSubpathRule(&sb, "deny", "file-write*", expanded); err != nil {
 					return "", err
 				}
 			}
@@ -145,6 +146,10 @@ func collectWritablePaths(p Profile) []string {
 	}
 
 	add(p.WorkspaceRoot)
+	if !p.DenyTempWrite {
+		add(os.TempDir())
+		add("/tmp")
+	}
 	for _, wp := range p.WritablePaths {
 		add(wp)
 	}

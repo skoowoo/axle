@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/agsh/audit"
-	"github.com/skoowoo/agsh/builtin"
-	"github.com/skoowoo/agsh/output"
-	"github.com/skoowoo/agsh/policy"
-	"github.com/skoowoo/agsh/sandbox"
+	"github.com/skoowoo/axle/agsh/audit"
+	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/output"
+	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 func newTestShell(t *testing.T, mode policy.Mode, dir string, extra ...func(*Config)) *Shell {
@@ -22,7 +22,6 @@ func newTestShell(t *testing.T, mode policy.Mode, dir string, extra ...func(*Con
 	cfg := Config{
 		SessionID: "test",
 		Dir:       dir,
-		PathGuard: pg,
 		Policy: policy.NewEngine(policy.Config{
 			Mode:      mode,
 			PathGuard: pg,
@@ -196,20 +195,34 @@ func TestBuiltinRegistryExtensionPoint(t *testing.T) {
 
 func TestNonInteractiveEnvAndTimeout(t *testing.T) {
 	ws := t.TempDir()
+
+	// Default (NonInteractive=false): does NOT inject CI=1 or override caller Env.
+	shDefault := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+		c.Env.Base = []string{"PATH=" + os.Getenv("PATH"), "TERM=xterm-256color"}
+	})
+	rDef := shDefault.Run(context.Background(), `echo "$CI|$TERM|$GIT_PAGER"`)
+	if strings.TrimSpace(rDef.Stdout.Text) != "|xterm-256color|" {
+		t.Fatalf("default config must not inject/override env: %q", rDef.Stdout.Text)
+	}
+
+	// Opt-in NonInteractive=true + Set: fills anti-hang defaults without injecting CI=1 or overwriting Base/Set.
 	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+		c.Env = EnvConfig{
+			Base:           []string{"PATH=" + os.Getenv("PATH"), "TERM=xterm-256color"},
+			Set:            map[string]string{"MY_APP": "agsh-test"},
+			NonInteractive: true,
+		}
 		c.Timeout = 200 * time.Millisecond
-		c.KillGrace = 50 * time.Millisecond
 	})
 
-	rEnv := sh.Run(context.Background(), `echo "$CI|$NO_COLOR|$GIT_PAGER|$AGSH"`)
-	if strings.TrimSpace(rEnv.Stdout.Text) != "1|1|cat|1" {
+	rEnv := sh.Run(context.Background(), `echo "$CI|$NO_COLOR|$GIT_PAGER|$TERM|$MY_APP"`)
+	if strings.TrimSpace(rEnv.Stdout.Text) != "|1|cat|xterm-256color|agsh-test" {
 		t.Fatalf("unexpected non-interactive env: %q", rEnv.Stdout.Text)
 	}
 
 	// Verify timeout kills sleeping external process cleanly.
 	bp := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
 		c.Timeout = 150 * time.Millisecond
-		c.KillGrace = 50 * time.Millisecond
 	})
 	start := time.Now()
 	rTimeout := bp.Run(context.Background(), `sleep 10`)
@@ -230,10 +243,8 @@ func TestOutputBudgetAndAuditEvents(t *testing.T) {
 	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
 		c.Audit = audit.FuncSink(func(e audit.Event) { events = append(events, e) })
 		c.Output = output.BudgetConfig{
-			HeadBytes:   64,
-			TailBytes:   64,
+			MaxBytes:    128,
 			ArtifactDir: artDir,
-			SpillToFile: true,
 			Sanitize:    true,
 		}
 	})
@@ -266,19 +277,26 @@ func (r *recordingSandbox) WrapCommand(_ context.Context, cmd *exec.Cmd, prof sa
 func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 	ws := t.TempDir()
 	rec := &recordingSandbox{}
-	netLocal := sandbox.NetworkLocalhost
 	var execEvents []audit.Event
 
 	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
-		c.Sandbox = rec
-		c.NetworkMode = &netLocal
-		c.ScrubEnv = true
-		c.PassEnv = []string{"KEEP_TOKEN"}
-		c.Env = []string{
-			"PATH=" + os.Getenv("PATH"),
-			"OPENAI_API_KEY=sk-secret",
-			"GITHUB_TOKEN=ghp-secret",
-			"KEEP_TOKEN=visible-ok",
+		c.Policy.(*policy.DefaultEngine).DenyWrite(".git/hooks", ".git/config")
+		c.Env = EnvConfig{
+			Base: []string{
+				"PATH=" + os.Getenv("PATH"),
+				"OPENAI_API_KEY=sk-secret",
+				"GITHUB_TOKEN=ghp-secret",
+				"CORP_INTERNAL_ID=internal-secret",
+				"CORP_PUBLIC=ok-public",
+				"KEEP_TOKEN=visible-ok",
+			},
+			DenySensitive: true,
+			Allow:         []string{"KEEP_TOKEN", "CORP_PUBLIC"},
+			Deny:          []string{"CORP_*"},
+		}
+		c.Sandbox = SandboxConfig{
+			Backend: rec,
+			Network: sandbox.NetworkLocalhost,
 		}
 		c.Audit = audit.FuncSink(func(e audit.Event) {
 			if e.Kind == audit.KindExec {
@@ -291,20 +309,34 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 	if res.ExitCode != 0 {
 		t.Fatalf("printenv failed: %+v", res)
 	}
-	if strings.Contains(res.Stdout.Text, "OPENAI_API_KEY") || strings.Contains(res.Stdout.Text, "GITHUB_TOKEN") {
-		t.Fatalf("sensitive env vars leaked to child process:\n%s", res.Stdout.Text)
+	if strings.Contains(res.Stdout.Text, "OPENAI_API_KEY") || strings.Contains(res.Stdout.Text, "GITHUB_TOKEN") || strings.Contains(res.Stdout.Text, "CORP_INTERNAL_ID") {
+		t.Fatalf("sensitive/denied env vars leaked to child process:\n%s", res.Stdout.Text)
 	}
-	if !strings.Contains(res.Stdout.Text, "KEEP_TOKEN=visible-ok") {
-		t.Fatalf("pass-through env var missing:\n%s", res.Stdout.Text)
+	if !strings.Contains(res.Stdout.Text, "KEEP_TOKEN=visible-ok") || !strings.Contains(res.Stdout.Text, "CORP_PUBLIC=ok-public") {
+		t.Fatalf("allowed env vars missing:\n%s", res.Stdout.Text)
 	}
 	if len(rec.profiles) != 1 {
 		t.Fatalf("expected 1 sandbox profile, got %d", len(rec.profiles))
 	}
 	p := rec.profiles[0]
-	if p.AllowWrite || p.Network != sandbox.NetworkLocalhost || !p.ProtectGitHooks || p.WorkspaceRoot != ws {
+	if p.AllowWrite || p.Network != sandbox.NetworkLocalhost || len(p.DeniedWritePaths) != 2 || p.WorkspaceRoot != ws {
 		t.Fatalf("unexpected sandbox profile: %+v", p)
 	}
 	if len(execEvents) != 1 || execEvents[0].Sandbox != "mock-sandbox" {
 		t.Fatalf("expected audit exec event with sandbox=mock-sandbox, got %+v", execEvents)
+	}
+
+	// Verify permissive defaults when optional hardening flags are unset.
+	recDefault := &recordingSandbox{}
+	shDefault := newTestShell(t, policy.ModeSafe, ws, func(c *Config) {
+		c.Sandbox = SandboxConfig{Backend: recDefault}
+	})
+	_ = shDefault.Run(context.Background(), `printenv`)
+	if len(recDefault.profiles) != 1 {
+		t.Fatalf("expected 1 default sandbox profile, got %d", len(recDefault.profiles))
+	}
+	dp := recDefault.profiles[0]
+	if dp.Network != sandbox.NetworkAll || dp.DenyTempWrite || len(dp.DeniedReadPaths) != 0 || len(dp.DeniedWritePaths) != 0 {
+		t.Fatalf("expected permissive default sandbox profile, got %+v", dp)
 	}
 }

@@ -12,16 +12,15 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/compact"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
-	agshpolicy "github.com/skoowoo/agsh/policy"
-	agshrt "github.com/skoowoo/agsh/runtime"
 )
 
 // Config is the host-facing assembly input for one Agent.
@@ -306,20 +305,20 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 		if delegateShellToAgsh {
 			switch cfg.Permission {
 			case permission.ModeReadOnly:
-				agCfg.Mode = agshpolicy.ModeReadOnly
+				agCfg.Mode = agsh.ModeReadOnly
 			case permission.ModeBypass:
-				agCfg.Mode = agshpolicy.ModeBypass
+				agCfg.Mode = agsh.ModeBypass
 			default:
-				agCfg.Mode = agshpolicy.ModeSafe
+				agCfg.Mode = agsh.ModeSafe
 			}
 		} else {
 			// When axle's tool-level policy/SuspendApprover has already gated the
 			// bash tool call, keep agsh's PathGuard + OS sandbox enforcing while
 			// mirroring ModeReadOnly for defense in depth.
 			if cfg.Permission == permission.ModeReadOnly && cfg.PermissionPolicy == nil {
-				agCfg.Mode = agshpolicy.ModeReadOnly
+				agCfg.Mode = agsh.ModeReadOnly
 			} else {
-				agCfg.Mode = agshpolicy.ModeBypass
+				agCfg.Mode = agsh.ModeBypass
 			}
 		}
 	}
@@ -332,8 +331,8 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 
 // bridgeAgshApprover forwards agsh post-expansion approval requests directly to
 // axle's runtime.Approver (such as the TUI approval bar or CLI prompt).
-func bridgeAgshApprover(app runtime.Approver) agshrt.Approver {
-	return agshrt.ApproverFunc(func(ctx context.Context, req agshrt.ApprovalRequest) (bool, error) {
+func bridgeAgshApprover(app runtime.Approver) agsh.Approver {
+	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
 		var display string
 		if req.Kind == "file" {
 			display = fmt.Sprintf("> %s", req.Path)

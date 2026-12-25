@@ -3,7 +3,7 @@ package runtime
 import (
 	"context"
 
-	"github.com/skoowoo/agsh/policy"
+	"github.com/skoowoo/axle/agsh/policy"
 )
 
 // ApprovalRequest describes an operation that received policy.Ask and needs

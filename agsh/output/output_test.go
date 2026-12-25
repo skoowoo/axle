@@ -2,10 +2,12 @@ package output
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSanitize(t *testing.T) {
@@ -35,10 +37,8 @@ func TestSanitize(t *testing.T) {
 func TestBudgetWriterNoOverflowZeroSpill(t *testing.T) {
 	dir := t.TempDir()
 	bw := NewBudgetWriter(BudgetConfig{
-		HeadBytes:   128,
-		TailBytes:   128,
+		MaxBytes:    256,
 		ArtifactDir: dir,
-		SpillToFile: true,
 		Sanitize:    true,
 	})
 
@@ -63,10 +63,8 @@ func TestBudgetWriterNoOverflowZeroSpill(t *testing.T) {
 func TestBudgetWriterOverflowHeadTailAndSpill(t *testing.T) {
 	dir := t.TempDir()
 	bw := NewBudgetWriter(BudgetConfig{
-		HeadBytes:   32,
-		TailBytes:   32,
+		MaxBytes:    64,
 		ArtifactDir: dir,
-		SpillToFile: true,
 		Sanitize:    true,
 	})
 
@@ -113,8 +111,7 @@ func TestBudgetWriterOverflowHeadTailAndSpill(t *testing.T) {
 
 func TestBudgetWriterConcurrent(t *testing.T) {
 	bw := NewBudgetWriter(BudgetConfig{
-		HeadBytes: 256,
-		TailBytes: 256,
+		MaxBytes: 512,
 	})
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
@@ -130,6 +127,125 @@ func TestBudgetWriterConcurrent(t *testing.T) {
 	snap := bw.Finalize()
 	if snap.TotalLines != 800 {
 		t.Fatalf("TotalLines=%d, want 800", snap.TotalLines)
+	}
+}
+
+func TestBudgetWriterZeroValueIsUnboundedAndRaw(t *testing.T) {
+	bw := NewBudgetWriter(BudgetConfig{})
+	payload := "\x1b[32m" + strings.Repeat("a", 64*1024) + "\x1b[0m\n"
+	_, _ = bw.Write([]byte(payload))
+	snap := bw.Finalize()
+
+	if snap.Truncated {
+		t.Fatalf("zero BudgetConfig must not truncate")
+	}
+	if snap.ArtifactPath != "" {
+		t.Fatalf("zero BudgetConfig must not spill, got %q", snap.ArtifactPath)
+	}
+	if snap.Text != payload {
+		t.Fatalf("zero BudgetConfig must preserve raw output verbatim (len=%d want=%d)", len(snap.Text), len(payload))
+	}
+}
+
+func TestBudgetWriterNoFalseTruncationBetweenHeadAndTotalBudget(t *testing.T) {
+	dir := t.TempDir()
+	bw := NewBudgetWriter(BudgetConfig{
+		MaxBytes:    64,
+		ArtifactDir: dir,
+	})
+
+	// 48 bytes > HeadBytes (32), but <= HeadBytes+TailBytes (64): zero bytes omitted!
+	payload := strings.Repeat("0123456789abcdef", 3) // 48 bytes
+	_, _ = bw.Write([]byte(payload[:40]))
+	_, _ = bw.Write([]byte(payload[40:]))
+	snap := bw.Finalize()
+
+	if snap.Truncated {
+		t.Fatalf("expected Truncated=false when total <= HeadBytes+TailBytes, got %+v", snap)
+	}
+	if snap.OmittedBytes != 0 {
+		t.Fatalf("expected OmittedBytes=0, got %d", snap.OmittedBytes)
+	}
+	if snap.ArtifactPath != "" {
+		t.Fatalf("expected no spill file when not truncated, got %q", snap.ArtifactPath)
+	}
+	if snap.Text != payload {
+		t.Fatalf("output corrupted: got %q, want %q", snap.Text, payload)
+	}
+}
+
+func TestBudgetWriterMaxLinesAndSpill(t *testing.T) {
+	dir := t.TempDir()
+	bw := NewBudgetWriter(BudgetConfig{
+		MaxLines:    4,
+		ArtifactDir: dir,
+	})
+
+	var full bytes.Buffer
+	for i := 1; i <= 10; i++ {
+		line := fmt.Sprintf("line-%02d\n", i)
+		full.WriteString(line)
+		_, _ = bw.Write([]byte(line))
+	}
+	snap := bw.Finalize()
+
+	if !snap.Truncated || snap.OmittedLines != 6 {
+		t.Fatalf("expected Truncated=true OmittedLines=6, got %+v", snap)
+	}
+	if !strings.Contains(snap.Text, "line-01\nline-02\n") || !strings.Contains(snap.Text, "line-09\nline-10\n") {
+		t.Fatalf("missing head/tail lines in %q", snap.Text)
+	}
+	if strings.Contains(snap.Text, "line-05") {
+		t.Fatalf("middle line should be omitted: %q", snap.Text)
+	}
+	spilled, err := os.ReadFile(snap.ArtifactPath)
+	if err != nil {
+		t.Fatalf("read artifact: %v", err)
+	}
+	if !bytes.Equal(spilled, full.Bytes()) {
+		t.Fatalf("spilled mismatch: got %d bytes, want %d bytes", len(spilled), full.Len())
+	}
+}
+
+func TestBudgetWriterUTF8BoundaryAndDisableMarker(t *testing.T) {
+	// Each Chinese rune is 3 bytes; MaxBytes=14 (7 head + 7 tail) cuts right in the middle of runes.
+	bw := NewBudgetWriter(BudgetConfig{
+		MaxBytes:      14,
+		DisableMarker: true,
+	})
+	_, _ = bw.Write([]byte(strings.Repeat("你好世界", 10)))
+	snap := bw.Finalize()
+
+	if !snap.Truncated {
+		t.Fatalf("expected Truncated=true")
+	}
+	if !utf8.ValidString(snap.Text) {
+		t.Fatalf("truncated output must remain valid UTF-8: %q", snap.Text)
+	}
+	if strings.Contains(snap.Text, "agsh: omitted") {
+		t.Fatalf("DisableMarker=true must omit inline marker: %q", snap.Text)
+	}
+}
+
+func TestBudgetWriterMaxSpillBytesCap(t *testing.T) {
+	dir := t.TempDir()
+	bw := NewBudgetWriter(BudgetConfig{
+		MaxBytes:      32,
+		ArtifactDir:   dir,
+		MaxSpillBytes: 100,
+	})
+	_, _ = bw.Write(bytes.Repeat([]byte("A"), 500))
+	snap := bw.Finalize()
+
+	if !snap.Truncated || !snap.SpillTruncated {
+		t.Fatalf("expected Truncated=true and SpillTruncated=true, got %+v", snap)
+	}
+	info, err := os.Stat(snap.ArtifactPath)
+	if err != nil {
+		t.Fatalf("stat artifact: %v", err)
+	}
+	if info.Size() != 100 {
+		t.Fatalf("spilled file size=%d, want 100", info.Size())
 	}
 }
 

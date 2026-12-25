@@ -15,11 +15,11 @@ import (
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
 
-	"github.com/skoowoo/agsh/audit"
-	"github.com/skoowoo/agsh/builtin"
-	"github.com/skoowoo/agsh/output"
-	"github.com/skoowoo/agsh/policy"
-	"github.com/skoowoo/agsh/sandbox"
+	"github.com/skoowoo/axle/agsh/audit"
+	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/output"
+	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 // Result is the structured outcome of one Shell.Run invocation.
@@ -74,12 +74,11 @@ type Shell struct {
 	policy          policy.Engine
 	pathGuard       *policy.PathGuard
 	approver        Approver
-	sandbox         sandbox.Sandbox
-	sandboxName     string
-	networkMode     sandbox.NetworkMode
-	writablePaths   []string
-	protectGitHooks bool
-	envScrubber     *sandbox.EnvScrubber
+	sandbox       sandbox.Sandbox
+	sandboxName   string
+	networkMode   sandbox.NetworkMode
+	denyTempWrite bool
+	envScrubber   *sandbox.EnvScrubber
 	builtins        *builtin.Registry
 	audit           audit.Sink
 
@@ -87,7 +86,6 @@ type Shell struct {
 	streamStdout io.Writer
 	streamStderr io.Writer
 	timeout      time.Duration
-	killGrace    time.Duration
 
 	stdoutSw swapWriter
 	stderrSw swapWriter
@@ -109,42 +107,31 @@ func New(cfg Config) (*Shell, error) {
 	}
 	absDir = filepath.Clean(absDir)
 
-	pg := cfg.PathGuard
+	var pg *policy.PathGuard
 	pol := cfg.Policy
 	if pol == nil {
-		if pg == nil {
-			pg = policy.NewPathGuard(policy.PathGuardConfig{Root: absDir})
-		}
+		pg = policy.NewPathGuard(policy.PathGuardConfig{Root: absDir})
 		pol = policy.NewEngine(policy.Config{
 			Mode:      policy.ModeSafe,
 			PathGuard: pg,
 		})
-	} else if pg == nil {
-		if eng, ok := pol.(*policy.DefaultEngine); ok {
-			pg = eng.PathGuard()
-		}
+	} else if eng, ok := pol.(*policy.DefaultEngine); ok {
+		pg = eng.PathGuard()
 	}
 
 	approver := cfg.Approver
 	if approver == nil {
 		approver = DenyApprover{}
 	}
-	sb := cfg.Sandbox
+	sb := cfg.Sandbox.Backend
 	if sb == nil {
 		sb = sandbox.Noop{}
 	}
 	sbName := sb.Capabilities().Name
 
-	netMode := sandbox.NetworkNone
-	if cfg.NetworkMode != nil {
-		netMode = *cfg.NetworkMode
-	} else if eng, ok := pol.(*policy.DefaultEngine); ok && eng.Mode() == policy.ModeBypass {
-		netMode = sandbox.NetworkAll
-	}
-
 	var scrubber *sandbox.EnvScrubber
-	if cfg.ScrubEnv {
-		scrubber = sandbox.NewEnvScrubber(cfg.PassEnv)
+	if cfg.Env.DenySensitive || len(cfg.Env.Deny) > 0 {
+		scrubber = sandbox.NewEnvFilter(cfg.Env.DenySensitive, cfg.Env.Allow, cfg.Env.Deny)
 	}
 
 	aud := cfg.Audit
@@ -152,48 +139,29 @@ func New(cfg Config) (*Shell, error) {
 		aud = audit.NopSink{}
 	}
 
-	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = DefaultTimeout
-	}
-	killGrace := cfg.KillGrace
-	if killGrace <= 0 {
-		killGrace = DefaultKillGrace
-	}
-
-	outCfg := cfg.Output
-	if outCfg.HeadBytes == 0 && outCfg.TailBytes == 0 {
-		outCfg.HeadBytes = output.DefaultHeadBytes
-		outCfg.TailBytes = output.DefaultTailBytes
-		outCfg.Sanitize = true
-		outCfg.SpillToFile = true
-	}
-
 	// When Stdin is nil, interp uses nil (which os/exec maps to os.DevNull)
 	// with zero extra pipe or goroutine overhead.
 	stdin := cfg.Stdin
 
 	s := &Shell{
-		sessionID:       cfg.SessionID,
-		policy:          pol,
-		pathGuard:       pg,
-		approver:        approver,
-		sandbox:         sb,
-		sandboxName:     sbName,
-		networkMode:     netMode,
-		writablePaths:   append([]string(nil), cfg.WritablePaths...),
-		protectGitHooks: !cfg.DisableProtectGitHooks,
-		envScrubber:     scrubber,
-		builtins:        cfg.Builtins,
-		audit:           aud,
-		outCfg:          outCfg,
-		streamStdout:    cfg.StreamStdout,
-		streamStderr:    cfg.StreamStderr,
-		timeout:         timeout,
-		killGrace:       killGrace,
+		sessionID:     cfg.SessionID,
+		policy:        pol,
+		pathGuard:     pg,
+		approver:      approver,
+		sandbox:       sb,
+		sandboxName:   sbName,
+		networkMode:   cfg.Sandbox.Network,
+		denyTempWrite: cfg.Sandbox.DenyTempWrite,
+		envScrubber:   scrubber,
+		builtins:      cfg.Builtins,
+		audit:         aud,
+		outCfg:        cfg.Output,
+		streamStdout:  cfg.StreamStdout,
+		streamStderr:  cfg.StreamStderr,
+		timeout:       cfg.Timeout,
 	}
 
-	envList := buildEnviron(cfg.Env, !cfg.DisableNonInteractive)
+	envList := buildEnviron(cfg.Env)
 	runner, err := interp.New(
 		interp.Dir(absDir),
 		interp.Env(expand.ListEnviron(envList...)),
@@ -243,17 +211,18 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		}
 	}
 
-	stdoutCfg := s.outCfg
-	stdoutCfg.Mirror = s.streamStdout
-	stdoutCfg.ArtifactPrefix = "agsh-stdout-"
-	stderrCfg := s.outCfg
-	stderrCfg.Mirror = s.streamStderr
-	stderrCfg.ArtifactPrefix = "agsh-stderr-"
-
-	outW := output.NewBudgetWriter(stdoutCfg)
-	errW := output.NewBudgetWriter(stderrCfg)
-	s.stdoutSw.set(outW)
-	s.stderrSw.set(errW)
+	outW := output.NewBudgetWriter(s.outCfg)
+	errW := output.NewBudgetWriter(s.outCfg)
+	var stdoutTarget io.Writer = outW
+	if s.streamStdout != nil {
+		stdoutTarget = io.MultiWriter(outW, s.streamStdout)
+	}
+	var stderrTarget io.Writer = errW
+	if s.streamStderr != nil {
+		stderrTarget = io.MultiWriter(errW, s.streamStderr)
+	}
+	s.stdoutSw.set(stdoutTarget)
+	s.stderrSw.set(stderrTarget)
 	defer func() {
 		s.stdoutSw.set(nil)
 		s.stderrSw.set(nil)

@@ -12,11 +12,6 @@ import (
 // Seatbelt stub on non-macOS hosts.
 type Seatbelt struct{}
 
-// NewSeatbelt returns a Seatbelt backend (unavailable on non-macOS hosts).
-func NewSeatbelt() Sandbox {
-	return Seatbelt{}
-}
-
 func (Seatbelt) Capabilities() Capabilities {
 	return Capabilities{
 		Name:      "seatbelt",
