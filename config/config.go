@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/session"
@@ -53,6 +55,23 @@ func ConfigPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".config", "axle", "config.toml"), nil
+}
+
+// AgshConfigPath returns axle's user-level agsh policy path (~/.config/axle/agsh.json).
+func AgshConfigPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "axle", "agsh.json"), nil
+}
+
+// ProjectAgshConfigPath returns the workspace-local agsh policy path (<cwd>/.axle/agsh.json).
+func ProjectAgshConfigPath(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	return filepath.Join(cwd, ".axle", "agsh.json")
 }
 
 // SaveDefaultModel persists default_model into config.toml while preserving all other fields.
@@ -136,7 +155,51 @@ func RemoveMCPServerAt(path, name string) (bool, error) {
 	return removed, err
 }
 
+// SaveAgshAllow persists a TUI approval scope (e.g. "bash:go test", "edit", "write")
+// directly into an agsh.json policy file so TUI and headless share one source of truth.
+func SaveAgshAllow(path, scopeKey string) error {
+	scopeKey = strings.TrimSpace(scopeKey)
+	if scopeKey == "" || strings.TrimSpace(path) == "" {
+		return nil
+	}
+	return agsh.MutateConfigFile(path, func(fc *agsh.FileConfig) {
+		if fc.Mode == "" {
+			fc.Mode = "safe"
+		}
+		if fc.Path.Root == "" {
+			fc.Path.Root = "."
+		}
+		if prefix, ok := strings.CutPrefix(scopeKey, "bash:"); ok {
+			prefix = strings.TrimSpace(prefix)
+			if prefix == "" {
+				return
+			}
+			for _, existing := range fc.Command.Allow {
+				if existing == prefix {
+					return
+				}
+			}
+			fc.Command.Allow = append(fc.Command.Allow, prefix)
+			sort.Strings(fc.Command.Allow)
+			return
+		}
+		if scopeKey == "edit" || scopeKey == "write" {
+			for _, existing := range fc.Path.AllowWrite {
+				if existing == "." {
+					return
+				}
+			}
+			fc.Path.AllowWrite = append(fc.Path.AllowWrite, ".")
+		}
+	})
+}
+
+var configFileMu sync.Mutex
+
 func mutateConfigTOML(path string, fn func(doc map[string]any)) error {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+
 	doc := map[string]any{}
 	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
 		if err := toml.Unmarshal(b, &doc); err != nil {
@@ -148,10 +211,35 @@ func mutateConfigTOML(path string, fn func(doc map[string]any)) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, out, 0o600)
+	// Atomic write (temp file in same directory + rename) so crashes never truncate config.toml.
+	tmp, err := os.CreateTemp(dir, ".config-*.toml.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // DefaultSkillDirs returns the skill search directories used by the CLI reference host.

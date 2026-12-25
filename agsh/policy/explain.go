@@ -43,10 +43,11 @@ type ExplainedCommand struct {
 
 // ExplainedRedirect holds a static redirection target detected in the AST.
 type ExplainedRedirect struct {
-	Op      string   `json:"op"`
-	Target  string   `json:"target"`
-	Write   bool     `json:"write"`
-	Dynamic bool     `json:"dynamic,omitempty"`
+	Op       string    `json:"op"`
+	Target   string    `json:"target"`
+	Write    bool      `json:"write"`
+	Dynamic  bool      `json:"dynamic,omitempty"`
+	Decision *Decision `json:"decision,omitempty"`
 }
 
 // Explanation is the structured result of static AST analysis (used by `agsh explain`).
@@ -141,20 +142,24 @@ func Explain(engine Engine, script string, cwd string) Explanation {
 				}
 				target = s
 			}
-			exp.Redirects = append(exp.Redirects, ExplainedRedirect{
+			redir := ExplainedRedirect{
 				Op:      node.Op.String(),
 				Target:  target,
 				Write:   isWrite,
 				Dynamic: dynamic,
-			})
+			}
 			if isWrite {
 				if dynamic {
+					d := Decision{Action: Ask, Reason: "dynamic write redirect; will be enforced at runtime"}
+					redir.Decision = &d
 					exp.Overall = combineAction(exp.Overall, Ask)
 				} else {
 					fdec := engine.EvalFile(FileRequest{Path: target, Op: FileWrite, Cwd: cwd})
+					redir.Decision = &fdec
 					exp.Overall = combineAction(exp.Overall, fdec.Action)
 				}
 			}
+			exp.Redirects = append(exp.Redirects, redir)
 		}
 		return true
 	})
@@ -182,7 +187,15 @@ func FormatExplanation(exp Explanation) string {
 		if r.Write {
 			kind = "write"
 		}
-		fmt.Fprintf(&sb, "redir[%d]: %s %s (%s)\n", i, r.Op, r.Target, kind)
+		if r.Decision != nil {
+			fmt.Fprintf(&sb, "redir[%d]: %-5s %s %s (%s)", i, r.Decision.Action, r.Op, r.Target, kind)
+			if r.Decision.Reason != "" {
+				fmt.Fprintf(&sb, "  -- %s", r.Decision.Reason)
+			}
+			sb.WriteByte('\n')
+		} else {
+			fmt.Fprintf(&sb, "redir[%d]: %s %s (%s)\n", i, r.Op, r.Target, kind)
+		}
 	}
 	if exp.HasDynamicCode {
 		sb.WriteString("note: dynamic expressions detected; exact values will be enforced at runtime after expansion\n")

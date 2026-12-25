@@ -50,6 +50,9 @@ type SandboxConfig struct {
 	Network sandbox.NetworkMode
 	// DenyTempWrite disables the default OS-sandbox write allowance for os.TempDir() / /tmp.
 	DenyTempWrite bool
+	// DenyCacheWrite disables the default OS-sandbox write allowance for OS user cache dirs
+	// (os.UserCacheDir() and ~/.cache / $XDG_CACHE_HOME).
+	DenyCacheWrite bool
 }
 
 // Config configures a Shell instance.
@@ -71,6 +74,9 @@ type Config struct {
 	Policy policy.Engine
 	// Approver handles policy.Ask verdicts at runtime. Defaults to DenyApprover.
 	Approver Approver
+	// BatchApproval enables pre-flight batch approval in ModeSafe for static scripts
+	// containing multiple Ask operations, preventing partial side effects on rejection.
+	BatchApproval bool
 	// Env controls environment inheritance, overrides, and child-process filtering.
 	Env EnvConfig
 	// Sandbox configures optional OS-level sandboxing.

@@ -25,9 +25,12 @@ axle -m deepseek/deepseek-flash
 | `Ctrl+O` | 展开 / 折叠最近一次工具输出 |
 | `Ctrl+C` | 中止当前运行 / 清空输入 / 连按两次退出 |
 | `/new` | 开启新会话 |
+| `/permissions` | 查看当前生效的 `agsh` 安全策略与会话放行规则 |
 | `/compact` | 手动压缩当前会话上下文 |
 | `/reasoning` | 切换思考深度（`default` / `off` / `low` / `medium` / `high` 等） |
 | `/help` / `/exit` | 查看帮助 / 退出 |
+
+> **运行中交互**：Agent 执行期间输入框保持可用，输入文字并回车会通过 `Steer` 在下一个工具边界立即纠偏。审批卡片支持 `[y]` 单次放行、`[a]` 会话内直接注入 `agsh` 引擎放行、`[p]` 永久写入当前 `agsh.json`（`.axle/agsh.json` 或 `~/.config/axle/agsh.json`）、`[r]` 拒绝并附带反馈、`[n/Esc]` 直接拒绝（高危命令如 `git reset --hard`、`git restore .`、`rm` 仅允许单次放行）。
 
 ### Headless 单次执行
 
@@ -45,17 +48,22 @@ axle -c -p "再解释其中只读工具并发的部分"
 # JSONL 事件流输出（供程序消费）
 axle -p "列出所有 Go 包" --format json
 
-# 允许编辑或执行命令
-axle -p "修复单元测试并验证通过" --permission-mode bypass
+# 默认在 agsh 防护边界内直接自治执行（允许工作区读写与非破坏性命令，硬拦截 destructive/越界/密钥泄露）
+axle -p "修复单元测试并验证通过"
 
-# 显示推理、工具调用和 usage（输出到 stderr，不污染 stdout）
-axle -p "分析并发锁竞争风险" -v
+# 使用自定义 agsh 策略文件精确声明 path / command / env / sandbox 边界
+axle -p "检查当前仓库并提交变更" --shell-config .axle/agsh.json
+
+# 分级输出执行过程到 stderr（stdout 始终仅保留最终答案，方便管道/重定向）：
+axle -p "分析并发锁竞争风险" -v     # 阶段旁白 + 只读探索折叠 + 变更工具 + 耗时与 usage
+axle -p "分析并发锁竞争风险" -vv    # 展开全部工具明细（含字节数）+ 每步思考耗时摘要
+axle -p "分析并发锁竞争风险" -vvv   # 完整原始 [thinking] 流 + 原始工具 JSON 参数
 
 # 附带图片或不落盘
 axle -p "解释这张报错截图" -i ./error.png --no-session
 ```
 
-> **权限默认值差异**：交互式 TUI 默认 `safe`（只读工具及经 Shell AST 判定为纯只读的命令如 `git log` 直接放行，写入和有副作用的命令需审批）；Headless 模式默认 `readonly`（只允许只读工具与纯只读命令，拒绝任何写操作与副作用命令），需要写入时显式传 `--permission-mode bypass`。
+> **统一 `agsh` 声明式安全边界**：CLI 按优先级自动加载专属策略文件：`--shell-config <path>` → `<cwd>/.axle/agsh.json`（项目级标准配置）→ `~/.config/axle/agsh.json`（用户级兜底），统一约束 `read`/`edit`/`write` 与 `bash` 的 path、command、env 与 OS sandbox 边界（且默认禁止 agent 修改 `.axle/agsh.json` 自身）。若均不存在：Headless 模式启用内置自治安全基线（工作区内读写与非破坏性命令自动放行，硬拒绝 `destructive`、`git push`、`.git/hooks`、`.git/config` 与敏感路径/环境变量，未放行的 `ask` 项自动 fail-closed 绝不挂起）；交互式 TUI 模式启用 `safe` 并在灰色地带弹审批卡片。
 
 ---
 

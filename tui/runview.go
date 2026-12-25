@@ -5,32 +5,64 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 type activeTool struct {
-	Name    string
-	Summary string
+	Name     string
+	Summary  string
+	ReadOnly bool
 }
 
-// runView tracks in-flight agent run state, tool activity, streaming buffers, and approval prompts.
+type roGroup struct {
+	count     int
+	totalMs   int64
+	firstLine string
+	labels    []string
+}
+
+func (g *roGroup) reset() {
+	g.count = 0
+	g.totalMs = 0
+	g.firstLine = ""
+	g.labels = nil
+}
+
+// runView tracks in-flight agent run state, tool activity, streaming buffers,
+// approval prompts, and interactive ask_user cards.
 type runView struct {
-	running       bool
-	cancel        context.CancelFunc
-	started       time.Time
-	statusText    string
-	activeTools   map[string]activeTool
-	activeOrder   []string
-	thoughtBuf    strings.Builder
-	textBuf       strings.Builder
-	needTextBreak bool
-	lastThought   string
-	showThought   bool
-	lastTool      string
-	showTool      bool
-	pending       *approvalReqMsg
+	running     bool
+	cancel      context.CancelFunc
+	started     time.Time
+	statusText  string
+	activeTools map[string]activeTool
+	activeOrder []string
+	thoughtBuf  strings.Builder
+	textBuf     strings.Builder
+	lastThought string
+	showThought bool
+	lastTool    string
+	showTool    bool
+	ro          roGroup
+
+	pending      *approvalReqMsg
+	pendingQueue []approvalReqMsg
+	rejecting    bool
+	rejectBuf    string
+
+	question      *questionReqMsg
+	questionQueue []questionReqMsg
+	qCursor       int
+	qCustomMode   bool
+	qCustomBuf    string
 }
 
 func newRunView() runView {
@@ -46,8 +78,57 @@ func (r *runView) Start(cancel context.CancelFunc) {
 	r.activeOrder = nil
 	r.thoughtBuf.Reset()
 	r.textBuf.Reset()
-	r.needTextBreak = false
+	r.ro.reset()
+	r.drainPendingOnStop()
 	r.pending = nil
+	r.pendingQueue = nil
+	r.rejecting = false
+	r.rejectBuf = ""
+	r.question = nil
+	r.questionQueue = nil
+	r.qCursor = 0
+	r.qCustomMode = false
+	r.qCustomBuf = ""
+}
+
+func (r *runView) drainPendingOnStop() {
+	if r.pending != nil {
+		select {
+		case r.pending.ReplyCh <- approvalDecision{Allowed: false}:
+		default:
+		}
+		r.pending = nil
+	}
+	for _, req := range r.pendingQueue {
+		select {
+		case req.ReplyCh <- approvalDecision{Allowed: false}:
+		default:
+		}
+	}
+	r.pendingQueue = nil
+	if r.question != nil {
+		select {
+		case r.question.ReplyCh <- tool.QuestionAnswer{Cancelled: true}:
+		default:
+		}
+		r.question = nil
+	}
+	for _, q := range r.questionQueue {
+		select {
+		case q.ReplyCh <- tool.QuestionAnswer{Cancelled: true}:
+		default:
+		}
+	}
+	r.questionQueue = nil
+}
+
+func (r *runView) EnqueueApproval(req approvalReqMsg) {
+	if r.pending == nil {
+		cp := req
+		r.pending = &cp
+		return
+	}
+	r.pendingQueue = append(r.pendingQueue, req)
 }
 
 func (r *runView) Cancel() {
@@ -57,8 +138,59 @@ func (r *runView) Cancel() {
 	r.statusText = "Cancelling…"
 }
 
-// ApplyEvent updates live state and optionally returns a completed line to print above the view.
-func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) string {
+func (r *runView) StartQuestion(req questionReqMsg) {
+	if r.question != nil {
+		r.questionQueue = append(r.questionQueue, req)
+		return
+	}
+	q := req
+	r.question = &q
+	r.qCursor = 0
+	r.qCustomBuf = ""
+	r.qCustomMode = len(q.Req.Options) == 0
+}
+
+func (r *runView) finishQuestion() {
+	r.qCursor = 0
+	r.qCustomMode = false
+	r.qCustomBuf = ""
+	if len(r.questionQueue) > 0 {
+		next := r.questionQueue[0]
+		r.questionQueue = r.questionQueue[1:]
+		r.question = &next
+		r.qCustomMode = len(next.Req.Options) == 0
+		return
+	}
+	r.question = nil
+}
+
+// FlushPendingReadOnly returns a formatted summary line for any buffered read-only
+// tool calls and resets the buffer.
+func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
+	if r.ro.count == 0 {
+		return ""
+	}
+	var out string
+	if r.ro.count == 1 && r.ro.firstLine != "" {
+		out = r.ro.firstLine
+	} else {
+		preview := strings.Join(r.ro.labels, ", ")
+		if r.ro.count > len(r.ro.labels) && len(r.ro.labels) > 0 {
+			preview += fmt.Sprintf(" +%d", r.ro.count-len(r.ro.labels))
+		}
+		header := fmt.Sprintf("explored %d items", r.ro.count)
+		if preview != "" {
+			header += ": " + truncateDisplay(preview, max(width-46, 20))
+		}
+		out = th.Success.Render("  ✓ ") + header +
+			th.Muted.Render(fmt.Sprintf("  (%dms · Ctrl+O details)", r.ro.totalMs))
+	}
+	r.ro.reset()
+	return out
+}
+
+// ApplyEvent updates live state and optionally returns completed lines to print above the view.
+func (r *runView) ApplyEvent(ev runtime.Event, cwd string, pol agsh.PolicyEngine, th Theme, width int) string {
 	switch ev.Type {
 	case runtime.EventStepStart:
 		r.statusText = "Thinking…"
@@ -66,27 +198,40 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 		r.thoughtBuf.WriteString(ev.Delta)
 		r.statusText = "Thinking…"
 	case runtime.EventTextDelta:
-		if r.needTextBreak && ev.Delta != "" {
-			r.needTextBreak = false
-			cur := r.textBuf.String()
-			if strings.HasSuffix(cur, "\n") && !strings.HasSuffix(cur, "\n\n") {
-				r.textBuf.WriteByte('\n')
-			} else if !strings.HasSuffix(cur, "\n\n") {
-				r.textBuf.WriteString("\n\n")
-			}
+		var flushed string
+		if ev.Delta != "" {
+			flushed = r.FlushPendingReadOnly(th, width)
 		}
 		r.textBuf.WriteString(ev.Delta)
 		r.statusText = ""
+		return flushed
 	case runtime.EventToolStart:
+		var lines []string
+		// Flush intermediate narration chronologically before tools begin executing.
 		if r.textBuf.Len() > 0 {
-			r.needTextBreak = true
+			if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
+				lines = append(lines, roLine)
+			}
+			lines = append(lines, "\n"+RenderMarkdown(r.textBuf.String(), th, width)+"\n")
+			r.textBuf.Reset()
 		}
 		if ev.ToolCall != nil {
+			isRO := permission.IsReadOnlyToolCallWithEngine(pol, ev.ToolCall.Name, ev.ToolCall.Input)
+			if !isRO {
+				if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
+					lines = append(lines, roLine)
+				}
+			}
 			summary := formatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, cwd)
-			r.activeTools[ev.ToolCall.ID] = activeTool{Name: ev.ToolCall.Name, Summary: summary}
+			r.activeTools[ev.ToolCall.ID] = activeTool{
+				Name:     ev.ToolCall.Name,
+				Summary:  summary,
+				ReadOnly: isRO,
+			}
 			r.activeOrder = append(r.activeOrder, ev.ToolCall.ID)
 			r.statusText = ""
 		}
+		return strings.Join(lines, "\n")
 	case runtime.EventToolEnd:
 		if ev.ToolResult == nil {
 			return ""
@@ -94,27 +239,64 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 		at, ok := r.activeTools[ev.ToolResult.ToolCallID]
 		delete(r.activeTools, ev.ToolResult.ToolCallID)
 		r.removeOrder(ev.ToolResult.ToolCallID)
-		name, summary := ev.ToolResult.Name, ""
+		name, summary, isRO := ev.ToolResult.Name, "", false
 		if ok {
-			name, summary = at.Name, at.Summary
+			name, summary, isRO = at.Name, at.Summary, at.ReadOnly
 		}
 		display := name
 		if summary != "" {
 			display = fmt.Sprintf("%-5s %s", name, truncateDisplay(summary, max(width-28, 24)))
 		}
 		r.lastTool = ev.ToolResult.Content
-		if ev.ToolResult.IsError {
-			errPreview := truncateDisplay(ev.ToolResult.Content, max(width-10, 32))
-			return th.Danger.Render("  ✗ ") +
-				th.Bold.Render(display) +
-				th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs)) + "\n" +
-				th.Danger.Render("    "+errPreview)
+
+		// ask_user already prints a clean Q&A (or cancelled) summary in HandleQuestionKey.
+		if name == "ask_user" && (!ev.ToolResult.IsError || strings.Contains(ev.ToolResult.Content, "User cancelled")) {
+			return ""
 		}
+
+		if ev.ToolResult.IsError {
+			var lines []string
+			if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
+				lines = append(lines, roLine)
+			}
+			errPreview := truncateDisplay(ev.ToolResult.Content, max(width-10, 32))
+			lines = append(lines, th.Danger.Render("  ✗ ")+
+				th.Bold.Render(display)+
+				th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))+"\n"+
+				th.Danger.Render("    "+errPreview))
+			return strings.Join(lines, "\n")
+		}
+
 		line := th.Success.Render("  ✓ ") + display + th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
+		if isRO && !r.showTool {
+			if r.ro.count == 0 {
+				r.ro.firstLine = line
+			}
+			r.ro.count++
+			r.ro.totalMs += ev.DurationMs
+			if len(r.ro.labels) < 3 {
+				lbl := name
+				if summary != "" {
+					if name == "bash" {
+						lbl = compactBashLabel(summary)
+					} else {
+						lbl = name + " " + truncateDisplay(summary, 24)
+					}
+				}
+				r.ro.labels = append(r.ro.labels, lbl)
+			}
+			return ""
+		}
+
+		var lines []string
+		if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
+			lines = append(lines, roLine)
+		}
 		if r.showTool && r.lastTool != "" {
 			line += "\n" + th.Muted.Render(truncateDisplay(r.lastTool, max(width-6, 32)))
 		}
-		return line
+		lines = append(lines, line)
+		return strings.Join(lines, "\n")
 	case runtime.EventCompactStart:
 		r.statusText = "Compacting context…"
 		return th.Warning.Render("  ✦ compacting context: " + ev.Status)
@@ -129,13 +311,18 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 	r.statusText = ""
 	r.activeTools = map[string]activeTool{}
 	r.activeOrder = nil
-	r.pending = nil
+	r.drainPendingOnStop()
+	r.rejecting = false
+	r.rejectBuf = ""
 
 	var blocks []string
+	if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
+		blocks = append(blocks, roLine)
+	}
 	if r.thoughtBuf.Len() > 0 {
 		r.lastThought = r.thoughtBuf.String()
 		elapsed := time.Since(r.started).Seconds()
-		summary := th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars)", elapsed, len(r.lastThought)))
+		summary := th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars · Ctrl+T)", elapsed, len(r.lastThought)))
 		if r.showThought {
 			summary += "\n" + th.Thought.Render(r.lastThought)
 		}
@@ -157,33 +344,221 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 	return "\n" + strings.Join(blocks, "\n\n") + "\n"
 }
 
-func (r *runView) HandleApprovalKey(key string) bool {
+// HandleApprovalKey processes keys while an approval card is active and returns
+// (handled, auditLine) where auditLine is printed into the scrollback transcript.
+func (r *runView) HandleApprovalKey(msg tea.KeyPressMsg, cwd string, th Theme, width int) (bool, string) {
 	if r.pending == nil {
-		return false
+		return false, ""
 	}
-	switch strings.ToLower(key) {
-	case "y":
-		r.pending.ReplyCh <- approvalDecision{Allowed: true}
-		r.pending = nil
-	case "a":
-		if r.pending.ScopeLabel != "" {
-			r.pending.ReplyCh <- approvalDecision{Allowed: true, AllowSession: true}
-			r.pending = nil
+	req := r.pending
+	shortTarget := approvalAuditTarget(req, cwd, width)
+
+	if r.rejecting {
+		switch msg.String() {
+		case "ctrl+c":
+			sendApproval(req.ReplyCh, approvalDecision{Allowed: false})
+			r.clearPending()
+			r.Cancel()
+			return true, th.Danger.Render("  ↳ denied (cancelled): " + shortTarget)
+		case "esc":
+			r.rejecting = false
+			r.rejectBuf = ""
+			return true, ""
+		case "enter":
+			reason := strings.TrimSpace(r.rejectBuf)
+			sendApproval(req.ReplyCh, approvalDecision{Allowed: false, RejectReason: reason})
+			r.clearPending()
+			if reason != "" {
+				return true, th.Danger.Render(fmt.Sprintf("  ↳ denied (%q): %s", truncateDisplay(reason, 48), shortTarget))
+			}
+			return true, th.Danger.Render("  ↳ denied: " + shortTarget)
+		case "backspace":
+			r.rejectBuf = popLastRune(r.rejectBuf)
+			return true, ""
+		default:
+			if msg.Text != "" {
+				r.rejectBuf += msg.Text
+			}
+			return true, ""
 		}
-	case "n", "esc":
-		r.pending.ReplyCh <- approvalDecision{Allowed: false}
-		r.pending = nil
-	case "ctrl+c":
-		r.pending.ReplyCh <- approvalDecision{Allowed: false}
-		r.pending = nil
-		r.Cancel()
 	}
-	return true
+
+	switch strings.ToLower(msg.String()) {
+	case "y":
+		sendApproval(req.ReplyCh, approvalDecision{Allowed: true})
+		r.clearPending()
+		return true, th.Muted.Render("  ↳ approved once: " + shortTarget)
+	case "a":
+		if req.ScopeLabel != "" && !req.Dangerous {
+			sendApproval(req.ReplyCh, approvalDecision{Allowed: true, AllowSession: true})
+			r.clearPending()
+			return true, th.Muted.Render(fmt.Sprintf("  ↳ approved (session: %s)", req.ScopeLabel))
+		}
+		return true, th.Muted.Render("  · session allow is disabled for high-risk or unscoped commands (use [y] once)")
+	case "p":
+		if req.CanPersist && req.ScopeLabel != "" && !req.Dangerous {
+			sendApproval(req.ReplyCh, approvalDecision{Allowed: true, AllowAlways: true})
+			r.clearPending()
+			return true, th.Success.Render(fmt.Sprintf("  ↳ approved (always: %s)", req.ScopeLabel))
+		}
+		return true, th.Muted.Render("  · always allow is not available for this command (use [y] once)")
+	case "r":
+		r.rejecting = true
+		r.rejectBuf = ""
+		return true, ""
+	case "n", "esc":
+		sendApproval(req.ReplyCh, approvalDecision{Allowed: false})
+		r.clearPending()
+		return true, th.Danger.Render("  ↳ denied: " + shortTarget)
+	case "ctrl+c":
+		sendApproval(req.ReplyCh, approvalDecision{Allowed: false})
+		r.clearPending()
+		r.Cancel()
+		return true, th.Danger.Render("  ↳ denied (cancelled): " + shortTarget)
+	}
+	return true, ""
+}
+
+func sendApproval(ch chan approvalDecision, dec approvalDecision) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- dec:
+	default:
+	}
+}
+
+func sendQuestion(ch chan tool.QuestionAnswer, ans tool.QuestionAnswer) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- ans:
+	default:
+	}
+}
+
+func (r *runView) clearPending() {
+	r.rejecting = false
+	r.rejectBuf = ""
+	if len(r.pendingQueue) > 0 {
+		next := r.pendingQueue[0]
+		r.pendingQueue = r.pendingQueue[1:]
+		r.pending = &next
+		return
+	}
+	r.pending = nil
+}
+
+// HandleQuestionKey processes keys while an ask_user card is active and returns
+// (handled, auditLine) where auditLine is printed into the scrollback transcript.
+func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (bool, string) {
+	if r.question == nil {
+		return false, ""
+	}
+	q := r.question
+	shortQ := truncateDisplay(q.Req.Question, max(width/2, 24))
+
+	if r.qCustomMode {
+		switch msg.String() {
+		case "ctrl+c":
+			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+			r.finishQuestion()
+			r.Cancel()
+			return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
+		case "esc":
+			if len(q.Req.Options) > 0 {
+				r.qCustomMode = false
+				r.qCustomBuf = ""
+				return true, ""
+			}
+			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+			r.finishQuestion()
+			return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
+		case "enter":
+			ans := strings.TrimSpace(r.qCustomBuf)
+			if ans == "" {
+				return true, ""
+			}
+			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Freeform: ans})
+			r.finishQuestion()
+			return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(truncateDisplay(ans, max(width/2, 24)))
+		case "backspace":
+			r.qCustomBuf = popLastRune(r.qCustomBuf)
+			return true, ""
+		default:
+			if msg.Text != "" {
+				r.qCustomBuf += msg.Text
+			}
+			return true, ""
+		}
+	}
+
+	totalRows := len(q.Req.Options)
+	hasCustomRow := q.Req.AllowFreeform
+	if hasCustomRow {
+		totalRows++
+	}
+
+	switch msg.String() {
+	case "ctrl+c":
+		sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+		r.finishQuestion()
+		r.Cancel()
+		return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
+	case "esc":
+		sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+		r.finishQuestion()
+		return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
+	case "up", "k":
+		if totalRows > 0 {
+			r.qCursor = (r.qCursor - 1 + totalRows) % totalRows
+		}
+		return true, ""
+	case "down", "j":
+		if totalRows > 0 {
+			r.qCursor = (r.qCursor + 1) % totalRows
+		}
+		return true, ""
+	case "enter":
+		if hasCustomRow && r.qCursor == len(q.Req.Options) {
+			r.qCustomMode = true
+			r.qCustomBuf = ""
+			return true, ""
+		}
+		if r.qCursor >= 0 && r.qCursor < len(q.Req.Options) {
+			chosen := q.Req.Options[r.qCursor].Label
+			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Selected: chosen})
+			r.finishQuestion()
+			return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(chosen)
+		}
+		return true, ""
+	default:
+		if len(msg.Text) == 1 && msg.Text[0] >= '1' && msg.Text[0] <= '9' {
+			idx := int(msg.Text[0] - '1')
+			if idx < len(q.Req.Options) {
+				chosen := q.Req.Options[idx].Label
+				sendQuestion(q.ReplyCh, tool.QuestionAnswer{Selected: chosen})
+				r.finishQuestion()
+				return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(chosen)
+			}
+			if hasCustomRow && idx == len(q.Req.Options) {
+				r.qCustomMode = true
+				r.qCustomBuf = ""
+				return true, ""
+			}
+		}
+	}
+	return true, ""
 }
 
 func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) string {
 	if r.pending != nil {
 		return r.renderApprovalCard(cwd, th, width)
+	}
+	if r.question != nil {
+		return r.renderQuestionCard(th, width)
 	}
 	if !r.running {
 		return ""
@@ -205,7 +580,25 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 			}
 			rows = append(rows, line)
 		}
+		if r.ro.count > 0 {
+			unit := "ops"
+			if r.ro.count == 1 {
+				unit = "op"
+			}
+			rows = append(rows, th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", r.ro.count, unit)))
+		}
 		return strings.Join(rows, "\n")
+	}
+	if r.ro.count > 0 {
+		unit := "ops"
+		if r.ro.count == 1 {
+			unit = "op"
+		}
+		detail := fmt.Sprintf("Exploring… (%d read-only %s)", r.ro.count, unit)
+		if st := strings.TrimSpace(r.statusText); st != "" {
+			detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", r.ro.count, unit, st)
+		}
+		return fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail))
 	}
 	line := fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(r.statusText))
 	if r.thoughtBuf.Len() > 0 {
@@ -217,42 +610,142 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 }
 
 func (r *runView) renderApprovalCard(cwd string, th Theme, width int) string {
-	summary := formatToolSummary(r.pending.Call.Name, r.pending.Call.Input, cwd)
-	boxW := min(max(width-2, 44), 92)
-	innerW := max(boxW-6, 30)
+	req := r.pending
+	summary := formatToolSummary(req.Call.Name, req.Call.Input, cwd)
+	boxW := min(max(width-2, 48), 96)
+	innerW := max(boxW-6, 32)
 
 	var body strings.Builder
-	body.WriteString(th.Warning.Render("Allow "+r.pending.Call.Name+"?") + "\n")
+	if req.Dangerous {
+		body.WriteString(th.DangerBadge.Render("DANGEROUS") + " " + th.Danger.Render("Allow "+req.Call.Name+"?") + "\n")
+	} else {
+		body.WriteString(th.Warning.Render("Allow "+req.Call.Name+"?") + "\n")
+	}
+
 	if summary != "" {
 		prefix := "  "
-		if r.pending.Call.Name == "bash" {
+		if req.Call.Name == "bash" {
 			prefix = "  $ "
 		}
-		body.WriteString(th.Bold.Render(prefix+truncateDisplay(summary, innerW-len(prefix))) + "\n")
-	}
-	if r.pending.Reason != "" && r.pending.Call.Name == "bash" {
-		body.WriteString(th.Muted.Render("  "+truncateDisplay(r.pending.Reason, innerW-2)) + "\n")
-	}
-	if r.pending.ScopeLabel != "" {
-		scopeDisplay := r.pending.ScopeLabel
-		if r.pending.Call.Name == "bash" {
-			scopeDisplay = fmt.Sprintf("%q", scopeDisplay)
+		lines := wrapLines(summary, innerW-len(prefix), 8)
+		for i, ln := range lines {
+			if i == 0 {
+				body.WriteString(th.Bold.Render(prefix+ln) + "\n")
+			} else {
+				body.WriteString(th.Bold.Render("    "+ln) + "\n")
+			}
 		}
-		body.WriteString("\n" + th.Muted.Render(fmt.Sprintf(
-			"%s once   %s allow %s (session)   %s deny",
-			th.Accent.Render("[y]"),
-			th.Accent.Render("[a]"),
-			scopeDisplay,
-			th.Muted.Render("[n/Esc]"),
-		)))
+	}
+
+	if len(req.SubItems) > 0 {
+		body.WriteString(th.Muted.Render(fmt.Sprintf("  Operations requiring approval (%d):", len(req.SubItems))) + "\n")
+		limit := min(len(req.SubItems), 6)
+		for i := 0; i < limit; i++ {
+			body.WriteString(th.Muted.Render("    • "+truncateDisplay(req.SubItems[i], innerW-6)) + "\n")
+		}
+		if len(req.SubItems) > limit {
+			body.WriteString(th.Muted.Render(fmt.Sprintf("    … (+%d more)", len(req.SubItems)-limit)) + "\n")
+		}
+	}
+
+	if req.Reason != "" {
+		reasonStyle := th.Muted
+		if req.Dangerous {
+			reasonStyle = th.Danger
+		}
+		body.WriteString(reasonStyle.Render("  "+truncateDisplay(req.Reason, innerW-2)) + "\n")
+	}
+
+	if r.rejecting {
+		body.WriteString("\n" + th.Danger.Render("  Reject reason: ") + th.Bold.Render(r.rejectBuf+"▌") + "\n")
+		body.WriteString(th.Muted.Render("  Enter send feedback · Esc back"))
 	} else {
-		body.WriteString("\n" + th.Muted.Render(fmt.Sprintf(
-			"%s once   %s deny",
-			th.Accent.Render("[y]"),
-			th.Muted.Render("[n/Esc]"),
-		)))
+		var actions []string
+		actions = append(actions, th.Accent.Render("[y]")+" once")
+		if req.ScopeLabel != "" && !req.Dangerous {
+			scopeDisplay := req.ScopeLabel
+			if req.Call.Name == "bash" {
+				scopeDisplay = fmt.Sprintf("%q", scopeDisplay)
+			}
+			actions = append(actions, fmt.Sprintf("%s allow %s (session)", th.Accent.Render("[a]"), scopeDisplay))
+			if req.CanPersist {
+				actions = append(actions, fmt.Sprintf("%s always %s", th.Accent.Render("[p]"), scopeDisplay))
+			}
+		}
+		actions = append(actions, th.Accent.Render("[r]")+" reject+reason")
+		actions = append(actions, th.Muted.Render("[n/Esc]")+" deny")
+		body.WriteString("\n" + th.Muted.Render(strings.Join(actions, "   ")))
+	}
+
+	if req.Dangerous {
+		return th.DangerBox.Width(boxW).Render(body.String())
 	}
 	return th.ApprovalBox.Width(boxW).Render(body.String())
+}
+
+func (r *runView) renderQuestionCard(th Theme, width int) string {
+	q := r.question
+	boxW := min(max(width-2, 48), 96)
+	innerW := max(boxW-6, 32)
+
+	var body strings.Builder
+	body.WriteString(th.Heading.Render("? Question") + "\n")
+	for _, ln := range wrapLines(q.Req.Question, innerW-2, 6) {
+		body.WriteString("  " + th.Bold.Render(ln) + "\n")
+	}
+
+	if r.qCustomMode {
+		body.WriteString("\n  " + th.Accent.Render("Answer: ") + th.Bold.Render(r.qCustomBuf+"▌") + "\n")
+		hint := "  Enter submit · Esc cancel"
+		if len(q.Req.Options) > 0 {
+			hint = "  Enter submit · Esc back to options"
+		}
+		body.WriteString(th.Muted.Render(hint))
+		return th.QuestionBox.Width(boxW).Render(body.String())
+	}
+
+	body.WriteByte('\n')
+	for i, opt := range q.Req.Options {
+		prefix := "  "
+		label := fmt.Sprintf("%d. %s", i+1, opt.Label)
+		if i == r.qCursor {
+			prefix = th.Accent.Render("▸ ")
+			label = th.PickerActive.Render(label)
+		}
+		line := prefix + label
+		if opt.Description != "" {
+			line += " " + th.Muted.Render("— "+truncateDisplay(opt.Description, max(innerW-ansi.StringWidth(opt.Label)-10, 16)))
+		}
+		body.WriteString(line + "\n")
+	}
+	if q.Req.AllowFreeform {
+		idx := len(q.Req.Options)
+		prefix := "  "
+		label := fmt.Sprintf("%d. Type custom answer…", idx+1)
+		if r.qCursor == idx {
+			prefix = th.Accent.Render("▸ ")
+			label = th.PickerActive.Render(label)
+		}
+		body.WriteString(prefix + label + "\n")
+	}
+	body.WriteString("\n" + th.Muted.Render("  ↑/↓ move · 1-9 quick select · Enter confirm · Esc cancel"))
+	return th.QuestionBox.Width(boxW).Render(body.String())
+}
+
+func approvalAuditTarget(req *approvalReqMsg, cwd string, width int) string {
+	summary := formatToolSummary(req.Call.Name, req.Call.Input, cwd)
+	if summary == "" {
+		return req.Call.Name
+	}
+	return truncateDisplay(summary, max(width-30, 28))
+}
+
+func popLastRune(s string) string {
+	if s == "" {
+		return ""
+	}
+	_, size := utf8.DecodeLastRuneInString(s)
+	return s[:len(s)-size]
 }
 
 func (r *runView) removeOrder(id string) {

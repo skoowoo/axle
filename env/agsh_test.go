@@ -152,3 +152,168 @@ func TestAgshExecStatefulMode(t *testing.T) {
 		t.Fatalf("state not preserved: res=%+v err=%v", res2, err)
 	}
 }
+
+func TestAgshExecPreflightBatchApproval(t *testing.T) {
+	ws := t.TempDir()
+	var calls []agsh.ApprovalRequest
+
+	exec, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws,
+		Mode:       agsh.ModeSafe,
+		ModeSet:    true,
+		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
+			calls = append(calls, req)
+			return true, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Close()
+
+	// Two mutating static commands in one chain should ask ONCE as a batch.
+	res, err := exec.Run(context.Background(), ExecRequest{Command: "touch a.txt && touch b.txt"})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("batch approved command failed: res=%+v err=%v", res, err)
+	}
+	if len(calls) != 1 || calls[0].Kind != "batch" || len(calls[0].SubItems) != 2 {
+		t.Fatalf("expected 1 batch approval with 2 sub-items, got %+v", calls)
+	}
+	for _, f := range []string{"a.txt", "b.txt"} {
+		if _, err := os.Stat(filepath.Join(ws, f)); err != nil {
+			t.Fatalf("expected %s to exist: %v", f, err)
+		}
+	}
+
+	// Rejecting a batch must prevent ALL sub-commands from executing (zero partial side effects).
+	ws2 := t.TempDir()
+	execDeny, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws2,
+		Mode:       agsh.ModeSafe,
+		ModeSet:    true,
+		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
+			return false, &agsh.RejectionError{Reason: "do not split"}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer execDeny.Close()
+
+	resDeny, err := execDeny.Run(context.Background(), ExecRequest{Command: "touch first.txt && touch second.txt"})
+	if err != nil || resDeny.ExitCode != 126 {
+		t.Fatalf("expected exit 126 batch denial, got res=%+v err=%v", resDeny, err)
+	}
+	if !strings.Contains(resDeny.Stderr, "user denied approval: do not split") {
+		t.Fatalf("expected user rejection feedback in stderr, got %q", resDeny.Stderr)
+	}
+	if _, err := os.Stat(filepath.Join(ws2, "first.txt")); !os.IsNotExist(err) {
+		t.Fatalf("first.txt must not have been created when batch was rejected")
+	}
+}
+
+func TestAgshExecBlocksGitHooksRedirect(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws,
+		Mode:       agsh.ModeBypass,
+		ModeSet:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Close()
+
+	res, err := exec.Run(context.Background(), ExecRequest{Command: "echo bad > .git/hooks/pre-commit"})
+	if err != nil || res.ExitCode != 126 {
+		t.Fatalf("expected .git/hooks write redirect denied, got res=%+v err=%v", res, err)
+	}
+	res2, err := exec.Run(context.Background(), ExecRequest{Command: "echo bad > .git/config"})
+	if err != nil || res2.ExitCode != 126 {
+		t.Fatalf("expected .git/config write redirect denied, got res=%+v err=%v", res2, err)
+	}
+}
+
+func TestDefaultHeadlessAgshConfigAutonomyAndBoundaries(t *testing.T) {
+	ws := t.TempDir()
+	fc := DefaultHeadlessAgshConfig()
+	exec, err := NewAgshExec(AgshConfig{
+		FileConfig: &fc,
+		DefaultCwd: ws,
+		Approver:   agsh.DenyApprover{},
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec headless config: %v", err)
+	}
+	defer exec.Close()
+
+	// Normal mutating command + workspace write redirect succeed autonomously without prompts.
+	res, err := exec.Run(context.Background(), ExecRequest{Command: "mkdir -p sub && echo ok > sub/hello.txt && cat sub/hello.txt"})
+	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "ok" {
+		t.Fatalf("expected autonomous workspace write to succeed, got res=%+v err=%v", res, err)
+	}
+
+	// Destructive commands, git push, .git/config, and .axle/agsh.json self-modification are hard-denied.
+	for _, blocked := range []string{
+		"rm -rf sub",
+		"git reset --hard HEAD",
+		"git push origin main",
+		"echo bad > .git/config",
+		"echo '{}' > .axle/agsh.json",
+	} {
+		r, err := exec.Run(context.Background(), ExecRequest{Command: blocked})
+		if err != nil || r.ExitCode != 126 {
+			t.Fatalf("expected %q denied (exit 126), got res=%+v err=%v", blocked, r, err)
+		}
+	}
+}
+
+func TestLocalFSWithAgshPathGuard(t *testing.T) {
+	ws := t.TempDir()
+	extRead := t.TempDir()
+	if err := os.WriteFile(filepath.Join(extRead, "doc.txt"), []byte("external"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secret.env"), []byte("SECRET=1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
+		Root: ws,
+		Rules: []agsh.PathRule{
+			{Action: agsh.Allow, Op: agsh.FileReadAny, Path: extRead},
+			{Action: agsh.Deny, Op: agsh.FileReadAny, Path: "*.env"},
+		},
+	})
+	fs := NewLocalFS(ws).WithPathGuard(pg)
+
+	// Path allowed by agsh PathGuard allow_read is readable through LocalFS.
+	data, err := fs.ReadFile(filepath.Join(extRead, "doc.txt"))
+	if err != nil || string(data) != "external" {
+		t.Fatalf("expected allow_read file readable via LocalFS: data=%q err=%v", data, err)
+	}
+	// Path denied by agsh PathGuard deny_read is blocked in ReadFile and skipped in Walk.
+	if _, err := fs.ReadFile("secret.env"); err == nil {
+		t.Fatalf("expected *.env denied via LocalFS")
+	}
+	var walked []string
+	if err := fs.Walk(".", func(p string, isDir bool) error {
+		if !isDir {
+			walked = append(walked, filepath.Base(p))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range walked {
+		if name == "secret.env" {
+			t.Fatalf("Walk must skip deny_read file secret.env, got %v", walked)
+		}
+	}
+}

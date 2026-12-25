@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/skoowoo/axle/agsh"
 )
 
 type FS interface {
@@ -44,10 +46,14 @@ type Exec interface {
 const defaultExecOutputLimit = 1 << 20
 
 // LocalFS restricts file access to cwd and optional extra allowed roots.
+// When bound to an agsh.PathGuard via WithPathGuard, it also enforces all
+// allow_read / allow_write / deny_read / deny_write / sensitive-path rules
+// uniformly across read, glob, grep, edit, and write.
 type LocalFS struct {
 	cwd          string
 	allowDirs    []string
 	readOnlyDirs []string
+	pathGuard    *agsh.PathGuard
 }
 
 func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
@@ -60,6 +66,13 @@ func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
 		roots = append(roots, realRoot(d))
 	}
 	return &LocalFS{cwd: roots[0], allowDirs: roots}
+}
+
+// WithPathGuard binds an agsh.PathGuard so LocalFS honors declarative agsh path
+// rules (allow_read, allow_write, deny_read, deny_write, deny_sensitive_paths).
+func (l *LocalFS) WithPathGuard(pg *agsh.PathGuard) *LocalFS {
+	l.pathGuard = pg
+	return l
 }
 
 // WithReadOnlyDirs grants read/stat/walk access to additional directories without allowing writes.
@@ -98,6 +111,19 @@ func (l *LocalFS) Resolve(p string) (string, error) {
 	real, err := realPath(abs)
 	if err != nil {
 		return "", err
+	}
+	if l.pathGuard != nil {
+		dec, explicit := l.pathGuard.Eval(agsh.FileRequest{Path: real, Op: agsh.FileRead, Cwd: l.cwd})
+		if dec.Action == agsh.Deny {
+			return "", errors.New(dec.Reason)
+		}
+		if explicit && dec.Action == agsh.Allow {
+			return real, nil
+		}
+		wdec, wExplicit := l.pathGuard.Eval(agsh.FileRequest{Path: real, Op: agsh.FileWrite, Cwd: l.cwd})
+		if wExplicit && wdec.Action == agsh.Allow {
+			return real, nil
+		}
 	}
 	if !l.isAllowed(real) {
 		return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
@@ -138,6 +164,15 @@ func (l *LocalFS) isAllowed(abs string) bool {
 }
 
 func (l *LocalFS) isWritable(abs string) bool {
+	if l.pathGuard != nil {
+		dec, explicit := l.pathGuard.Eval(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: l.cwd})
+		if dec.Action == agsh.Deny {
+			return false
+		}
+		if explicit && dec.Action == agsh.Allow {
+			return true
+		}
+	}
 	return inAnyRoot(abs, l.allowDirs)
 }
 
@@ -244,6 +279,14 @@ func (l *LocalFS) Walk(root string, fn func(path string, isDir bool) error) erro
 		if d.Type()&fs.ModeSymlink != 0 {
 			real, rerr := filepath.EvalSymlinks(p)
 			if rerr != nil || !l.isAllowed(real) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		if l.pathGuard != nil {
+			if dec, _ := l.pathGuard.Eval(agsh.FileRequest{Path: p, Op: agsh.FileRead, Cwd: l.cwd}); dec.Action == agsh.Deny {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}

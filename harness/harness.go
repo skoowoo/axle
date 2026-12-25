@@ -63,7 +63,8 @@ type Config struct {
 	Permission       permission.Mode
 	PermissionPolicy runtime.PermissionPolicy // if set, takes precedence over Permission mode
 	Approver         runtime.Approver
-	Instructions     string // if non-empty, replaces DefaultBaseInstructions in StaticPrefix
+	Prompter         tool.QuestionPrompter // if set, enables the built-in ask_user tool
+	Instructions     string                // if non-empty, replaces DefaultBaseInstructions in StaticPrefix
 	Sink             runtime.EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
@@ -79,7 +80,16 @@ type Harness struct {
 	Store  runtime.SessionStore
 	MCP    *mcpclient.Manager
 	jsonl  *session.JSONLStore
+	agsh   *env.AgshExec
 	close  func()
+}
+
+// AgshEngine returns the live mutable *agsh.DefaultEngine backing this Harness (nil if bash is disabled or custom Exec is injected).
+func (r *Harness) AgshEngine() *agsh.DefaultEngine {
+	if r == nil || r.agsh == nil {
+		return nil
+	}
+	return r.agsh.Engine()
 }
 
 // JSONLStore returns the on-disk session store when Open created one.
@@ -148,22 +158,11 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	rwDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
 	var tools []runtime.Tool
 	var closeShell func() error
+	var agExecRef *env.AgshExec
 	if !cfg.DisableBuiltins {
 		roDirs := append([]string(nil), cfg.ReadOnlyDirs...)
 		if cfg.SkillSource != nil {
 			roDirs = append(roDirs, skillDirsFromSource(ctx, cfg.SkillSource)...)
-		}
-
-		var fs env.FS = cfg.FS
-		if fs == nil {
-			localFS := env.NewLocalFS(cwd, rwDirs...)
-			if len(roDirs) > 0 {
-				localFS.WithReadOnlyDirs(roDirs...)
-			}
-			fs = localFS
-		}
-		if cfg.WrapFS != nil {
-			fs = cfg.WrapFS(fs)
 		}
 
 		var bashExec env.Exec
@@ -176,10 +175,32 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 					return nil, fmt.Errorf("axle agsh: %w", err)
 				}
 				closeShell = agExec.Close
+				agExecRef = agExec
 				bashExec = agExec
 			}
 		}
+
+		var fs env.FS = cfg.FS
+		if fs == nil {
+			localFS := env.NewLocalFS(cwd, rwDirs...)
+			if len(roDirs) > 0 {
+				localFS.WithReadOnlyDirs(roDirs...)
+			}
+			// Bind LocalFS to the same agsh.PathGuard so allow_read/allow_write/
+			// deny_read/deny_write/sensitive-path rules apply identically to file tools and bash.
+			if agExecRef != nil && agExecRef.PathGuard() != nil {
+				localFS.WithPathGuard(agExecRef.PathGuard())
+			}
+			fs = localFS
+		}
+		if cfg.WrapFS != nil {
+			fs = cfg.WrapFS(fs)
+		}
+
 		tools = tool.DefaultBuiltins(fs, bashExec)
+	}
+	if cfg.Prompter != nil {
+		tools = append(tools, tool.NewAskUserTool(cfg.Prompter))
 	}
 	if len(cfg.ExtraTools) > 0 {
 		tools = append(tools, cfg.ExtraTools...)
@@ -206,11 +227,18 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	}
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
+		if cfg.Permission != "" {
+			opts = append(opts, runtime.WithPermissionMode(string(cfg.Permission)))
+		}
+	} else if cfg.Shell != nil && cfg.Shell.FileConfig != nil && delegateShellToAgsh && agExecRef != nil {
+		opts = append(opts, runtime.WithPermissionPolicy(permission.NewAgshPolicy(agExecRef.Policy(), cwd)))
+		opts = append(opts, runtime.WithPermissionMode(describeAgshPromptMode(agExecRef.PolicyMode(), cfg.Shell.FileConfig)))
 	} else {
 		effectivePerm := cfg.Permission
 		if effectivePerm == "" {
 			effectivePerm = permission.ModeSafe
 		}
+		opts = append(opts, runtime.WithPermissionMode(string(effectivePerm)))
 		if delegateShellToAgsh {
 			opts = append(opts, runtime.WithPermissionPolicy(permission.NewWithDelegatedShell(effectivePerm)))
 		} else {
@@ -274,6 +302,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		Store:  store,
 		MCP:    mcpMgr,
 		jsonl:  jsonl,
+		agsh:   agExecRef,
 		close: func() {
 			if mcpMgr != nil {
 				mcpMgr.Close()
@@ -283,6 +312,16 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			}
 		},
 	}, nil
+}
+
+func describeAgshPromptMode(mode agsh.Mode, fc *agsh.FileConfig) string {
+	if mode == agsh.ModeReadOnly {
+		return "readonly"
+	}
+	if fc != nil && (len(fc.Command.AllowCategories) > 0 || len(fc.Path.AllowWrite) > 0 || mode == agsh.ModeAllowlist || mode == agsh.ModeBypass) {
+		return "agsh"
+	}
+	return string(mode)
 }
 
 func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgsh bool) env.AgshConfig {
@@ -300,7 +339,7 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 		agCfg.BaseEnv = cfg.Env
 	}
 
-	if !agCfg.ModeSet && !agCfg.ReadOnly {
+	if agCfg.FileConfig == nil && !agCfg.ModeSet && !agCfg.ReadOnly {
 		agCfg.ModeSet = true
 		if delegateShellToAgsh {
 			switch cfg.Permission {
@@ -329,15 +368,45 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 	return agCfg
 }
 
-// bridgeAgshApprover forwards agsh post-expansion approval requests directly to
-// axle's runtime.Approver (such as the TUI approval bar or CLI prompt).
+// bridgeAgshApprover forwards agsh post-expansion and batch pre-flight approval
+// requests directly to axle's runtime.Approver (such as the TUI approval bar or CLI prompt),
+// attaching structured policy metadata in ToolCall.Meta so downstream UIs never have to
+// re-parse the formatted display string.
 func bridgeAgshApprover(app runtime.Approver) agsh.Approver {
 	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
+		dangerous := req.Decision.Category == agsh.CategoryDestructive
+		meta := map[string]any{
+			"agsh_structured": true,
+			"dangerous":       dangerous,
+		}
 		var display string
-		if req.Kind == "file" {
+		switch req.Kind {
+		case "batch":
+			display = req.Script
+			if len(req.SubItems) > 0 {
+				meta["batch_items"] = req.SubItems
+			}
+			if !dangerous && len(req.Scopes) > 0 {
+				keys := make([]string, len(req.Scopes))
+				for i, s := range req.Scopes {
+					keys[i] = "bash:" + s
+				}
+				meta["scope_keys"] = keys
+				if len(req.Scopes) == 1 {
+					meta["scope_key"] = keys[0]
+					meta["scope_label"] = req.Scopes[0]
+				}
+			}
+		case "file":
 			display = fmt.Sprintf("> %s", req.Path)
-		} else {
-			display = strings.Join(req.Argv, " ")
+		default:
+			display = formatArgvForDisplay(req.Argv)
+			if !dangerous && req.Decision.Scope != "" {
+				key := "bash:" + req.Decision.Scope
+				meta["scope_key"] = key
+				meta["scope_label"] = req.Decision.Scope
+				meta["scope_keys"] = []string{key}
+			}
 		}
 		payload, _ := json.Marshal(struct {
 			Command string `json:"command"`
@@ -346,11 +415,34 @@ func bridgeAgshApprover(app runtime.Approver) agsh.Approver {
 		if reason == "" {
 			reason = "shell operation requires approval"
 		}
-		return app.Approve(ctx, runtime.ToolCall{
+		ok, err := app.Approve(ctx, runtime.ToolCall{
 			Name:  "bash",
 			Input: payload,
+			Meta:  meta,
 		}, reason)
+		if err != nil {
+			if rej, isRej := runtime.AsUserRejectionError(err); isRej {
+				return false, &agsh.RejectionError{Reason: rej.Reason}
+			}
+			return false, err
+		}
+		return ok, nil
 	})
+}
+
+func formatArgvForDisplay(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'$`|&;<>()\\") {
+			parts[i] = fmt.Sprintf("%q", a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func skillDirsFromSource(ctx context.Context, src runtime.SkillSource) []string {

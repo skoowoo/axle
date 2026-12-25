@@ -150,6 +150,11 @@ func collectWritablePaths(p Profile) []string {
 		add(os.TempDir())
 		add("/tmp")
 	}
+	if !p.DenyCacheWrite {
+		for _, cd := range defaultCacheDirs() {
+			add(cd)
+		}
+	}
 	for _, wp := range p.WritablePaths {
 		add(wp)
 	}

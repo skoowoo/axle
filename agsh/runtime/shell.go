@@ -71,16 +71,18 @@ type Shell struct {
 
 	runner *interp.Runner
 
-	policy          policy.Engine
-	pathGuard       *policy.PathGuard
-	approver        Approver
-	sandbox       sandbox.Sandbox
-	sandboxName   string
-	networkMode   sandbox.NetworkMode
-	denyTempWrite bool
-	envScrubber   *sandbox.EnvScrubber
-	builtins        *builtin.Registry
-	audit           audit.Sink
+	policy         policy.Engine
+	pathGuard      *policy.PathGuard
+	approver       Approver
+	batchApproval  bool
+	sandbox        sandbox.Sandbox
+	sandboxName    string
+	networkMode    sandbox.NetworkMode
+	denyTempWrite  bool
+	denyCacheWrite bool
+	envScrubber    *sandbox.EnvScrubber
+	builtins       *builtin.Registry
+	audit          audit.Sink
 
 	outCfg       output.BudgetConfig
 	streamStdout io.Writer
@@ -144,21 +146,23 @@ func New(cfg Config) (*Shell, error) {
 	stdin := cfg.Stdin
 
 	s := &Shell{
-		sessionID:     cfg.SessionID,
-		policy:        pol,
-		pathGuard:     pg,
-		approver:      approver,
-		sandbox:       sb,
-		sandboxName:   sbName,
-		networkMode:   cfg.Sandbox.Network,
-		denyTempWrite: cfg.Sandbox.DenyTempWrite,
-		envScrubber:   scrubber,
-		builtins:      cfg.Builtins,
-		audit:         aud,
-		outCfg:        cfg.Output,
-		streamStdout:  cfg.StreamStdout,
-		streamStderr:  cfg.StreamStderr,
-		timeout:       cfg.Timeout,
+		sessionID:      cfg.SessionID,
+		policy:         pol,
+		pathGuard:      pg,
+		approver:       approver,
+		batchApproval:  cfg.BatchApproval,
+		sandbox:        sb,
+		sandboxName:    sbName,
+		networkMode:    cfg.Sandbox.Network,
+		denyTempWrite:  cfg.Sandbox.DenyTempWrite,
+		denyCacheWrite: cfg.Sandbox.DenyCacheWrite,
+		envScrubber:    scrubber,
+		builtins:       cfg.Builtins,
+		audit:          aud,
+		outCfg:         cfg.Output,
+		streamStdout:   cfg.StreamStdout,
+		streamStderr:   cfg.StreamStderr,
+		timeout:        cfg.Timeout,
 	}
 
 	envList := buildEnviron(cfg.Env)
@@ -209,6 +213,19 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 			runCtx, cancel = context.WithTimeout(runCtx, s.timeout)
 			defer cancel()
 		}
+	}
+
+	if s.batchApproval {
+		preApproved, polErr := s.preflightBatchApproval(runCtx, script, cwdBefore)
+		if polErr != nil {
+			res.ExitCode = 126
+			res.Denied = true
+			res.DenyReason = polErr.Error()
+			res.Err = polErr
+			res.DurationMs = time.Since(start).Milliseconds()
+			return res
+		}
+		runCtx = withPreApproved(runCtx, preApproved)
 	}
 
 	outW := output.NewBudgetWriter(s.outCfg)

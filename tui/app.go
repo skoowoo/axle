@@ -9,6 +9,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/uuid"
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -166,13 +167,35 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.println(a.theme.Muted.Render("· context compacted"))
 
 	case approvalReqMsg:
-		req := msg
-		a.run.pending = &req
+		flushed := a.run.FlushPendingReadOnly(a.theme, a.width)
+		a.run.EnqueueApproval(msg)
 		a.composer.Blur()
+		if flushed != "" {
+			return a, a.println(flushed)
+		}
 		return a, nil
 
+	case questionReqMsg:
+		flushed := a.run.FlushPendingReadOnly(a.theme, a.width)
+		a.run.StartQuestion(msg)
+		a.composer.Blur()
+		if flushed != "" {
+			return a, a.println(flushed)
+		}
+		return a, nil
+
+	case noticeMsg:
+		if msg.Warning {
+			return a, a.println(a.theme.Warning.Render(msg.Text))
+		}
+		return a, a.println(a.theme.Muted.Render(msg.Text))
+
 	case agentEventMsg:
-		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width); line != "" {
+		var pol agsh.PolicyEngine
+		if a.cfg.Bridge != nil {
+			pol = a.cfg.Bridge.PolicyEngine()
+		}
+		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, pol, a.theme, a.width); line != "" {
 			return a, a.println(line)
 		}
 		return a, nil
@@ -184,6 +207,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.lastTotalIn = msg.Result.TotalUsage.InputTokens
 		}
 		out := a.run.Finish(msg.Result, msg.Err, a.theme, a.width)
+		a.composer.SetPlaceholder("Message axle…")
 		if a.picker == nil {
 			a.composer.Focus()
 		}
@@ -196,16 +220,29 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a.handleKey(msg)
 	}
 
-	if a.picker == nil && a.run.pending == nil {
+	if a.picker == nil && a.run.pending == nil && a.run.question == nil {
 		return a, a.composer.UpdateNonKey(msg)
 	}
 	return a, nil
 }
 
 func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if a.run.HandleApprovalKey(msg.String()) {
-		if a.run.pending == nil {
+	if handled, audit := a.run.HandleApprovalKey(msg, a.cfg.Cwd, a.theme, a.width); handled {
+		if a.run.pending == nil && a.run.question == nil {
 			a.composer.Focus()
+		}
+		if audit != "" {
+			return a, a.println(audit)
+		}
+		return a, nil
+	}
+
+	if handled, audit := a.run.HandleQuestionKey(msg, a.theme, a.width); handled {
+		if a.run.pending == nil && a.run.question == nil {
+			a.composer.Focus()
+		}
+		if audit != "" {
+			return a, a.println(audit)
 		}
 		return a, nil
 	}
@@ -276,7 +313,25 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if a.run.running {
-		return a, nil
+		submitted, cmd := a.composer.HandleKey(msg)
+		if submitted != "" {
+			if fields := strings.Fields(submitted); len(fields) > 0 && isKnownSlashCommand(fields[0]) {
+				switch fields[0] {
+				case "/help":
+					return a, a.handleSlash(submitted)
+				case "/permissions":
+					if len(fields) == 1 {
+						return a, a.handleSlash(submitted)
+					}
+				}
+				return a, a.println(a.theme.Warning.Render("· slash commands are disabled mid-run (press Ctrl+C to stop first)"))
+			}
+			if a.cfg.Agent != nil && a.cfg.Agent.Steer(a.cfg.SessionID, runtime.TextBlock(submitted)) {
+				return a, a.println(a.theme.Accent.Render("  ↳ steer: ") + submitted)
+			}
+			return a, a.println(a.theme.Warning.Render("  · run is finishing; message not queued"))
+		}
+		return a, cmd
 	}
 	submitted, cmd := a.composer.HandleKey(msg)
 	if submitted != "" {
@@ -316,6 +371,8 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.fetchModelsCmd(true)
 	case "/resume":
 		return a.fetchSessionsCmd(true)
+	case "/permissions":
+		return a.handlePermissionsSlash(fields[1:])
 	case "/compact":
 		return a.compactCmd()
 	case "/reasoning":
@@ -335,9 +392,37 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 	}
 }
 
+func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
+	if a.cfg.Bridge == nil {
+		return a.println(a.theme.Muted.Render("· agsh policy bridge is not active"))
+	}
+	if len(args) > 0 {
+		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/agsh.json or ~/.config/axle/agsh.json to customize rules)"))
+	}
+	cfgPath, saved, sess := a.cfg.Bridge.PermissionSummary()
+	var sb strings.Builder
+	sb.WriteString(a.theme.Bold.Render("Active Security Policy (agsh)") + "\n")
+	if cfgPath != "" {
+		sb.WriteString(a.theme.Muted.Render("  config: ") + shortenHome(cfgPath) + "\n")
+	} else {
+		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/agsh.json or ~/.config/axle/agsh.json to customize)\n")
+	}
+	if len(saved) > 0 {
+		sb.WriteString(a.theme.Muted.Render("  saved to agsh.json: ") + strings.Join(saved, ", ") + "\n")
+	}
+	if len(sess) > 0 {
+		sb.WriteString(a.theme.Muted.Render("  session allows: ") + strings.Join(sess, ", ") + "\n")
+	}
+	if len(saved) == 0 && len(sess) == 0 {
+		sb.WriteString(a.theme.Muted.Render("  approve with [a] session or [p] save to agsh.json"))
+	}
+	return a.println(strings.TrimRight(sb.String(), "\n"))
+}
+
 func (a *App) startRun(prompt string) tea.Cmd {
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.run.Start(cancel)
+	a.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
 
 	userEcho := "\n" + a.theme.UserBar.Render(prompt) + "\n"
 	runCmd := func() tea.Msg {
@@ -542,7 +627,7 @@ func (a *App) View() tea.View {
 			c.Position.Y += top + 1
 			cursor = c
 		}
-	} else if a.run.pending == nil && !a.run.running {
+	} else if a.run.pending == nil && a.run.question == nil {
 		top := prefixRows()
 		viewStr, c := a.composer.View(a.theme, a.width)
 		sections = append(sections, viewStr)
@@ -587,6 +672,8 @@ func (a *App) statusBar() string {
 	}
 	if a.run.running {
 		parts = append(parts, "Ctrl+C stop")
+	} else {
+		parts = append(parts, "Ctrl+T thought · Ctrl+O tools")
 	}
 	bar := a.theme.StatusBar.Render(strings.Join(parts, " · "))
 	if a.cursorNonce {

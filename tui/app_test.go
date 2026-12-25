@@ -6,7 +6,10 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func TestPickerUpDownWrapAndSelect(t *testing.T) {
@@ -131,12 +134,12 @@ func TestAppApprovalHandshake(t *testing.T) {
 
 func TestBridgeApprovalScopeMemory(t *testing.T) {
 	b := NewBridge()
-	key, label, ok := approvalScope(runtime.ToolCall{
+	dangerous, key, label, _, _ := resolveApprovalMeta(runtime.ToolCall{
 		Name:  "bash",
 		Input: []byte(`{"command":"go test ./permission"}`),
-	})
-	if !ok || key != "bash:go test" || label != "go test" {
-		t.Fatalf("unexpected approvalScope: key=%q label=%q ok=%v", key, label, ok)
+	}, "mutating command")
+	if dangerous || key != "bash:go test" || label != "go test" {
+		t.Fatalf("unexpected resolveApprovalMeta: dangerous=%v key=%q label=%q", dangerous, key, label)
 	}
 	b.allowedSession[key] = true
 
@@ -175,8 +178,8 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	th := DefaultTheme()
 	rv := newRunView()
 	rv.Start(nil)
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", nil, th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", nil, th, 80)
 
 	live := rv.View(NewApp(Config{}).spin, "", th, 80)
 	if !strings.Contains(live, "Hello! What can I help you with?") {
@@ -219,5 +222,318 @@ func TestHardwareCursorForIME(t *testing.T) {
 	v2 := m.(*App).View()
 	if v1.Content == v2.Content {
 		t.Fatalf("expected cursorSyncMsg to break viewEquals short-circuit")
+	}
+}
+
+func TestStripRedundantCDInBashSummary(t *testing.T) {
+	got := formatToolSummary("bash", []byte(`{"command":"cd /repo/proj && git status --short"}`), "/repo/proj")
+	if got != "git status --short" {
+		t.Fatalf("expected redundant cd stripped, got %q", got)
+	}
+	gotQuoted := formatToolSummary("bash", []byte(`{"command":"cd \"/repo/proj\" && go test ./..."}`), "/repo/proj")
+	if gotQuoted != "go test ./..." {
+		t.Fatalf("expected quoted redundant cd stripped, got %q", gotQuoted)
+	}
+	other := formatToolSummary("bash", []byte(`{"command":"cd /other && ls"}`), "/repo/proj")
+	if other != "cd /other && ls" {
+		t.Fatalf("expected different cd preserved, got %q", other)
+	}
+}
+
+func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+
+	// 1. Dangerous command: shows DANGEROUS badge, hides session/always allow, wraps long command, supports [r] reject+reason.
+	replyCh := make(chan approvalDecision, 1)
+	m, _ := app.Update(approvalReqMsg{
+		Call:       runtime.ToolCall{ID: "d1", Name: "bash", Input: []byte(`{"command":"git reset --hard HEAD && echo this-is-a-very-long-command-that-should-wrap-across-lines-without-truncating-the-end-token"}`)},
+		Reason:     "destructive git reset (--hard discards uncommitted changes)",
+		Dangerous:  true,
+		ScopeKey:   "bash:git reset",
+		ScopeLabel: "git reset",
+		CanPersist: true,
+		ReplyCh:    replyCh,
+	})
+	app = m.(*App)
+	card := app.run.renderApprovalCard("", app.theme, 72)
+	if !strings.Contains(card, "DANGEROUS") {
+		t.Fatalf("expected DANGEROUS badge on dangerous card:\n%s", card)
+	}
+	if strings.Contains(card, "(session)") || strings.Contains(card, "always") {
+		t.Fatalf("dangerous card must not offer session/always allow:\n%s", card)
+	}
+	if !strings.Contains(card, "end-token") {
+		t.Fatalf("long command should wrap instead of truncating end-token:\n%s", card)
+	}
+
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	app = m.(*App)
+	if !app.run.rejecting {
+		t.Fatalf("expected rejecting mode active")
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Text: "single commit please"})
+	app = m.(*App)
+	m, cmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if cmd == nil {
+		t.Fatalf("expected audit line println cmd on rejection")
+	}
+	dec := <-replyCh
+	if dec.Allowed || dec.RejectReason != "single commit please" {
+		t.Fatalf("expected rejection with reason, got %+v", dec)
+	}
+
+	// 2. Non-dangerous persistable scope: [p] triggers AllowAlways.
+	replyCh2 := make(chan approvalDecision, 1)
+	m, _ = app.Update(approvalReqMsg{
+		Call:       runtime.ToolCall{ID: "p1", Name: "bash", Input: []byte(`{"command":"go test ./..."}`)},
+		Reason:     "mutating command",
+		ScopeKey:   "bash:go test",
+		ScopeLabel: "go test",
+		CanPersist: true,
+		ReplyCh:    replyCh2,
+	})
+	app = m.(*App)
+	m, cmd = app.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	app = m.(*App)
+	if cmd == nil {
+		t.Fatalf("expected audit line println cmd on global allow")
+	}
+	dec2 := <-replyCh2
+	if !dec2.Allowed || !dec2.AllowAlways {
+		t.Fatalf("expected AllowAlways decision, got %+v", dec2)
+	}
+}
+
+func TestBridgeBindAgshMutatesLiveEngine(t *testing.T) {
+	eng := agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeSafe})
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"go", "test", "./..."}}); dec.Action != agsh.Ask {
+		t.Fatalf("expected Ask before session allow, got %+v", dec)
+	}
+	applyScopeToAgsh(eng, "bash:go test")
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"go", "test", "./..."}}); dec.Action != agsh.Allow {
+		t.Fatalf("expected Allow directly in agsh engine after applyScopeToAgsh, got %+v", dec)
+	}
+
+	b := NewBridge()
+	b.allowedSession["bash:go build"] = true
+	b.allowedSession["bash:go test"] = true
+	ok, err := b.Approver().Approve(t.Context(), runtime.ToolCall{
+		Name:  "bash",
+		Input: []byte(`{"command":"go build ./... && go test ./..."}`),
+	}, "multiple operations require approval")
+	if err != nil || !ok {
+		t.Fatalf("expected batch auto-approval from session scopes, got ok=%v err=%v", ok, err)
+	}
+
+	// Destructive command is never auto-approved even if unrelated scopes exist.
+	ok, err = b.Approver().Approve(t.Context(), runtime.ToolCall{
+		Name:  "bash",
+		Input: []byte(`{"command":"git reset --hard HEAD"}`),
+	}, "destructive git reset")
+	if err != nil || ok {
+		t.Fatalf("expected destructive git reset NOT auto-approved, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestAskUserInteractiveCard(t *testing.T) {
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	replyCh := make(chan tool.QuestionAnswer, 1)
+	m, _ := app.Update(questionReqMsg{
+		Req: tool.QuestionRequest{
+			Question:      "How should I commit?",
+			Options:       []tool.QuestionOption{{Label: "Single commit"}, {Label: "Split commits"}},
+			AllowFreeform: true,
+		},
+		ReplyCh: replyCh,
+	})
+	app = m.(*App)
+	if app.run.question == nil {
+		t.Fatalf("expected question card active")
+	}
+	m, cmd := app.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	app = m.(*App)
+	if app.run.question != nil || cmd == nil {
+		t.Fatalf("expected question resolved with audit line")
+	}
+	ans := <-replyCh
+	if ans.Selected != "Single commit" || ans.Cancelled {
+		t.Fatalf("unexpected answer: %+v", ans)
+	}
+}
+
+func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Checking staged diff first."}, "/repo", nil, th, 100)
+	flushed := rv.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "t1", Name: "bash", Input: []byte(`{"command":"git status --short"}`)},
+	}, "/repo", nil, th, 100)
+	if !strings.Contains(flushed, "Checking staged diff first.") {
+		t.Fatalf("expected intermediate narration flushed on tool start, got %q", flushed)
+	}
+
+	if out := rv.ApplyEvent(runtime.Event{
+		Type:       runtime.EventToolEnd,
+		DurationMs: 15,
+		ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "bash", Content: "M a.go"},
+	}, "/repo", nil, th, 100); out != "" {
+		t.Fatalf("expected read-only tool buffered, got %q", out)
+	}
+
+	rv.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "t2", Name: "read", Input: []byte(`{"path":"/repo/main.go"}`)},
+	}, "/repo", nil, th, 100)
+	if out := rv.ApplyEvent(runtime.Event{
+		Type:       runtime.EventToolEnd,
+		DurationMs: 10,
+		ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "read", Content: "package main"},
+	}, "/repo", nil, th, 100); out != "" {
+		t.Fatalf("expected second read-only tool buffered, got %q", out)
+	}
+
+	summary := rv.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "t3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
+	}, "/repo", nil, th, 100)
+	if !strings.Contains(summary, "explored 2 items") || !strings.Contains(summary, "25ms") {
+		t.Fatalf("expected grouped read-only summary, got %q", summary)
+	}
+}
+
+func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	app.run.Start(nil)
+	app.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
+
+	v := app.View()
+	if v.Cursor == nil {
+		t.Fatalf("expected composer cursor active while running for mid-run steering")
+	}
+	if !strings.Contains(ansi.Strip(v.Content), "Type to steer mid-run") {
+		t.Fatalf("expected steering placeholder in live view:\n%s", v.Content)
+	}
+
+	// Slash commands (other than /help and /permissions) should be blocked mid-run rather than sent as steer.
+	app.composer.ta.SetValue("/new")
+	m, cmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if cmd == nil {
+		t.Fatalf("expected warning println cmd when running /new mid-run")
+	}
+}
+
+func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+
+	q1Ch := make(chan tool.QuestionAnswer, 1)
+	q2Ch := make(chan tool.QuestionAnswer, 1)
+	m, _ := app.Update(questionReqMsg{
+		Req:     tool.QuestionRequest{Question: "Q1?", Options: []tool.QuestionOption{{Label: "A"}}},
+		ReplyCh: q1Ch,
+	})
+	app = m.(*App)
+	m, _ = app.Update(questionReqMsg{
+		Req:     tool.QuestionRequest{Question: "Q2?", Options: []tool.QuestionOption{{Label: "B"}}},
+		ReplyCh: q2Ch,
+	})
+	app = m.(*App)
+	if app.run.question == nil || app.run.question.Req.Question != "Q1?" || len(app.run.questionQueue) != 1 {
+		t.Fatalf("expected Q1 active and Q2 queued")
+	}
+	// Resolve Q1 -> Q2 automatically becomes active.
+	m, _ = app.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	app = m.(*App)
+	if got := <-q1Ch; got.Selected != "A" {
+		t.Fatalf("expected Q1=A, got %+v", got)
+	}
+	if app.run.question == nil || app.run.question.Req.Question != "Q2?" {
+		t.Fatalf("expected Q2 promoted after Q1 resolved")
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	app = m.(*App)
+	if got := <-q2Ch; got.Selected != "B" {
+		t.Fatalf("expected Q2=B, got %+v", got)
+	}
+	if app.run.question != nil {
+		t.Fatalf("expected question queue drained")
+	}
+}
+
+func TestCompactBashLabel(t *testing.T) {
+	if got := compactBashLabel("git status --short && echo --- && git log"); got != "git status --short" {
+		t.Fatalf("compactBashLabel = %q", got)
+	}
+	// Truncation mid-quote should not leave unbalanced quote/escape residue.
+	cleaned := compactBashLabel(`grep -rn "Mode()\|DefaultEngine" agsh/`)
+	if strings.Count(cleaned, `"`)%2 != 0 || strings.HasSuffix(cleaned, `\`) {
+		t.Fatalf("unclean truncated label: %q", cleaned)
+	}
+}
+
+func TestStructuredAgshMetaAvoidsDisplayReparse(t *testing.T) {
+	// Even if a commit message contains `; rm x` or `$5`, structured metadata from agsh
+	// keeps dangerous=false and preserves the git commit scope without re-parsing display text.
+	dangerous, scopeKey, scopeLabel, allKeys, _ := resolveApprovalMeta(runtime.ToolCall{
+		Name:  "bash",
+		Input: []byte(`{"command":"git commit -m \"fix $5; rm x\""}`),
+		Meta: map[string]any{
+			"agsh_structured": true,
+			"dangerous":       false,
+			"scope_key":       "bash:git commit",
+			"scope_label":     "git commit",
+			"scope_keys":      []string{"bash:git commit"},
+		},
+	}, "mutating command")
+	if dangerous || scopeKey != "bash:git commit" || scopeLabel != "git commit" || len(allKeys) != 1 {
+		t.Fatalf("structured meta not honored: dangerous=%v key=%q label=%q keys=%v", dangerous, scopeKey, scopeLabel, allKeys)
+	}
+}
+
+func TestExploringStatusSingularAndNoTrailingSeparator(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+	rv.statusText = ""
+	rv.ro.count = 1
+	live := ansi.Strip(rv.View(NewApp(Config{}).spin, "", th, 80))
+	if !strings.Contains(live, "1 read-only op)") || strings.Contains(live, "· )") {
+		t.Fatalf("unexpected Exploring status line: %q", live)
+	}
+}
+
+func TestIsKnownSlashCommandAllowsPathsAsSteer(t *testing.T) {
+	if !isKnownSlashCommand("/new") || !isKnownSlashCommand("/help") || !isKnownSlashCommand("/permissions") {
+		t.Fatalf("expected built-in slash commands recognized")
+	}
+	if isKnownSlashCommand("/Users/demo/foo.go") {
+		t.Fatalf("file path starting with / must not be treated as a slash command")
+	}
+}
+
+func TestCancelledAskUserDoesNotDuplicateErrorLine(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+	rv.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "q1", Name: "ask_user", Input: []byte(`{"question":"Proceed?"}`)},
+	}, "/repo", nil, th, 80)
+	out := rv.ApplyEvent(runtime.Event{
+		Type:       runtime.EventToolEnd,
+		DurationMs: 5,
+		ToolResult: &runtime.ToolResult{
+			ToolCallID: "q1",
+			Name:       "ask_user",
+			Content:    "User cancelled the question without selecting an option. Stop and wait for further instruction.",
+			IsError:    true,
+		},
+	}, "/repo", nil, th, 80)
+	if out != "" {
+		t.Fatalf("expected cancelled ask_user tool end to suppress duplicate error line, got %q", out)
 	}
 }

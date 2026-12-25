@@ -132,33 +132,39 @@ func (s *Shell) policyExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHan
 
 		finalAction := dec.Action
 		if dec.Action == policy.Ask {
-			approved, err := s.approver.Approve(ctx, ApprovalRequest{
-				Kind:     "command",
-				Argv:     args,
-				Cwd:      hc.Dir,
-				Decision: dec,
-			})
-			s.logAudit(ctx, audit.Event{
-				Kind:     audit.KindApproval,
-				Cwd:      hc.Dir,
-				Argv:     args,
-				Action:   boolAction(approved),
-				Category: dec.Category.String(),
-				Rule:     dec.Rule,
-				Reason:   dec.Reason,
-			})
-			if err != nil {
-				dec.Action = policy.Deny
-				dec.Reason = err.Error()
-				return interp.Fatal(126, &PolicyError{Kind: "command", Target: formatArgv(args), Decision: dec})
-			}
-			if approved {
+			if isPreApprovedCommand(ctx, hc.Dir, args) {
 				finalAction = policy.Allow
 			} else {
-				finalAction = policy.Deny
-				dec.Action = policy.Deny
-				if dec.Reason == "" {
-					dec.Reason = "approval denied"
+				approved, err := s.approver.Approve(ctx, ApprovalRequest{
+					Kind:     "command",
+					Argv:     args,
+					Cwd:      hc.Dir,
+					Decision: dec,
+				})
+				s.logAudit(ctx, audit.Event{
+					Kind:     audit.KindApproval,
+					Cwd:      hc.Dir,
+					Argv:     args,
+					Action:   boolAction(approved),
+					Category: dec.Category.String(),
+					Rule:     dec.Rule,
+					Reason:   dec.Reason,
+				})
+				if err != nil {
+					dec.Action = policy.Deny
+					if rej, ok := AsRejectionError(err); ok {
+						dec.Reason = rej.Error()
+					} else {
+						dec.Reason = err.Error()
+					}
+					return interp.Fatal(126, &PolicyError{Kind: "command", Target: formatArgv(args), Decision: dec})
+				}
+				if approved {
+					finalAction = policy.Allow
+				} else {
+					finalAction = policy.Deny
+					dec.Action = policy.Deny
+					dec.Reason = "user denied approval"
 				}
 			}
 		}
@@ -288,10 +294,11 @@ func (s *Shell) currentPathGuard() *policy.PathGuard {
 
 func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
 	prof := sandbox.Profile{
-		Dir:           dir,
-		Env:           env,
-		DenyTempWrite: s.denyTempWrite,
-		Network:       s.networkMode,
+		Dir:            dir,
+		Env:            env,
+		DenyTempWrite:  s.denyTempWrite,
+		DenyCacheWrite: s.denyCacheWrite,
+		Network:        s.networkMode,
 	}
 	if pg := s.currentPathGuard(); pg != nil {
 		prof.WorkspaceRoot = pg.Root()
@@ -331,32 +338,41 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 
 	finalAction := dec.Action
 	if dec.Action == policy.Ask {
-		approved, err := s.approver.Approve(ctx, ApprovalRequest{
-			Kind:     "file",
-			Path:     abs,
-			Op:       op,
-			Cwd:      hc.Dir,
-			Decision: dec,
-		})
-		s.logAudit(ctx, audit.Event{
-			Kind:   audit.KindApproval,
-			Cwd:    hc.Dir,
-			Path:   abs,
-			Op:     op.String(),
-			Action: boolAction(approved),
-			Rule:   dec.Rule,
-			Reason: dec.Reason,
-		})
-		if err != nil {
-			dec.Action = policy.Deny
-			dec.Reason = err.Error()
-			return nil, interp.Fatal(126, &PolicyError{Kind: "file", Target: abs, Decision: dec})
-		}
-		if approved {
+		if isPreApprovedFile(ctx, abs, op) {
 			finalAction = policy.Allow
 		} else {
-			finalAction = policy.Deny
-			dec.Action = policy.Deny
+			approved, err := s.approver.Approve(ctx, ApprovalRequest{
+				Kind:     "file",
+				Path:     abs,
+				Op:       op,
+				Cwd:      hc.Dir,
+				Decision: dec,
+			})
+			s.logAudit(ctx, audit.Event{
+				Kind:   audit.KindApproval,
+				Cwd:    hc.Dir,
+				Path:   abs,
+				Op:     op.String(),
+				Action: boolAction(approved),
+				Rule:   dec.Rule,
+				Reason: dec.Reason,
+			})
+			if err != nil {
+				dec.Action = policy.Deny
+				if rej, ok := AsRejectionError(err); ok {
+					dec.Reason = rej.Error()
+				} else {
+					dec.Reason = err.Error()
+				}
+				return nil, interp.Fatal(126, &PolicyError{Kind: "file", Target: abs, Decision: dec})
+			}
+			if approved {
+				finalAction = policy.Allow
+			} else {
+				finalAction = policy.Deny
+				dec.Action = policy.Deny
+				dec.Reason = "user denied approval"
+			}
 		}
 	}
 

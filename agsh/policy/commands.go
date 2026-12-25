@@ -166,10 +166,22 @@ func classifyBuiltin(name string, args []string) (CommandCategory, string) {
 	if _, ok := destructiveCommands[name]; ok {
 		return CategoryDestructive, "destructive command"
 	}
+	if reason, ok := destructiveSubcommandReason(name, args); ok {
+		return CategoryDestructive, reason
+	}
 	if _, ok := networkCommands[name]; ok {
 		return CategoryNetwork, "network command"
 	}
 	if _, ok := execWrapperCommands[name]; ok {
+		return CategoryExecWrapper, "command wrapper or interpreter"
+	}
+	// `env` with arguments can execute arbitrary binaries (`env rm -rf /`);
+	// only bare `env` (no args) is read-only.
+	if name == "env" && len(args) > 0 {
+		return CategoryExecWrapper, "command wrapper or interpreter"
+	}
+	// `command` without -v/-V executes another command.
+	if name == "command" && !isReadOnlyCommandLookup(args) {
 		return CategoryExecWrapper, "command wrapper or interpreter"
 	}
 
@@ -182,6 +194,184 @@ func classifyBuiltin(name string, args []string) (CommandCategory, string) {
 	}
 
 	return CategoryUnknown, "unclassified command"
+}
+
+func destructiveSubcommandReason(name string, args []string) (string, bool) {
+	if name != "git" {
+		return "", false
+	}
+	subIdx := firstSubcommandIndex(name, args)
+	if subIdx < 0 {
+		return "", false
+	}
+	sub := args[subIdx]
+	subArgs := args[subIdx+1:]
+
+	switch sub {
+	case "reset":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "--hard" || a == "--merge" {
+				return "destructive git reset (" + a + " discards uncommitted changes)", true
+			}
+		}
+	case "clean":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "--force" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) {
+				return "destructive git clean (deletes untracked files)", true
+			}
+		}
+	case "push":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "-f" || a == "--force" || a == "--force-with-lease" || strings.HasPrefix(a, "--force-with-lease=") ||
+				a == "--delete" || a == "-d" || a == "--mirror" || a == "--prune" {
+				return "destructive git push (" + a + " rewrites or deletes remote refs)", true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+				if strings.ContainsAny(a[1:], "fd") {
+					return "destructive git push (" + a + " rewrites or deletes remote refs)", true
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			if strings.HasPrefix(a, "+") || strings.HasPrefix(a, ":") {
+				return "destructive git push (refspec " + a + " force-updates or deletes remote ref)", true
+			}
+		}
+	case "rm":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "-n" || a == "--dry-run" {
+				return "", false
+			}
+		}
+		return "destructive git rm (deletes tracked files)", true
+	case "rebase":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "-x" || a == "--exec" || strings.HasPrefix(a, "--exec=") ||
+				a == "-i" || a == "--interactive" {
+				return "destructive git rebase (" + a + " executes commands or rewrites history interactively)", true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "xi") {
+				return "destructive git rebase (" + a + " executes commands or rewrites history interactively)", true
+			}
+		}
+	case "branch":
+		hasDelete, hasForce := false, false
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			switch a {
+			case "-D":
+				return "destructive git branch deletion (-D)", true
+			case "-d", "--delete":
+				hasDelete = true
+			case "-f", "--force":
+				hasForce = true
+			default:
+				if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+					if strings.ContainsRune(a[1:], 'D') {
+						return "destructive git branch deletion (" + a + ")", true
+					}
+					if strings.ContainsRune(a[1:], 'd') {
+						hasDelete = true
+					}
+					if strings.ContainsRune(a[1:], 'f') {
+						hasForce = true
+					}
+				}
+			}
+		}
+		if hasDelete && hasForce {
+			return "destructive git branch deletion (--delete --force)", true
+		}
+	case "tag":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "-d" || a == "--delete" {
+				return "destructive git tag deletion (" + a + ")", true
+			}
+		}
+	case "stash":
+		if len(subArgs) > 0 && (subArgs[0] == "drop" || subArgs[0] == "clear") {
+			return "destructive git stash " + subArgs[0], true
+		}
+	case "restore":
+		hasStaged, hasWorktree := false, false
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "--staged" || a == "-S" {
+				hasStaged = true
+			} else if a == "--worktree" || a == "-W" {
+				hasWorktree = true
+			} else if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+				if strings.ContainsRune(a[1:], 'S') {
+					hasStaged = true
+				}
+				if strings.ContainsRune(a[1:], 'W') {
+					hasWorktree = true
+				}
+			}
+		}
+		// git restore overwrites working tree files unless restricted solely to --staged.
+		if hasWorktree || !hasStaged {
+			return "destructive git restore (overwrites working tree files)", true
+		}
+	case "reflog":
+		if len(subArgs) > 0 && (subArgs[0] == "expire" || subArgs[0] == "delete") {
+			return "destructive git reflog " + subArgs[0], true
+		}
+	case "filter-branch":
+		return "destructive git filter-branch (rewrites repository history)", true
+	case "switch":
+		for _, a := range subArgs {
+			if a == "--" {
+				break
+			}
+			if a == "-f" || a == "--force" || a == "--discard-changes" {
+				return "destructive git switch (" + a + " discards local changes)", true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f') {
+				return "destructive git switch (" + a + " discards local changes)", true
+			}
+		}
+	case "checkout":
+		for i, a := range subArgs {
+			if a == "--" && i+1 < len(subArgs) {
+				return "destructive git checkout (overwrites working tree files)", true
+			}
+			if a == "." {
+				return "destructive git checkout . (overwrites working tree files)", true
+			}
+			if a == "-f" || a == "--force" {
+				return "destructive git checkout (" + a + " discards local changes)", true
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f') {
+				return "destructive git checkout (" + a + " discards local changes)", true
+			}
+		}
+	}
+	return "", false
 }
 
 // ClassifyCommand performs a zero-allocation semantic classification of an already-expanded
@@ -199,19 +389,41 @@ func ApprovalScope(argv []string) string {
 	}
 	name := commandBaseName(argv[0])
 	args := argv[1:]
+	if _, ok := destructiveCommands[name]; ok {
+		return ""
+	}
+	if _, ok := destructiveSubcommandReason(name, args); ok {
+		return ""
+	}
 
 	if _, ok := safeSessionCommands[name]; ok {
 		return name
 	}
 	if allowed, ok := safeSessionSubcommands[name]; ok {
-		sub := firstSubcommand(name, args)
-		if sub != "" {
+		subIdx := firstSubcommandIndex(name, args)
+		if subIdx >= 0 {
+			sub := args[subIdx]
+			if name == "git" && sub == "commit" && hasGitAmendFlag(args[subIdx+1:]) {
+				return ""
+			}
 			if scope, ok := allowed[sub]; ok {
 				return scope
 			}
 		}
 	}
 	return ""
+}
+
+func hasGitAmendFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--amend" {
+			return true
+		}
+	}
+	return false
 }
 
 func commandBaseName(cmd string) string {
@@ -249,8 +461,16 @@ func isReadOnlyCommand(name string, args []string) bool {
 		return isReadOnlyFile(args)
 	case "tail":
 		return isReadOnlyTail(args)
+	case "env":
+		return len(args) == 0
+	case "command":
+		return isReadOnlyCommandLookup(args)
+	case "sysctl":
+		return isReadOnlySysctl(args)
 	case "sed":
 		return isReadOnlySed(args)
+	case "gofmt":
+		return isReadOnlyGofmt(args)
 	case "go":
 		return isReadOnlyGo(args)
 	case "cargo":
@@ -567,6 +787,48 @@ func isSimpleSedPrint(expr string) bool {
 	return expr != ""
 }
 
+func isReadOnlyCommandLookup(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-v" || a == "-V" {
+			return true
+		}
+	}
+	return false
+}
+
+func isReadOnlySysctl(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-w" || strings.HasPrefix(a, "-w") || a == "-p" || strings.HasPrefix(a, "-p") || a == "--load" || strings.HasPrefix(a, "--load=") {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") && strings.Contains(a, "=") {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyGofmt(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-w" || strings.HasPrefix(a, "-w") {
+			return false
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 && strings.ContainsRune(a[1:], 'w') {
+			return false
+		}
+	}
+	return true
+}
+
 func isReadOnlyGo(args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -651,11 +913,11 @@ func isReadOnlyContainerCLI(name string, args []string) bool {
 	return false
 }
 
-func firstSubcommand(name string, args []string) string {
+func firstSubcommandIndex(name string, args []string) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			return ""
+			return -1
 		}
 		if strings.HasPrefix(a, "-") {
 			if name == "git" && (a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "-c") {
@@ -663,9 +925,17 @@ func firstSubcommand(name string, args []string) string {
 			}
 			continue
 		}
-		return a
+		return i
 	}
-	return ""
+	return -1
+}
+
+func firstSubcommand(name string, args []string) string {
+	idx := firstSubcommandIndex(name, args)
+	if idx < 0 {
+		return ""
+	}
+	return args[idx]
 }
 
 // --- Static lookup tables (allocated once at init, O(1) lookup) ---
@@ -677,15 +947,15 @@ var alwaysReadOnlyCommands = map[string]struct{}{
 	"grep": {}, "egrep": {}, "fgrep": {}, "zgrep": {}, "bzgrep": {},
 	"diff": {}, "cmp": {}, "sdiff": {}, "colordiff": {},
 	"stat": {}, "readlink": {}, "realpath": {}, "basename": {}, "dirname": {},
-	"pwd": {}, "whoami": {}, "id": {}, "groups": {}, "uname": {}, "arch": {}, "uptime": {}, "nproc": {}, "getconf": {},
-	"which": {}, "whereis": {}, "type": {}, "command": {},
-	"du": {}, "df": {}, "free": {}, "lsblk": {}, "lscpu": {}, "vm_stat": {}, "sysctl": {},
+	"pwd": {}, "cd": {}, "pushd": {}, "popd": {}, "whoami": {}, "id": {}, "groups": {}, "uname": {}, "arch": {}, "uptime": {}, "nproc": {}, "getconf": {},
+	"which": {}, "whereis": {}, "type": {},
+	"du": {}, "df": {}, "free": {}, "lsblk": {}, "lscpu": {}, "vm_stat": {},
 	"ps": {}, "pgrep": {}, "lsof": {},
 	"echo": {}, "printf": {}, "true": {}, "false": {}, "test": {}, "[": {}, "expr": {}, "seq": {}, "yes": {},
 	"jq": {}, "yq": {}, "xq": {},
 	"md5": {}, "md5sum": {}, "sha1sum": {}, "sha256sum": {}, "sha512sum": {}, "shasum": {}, "cksum": {}, "b2sum": {},
 	"xxd": {}, "hexdump": {}, "od": {}, "strings": {}, "base64": {},
-	"env": {}, "printenv": {}, "locale": {}, "cal": {}, "tzselect": {},
+	"printenv": {}, "locale": {}, "cal": {}, "tzselect": {},
 	"bat": {}, "eza": {}, "exa": {}, "lsd": {}, "tokei": {}, "cloc": {}, "scc": {},
 }
 
@@ -745,7 +1015,7 @@ var safeSessionCommands = map[string]struct{}{
 
 var safeSessionSubcommands = map[string]map[string]string{
 	"git": {
-		"add": "git add", "commit": "git commit", "checkout": "git checkout",
+		"add": "git add", "commit": "git commit",
 		"switch": "git switch", "restore": "git restore", "stash": "git stash",
 		"fetch": "git fetch", "pull": "git pull", "merge": "git merge",
 		"rebase": "git rebase", "cherry-pick": "git cherry-pick",

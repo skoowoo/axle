@@ -61,7 +61,13 @@ type grepCand struct {
 	rel  string
 }
 
-func grepFiles(ctx context.Context, fs env.FS, root, glob string, m *matcher, limit int) ([]grepHit, bool, error) {
+func grepFiles(ctx context.Context, fs env.FS, root, glob string, m *matcher, limit, contextLines int) ([]grepHit, bool, error) {
+	if contextLines < 0 {
+		contextLines = 0
+	}
+	if contextLines > 20 {
+		contextLines = 20
+	}
 	base, err := fs.Resolve(root)
 	if err != nil {
 		return nil, false, err
@@ -115,9 +121,9 @@ func grepFiles(ctx context.Context, fs env.FS, root, glob string, m *matcher, li
 				if runCtx.Err() != nil {
 					return
 				}
-				fileHits, err := scanGrepFile(runCtx, fs, job, m)
+				fileHits, err := scanGrepFile(runCtx, fs, job, m, contextLines)
 				mu.Lock()
-				if err != nil && scanErr == nil && ctx.Err() == nil {
+				if err != nil && scanErr == nil && runCtx.Err() == nil {
 					scanErr = err
 				}
 				hits = append(hits, fileHits...)
@@ -165,7 +171,7 @@ func grepFiles(ctx context.Context, fs env.FS, root, glob string, m *matcher, li
 	return hits, truncated, nil
 }
 
-func scanGrepFile(ctx context.Context, fs env.FS, job grepCand, m *matcher) ([]grepHit, error) {
+func scanGrepFile(ctx context.Context, fs env.FS, job grepCand, m *matcher, contextLines int) ([]grepHit, error) {
 	info, err := fs.Stat(job.path)
 	if err != nil || info.IsDir() || info.Size() > maxGrepFileBytes {
 		return nil, nil
@@ -187,30 +193,91 @@ func scanGrepFile(ctx context.Context, fs env.FS, job grepCand, m *matcher) ([]g
 	}
 
 	r := bufio.NewReader(io.MultiReader(bytes.NewReader(head), f))
-	var hits []grepHit
-	lineNo := 0
+	if contextLines <= 0 {
+		var hits []grepHit
+		lineNo := 0
+		for {
+			if err := ctx.Err(); err != nil {
+				return hits, err
+			}
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				lineNo++
+				line = bytes.TrimSuffix(line, []byte{'\n'})
+				line = bytes.TrimSuffix(line, []byte{'\r'})
+				if m.match(line) {
+					hits = append(hits, grepHit{
+						seq:  job.seq,
+						line: lineNo,
+						text: fmt.Sprintf("%s:%d: %s", job.rel, lineNo, line),
+					})
+				}
+			}
+			if err == io.EOF {
+				return hits, nil
+			}
+			if err != nil {
+				return hits, nil
+			}
+		}
+	}
+
+	var (
+		lines      [][]byte
+		matchLines []int
+	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return hits, err
+			return nil, err
 		}
 		line, err := r.ReadBytes('\n')
 		if len(line) > 0 {
-			lineNo++
 			line = bytes.TrimSuffix(line, []byte{'\n'})
 			line = bytes.TrimSuffix(line, []byte{'\r'})
-			if m.match(line) {
-				hits = append(hits, grepHit{
-					seq:  job.seq,
-					line: lineNo,
-					text: fmt.Sprintf("%s:%d: %s", job.rel, lineNo, line),
-				})
+			cp := append([]byte(nil), line...)
+			lines = append(lines, cp)
+			if m.match(cp) {
+				matchLines = append(matchLines, len(lines)-1)
 			}
 		}
 		if err == io.EOF {
-			return hits, nil
+			break
 		}
 		if err != nil {
-			return hits, nil
+			break
 		}
 	}
+	if len(matchLines) == 0 {
+		return nil, nil
+	}
+
+	matchSet := make(map[int]bool, len(matchLines))
+	include := make(map[int]bool, len(matchLines)*(2*contextLines+1))
+	for _, idx := range matchLines {
+		matchSet[idx] = true
+		lo := max(idx-contextLines, 0)
+		hi := min(idx+contextLines, len(lines)-1)
+		for k := lo; k <= hi; k++ {
+			include[k] = true
+		}
+	}
+
+	var hits []grepHit
+	for idx := 0; idx < len(lines); idx++ {
+		if !include[idx] {
+			continue
+		}
+		var text string
+		if matchSet[idx] {
+			text = fmt.Sprintf("%s:%d: %s", job.rel, idx+1, lines[idx])
+		} else {
+			text = fmt.Sprintf("%s-%d- %s", job.rel, idx+1, lines[idx])
+		}
+		hits = append(hits, grepHit{
+			seq:  job.seq,
+			line: idx + 1,
+			text: text,
+		})
+	}
+	return hits, nil
 }

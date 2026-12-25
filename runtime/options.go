@@ -35,6 +35,12 @@ func WithExtraAllowedDirs(dirs ...string) Option {
 	return func(e *Agent) { e.extraDirs = append([]string(nil), dirs...) }
 }
 
+// WithPermissionMode declares the active permission mode (e.g. "readonly", "safe", "bypass")
+// in the prompt's <environment> section so the model respects execution boundaries up front.
+func WithPermissionMode(mode string) Option {
+	return func(e *Agent) { e.permissionMode = mode }
+}
+
 // WithInstructions sets the static identity/business instructions in StaticPrefix
 // (replaces DefaultBaseInstructions). Pass an empty string to omit this section.
 func WithInstructions(s string) Option {

@@ -82,6 +82,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	prePrompt, err := e.promptComposer.Compose(ctx, PromptState{
 		Cwd:              e.cwd,
 		ExtraAllowedDirs: e.extraDirs,
+		PermissionMode:   e.permissionMode,
 		Instructions:     e.instructions,
 		ProjectContext:   projectCtx,
 		Skills:           runSkills,
@@ -424,6 +425,7 @@ func (e *Agent) prepareContext(
 	sysPrompt, err := e.promptComposer.Compose(ctx, PromptState{
 		Cwd:              e.cwd,
 		ExtraAllowedDirs: e.extraDirs,
+		PermissionMode:   e.permissionMode,
 		Instructions:     e.instructions,
 		ProjectContext:   projectCtx,
 		Skills:           skills,
@@ -1067,10 +1069,18 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 		return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
 
+	spec := t.Spec()
+	if len(spec.Meta) > 0 {
+		merged := make(map[string]any, len(spec.Meta)+len(call.Meta))
+		maps.Copy(merged, spec.Meta)
+		maps.Copy(merged, call.Meta)
+		call.Meta = merged
+	}
+
 	e.mu.RLock()
 	gk, ap := e.permission, e.approver
 	e.mu.RUnlock()
-	verdict, err := gk.Evaluate(ctx, call, t.Spec())
+	verdict, err := gk.Evaluate(ctx, call, spec)
 	if err != nil {
 		return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
 	}
@@ -1087,10 +1097,13 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 			if se, isSusp := AsSuspendError(aerr); isSusp {
 				return ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
 			}
+			if rej, isRej := AsUserRejectionError(aerr); isRej {
+				return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: rej.Error(), IsError: true}), nil
+			}
 			return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
 		}
 		if !ok {
-			return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by approver", IsError: true}), nil
+			return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
 		}
 	}
 

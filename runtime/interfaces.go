@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -90,6 +92,7 @@ func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f
 type PromptState struct {
 	Cwd              string
 	ExtraAllowedDirs []string
+	PermissionMode   string // optional: "readonly", "safe", "bypass"
 	Instructions     string // static identity/business instructions (defaults to DefaultBaseInstructions)
 	ProjectContext   string
 	Skills           []SkillMeta
@@ -234,6 +237,30 @@ type ApproverFunc func(ctx context.Context, call ToolCall, reason string) (bool,
 
 func (f ApproverFunc) Approve(ctx context.Context, call ToolCall, reason string) (bool, error) {
 	return f(ctx, call, reason)
+}
+
+// UserRejectionError may be returned by an Approver when the user explicitly denies
+// a tool call with guidance/feedback. Unlike arbitrary approver errors, it is surfaced
+// back to the model as a non-fatal tool error so the agent can adjust its plan.
+type UserRejectionError struct {
+	Reason string
+}
+
+func (e *UserRejectionError) Error() string {
+	r := strings.TrimSpace(e.Reason)
+	if r == "" {
+		return "tool call rejected by user"
+	}
+	return "tool call rejected by user: " + r
+}
+
+// AsUserRejectionError extracts a *UserRejectionError from err when present.
+func AsUserRejectionError(err error) (*UserRejectionError, bool) {
+	var rej *UserRejectionError
+	if errors.As(err, &rej) {
+		return rej, true
+	}
+	return nil, false
 }
 
 type StopState struct {

@@ -9,9 +9,11 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/acp"
+	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/mcpclient"
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 )
@@ -28,13 +30,13 @@ func NewRootCmd() *cobra.Command {
 		sessionID        string
 		continueLast     bool
 		noSession        bool
-		permMode         string
+		shellConfigPath  string
 		extraDirs        []string
 		skillsDirs       []string
 		imagePaths       []string
 		mcpConfigJSON    string
 		systemPromptFile string
-		verbose          bool
+		verbosity        int
 	)
 
 	cmd := &cobra.Command{
@@ -75,27 +77,48 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			mode := defaultPermissionMode(isOneShot, permMode)
+			resolvedCwd := cwd
+			if resolvedCwd == "" {
+				resolvedCwd, _ = os.Getwd()
+			}
+
+			shellFC, modeLabel, loadedShellPath, err := resolveShellConfig(shellConfigPath, resolvedCwd, isOneShot)
+			if err != nil {
+				return err
+			}
+			var shellPathRules []agsh.PathRule
+			if loadedShellPath != "" {
+				shellPathRules = append(shellPathRules, agsh.PathRule{
+					Name:   "deny:write:active-agsh-config",
+					Action: agsh.Deny,
+					Op:     agsh.FileWrite,
+					Path:   loadedShellPath,
+					Reason: "modifying active agsh policy config is denied",
+				})
+			}
 
 			var sink runtime.EventSink
 			var flush func()
 			var approver runtime.Approver
+			var prompter tool.QuestionPrompter
 			var bridge *tui.Bridge
+			var textSink *headlessTextSink
 			if !isOneShot {
 				bridge = tui.NewBridge()
 				sink = bridge.Sink()
-				if mode == permission.ModeSafe {
-					approver = bridge.Approver()
-				}
+				prompter = bridge.Prompter()
+				approver = bridge.Approver()
 			} else if format == "json" {
 				js := newHeadlessJSONSink(os.Stdout, noSession)
 				sink = js
 				flush = js.Flush
 			} else {
-				sink = newHeadlessTextSink(verbose)
+				textSink = newHeadlessTextSink(verbosity, resolvedCwd)
+				sink = textSink
+				flush = textSink.Flush
 			}
-			if isOneShot && mode == permission.ModeSafe {
-				approver = headlessSafeApprover()
+			if isOneShot {
+				approver = headlessPolicyApprover()
 			}
 
 			if continueLast && sessionID == "" && !noSession {
@@ -106,41 +129,54 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			resolvedCwd := cwd
-			if resolvedCwd == "" {
-				resolvedCwd, _ = os.Getwd()
-			}
-
-			ag, router, store, cleanup, err := BuildAgent(cmd.Context(), BuildAgentParams{
-				Version:        Version,
-				Config:         cfg,
-				Cwd:            resolvedCwd,
-				ExtraDirs:      extraDirs,
-				SkillsDirs:     skillsDirs,
-				Model:          model,
-				Reasoning:      runtime.ReasoningEffort(reasoning),
-				PermissionMode: mode,
-				Instructions:   instructions,
-				MCPServers:     mcpServers,
-				Approver:       approver,
-				Sink:           sink,
+			rt, err := BuildHarness(cmd.Context(), BuildAgentParams{
+				Version:      Version,
+				Config:       cfg,
+				Cwd:          resolvedCwd,
+				ExtraDirs:    extraDirs,
+				SkillsDirs:   skillsDirs,
+				Model:        model,
+				Reasoning:    runtime.ReasoningEffort(reasoning),
+				Shell:        &env.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules},
+				Instructions: instructions,
+				MCPServers:   mcpServers,
+				Approver:     approver,
+				Prompter:     prompter,
+				Sink:         sink,
 			})
 			if err != nil {
 				return err
 			}
-			defer cleanup()
+			defer rt.Close()
+
+			if bridge != nil {
+				persistPath := loadedShellPath
+				if persistPath == "" {
+					persistPath, _ = AgshConfigPath()
+				}
+				var saveFn func(string) error
+				if persistPath != "" {
+					saveFn = func(scopeKey string) error {
+						return SaveAgshAllow(persistPath, scopeKey)
+					}
+				}
+				bridge.BindAgsh(rt.AgshEngine(), loadedShellPath, saveFn)
+			}
+			if textSink != nil {
+				textSink.SetPolicyEngine(rt.AgshEngine())
+			}
 
 			if !isOneShot {
 				return tui.Run(tui.Config{
-					Agent:          ag,
-					Router:         router,
-					Store:          store,
+					Agent:          rt.Agent,
+					Router:         rt.Router,
+					Store:          rt.JSONLStore(),
 					Bridge:         bridge,
 					Cwd:            resolvedCwd,
 					SessionID:      sessionID,
 					Model:          model,
 					Reasoning:      runtime.ReasoningEffort(reasoning),
-					PermissionMode: string(mode),
+					PermissionMode: modeLabel,
 					OnModelChange:  SaveDefaultModel,
 				})
 			}
@@ -152,7 +188,7 @@ func NewRootCmd() *cobra.Command {
 			if len(blocks) == 0 {
 				return fmt.Errorf("empty prompt")
 			}
-			res, err := ag.Run(cmd.Context(), runtime.RunInput{
+			res, err := rt.Agent.Run(cmd.Context(), runtime.RunInput{
 				SessionID: sessionID,
 				Blocks:    blocks,
 				Model:     model,
@@ -178,13 +214,13 @@ func NewRootCmd() *cobra.Command {
 	f.StringVar(&sessionID, "session-id", "", "Session ID to open or create")
 	f.BoolVarP(&continueLast, "continue", "c", false, "Continue the most recent saved session")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
-	f.StringVar(&permMode, "permission-mode", "", "Tool permission mode: safe|bypass|readonly (headless default: readonly)")
+	f.StringVar(&shellConfigPath, "shell-config", "", "Path to agsh JSON security config (default: .axle/agsh.json, then ~/.config/axle/agsh.json)")
 	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional allowed directories")
 	f.StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional Agent Skills directories")
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
 	f.StringVar(&mcpConfigJSON, "mcp-config", "", "Inline JSON MCP server configuration")
 	f.StringVar(&systemPromptFile, "system-prompt-file", "", "Load static system instructions from file")
-	f.BoolVarP(&verbose, "verbose", "v", false, "Print reasoning, tools, and usage to stderr in -p text mode")
+	f.CountVarP(&verbosity, "verbose", "v", "Headless verbosity to stderr: -v progress, -vv detailed tools, -vvv raw thinking & args")
 
 	cmd.AddCommand(
 		newACPCmd(),
@@ -225,6 +261,22 @@ func newACPCmd() *cobra.Command {
 				if sc.ApprovalMode == "suspend" {
 					approver = runtime.SuspendApprover()
 				}
+				var shellCfg *env.AgshConfig
+				if fc, _, loadedPath, serr := resolveShellConfig("", sc.Cwd, false); serr == nil && loadedPath != "" {
+					if sc.PermissionMode != "" {
+						fc.Mode = string(sc.PermissionMode)
+					}
+					shellCfg = &env.AgshConfig{
+						FileConfig: &fc,
+						PathRules: []agsh.PathRule{{
+							Name:   "deny:write:active-agsh-config",
+							Action: agsh.Deny,
+							Op:     agsh.FileWrite,
+							Path:   loadedPath,
+							Reason: "modifying active agsh policy config is denied",
+						}},
+					}
+				}
 				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{
 					Version:        Version,
 					Config:         cfg,
@@ -234,6 +286,7 @@ func newACPCmd() *cobra.Command {
 					Model:          sc.Model,
 					Reasoning:      sc.Reasoning,
 					PermissionMode: sc.PermissionMode,
+					Shell:          shellCfg,
 					Instructions:   sc.Instructions,
 					MCPServers:     mcpList,
 					Approver:       approver,

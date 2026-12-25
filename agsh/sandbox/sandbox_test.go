@@ -55,7 +55,7 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 		t.Fatalf("expected localhost network rule:\n%s", sbplLocal)
 	}
 
-	// 5. Permissive defaults: AllowWrite permits /tmp when DenyTempWrite is false,
+	// 5. Permissive defaults: AllowWrite permits /tmp and OS user cache dirs when DenyTempWrite/DenyCacheWrite are false,
 	//    and does not inject hardcoded sensitive path denies when DeniedReadPaths is empty.
 	permissive, err := compileSeatbeltProfile(Profile{
 		WorkspaceRoot: ws,
@@ -68,6 +68,40 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 	}
 	if !strings.Contains(permissive, `(allow file-write* (subpath "/tmp"))`) && !strings.Contains(permissive, `(allow file-write* (subpath "/private/tmp"))`) {
 		t.Fatalf("expected temp dir writable by default:\n%s", permissive)
+	}
+	if cacheDirs := defaultCacheDirs(); len(cacheDirs) > 0 {
+		if !strings.Contains(permissive, cacheDirs[0]) {
+			t.Fatalf("expected OS cache dir %q writable by default:\n%s", cacheDirs[0], permissive)
+		}
+		lockedCache, err := compileSeatbeltProfile(Profile{
+			WorkspaceRoot:  ws,
+			Dir:            ws,
+			AllowWrite:     true,
+			DenyCacheWrite: true,
+			Network:        NetworkAll,
+		})
+		if err != nil {
+			t.Fatalf("locked cache compile: %v", err)
+		}
+		if strings.Contains(lockedCache, cacheDirs[0]) {
+			t.Fatalf("DenyCacheWrite=true must omit OS cache dir %q:\n%s", cacheDirs[0], lockedCache)
+		}
+		llDefault := buildLandlockSpec(Profile{WorkspaceRoot: ws, AllowWrite: true})
+		llDenied := buildLandlockSpec(Profile{WorkspaceRoot: ws, AllowWrite: true, DenyCacheWrite: true})
+		hasCache := func(paths []string, target string) bool {
+			for _, p := range paths {
+				if p == target {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasCache(llDefault.WritePaths, cacheDirs[0]) {
+			t.Fatalf("expected Landlock default WritePaths to include %q, got %v", cacheDirs[0], llDefault.WritePaths)
+		}
+		if hasCache(llDenied.WritePaths, cacheDirs[0]) {
+			t.Fatalf("expected Landlock DenyCacheWrite=true to omit %q, got %v", cacheDirs[0], llDenied.WritePaths)
+		}
 	}
 	if strings.Contains(permissive, "deny file-read-data") {
 		t.Fatalf("permissive profile must not emit hardcoded sensitive read denies:\n%s", permissive)

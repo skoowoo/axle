@@ -121,7 +121,9 @@ func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 
 	switch name {
 	case "bash":
-		return str("command")
+		return stripRedundantCD(str("command"), cwd)
+	case "ask_user":
+		return str("question")
 	case "read":
 		p := relPath(str("path"))
 		off, lim := num("offset"), num("limit")
@@ -155,6 +157,106 @@ func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 	default:
 		return strings.TrimSpace(string(rawInput))
 	}
+}
+
+// stripRedundantCD removes leading `cd <cwd> && ` or `cd "<cwd>" && ` prefixes
+// so bash summaries lead immediately with the meaningful command.
+func stripRedundantCD(cmd, cwd string) string {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || cwd == "" || !strings.HasPrefix(cmd, "cd ") {
+		return cmd
+	}
+	cleanCwd := filepath.Clean(cwd)
+	shortCwd := shortenHome(cleanCwd)
+	candidates := []string{
+		cleanCwd,
+		`"` + cleanCwd + `"`,
+		`'` + cleanCwd + `'`,
+	}
+	if shortCwd != cleanCwd {
+		candidates = append(candidates, shortCwd, `"`+shortCwd+`"`, `'`+shortCwd+`'`)
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(cmd, "cd "))
+	for _, c := range candidates {
+		if !strings.HasPrefix(rest, c) {
+			continue
+		}
+		after := strings.TrimSpace(rest[len(c):])
+		if strings.HasPrefix(after, "&&") {
+			if stripped := strings.TrimSpace(after[2:]); stripped != "" {
+				return stripped
+			}
+		} else if strings.HasPrefix(after, ";") {
+			if stripped := strings.TrimSpace(after[1:]); stripped != "" {
+				return stripped
+			}
+		}
+	}
+	return cmd
+}
+
+// wrapLines wraps text into visual lines of at most width cells, capping at maxLines.
+func wrapLines(text string, width, maxLines int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	if width <= 8 {
+		width = 8
+	}
+	rawLines := strings.Split(text, "\n")
+	var out []string
+	for _, rl := range rawLines {
+		rl = strings.TrimRight(rl, "\r")
+		if rl == "" {
+			out = append(out, "")
+			continue
+		}
+		runes := []rune(rl)
+		for len(runes) > 0 {
+			cells := 0
+			cut := 0
+			for cut < len(runes) {
+				rw := ansi.StringWidth(string(runes[cut]))
+				if rw <= 0 {
+					rw = 1
+				}
+				if cells+rw > width && cut > 0 {
+					break
+				}
+				cells += rw
+				cut++
+			}
+			out = append(out, string(runes[:cut]))
+			runes = runes[cut:]
+		}
+	}
+	if maxLines > 0 && len(out) > maxLines {
+		extra := len(out) - (maxLines - 1)
+		out = append(out[:maxLines-1], fmt.Sprintf("… (+%d more lines)", extra))
+	}
+	return out
+}
+
+// compactBashLabel extracts the leading meaningful command from a chained shell
+// snippet for compact "explored N items: ..." summaries.
+func compactBashLabel(cmd string) string {
+	cmd = strings.TrimSpace(cmd)
+	for _, sep := range []string{"&&", ";", "|"} {
+		if idx := strings.Index(cmd, sep); idx > 0 {
+			cmd = strings.TrimSpace(cmd[:idx])
+		}
+	}
+	out := truncateDisplay(cmd, 24)
+	// Clean dangling escape or unclosed quote fragments left by mid-argument truncation.
+	out = strings.TrimRight(out, `\`)
+	if strings.Count(out, `"`)%2 == 1 {
+		out = strings.ReplaceAll(out, `"`, "")
+	}
+	if strings.Count(out, `'`)%2 == 1 {
+		out = strings.ReplaceAll(out, `'`, "")
+	}
+	return strings.TrimSpace(out)
 }
 
 func shortenHome(p string) string {

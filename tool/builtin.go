@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/env"
+	"github.com/skoowoo/axle/runtime"
 )
 
 const (
@@ -281,7 +281,7 @@ type GrepTool struct {
 func (t *GrepTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "grep",
-		Description: "Search text or regex across workspace files. Always use this instead of bash grep or rg.",
+		Description: "Search text or regex across workspace files (supports optional surrounding context lines). Always use this instead of bash grep or rg.",
 		ReadOnly:    true,
 		InputSchema: json.RawMessage(`{
 			"type": "object",
@@ -289,7 +289,8 @@ func (t *GrepTool) Spec() runtime.ToolSpec {
 				"pattern": {"type": "string", "description": "Regular expression or text to search for"},
 				"path": {"type": "string", "description": "Directory or file to search (defaults to workspace root)"},
 				"glob": {"type": "string", "description": "Optional filename filter (e.g. '*.go')"},
-				"limit": {"type": "integer", "description": "Maximum number of matching lines (default 100)"}
+				"context": {"type": "integer", "description": "Optional number of context lines before and after each match (0-20)"},
+				"limit": {"type": "integer", "description": "Maximum number of returned lines (default 100)"}
 			},
 			"required": ["pattern"]
 		}`),
@@ -301,6 +302,7 @@ func (t *GrepTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
 		Glob    string `json:"glob"`
+		Context int    `json:"context"`
 		Limit   int    `json:"limit"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
@@ -321,7 +323,7 @@ func (t *GrepTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if limit <= 0 {
 		limit = 100
 	}
-	hits, truncated, err := grepFiles(ctx, t.FS, root, in.Glob, m, limit)
+	hits, truncated, err := grepFiles(ctx, t.FS, root, in.Glob, m, limit, in.Context)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
 	}
@@ -517,7 +519,7 @@ type BashTool struct {
 func (t *BashTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "bash",
-		Description: "Run build, test, git, or system commands in the workspace. Do NOT use for listing, finding, reading, or searching files (use glob, read, grep instead).",
+		Description: "Run build, test, git, or system commands in the workspace. Do NOT use for listing, finding, reading line ranges, or searching files (use glob, read with offset/limit, and grep with context instead).",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {

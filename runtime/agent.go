@@ -56,6 +56,7 @@ type Agent struct {
 	maxTokens          int
 	cwd                string
 	extraDirs          []string
+	permissionMode     string
 	instructions       string
 	retry              RetryPolicy
 	modelInterceptors  []ModelInterceptor

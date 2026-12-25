@@ -28,7 +28,11 @@ type (
 	AllowApprover   = runtime.AllowApprover
 	DenyApprover    = runtime.DenyApprover
 	PolicyError     = runtime.PolicyError
+	RejectionError  = runtime.RejectionError
 )
+
+// AsRejectionError extracts a *RejectionError from err when present.
+func AsRejectionError(err error) (*RejectionError, bool) { return runtime.AsRejectionError(err) }
 
 // New constructs a configured Shell ready for one-shot or stateful multi-turn execution.
 func New(cfg Config) (*Shell, error) { return runtime.New(cfg) }
@@ -85,14 +89,17 @@ const (
 	FileAny     = policy.FileAny
 )
 
-func NewEngine(cfg PolicyConfig) *DefaultEngine  { return policy.NewEngine(cfg) }
-func NewPathGuard(cfg PathGuardConfig) *PathGuard { return policy.NewPathGuard(cfg) }
-func DefaultClassifier() *Classifier             { return policy.DefaultClassifier() }
-func NewClassifier() *Classifier                 { return policy.NewClassifier() }
-func DefaultSensitivePaths() []string                          { return policy.DefaultSensitivePaths() }
-func ApprovalScope(argv []string) string                       { return policy.ApprovalScope(argv) }
-func Explain(eng PolicyEngine, script, cwd string) Explanation { return policy.Explain(eng, script, cwd) }
-func FormatExplanation(exp Explanation) string                 { return policy.FormatExplanation(exp) }
+func NewEngine(cfg PolicyConfig) *DefaultEngine               { return policy.NewEngine(cfg) }
+func NewPathGuard(cfg PathGuardConfig) *PathGuard             { return policy.NewPathGuard(cfg) }
+func DefaultClassifier() *Classifier                          { return policy.DefaultClassifier() }
+func NewClassifier() *Classifier                              { return policy.NewClassifier() }
+func DefaultSensitivePaths() []string                         { return policy.DefaultSensitivePaths() }
+func ApprovalScope(argv []string) string                      { return policy.ApprovalScope(argv) }
+func ClassifyCommand(argv []string) (CommandCategory, string) { return policy.ClassifyCommand(argv) }
+func Explain(eng PolicyEngine, script, cwd string) Explanation {
+	return policy.Explain(eng, script, cwd)
+}
+func FormatExplanation(exp Explanation) string { return policy.FormatExplanation(exp) }
 
 // --- Sandbox ---
 

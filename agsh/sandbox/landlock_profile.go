@@ -80,6 +80,11 @@ func buildLandlockSpec(p Profile) landlockSpec {
 			addWrite(os.TempDir())
 			addWrite("/tmp")
 		}
+		if !p.DenyCacheWrite {
+			for _, cd := range defaultCacheDirs() {
+				addWrite(cd)
+			}
+		}
 		for _, wp := range p.WritablePaths {
 			addWrite(wp)
 		}

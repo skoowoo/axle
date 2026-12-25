@@ -6,7 +6,9 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -75,6 +77,7 @@ type Profile struct {
 	ReadablePaths    []string // extra readable paths when RestrictReads is true
 	WritablePaths    []string // extra writable paths when AllowWrite is true
 	DenyTempWrite    bool     // if false (default), AllowWrite also permits os.TempDir() / /tmp
+	DenyCacheWrite   bool     // if false (default), AllowWrite also permits OS user cache dirs (os.UserCacheDir / ~/.cache)
 	RestrictReads    bool
 	DeniedReadPaths  []string // explicit read-denied paths
 	DeniedWritePaths []string // explicit write-denied paths (e.g. .git/hooks, .git/config)
@@ -191,4 +194,33 @@ func Resolve(name string) (Sandbox, error) {
 	default:
 		return nil, fmt.Errorf("unknown sandbox backend %q (want auto|strict|seatbelt|landlock|off)", name)
 	}
+}
+
+// defaultCacheDirs returns the OS-standard user cache directories (language-agnostic):
+// os.UserCacheDir() (e.g. ~/Library/Caches on macOS, ~/.cache on Linux), $XDG_CACHE_HOME
+// if set, and ~/.cache.
+func defaultCacheDirs() []string {
+	var out []string
+	seen := make(map[string]struct{}, 3)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		c := filepath.Clean(p)
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			out = append(out, c)
+		}
+	}
+	if dir, err := os.UserCacheDir(); err == nil {
+		add(dir)
+	}
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+		add(xdg)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".cache"))
+	}
+	return out
 }

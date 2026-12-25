@@ -24,6 +24,9 @@ type Theme struct {
 	InputBox     lipgloss.Style
 	InputFocused lipgloss.Style
 	ApprovalBox  lipgloss.Style
+	DangerBox    lipgloss.Style
+	DangerBadge  lipgloss.Style
+	QuestionBox  lipgloss.Style
 	PickerBox    lipgloss.Style
 	PickerActive lipgloss.Style
 	SlashBox     lipgloss.Style
@@ -80,6 +83,19 @@ func NewTheme(isDark bool) Theme {
 		ApprovalBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(warning).
+			Padding(0, 1),
+		DangerBox: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(danger).
+			Padding(0, 1),
+		DangerBadge: lipgloss.NewStyle().
+			Background(danger).
+			Foreground(lipgloss.Color("#FFFFFF")).
+			Bold(true).
+			Padding(0, 1),
+		QuestionBox: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(accent).
 			Padding(0, 1),
 		PickerBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).

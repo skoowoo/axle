@@ -6,26 +6,25 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
-func defaultPermissionMode(isOneShot bool, permMode string) permission.Mode {
-	if permMode != "" {
-		return permission.Mode(permMode)
-	}
-	if isOneShot {
-		return permission.ModeReadOnly
-	}
-	return permission.ModeSafe
-}
-
-func headlessSafeApprover() runtime.Approver {
-	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
-		return false, fmt.Errorf("approval required for %s; re-run with --permission-mode bypass", call.Name)
+// headlessPolicyApprover fails closed for any operation that resolves to Ask
+// under the active agsh policy during non-interactive headless runs.
+func headlessPolicyApprover() runtime.Approver {
+	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, reason string) (bool, error) {
+		detail := strings.TrimSpace(reason)
+		if detail != "" {
+			return false, fmt.Errorf("blocked in headless mode (%s); allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", detail)
+		}
+		return false, fmt.Errorf("blocked in headless mode for %s; allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", call.Name)
 	})
 }
 
@@ -36,108 +35,401 @@ func headlessRunError(res *runtime.RunResult) error {
 	switch res.StopReason {
 	case "error", "cancelled", "max_steps":
 		return fmt.Errorf("run stopped: %s", res.StopReason)
+	case "max_tokens":
+		return fmt.Errorf("run truncated: hit max_tokens limit")
 	default:
 		return nil
 	}
 }
 
-func newHeadlessTextSink(verbose bool) runtime.EventSink {
-	return newHeadlessTextSinkTo(os.Stdout, os.Stderr, verbose)
+type headlessActiveTool struct {
+	Name     string
+	Summary  string
+	ReadOnly bool
 }
 
-func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbose bool) runtime.EventSink {
-	var mu sync.Mutex
-	inThought := false
-	hasText := false
-	needBreak := false
-	lastChar := byte(0)
-	ensureStdoutNL := func() {
-		if hasText && lastChar != '\n' {
-			fmt.Fprint(stdout, "\n")
-			lastChar = '\n'
+type headlessROGroup struct {
+	count     int
+	totalMs   int64
+	firstLine string
+	labels    []string
+}
+
+func (g *headlessROGroup) reset() {
+	g.count = 0
+	g.totalMs = 0
+	g.firstLine = ""
+	g.labels = nil
+}
+
+// headlessTextSink formats non-interactive (-p) output with strict stdout/stderr separation:
+//   - stdout always receives ONLY the final assistant answer (safe for pipes/redirection).
+//   - stderr receives tiered diagnostics controlled by verbosity level:
+//     0 (default): silent except errors and truncation warnings
+//     1 (-v):      phase narration, grouped read-only summaries, mutating/error tools, thinking summary, usage
+//     2 (-vv):     phase narration, every individual tool call with byte counts, per-step thinking summaries, usage
+//     3 (-vvv):    full raw streamed [thinking], raw JSON tool args, every tool result, usage
+type headlessTextSink struct {
+	mu           sync.Mutex
+	stdout       io.Writer
+	stderr       io.Writer
+	level        int
+	cwd          string
+	policy       agsh.PolicyEngine
+	stepText     strings.Builder
+	inThought    bool
+	stepThought  int
+	totalThought int
+	stepStarted  time.Time
+	thoughtMs    int64
+	currentStep  int
+	activeTools  map[string]headlessActiveTool
+	ro           headlessROGroup
+	flushedFinal bool
+}
+
+func newHeadlessTextSink(verbosity int, cwd string) *headlessTextSink {
+	return newHeadlessTextSinkTo(os.Stdout, os.Stderr, verbosity, cwd)
+}
+
+func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbosity int, cwd string) *headlessTextSink {
+	if verbosity < 0 {
+		verbosity = 0
+	}
+	return &headlessTextSink{
+		stdout:      stdout,
+		stderr:      stderr,
+		level:       verbosity,
+		cwd:         cwd,
+		activeTools: map[string]headlessActiveTool{},
+	}
+}
+
+// SetPolicyEngine attaches the active agsh policy engine so read-only grouping
+// honors custom command.classify entries from .axle/agsh.json.
+func (s *headlessTextSink) SetPolicyEngine(pol agsh.PolicyEngine) {
+	s.mu.Lock()
+	s.policy = pol
+	s.mu.Unlock()
+}
+
+func (s *headlessTextSink) Emit(ev runtime.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch ev.Type {
+	case runtime.EventStepStart:
+		s.currentStep = ev.Step
+		s.stepStarted = time.Now()
+		s.stepThought = 0
+
+	case runtime.EventThoughtDelta:
+		if ev.Delta == "" {
+			return
+		}
+		if s.stepStarted.IsZero() {
+			s.stepStarted = time.Now()
+		}
+		s.stepThought += len(ev.Delta)
+		s.totalThought += len(ev.Delta)
+		if s.level >= 3 {
+			s.flushROLocked()
+			if !s.inThought {
+				s.inThought = true
+				fmt.Fprint(s.stderr, "[thinking] ")
+			}
+			fmt.Fprint(s.stderr, ev.Delta)
+		}
+
+	case runtime.EventTextDelta:
+		if ev.Delta == "" {
+			return
+		}
+		s.endThoughtLocked()
+		s.stepText.WriteString(ev.Delta)
+
+	case runtime.EventToolStart:
+		s.endThoughtLocked()
+		// Any text emitted before a tool call is intermediate narration, never final stdout.
+		if s.stepText.Len() > 0 {
+			narration := strings.TrimSpace(s.stepText.String())
+			s.stepText.Reset()
+			if narration != "" && s.level >= 1 {
+				s.flushROLocked()
+				fmt.Fprintf(s.stderr, "▸ %s\n", narration)
+			}
+		}
+		if ev.ToolCall != nil {
+			isRO := permission.IsReadOnlyToolCallWithEngine(s.policy, ev.ToolCall.Name, ev.ToolCall.Input)
+			summary := formatHeadlessToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, s.cwd)
+			s.activeTools[ev.ToolCall.ID] = headlessActiveTool{
+				Name:     ev.ToolCall.Name,
+				Summary:  summary,
+				ReadOnly: isRO,
+			}
+			if !isRO && s.level == 1 {
+				s.flushROLocked()
+			}
+			if s.level >= 3 {
+				fmt.Fprintf(s.stderr, "[tool] %s %s\n", ev.ToolCall.Name, truncateInline(string(ev.ToolCall.Input), 160))
+			}
+		}
+
+	case runtime.EventToolEnd:
+		if ev.ToolResult == nil {
+			return
+		}
+		at, ok := s.activeTools[ev.ToolResult.ToolCallID]
+		delete(s.activeTools, ev.ToolResult.ToolCallID)
+		name, summary, isRO := ev.ToolResult.Name, "", false
+		if ok {
+			name, summary, isRO = at.Name, at.Summary, at.ReadOnly
+		}
+		if s.level == 0 {
+			return
+		}
+
+		display := name
+		if summary != "" {
+			display = fmt.Sprintf("%-5s %s", name, truncateInline(summary, 96))
+		}
+
+		if ev.ToolResult.IsError {
+			s.flushROLocked()
+			fmt.Fprintf(s.stderr, "  ✗ %s  (%dms): %s\n", display, ev.DurationMs, truncateInline(ev.ToolResult.Content, 180))
+			return
+		}
+
+		if s.level == 1 && isRO {
+			line := fmt.Sprintf("  ✓ %s  (%dms)", display, ev.DurationMs)
+			if s.ro.count == 0 {
+				s.ro.firstLine = line
+			}
+			s.ro.count++
+			s.ro.totalMs += ev.DurationMs
+			if len(s.ro.labels) < 3 {
+				s.ro.labels = append(s.ro.labels, compactHeadlessLabel(name, summary))
+			}
+			return
+		}
+
+		s.flushROLocked()
+		if s.level >= 2 {
+			fmt.Fprintf(s.stderr, "  ✓ %s  (%dms, %d bytes)\n", display, ev.DurationMs, len(ev.ToolResult.Content))
+		} else {
+			fmt.Fprintf(s.stderr, "  ✓ %s  (%dms)\n", display, ev.DurationMs)
+		}
+
+	case runtime.EventCompactStart:
+		if s.level >= 1 {
+			s.endThoughtLocked()
+			s.flushROLocked()
+			fmt.Fprintf(s.stderr, "  ✦ compacting context: %s\n", ev.Status)
+		}
+
+	case runtime.EventError:
+		s.endThoughtLocked()
+		s.flushROLocked()
+		fmt.Fprintf(s.stderr, "✗ %s\n", ev.Error)
+
+	case runtime.EventRunEnd:
+		s.endThoughtLocked()
+		s.flushROLocked()
+		s.flushFinalStdoutLocked()
+		if ev.StopReason == "max_tokens" {
+			fmt.Fprintln(s.stderr, "⚠ output truncated (hit max_tokens limit)")
+		}
+		if s.level >= 1 && s.level < 3 && s.totalThought > 0 {
+			fmt.Fprintf(s.stderr, "· thinking %s (%d chars)\n", formatDurationBrief(s.thoughtMs), s.totalThought)
+		}
+		if s.level >= 1 && ev.Usage != nil && ev.Usage.Total() > 0 {
+			fmt.Fprintf(s.stderr, "· in %d", ev.Usage.InputTokens)
+			if ev.Usage.CacheReadTokens > 0 {
+				fmt.Fprintf(s.stderr, " (cache %d)", ev.Usage.CacheReadTokens)
+			}
+			fmt.Fprintf(s.stderr, " · out %d · %d step(s) · %.1fs\n",
+				ev.Usage.OutputTokens, ev.Step, float64(ev.DurationMs)/1000)
 		}
 	}
-	endThought := func() {
-		if inThought {
-			inThought = false
-			fmt.Fprintln(stderr)
+}
+
+// Flush ensures any buffered final text or read-only summary is emitted if the run ended abnormally.
+func (s *headlessTextSink) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.endThoughtLocked()
+	s.flushROLocked()
+	s.flushFinalStdoutLocked()
+}
+
+func (s *headlessTextSink) endThoughtLocked() {
+	if s.stepThought > 0 {
+		elapsed := time.Since(s.stepStarted).Milliseconds()
+		s.thoughtMs += elapsed
+		if s.level == 2 {
+			s.flushROLocked()
+			stepLabel := ""
+			if s.currentStep > 0 {
+				stepLabel = fmt.Sprintf("step %d · ", s.currentStep)
+			}
+			fmt.Fprintf(s.stderr, "  · thinking (%s%s · %d chars)\n", stepLabel, formatDurationBrief(elapsed), s.stepThought)
+		}
+		s.stepThought = 0
+	}
+	if s.inThought {
+		s.inThought = false
+		fmt.Fprintln(s.stderr)
+	}
+}
+
+func (s *headlessTextSink) flushROLocked() {
+	if s.ro.count == 0 {
+		return
+	}
+	if s.ro.count == 1 && s.ro.firstLine != "" {
+		fmt.Fprintln(s.stderr, s.ro.firstLine)
+	} else {
+		preview := strings.Join(s.ro.labels, ", ")
+		if s.ro.count > len(s.ro.labels) && len(s.ro.labels) > 0 {
+			preview += fmt.Sprintf(" +%d", s.ro.count-len(s.ro.labels))
+		}
+		if preview != "" {
+			fmt.Fprintf(s.stderr, "  ✓ explored %d items: %s  (%dms)\n", s.ro.count, preview, s.ro.totalMs)
+		} else {
+			fmt.Fprintf(s.stderr, "  ✓ explored %d items  (%dms)\n", s.ro.count, s.ro.totalMs)
 		}
 	}
-	return runtime.EventSinkFunc(func(ev runtime.Event) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch ev.Type {
-		case runtime.EventThoughtDelta:
-			if !verbose {
-				return
-			}
-			if !inThought {
-				inThought = true
-				fmt.Fprint(stderr, "[thinking] ")
-			}
-			fmt.Fprint(stderr, ev.Delta)
-		case runtime.EventTextDelta:
-			if verbose {
-				endThought()
-			}
-			if needBreak && ev.Delta != "" {
-				needBreak = false
-				if lastChar == '\n' {
-					fmt.Fprint(stdout, "\n")
-				} else {
-					fmt.Fprint(stdout, "\n\n")
-				}
-			}
-			fmt.Fprint(stdout, ev.Delta)
-			if len(ev.Delta) > 0 {
-				hasText = true
-				lastChar = ev.Delta[len(ev.Delta)-1]
-			}
-		case runtime.EventToolStart:
-			if hasText {
-				needBreak = true
-			}
-			if !verbose {
-				return
-			}
-			endThought()
-			if ev.ToolCall != nil {
-				fmt.Fprintf(stderr, "[tool] %s %s\n", ev.ToolCall.Name, truncateInline(string(ev.ToolCall.Input), 140))
-			}
-		case runtime.EventToolEnd:
-			if !verbose || ev.ToolResult == nil {
-				return
-			}
-			if ev.ToolResult.IsError {
-				fmt.Fprintf(stderr, "  ✗ %s (%dms): %s\n", ev.ToolResult.Name, ev.DurationMs, truncateInline(ev.ToolResult.Content, 180))
-			} else {
-				fmt.Fprintf(stderr, "  ✓ %s (%dms, %d bytes)\n", ev.ToolResult.Name, ev.DurationMs, len(ev.ToolResult.Content))
-			}
-		case runtime.EventCompactStart:
-			if verbose {
-				endThought()
-				fmt.Fprintf(stderr, "[compact] %s\n", ev.Status)
-			}
-		case runtime.EventError:
-			if verbose {
-				endThought()
-				fmt.Fprintf(stderr, "[error] %s\n", ev.Error)
-			}
-		case runtime.EventRunEnd:
-			if verbose {
-				endThought()
-			}
-			ensureStdoutNL()
-			if verbose && ev.Usage != nil && ev.Usage.Total() > 0 {
-				fmt.Fprintf(stderr, "· in %d", ev.Usage.InputTokens)
-				if ev.Usage.CacheReadTokens > 0 {
-					fmt.Fprintf(stderr, " (cache %d)", ev.Usage.CacheReadTokens)
-				}
-				fmt.Fprintf(stderr, " · out %d · %d step(s) · %.1fs\n",
-					ev.Usage.OutputTokens, ev.Step, float64(ev.DurationMs)/1000)
+	s.ro.reset()
+}
+
+func (s *headlessTextSink) flushFinalStdoutLocked() {
+	if s.flushedFinal || s.stepText.Len() == 0 {
+		return
+	}
+	text := s.stepText.String()
+	s.stepText.Reset()
+	s.flushedFinal = true
+	fmt.Fprint(s.stdout, text)
+	if !strings.HasSuffix(text, "\n") {
+		fmt.Fprint(s.stdout, "\n")
+	}
+}
+
+func formatDurationBrief(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000)
+}
+
+func formatHeadlessToolSummary(name string, rawInput json.RawMessage, cwd string) string {
+	var m map[string]any
+	if len(rawInput) == 0 || json.Unmarshal(rawInput, &m) != nil || len(m) == 0 {
+		return ""
+	}
+	str := func(k string) string {
+		if v, ok := m[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	num := func(k string) int {
+		if v, ok := m[k].(float64); ok {
+			return int(v)
+		}
+		return 0
+	}
+	relPath := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		if cwd != "" && filepath.IsAbs(p) {
+			if rel, err := filepath.Rel(cwd, p); err == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel)
 			}
 		}
-	})
+		return p
+	}
+
+	switch name {
+	case "bash":
+		return stripHeadlessCD(str("command"), cwd)
+	case "read":
+		p := relPath(str("path"))
+		off, lim := num("offset"), num("limit")
+		if off > 0 && lim > 0 {
+			return fmt.Sprintf("%s:%d-%d", p, off, off+lim-1)
+		}
+		if off > 0 {
+			return fmt.Sprintf("%s:%d+", p, off)
+		}
+		return p
+	case "edit", "write":
+		return relPath(str("path"))
+	case "glob":
+		pat, p := str("pattern"), relPath(str("path"))
+		if pat != "" && p != "" && p != "." {
+			return fmt.Sprintf("%s in %s", pat, p)
+		}
+		if pat != "" {
+			return pat
+		}
+		return p
+	case "grep":
+		pat, p := str("pattern"), relPath(str("path"))
+		if p != "" && p != "." {
+			return fmt.Sprintf("%q in %s", pat, p)
+		}
+		return fmt.Sprintf("%q", pat)
+	default:
+		return truncateInline(string(rawInput), 80)
+	}
+}
+
+func stripHeadlessCD(cmd, cwd string) string {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || cwd == "" || !strings.HasPrefix(cmd, "cd ") {
+		return cmd
+	}
+	cleanCwd := filepath.Clean(cwd)
+	rest := strings.TrimSpace(strings.TrimPrefix(cmd, "cd "))
+	for _, c := range []string{cleanCwd, `"` + cleanCwd + `"`, `'` + cleanCwd + `'`} {
+		if !strings.HasPrefix(rest, c) {
+			continue
+		}
+		after := strings.TrimSpace(rest[len(c):])
+		if strings.HasPrefix(after, "&&") {
+			if stripped := strings.TrimSpace(after[2:]); stripped != "" {
+				return stripped
+			}
+		} else if strings.HasPrefix(after, ";") {
+			if stripped := strings.TrimSpace(after[1:]); stripped != "" {
+				return stripped
+			}
+		}
+	}
+	return cmd
+}
+
+func compactHeadlessLabel(name, summary string) string {
+	if summary == "" {
+		return name
+	}
+	if name == "bash" {
+		s := summary
+		for _, sep := range []string{"&&", ";", "|"} {
+			if idx := strings.Index(s, sep); idx > 0 {
+				s = strings.TrimSpace(s[:idx])
+			}
+		}
+		out := truncateInline(s, 26)
+		out = strings.TrimRight(out, `\`)
+		if strings.Count(out, `"`)%2 == 1 {
+			out = strings.ReplaceAll(out, `"`, "")
+		}
+		return strings.TrimSpace(out)
+	}
+	return name + " " + truncateInline(summary, 24)
 }
 
 type headlessJSONSink struct {
@@ -201,5 +493,5 @@ func truncateInline(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "..."
+	return s[:max] + "…"
 }

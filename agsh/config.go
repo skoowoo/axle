@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skoowoo/axle/agsh/policy"
@@ -57,9 +58,10 @@ type EnvFileConfig struct {
 }
 
 type SandboxFileConfig struct {
-	Backend       string `json:"backend"`
-	Network       string `json:"network"`
-	DenyTempWrite bool   `json:"deny_temp_write"`
+	Backend        string `json:"backend"`
+	Network        string `json:"network"`
+	DenyTempWrite  bool   `json:"deny_temp_write"`
+	DenyCacheWrite bool   `json:"deny_cache_write"`
 }
 
 type OutputFileConfig struct {
@@ -102,6 +104,63 @@ func LoadConfigFile(path string) (FileConfig, error) {
 		return FileConfig{}, fmt.Errorf("parse agsh config %q: %w", path, err)
 	}
 	return cfg, nil
+}
+
+var configFileMu sync.Mutex
+
+// MutateConfigFile loads path (or initializes a default config if missing), applies fn,
+// and atomically writes the formatted JSON back to path.
+func MutateConfigFile(path string, fn func(cfg *FileConfig)) error {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+
+	var cfg FileConfig
+	raw, err := os.ReadFile(path)
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		cfg, err = ParseConfig(raw)
+		if err != nil {
+			return fmt.Errorf("parse agsh config %q: %w", path, err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read agsh config %q: %w", path, err)
+	}
+
+	fn(&cfg)
+
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal agsh config: %w", err)
+	}
+	out = append(out, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".agsh-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(out); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // ResolveDir resolves the effective working directory, preferring cwdOverride
@@ -279,9 +338,10 @@ func (fc FileConfig) BuildConfig(cwdOverride, modeOverride string) (Config, *Def
 			Deny:           fc.Env.Deny,
 		},
 		Sandbox: SandboxConfig{
-			Backend:       sb,
-			Network:       netMode,
-			DenyTempWrite: fc.Sandbox.DenyTempWrite,
+			Backend:        sb,
+			Network:        netMode,
+			DenyTempWrite:  fc.Sandbox.DenyTempWrite,
+			DenyCacheWrite: fc.Sandbox.DenyCacheWrite,
 		},
 		Audit:   sink,
 		Timeout: timeout,

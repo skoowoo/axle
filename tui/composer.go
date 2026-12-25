@@ -16,12 +16,25 @@ type slashCmd struct {
 var slashCommands = []slashCmd{
 	{"/model", "Switch provider/model (Ctrl+K)"},
 	{"/reasoning", "Set reasoning effort"},
+	{"/permissions", "Show active agsh security policy"},
 	{"/resume", "Resume a previous session (Ctrl+R)"},
 	{"/compact", "Compact current session context"},
 	{"/new", "Start a fresh session"},
 	{"/clear", "Clear screen"},
 	{"/help", "Show shortcuts & commands"},
 	{"/exit", "Quit axle"},
+}
+
+func isKnownSlashCommand(cmd string) bool {
+	if cmd == "/quit" {
+		return true
+	}
+	for _, sc := range slashCommands {
+		if sc.Name == cmd {
+			return true
+		}
+	}
+	return false
 }
 
 // composer encapsulates the multiline input, prompt history, and interactive "/" menu.
@@ -46,11 +59,12 @@ func newComposer(th Theme) composer {
 	return composer{ta: ta, histIdx: -1}
 }
 
-func (c *composer) SetTheme(th Theme) { c.ta.SetStyles(th.TextAreaStyles()) }
-func (c *composer) SetWidth(w int)    { c.ta.SetWidth(max(w-6, 24)) }
-func (c *composer) Focus()            { c.ta.Focus() }
-func (c *composer) Blur()             { c.ta.Blur() }
-func (c *composer) Value() string     { return c.ta.Value() }
+func (c *composer) SetTheme(th Theme)       { c.ta.SetStyles(th.TextAreaStyles()) }
+func (c *composer) SetWidth(w int)          { c.ta.SetWidth(max(w-6, 24)) }
+func (c *composer) SetPlaceholder(s string) { c.ta.Placeholder = s }
+func (c *composer) Focus()                  { c.ta.Focus() }
+func (c *composer) Blur()                   { c.ta.Blur() }
+func (c *composer) Value() string           { return c.ta.Value() }
 func (c *composer) Cursor() *tea.Cursor {
 	return c.ta.Cursor()
 }

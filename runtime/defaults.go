@@ -15,10 +15,17 @@ import (
 	"github.com/google/uuid"
 )
 
-const DefaultBaseInstructions = `You are a concise, capable autonomous agent.`
+const DefaultBaseInstructions = `You are a concise, capable autonomous agent.
+
+Core principles:
+- Clarify genuinely ambiguous requests before acting, especially before high-impact or irreversible actions.
+- Keep scope minimal: fulfill the user's request directly without unrequested side effects or scope creep.
+- Narrate briefly: before your first tool call and when shifting between major phases, write one concise sentence telling the user what you are doing next.
+- Work efficiently: avoid repeating already-gathered lookups, focus on high-impact results, and conclude crisply without exhausting output limits.
+- Respect rejections immediately: if an action is denied or the user gives corrective feedback, stop that approach and follow their guidance instead of working around it.`
 
 func workspaceDisciplineForTools(tools []ToolSpec) string {
-	var hasRead, hasGlob, hasGrep, hasEdit, hasWrite, hasBash bool
+	var hasRead, hasGlob, hasGrep, hasEdit, hasWrite, hasBash, hasAskUser bool
 	for _, t := range tools {
 		switch t.Name {
 		case "read":
@@ -33,6 +40,8 @@ func workspaceDisciplineForTools(tools []ToolSpec) string {
 			hasWrite = true
 		case "bash":
 			hasBash = true
+		case "ask_user":
+			hasAskUser = true
 		}
 	}
 	var rules []string
@@ -60,7 +69,10 @@ func workspaceDisciplineForTools(tools []ToolSpec) string {
 		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
 	}
 	if hasBash {
-		rules = append(rules, "- Use bash only for commands with no dedicated tool (scripts, builds, tests, git, or system utilities).")
+		rules = append(rules, "- Use bash only for commands with no dedicated tool (scripts, builds, tests, git, or system utilities); run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes.")
+	}
+	if hasAskUser {
+		rules = append(rules, "- Use ask_user to present structured choices when clarification or confirmation is needed.")
 	}
 	if len(rules) == 0 {
 		return ""
@@ -103,6 +115,18 @@ func DefaultPromptSections(s PromptState) PromptSections {
 		}
 		if len(s.ExtraAllowedDirs) > 0 {
 			fmt.Fprintf(&sb, "\nAdditional allowed directories: %s", strings.Join(s.ExtraAllowedDirs, ", "))
+		}
+		if mode := strings.TrimSpace(s.PermissionMode); mode != "" {
+			switch mode {
+			case "readonly":
+				sb.WriteString("\nPermission mode: readonly (only read-only operations are permitted; mutating actions are blocked — do not attempt them)")
+			case "agsh":
+				sb.WriteString("\nPermission mode: agsh (autonomous within configured agsh path/command/env/sandbox boundaries; out-of-policy operations are denied)")
+			case "safe":
+				sb.WriteString("\nPermission mode: safe (read-only operations run automatically; mutating actions require approval)")
+			default:
+				fmt.Fprintf(&sb, "\nPermission mode: %s", mode)
+			}
 		}
 		sb.WriteString("\n</environment>")
 		sec.Environment = sb.String()
