@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -19,6 +20,7 @@ type Config struct {
 	Agent          *runtime.Agent
 	Router         *provider.Router
 	Store          *session.JSONLStore
+	MCP            *mcpclient.Manager
 	Bridge         *Bridge
 	Cwd            string
 	SessionID      string
@@ -72,6 +74,11 @@ func NewApp(cfg Config) *App {
 func Run(cfg Config) error {
 	app := NewApp(cfg)
 	fmt.Println(app.banner())
+	if cfg.MCP != nil {
+		for _, st := range cfg.MCP.FailedStatuses() {
+			fmt.Println(app.theme.Warning.Render(fmt.Sprintf("· MCP %s offline: %s", st.Name, truncateDisplay(st.Error, 96))))
+		}
+	}
 	p := tea.NewProgram(app)
 	if cfg.Bridge != nil {
 		cfg.Bridge.Attach(p)
@@ -371,6 +378,8 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.fetchModelsCmd(true)
 	case "/skills":
 		return a.handleSkillsSlash(fields[1:])
+	case "/mcp":
+		return a.handleMCPSlash(fields[1:])
 	case "/resume":
 		return a.fetchSessionsCmd(true)
 	case "/permissions":
@@ -443,6 +452,99 @@ func (a *App) renderSkillCard(sk runtime.SkillMeta) string {
 		if res := a.cfg.Agent.SkillResources(context.Background(), sk.Name); len(res) > 0 {
 			sb.WriteString(a.theme.Muted.Render("  resources: ") + strings.Join(res, ", ") + "\n")
 		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func (a *App) handleMCPSlash(args []string) tea.Cmd {
+	if a.cfg.MCP == nil {
+		return a.println(a.theme.Muted.Render("· no MCP servers configured (use `axle mcp add` or config.toml)"))
+	}
+	statuses := a.cfg.MCP.Statuses()
+	if len(statuses) == 0 {
+		return a.println(a.theme.Muted.Render("· no MCP servers configured (use `axle mcp add` or config.toml)"))
+	}
+	if len(args) > 0 {
+		target := strings.TrimSpace(args[0])
+		for _, st := range statuses {
+			if st.Name == target {
+				return a.println(a.renderMCPServerCard(st))
+			}
+		}
+		return a.println(a.theme.Warning.Render("· MCP server not found: " + target + " (run /mcp to browse)"))
+	}
+
+	items := make([]PickerItem, 0, len(statuses))
+	for _, st := range statuses {
+		var meta string
+		if st.Connected {
+			parts := []string{fmt.Sprintf("%d tools", st.ToolCount)}
+			if st.Transport != "" {
+				parts = append([]string{st.Transport}, parts...)
+			}
+			if st.HasResources {
+				parts = append(parts, "resources")
+			}
+			if st.HasPrompts {
+				parts = append(parts, "prompts")
+			}
+			meta = strings.Join(parts, " · ")
+		} else {
+			meta = "offline · " + st.Error
+		}
+		items = append(items, PickerItem{
+			ID:      st.Name,
+			Title:   st.Name,
+			Meta:    meta,
+			Current: st.Connected,
+			Payload: st,
+		})
+	}
+	a.openPicker(NewPicker(PickerMCP, "MCP Servers", items))
+	return nil
+}
+
+func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
+	var sb strings.Builder
+	if st.Connected {
+		meta := fmt.Sprintf("%s · %d tools", st.Transport, st.ToolCount)
+		if st.LatencyMs > 0 {
+			meta += fmt.Sprintf(" · %dms", st.LatencyMs)
+		}
+		sb.WriteString(a.theme.Success.Render("✓ ") + a.theme.Accent.Bold(true).Render(st.Name) + "  " + a.theme.Muted.Render(meta) + "\n")
+		tools := a.cfg.MCP.ServerTools(st.Name)
+		if len(tools) == 0 {
+			sb.WriteString("  " + a.theme.Muted.Render("(no tools exposed)") + "\n")
+		} else {
+			for _, tl := range tools {
+				sp := tl.Spec()
+				name := sp.Name
+				if r, _ := sp.Meta["mcp_tool"].(string); r != "" {
+					name = r
+				}
+				tag := ""
+				if sp.ReadOnly {
+					tag += " " + a.theme.Success.Render("[readonly]")
+				}
+				if d, _ := sp.Meta["destructiveHint"].(bool); d {
+					tag += " " + a.theme.Danger.Render("[destructive]")
+				}
+				desc := ""
+				if sp.Description != "" {
+					desc = "  " + a.theme.Muted.Render(truncateDisplay(sp.Description, 56))
+				}
+				sb.WriteString("  " + a.theme.Bold.Render(name) + tag + desc + "\n")
+			}
+		}
+		if st.HasResources {
+			sb.WriteString("  " + a.theme.Muted.Render("capabilities: resources (mcp_list_resources / mcp_read_resource)") + "\n")
+		}
+		if st.HasPrompts {
+			sb.WriteString("  " + a.theme.Muted.Render("capabilities: prompts (mcp_list_prompts / mcp_get_prompt)") + "\n")
+		}
+	} else {
+		sb.WriteString(a.theme.Danger.Render("✗ ") + a.theme.Danger.Bold(true).Render(st.Name) + "  " + a.theme.Muted.Render("offline") + "\n")
+		sb.WriteString("  " + a.theme.Danger.Render(st.Error) + "\n")
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
@@ -568,6 +670,10 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 			hint += " (" + shortenHome(sk.Path) + ")"
 		}
 		return a.println(a.theme.Muted.Render(hint))
+	case PickerMCP:
+		if st, ok := item.Payload.(mcpclient.ServerStatus); ok {
+			return a.println(a.renderMCPServerCard(st))
+		}
 	}
 	return nil
 }

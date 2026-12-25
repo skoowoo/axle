@@ -112,6 +112,18 @@ func SaveMCPServerAt(path string, sc mcpclient.ServerConfig) error {
 		if len(sc.Env) > 0 {
 			entry["env"] = sc.Env
 		}
+		if len(sc.AllowTools) > 0 {
+			entry["allow_tools"] = sc.AllowTools
+		}
+		if len(sc.DenyTools) > 0 {
+			entry["deny_tools"] = sc.DenyTools
+		}
+		if sc.EnableNotifications {
+			entry["enable_notifications"] = true
+		}
+		if sc.TimeoutSeconds > 0 {
+			entry["timeout_seconds"] = sc.TimeoutSeconds
+		}
 		servers[sc.Name] = entry
 		doc["mcp_servers"] = servers
 	})

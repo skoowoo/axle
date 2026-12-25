@@ -108,6 +108,11 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		cfg.Approver = s.newApprover(sid)
 	}
 
+	var mcpInspector func() []MCPServerInfo
+	cfg.RegisterMCP = func(fn func() []MCPServerInfo) {
+		mcpInspector = fn
+	}
+
 	ag, cleanup, err := s.factory(ctx, cfg)
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
@@ -118,7 +123,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if prev, ok := s.sessions[sid]; ok {
 		s.closeSessionLocked(prev)
 	}
-	s.sessions[sid] = &activeSession{cfg: cfg, ag: ag, cleanup: cleanup}
+	s.sessions[sid] = &activeSession{cfg: cfg, ag: ag, cleanup: cleanup, mcpInspector: mcpInspector}
 	s.sessMu.Unlock()
 
 	if kind == sessionLoad {
@@ -136,8 +141,19 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		result["sessionId"] = sid
 	}
 	skillsList := ag.Skills(ctx)
-	if len(skillsList) > 0 {
-		result["_meta"] = map[string]any{"skills": skillsList}
+	var mcpServers []MCPServerInfo
+	if mcpInspector != nil {
+		mcpServers = mcpInspector()
+	}
+	if len(skillsList) > 0 || len(mcpServers) > 0 {
+		meta := map[string]any{}
+		if len(skillsList) > 0 {
+			meta["skills"] = skillsList
+		}
+		if len(mcpServers) > 0 {
+			meta["mcp"] = mcpServers
+		}
+		result["_meta"] = meta
 	}
 	s.reply(msg.ID, result, nil)
 	if len(skillsList) > 0 {

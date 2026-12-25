@@ -19,11 +19,15 @@ const (
 )
 
 var readOnlyTools = map[string]bool{
-	"read":       true,
-	"glob":       true,
-	"grep":       true,
-	"ask_user":   true,
-	"load_skill": true,
+	"read":               true,
+	"glob":               true,
+	"grep":               true,
+	"ask_user":           true,
+	"load_skill":         true,
+	"mcp_list_resources": true,
+	"mcp_read_resource":  true,
+	"mcp_list_prompts":   true,
+	"mcp_get_prompt":     true,
 }
 
 var (
@@ -116,6 +120,9 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 	if p.mode() == agsh.ModeBypass {
 		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
 	}
+	if isDestructiveSpec(spec) {
+		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+	}
 	return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
 }
 
@@ -161,7 +168,18 @@ func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 	if m.mode == ModeReadOnly {
 		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
 	}
+	if isDestructiveSpec(spec) {
+		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+	}
 	return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+}
+
+func isDestructiveSpec(spec runtime.ToolSpec) bool {
+	if spec.Meta == nil {
+		return false
+	}
+	d, _ := spec.Meta["destructiveHint"].(bool)
+	return d
 }
 
 func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdict {
@@ -317,7 +335,7 @@ func IsReadOnlyToolCall(name string, raw json.RawMessage) bool {
 // (safe to group in TUI/headless exploration summaries), honoring any custom
 // command.classify entries configured on pol's agsh engine.
 func IsReadOnlyToolCallWithEngine(pol agsh.PolicyEngine, name string, raw json.RawMessage) bool {
-	if name == "read" || name == "glob" || name == "grep" || name == "load_skill" {
+	if readOnlyTools[name] && name != "ask_user" {
 		return true
 	}
 	if name != "bash" {

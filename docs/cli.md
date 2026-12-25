@@ -21,6 +21,7 @@ axle -m deepseek/deepseek-flash
 | --- | --- |
 | `Ctrl+K` / `/model` | 切换模型（自动持久化为 `default_model`） |
 | `/skills` | 浏览并选用当前工作区已发现的 Agent Skills（支持 `/skills <name>` 查看详情） |
+| `/mcp` | 查看已配置的 MCP Server 状态、工具与能力（支持 `/mcp <server>` 查看详情） |
 | `Ctrl+R` / `/resume` | 选择并恢复历史会话 |
 | `Ctrl+T` | 展开 / 折叠思考过程 |
 | `Ctrl+O` | 展开 / 折叠最近一次工具输出 |
@@ -107,18 +108,22 @@ axle skills validate                 # 按 Agent Skills 规范校验所有 SKILL
 管理持久化在 `config.toml` 的 `[mcp_servers.*]` 配置。此处添加的 MCP Server 会在 **TUI、Headless 和 ACP** 中自动生效；单次运行也可用 `--mcp-config '{...}'` 临时追加或覆盖同名服务。
 
 ```sh
-# 添加 HTTP/SSE MCP Server
+# 添加 HTTP/SSE MCP Server（默认 type=auto，支持 --type auto/http/sse、--allow-tool、--deny-tool、--timeout）
 axle mcp add docs --url https://mcp.example.com --header "Authorization=Bearer xxx"
 
 # 添加 Stdio MCP Server（-- 之后为启动命令与参数）
 axle mcp add fs --env "ROOT=/tmp" -- npx -y @modelcontextprotocol/server-filesystem .
 
-# 查看已配置的 MCP Server
-axle mcp list                   # 支持 --json
+# 查看已配置的 MCP Server（支持 -v / --json）
+axle mcp list
 
-# 实际连接并检查暴露的工具列表
-axle mcp tools                  # 检查全部服务（支持 --json）
-axle mcp tools docs             # 只检查指定服务
+# 并发探测全部 MCP Server 的连通性、延迟与能力（支持 --json）
+axle mcp status
+
+# 实际连接并按 server 分组检查暴露的工具、资源与提示模板（支持 -v / --json，单台离线不中断）
+axle mcp tools [server]
+axle mcp resources [server]
+axle mcp prompts [server]
 
 # 移除 MCP Server
 axle mcp remove docs

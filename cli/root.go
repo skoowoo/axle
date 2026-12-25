@@ -173,6 +173,7 @@ func NewRootCmd() *cobra.Command {
 					Agent:          rt.Agent,
 					Router:         rt.Router,
 					Store:          rt.JSONLStore(),
+					MCP:            rt.MCP,
 					Bridge:         bridge,
 					Cwd:            resolvedCwd,
 					SessionID:      sessionID,
@@ -181,6 +182,12 @@ func NewRootCmd() *cobra.Command {
 					PermissionMode: modeLabel,
 					OnModelChange:  SaveDefaultModel,
 				})
+			}
+
+			if rt.MCP != nil {
+				for _, st := range rt.MCP.FailedStatuses() {
+					fmt.Fprintf(os.Stderr, "warning: MCP %s offline: %s\n", st.Name, st.Error)
+				}
 			}
 
 			blocks, err := buildInputBlocks(promptText, imagePaths)
@@ -250,13 +257,17 @@ func newACPCmd() *cobra.Command {
 						envMap[kv.Name] = kv.Value
 					}
 					mcpList = append(mcpList, mcpclient.ServerConfig{
-						Name:    ms.Name,
-						Type:    ms.Type,
-						URL:     ms.URL,
-						Headers: ms.Headers,
-						Command: ms.Command,
-						Args:    ms.Args,
-						Env:     envMap,
+						Name:                ms.Name,
+						Type:                ms.Type,
+						URL:                 ms.URL,
+						Headers:             ms.Headers,
+						Command:             ms.Command,
+						Args:                ms.Args,
+						Env:                 envMap,
+						AllowTools:          ms.AllowTools,
+						DenyTools:           ms.DenyTools,
+						EnableNotifications: ms.EnableNotifications,
+						TimeoutSeconds:      ms.TimeoutSeconds,
 					})
 				}
 				approver := sc.Approver
@@ -281,7 +292,7 @@ func newACPCmd() *cobra.Command {
 						}}
 					}
 				}
-				ag, _, _, cleanup, err := BuildAgent(ctx, BuildAgentParams{
+				rt, err := BuildHarness(ctx, BuildAgentParams{
 					Version:        Version,
 					Config:         cfg,
 					Cwd:            sc.Cwd,
@@ -296,7 +307,35 @@ func newACPCmd() *cobra.Command {
 					Approver:       approver,
 					Sink:           sc.Sink,
 				})
-				return ag, cleanup, err
+				if err != nil {
+					return nil, nil, err
+				}
+				if sc.RegisterMCP != nil && rt.MCP != nil {
+					mgr := rt.MCP
+					sc.RegisterMCP(func() []acp.MCPServerInfo {
+						statuses := mgr.Statuses()
+						out := make([]acp.MCPServerInfo, 0, len(statuses))
+						for _, st := range statuses {
+							var toolNames []string
+							for _, tl := range mgr.ServerTools(st.Name) {
+								toolNames = append(toolNames, tl.Spec().Name)
+							}
+							out = append(out, acp.MCPServerInfo{
+								Name:         st.Name,
+								Transport:    st.Transport,
+								Connected:    st.Connected,
+								ToolCount:    st.ToolCount,
+								HasResources: st.HasResources,
+								HasPrompts:   st.HasPrompts,
+								LatencyMs:    st.LatencyMs,
+								Error:        st.Error,
+								Tools:        toolNames,
+							})
+						}
+						return out
+					})
+				}
+				return rt.Agent, rt.Close, nil
 			}
 			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
 			if store, err := OpenSessionStore(cfg); err == nil {

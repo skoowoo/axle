@@ -125,6 +125,7 @@ func BuildHarness(ctx context.Context, p BuildAgentParams) (*harness.Harness, er
 		Shell:            p.Shell,
 		Instructions:     p.Instructions,
 		MCPServers:       MergeMCPServers(p.Config.MCPServers, p.MCPServers),
+		MCPOptions:       mcpclient.ConnectOptions{BestEffort: true},
 		Approver:         p.Approver,
 		Prompter:         p.Prompter,
 		Sink:             p.Sink,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skoowoo/axle/mcpclient"
@@ -180,5 +181,132 @@ func TestMCPBestEffortIsolatesFailedServer(t *testing.T) {
 	statuses := mgr.Statuses()
 	if len(statuses) != 1 || statuses[0].Connected || statuses[0].Error == "" {
 		t.Fatalf("expected failed status recorded, got: %+v", statuses)
+	}
+}
+
+func TestMCPProgressTokenAutoAuxToolsTemplatesAndSanitization(t *testing.T) {
+	ctx := context.Background()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "rich-srv", Version: "1.0.0"}, nil)
+
+	srv.AddTool(&mcp.Tool{
+		Name:        strings.Repeat("very_long_tool_name_", 4) + "action",
+		Description: "Long tool name with progress",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		tok := req.Params.GetProgressToken()
+		if tok == nil {
+			t.Errorf("expected progressToken on CallToolRequest when OnProgress is configured")
+		} else {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: tok,
+				Progress:      1,
+				Total:         2,
+				Message:       "halfway",
+			})
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "finished"}},
+		}, nil
+	})
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "repo://files/{path}",
+		Name:        "Repo File",
+		Description: "Read file by path",
+		MIMEType:    "text/plain",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "ok"}},
+		}, nil
+	})
+
+	ct, st := mcp.NewInMemoryTransports()
+	runCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _, _ = srv.Connect(runCtx, st, nil) }()
+
+	progressCh := make(chan struct{}, 1)
+	mgr := mcpclient.NewManager(mcpclient.ConnectOptions{
+		OnProgress: func(serverName string, progress, total float64, message string) {
+			if serverName == "my.docs" && progress == 1 && total == 2 && message == "halfway" {
+				select {
+				case progressCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	defer mgr.Close()
+
+	if err := mgr.ConnectTransport(ctx, "test", "my.docs", ct); err != nil {
+		t.Fatalf("ConnectTransport: %v", err)
+	}
+
+	// Verify tool name sanitization (no dot, <= 64 chars) + auto-included resource tools.
+	tools, err := mgr.Tools(ctx, 1, nil)
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	var longTool runtime.Tool
+	hasResList := false
+	for _, tl := range tools {
+		name := tl.Spec().Name
+		if name == "mcp_list_resources" {
+			hasResList = true
+			continue
+		}
+		if strings.HasPrefix(name, "my_docs__") {
+			longTool = tl
+		}
+	}
+	if !hasResList {
+		t.Fatal("expected mcp_list_resources auto-exposed when server advertises resources")
+	}
+	if longTool == nil {
+		t.Fatalf("expected sanitized my_docs__* tool, got %d tools", len(tools))
+	}
+	if len(longTool.Spec().Name) > 64 || strings.Contains(longTool.Spec().Name, ".") {
+		t.Fatalf("invalid sanitized tool name: %q (len=%d)", longTool.Spec().Name, len(longTool.Spec().Name))
+	}
+
+	res, err := longTool.Execute(ctx, runtime.ToolCall{ID: "call-42", Name: longTool.Spec().Name, Input: json.RawMessage(`{}`)})
+	if err != nil || res.IsError || res.Content != "finished" {
+		t.Fatalf("Execute = %+v, err=%v", res, err)
+	}
+	select {
+	case <-progressCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected OnProgress callback to fire via progressToken")
+	}
+
+	templates, err := mgr.ListResourceTemplates(ctx)
+	if err != nil || len(templates) != 1 || templates[0].URITemplate != "repo://files/{path}" {
+		t.Fatalf("ListResourceTemplates = %+v, err=%v", templates, err)
+	}
+
+	// Verify DisconnectServer removes server cleanly from Statuses().
+	mgr.DisconnectServer("my.docs")
+	if len(mgr.Statuses()) != 0 {
+		t.Fatalf("expected empty statuses after DisconnectServer, got %+v", mgr.Statuses())
+	}
+}
+
+func TestMCPStdioFailureCapturesStderr(t *testing.T) {
+	mgr, err := mcpclient.Connect(context.Background(), "test", []mcpclient.ServerConfig{
+		{
+			Name:    "failing-stdio",
+			Type:    "stdio",
+			Command: "/bin/sh",
+			Args:    []string{"-c", "echo 'missing API_TOKEN env' >&2; exit 1"},
+		},
+	}, mcpclient.ConnectOptions{BestEffort: true})
+	if err != nil {
+		t.Fatalf("Connect BestEffort: %v", err)
+	}
+	defer mgr.Close()
+
+	failed := mgr.FailedStatuses()
+	if len(failed) != 1 || !strings.Contains(failed[0].Error, "missing API_TOKEN env") {
+		t.Fatalf("expected captured stderr in failure status, got %+v", failed)
 	}
 }

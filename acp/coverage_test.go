@@ -771,3 +771,101 @@ func TestACPSkillsDiscoveryAvailableCommandsAndLoadSkillToolMeta(t *testing.T) {
 		t.Fatalf("expected _local.axle/session/skills reply with 1 skill, got:\n%s", raw)
 	}
 }
+
+type mcpMockTool struct{}
+
+func (mcpMockTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{
+		Name:        "docs__search",
+		Description: "Search docs",
+		ReadOnly:    true,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+		Meta: map[string]any{
+			"mcp_server": "docs",
+			"mcp_tool":   "search",
+			"title":      "Search Docs",
+		},
+	}
+}
+
+func (mcpMockTool) Execute(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+	return runtime.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "hit"}, nil
+}
+
+type callMCPToolOnceProvider struct{ called bool }
+
+func (callMCPToolOnceProvider) ID() string { return "mock" }
+func (callMCPToolOnceProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *callMCPToolOnceProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+	if !p.called {
+		p.called = true
+		return &oneShotStream{evs: []runtime.ModelEvent{
+			{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+				ID:    "m1",
+				Name:  "docs__search",
+				Input: json.RawMessage(`{"q":"mcp"}`),
+			}},
+			{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+		}}, nil
+	}
+	return &oneShotStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventTextDelta, Delta: "found"},
+		{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+	}}, nil
+}
+
+func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		if cfg.RegisterMCP != nil {
+			cfg.RegisterMCP(func() []acp.MCPServerInfo {
+				return []acp.MCPServerInfo{{
+					Name:         "docs",
+					Transport:    "http",
+					Connected:    true,
+					ToolCount:    1,
+					HasResources: true,
+					Tools:        []string{"docs__search"},
+				}}
+			})
+		}
+		ag, err := runtime.New(
+			runtime.WithProvider(&callMCPToolOnceProvider{}),
+			runtime.WithTools(mcpMockTool{}),
+			runtime.WithEventSink(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+
+	raw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mcp"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"_local.axle/session/mcp","params":{"sessionId":"sess-mcp"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-mcp","prompt":[{"type":"text","text":"search"}]}}`,
+	)
+
+	if !strings.Contains(raw, `"local.axle/mcp":true`) {
+		t.Fatalf("expected initialize capability local.axle/mcp: %s", raw)
+	}
+	if !strings.Contains(raw, `"title":"Search Docs"`) || !strings.Contains(raw, `"kind":"read"`) {
+		t.Fatalf("expected MCP tool_call title=Search Docs and kind=read: %s", raw)
+	}
+	var foundMCPReply bool
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var msg map[string]any
+		if json.Unmarshal([]byte(line), &msg) != nil {
+			continue
+		}
+		if id, _ := msg["id"].(float64); id == 3 {
+			res, _ := msg["result"].(map[string]any)
+			servers, _ := res["servers"].([]any)
+			if len(servers) == 1 {
+				foundMCPReply = true
+			}
+		}
+	}
+	if !foundMCPReply {
+		t.Fatalf("expected _local.axle/session/mcp reply with 1 server, got:\n%s", raw)
+	}
+}

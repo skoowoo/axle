@@ -82,7 +82,7 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 					if b.ToolCall != nil {
 						var rawInput any
 						_ = json.Unmarshal(b.ToolCall.Input, &rawInput)
-						title, kind := acpToolTitleAndKind(b.ToolCall.Name, b.ToolCall.Input)
+						title, kind := acpToolTitleAndKind(b.ToolCall)
 						s.notify("session/update", map[string]any{
 							"sessionId": sessionID,
 							"update": map[string]any{
@@ -151,7 +151,7 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 			if ev.ToolCall != nil {
 				var rawInput any
 				_ = json.Unmarshal(ev.ToolCall.Input, &rawInput)
-				title, kind := acpToolTitleAndKind(ev.ToolCall.Name, ev.ToolCall.Input)
+				title, kind := acpToolTitleAndKind(ev.ToolCall)
 				s.notify("session/update", map[string]any{
 					"sessionId": sessionID,
 					"update": map[string]any{
@@ -281,7 +281,11 @@ func (s *Server) emitAvailableSkillCommands(sessionID string, skills []runtime.S
 	})
 }
 
-func acpToolTitleAndKind(name string, rawInput json.RawMessage) (title, kind string) {
+func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
+	if call == nil {
+		return "", "other"
+	}
+	name := call.Name
 	title = name
 	switch name {
 	case "load_skill":
@@ -290,12 +294,40 @@ func acpToolTitleAndKind(name string, rawInput json.RawMessage) (title, kind str
 			Name string `json:"name"`
 			Path string `json:"path"`
 		}
-		if json.Unmarshal(rawInput, &in) == nil && strings.TrimSpace(in.Name) != "" {
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Name) != "" {
 			if p := strings.TrimSpace(in.Path); p != "" && p != "SKILL.md" {
 				title = fmt.Sprintf("Load skill: %s (%s)", strings.TrimSpace(in.Name), p)
 			} else {
 				title = "Load skill: " + strings.TrimSpace(in.Name)
 			}
+		}
+	case "mcp_list_resources":
+		kind = "read"
+		title = "List MCP resources"
+	case "mcp_read_resource":
+		kind = "read"
+		var in struct {
+			Server string `json:"server"`
+			URI    string `json:"uri"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && in.URI != "" {
+			title = fmt.Sprintf("Read MCP resource: %s", in.URI)
+		} else {
+			title = "Read MCP resource"
+		}
+	case "mcp_list_prompts":
+		kind = "read"
+		title = "List MCP prompts"
+	case "mcp_get_prompt":
+		kind = "read"
+		var in struct {
+			Server string `json:"server"`
+			Name   string `json:"name"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && in.Name != "" {
+			title = fmt.Sprintf("Get MCP prompt: %s/%s", in.Server, in.Name)
+		} else {
+			title = "Get MCP prompt"
 		}
 	case "read", "glob", "grep":
 		kind = "read"
@@ -305,6 +337,23 @@ func acpToolTitleAndKind(name string, rawInput json.RawMessage) (title, kind str
 		kind = "execute"
 	default:
 		kind = "other"
+		if call.Meta != nil {
+			if ro, _ := call.Meta["readOnly"].(bool); ro {
+				kind = "read"
+			}
+			if t, _ := call.Meta["title"].(string); strings.TrimSpace(t) != "" {
+				title = strings.TrimSpace(t)
+			} else if srv, _ := call.Meta["mcp_server"].(string); srv != "" {
+				if toolName, _ := call.Meta["mcp_tool"].(string); toolName != "" {
+					title = srv + " / " + toolName
+				}
+			}
+		}
+		if title == name && strings.Contains(name, "__") {
+			if srv, toolName, ok := strings.Cut(name, "__"); ok && srv != "" && toolName != "" {
+				title = srv + " / " + toolName
+			}
+		}
 	}
 	return title, kind
 }

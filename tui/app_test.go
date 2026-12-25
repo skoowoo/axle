@@ -272,6 +272,18 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 	}
 }
 
+func TestMCPToolSummaryAndSlashMCPCommand(t *testing.T) {
+	if got := formatToolSummary("docs__search", []byte(`{"query":"auth","limit":3}`), "/repo"); got != `limit=3 query="auth"` {
+		t.Fatalf("MCP tool summary = %q", got)
+	}
+	if got := formatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://intro"}`), "/repo"); got != "docs doc://intro" {
+		t.Fatalf("mcp_read_resource summary = %q", got)
+	}
+	if !isKnownSlashCommand("/mcp") {
+		t.Fatal("expected /mcp to be registered as a known slash command")
+	}
+}
+
 func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
 

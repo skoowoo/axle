@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -160,9 +161,46 @@ func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 			return fmt.Sprintf("%s · %s", n, p)
 		}
 		return n
+	case "mcp_read_resource":
+		return fmt.Sprintf("%s %s", str("server"), str("uri"))
+	case "mcp_get_prompt":
+		return fmt.Sprintf("%s/%s", str("server"), str("name"))
+	case "mcp_list_resources", "mcp_list_prompts":
+		return ""
 	default:
+		if strings.Contains(name, "__") {
+			return formatMCPCompactArgs(m)
+		}
 		return strings.TrimSpace(string(rawInput))
 	}
+}
+
+func formatMCPCompactArgs(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, min(len(keys), 3))
+	for i, k := range keys {
+		if i >= 3 {
+			parts = append(parts, fmt.Sprintf("+%d", len(keys)-3))
+			break
+		}
+		var val string
+		switch v := m[k].(type) {
+		case string:
+			val = fmt.Sprintf("%q", truncateDisplay(v, 28))
+		default:
+			b, _ := json.Marshal(v)
+			val = truncateDisplay(string(b), 28)
+		}
+		parts = append(parts, k+"="+val)
+	}
+	return strings.Join(parts, " ")
 }
 
 // stripRedundantCD removes leading `cd <cwd> && ` or `cd "<cwd>" && ` prefixes

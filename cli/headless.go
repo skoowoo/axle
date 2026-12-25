@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
@@ -400,9 +401,53 @@ func formatHeadlessToolSummary(name string, rawInput json.RawMessage, cwd string
 			return fmt.Sprintf("%s (%s)", n, p)
 		}
 		return n
+	case "mcp_read_resource":
+		return fmt.Sprintf("%s %s", str("server"), str("uri"))
+	case "mcp_get_prompt":
+		return fmt.Sprintf("%s/%s", str("server"), str("name"))
+	case "mcp_list_resources", "mcp_list_prompts":
+		return ""
 	default:
+		if strings.Contains(name, "__") {
+			return formatCompactKVArgs(m)
+		}
 		return truncateInline(string(rawInput), 80)
 	}
+}
+
+func formatCompactKVArgs(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	// Deterministic order.
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	parts := make([]string, 0, min(len(keys), 3))
+	for i, k := range keys {
+		if i >= 3 {
+			parts = append(parts, fmt.Sprintf("+%d", len(keys)-3))
+			break
+		}
+		var val string
+		switch v := m[k].(type) {
+		case string:
+			val = fmt.Sprintf("%q", truncateInline(v, 28))
+		default:
+			b, _ := json.Marshal(v)
+			val = truncateInline(string(b), 28)
+		}
+		parts = append(parts, k+"="+val)
+	}
+	return strings.Join(parts, " ")
 }
 
 func stripHeadlessCD(cmd, cwd string) string {
@@ -507,10 +552,10 @@ func (s *headlessJSONSink) writeLocked(ev runtime.Event) {
 	_, _ = s.w.Write(append(b, '\n'))
 }
 
-func truncateInline(s string, max int) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	if len(s) <= max {
+func truncateInline(s string, maxCells int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxCells <= 4 || ansi.StringWidth(s) <= maxCells {
 		return s
 	}
-	return s[:max] + "…"
+	return ansi.Truncate(s, maxCells, "…")
 }

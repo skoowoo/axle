@@ -20,6 +20,7 @@ const (
 	extCancel  = "_local.axle/session/cancel_pending"
 	extCompact = "_local.axle/session/compact"
 	extSkills  = "_local.axle/session/skills"
+	extMCP     = "_local.axle/session/mcp"
 	extEvent   = "_local.axle/session/event"
 )
 
@@ -37,6 +38,19 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+// MCPServerInfo describes the live connection state and tools of one MCP server in a session.
+type MCPServerInfo struct {
+	Name         string   `json:"name"`
+	Transport    string   `json:"transport,omitempty"`
+	Connected    bool     `json:"connected"`
+	ToolCount    int      `json:"toolCount"`
+	HasResources bool     `json:"hasResources,omitempty"`
+	HasPrompts   bool     `json:"hasPrompts,omitempty"`
+	LatencyMs    int64    `json:"latencyMs,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	Tools        []string `json:"tools,omitempty"`
+}
+
 // SessionFactory creates an Agent for a session given its runtime parameters.
 type SessionConfig struct {
 	SessionID        string
@@ -51,16 +65,21 @@ type SessionConfig struct {
 	ApprovalMode     string // "callback" (default) or "suspend"
 	Approver         runtime.Approver
 	Sink             runtime.EventSink
+	RegisterMCP      func(inspector func() []MCPServerInfo)
 }
 
 type MCPServerSpec struct {
-	Name    string            `json:"name"`
-	Type    string            `json:"type,omitempty"` // "http" | "sse" | "stdio"
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Command string            `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	Env     []struct {
+	Name                string            `json:"name"`
+	Type                string            `json:"type,omitempty"` // "auto" | "http" | "sse" | "stdio"
+	URL                 string            `json:"url,omitempty"`
+	Headers             map[string]string `json:"headers,omitempty"`
+	Command             string            `json:"command,omitempty"`
+	Args                []string          `json:"args,omitempty"`
+	AllowTools          []string          `json:"allowTools,omitempty"`
+	DenyTools           []string          `json:"denyTools,omitempty"`
+	EnableNotifications bool              `json:"enableNotifications,omitempty"`
+	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty"`
+	Env                 []struct {
 		Name  string `json:"name"`
 		Value string `json:"value"`
 	} `json:"env,omitempty"`
@@ -68,13 +87,17 @@ type MCPServerSpec struct {
 
 func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Name    string          `json:"name"`
-		Type    string          `json:"type,omitempty"`
-		URL     string          `json:"url,omitempty"`
-		Headers json.RawMessage `json:"headers,omitempty"`
-		Command string          `json:"command,omitempty"`
-		Args    []string        `json:"args,omitempty"`
-		Env     []struct {
+		Name                string          `json:"name"`
+		Type                string          `json:"type,omitempty"`
+		URL                 string          `json:"url,omitempty"`
+		Headers             json.RawMessage `json:"headers,omitempty"`
+		Command             string          `json:"command,omitempty"`
+		Args                []string        `json:"args,omitempty"`
+		AllowTools          []string        `json:"allowTools,omitempty"`
+		DenyTools           []string        `json:"denyTools,omitempty"`
+		EnableNotifications bool            `json:"enableNotifications,omitempty"`
+		TimeoutSeconds      int             `json:"timeoutSeconds,omitempty"`
+		Env                 []struct {
 			Name  string `json:"name"`
 			Value string `json:"value"`
 		} `json:"env,omitempty"`
@@ -87,6 +110,10 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	m.URL = raw.URL
 	m.Command = raw.Command
 	m.Args = raw.Args
+	m.AllowTools = raw.AllowTools
+	m.DenyTools = raw.DenyTools
+	m.EnableNotifications = raw.EnableNotifications
+	m.TimeoutSeconds = raw.TimeoutSeconds
 	m.Env = raw.Env
 	m.Headers = map[string]string{}
 	if len(raw.Headers) == 0 || string(raw.Headers) == "null" {
@@ -138,11 +165,12 @@ type clientCaps struct {
 }
 
 type activeSession struct {
-	mu       sync.Mutex
-	cfg      SessionConfig
-	ag       *runtime.Agent
-	cleanup  func()
-	busy     bool
-	runCtx   context.Context
-	cancelFn context.CancelFunc
+	mu           sync.Mutex
+	cfg          SessionConfig
+	ag           *runtime.Agent
+	cleanup      func()
+	mcpInspector func() []MCPServerInfo
+	busy         bool
+	runCtx       context.Context
+	cancelFn     context.CancelFunc
 }

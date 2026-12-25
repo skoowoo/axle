@@ -175,6 +175,8 @@ func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
 		s.handleCompact(ctx, msg)
 	case extSkills:
 		s.handleSkills(ctx, msg)
+	case extMCP:
+		s.handleMCP(msg)
 	default:
 		if len(msg.ID) > 0 {
 			s.reply(msg.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + msg.Method})
@@ -237,6 +239,7 @@ func (s *Server) handleInitialize(msg rpcMessage) {
 				"local.axle/compact": true,
 				"local.axle/pending": true,
 				"local.axle/skills":  true,
+				"local.axle/mcp":     true,
 			},
 		},
 		"authMethods": []any{},

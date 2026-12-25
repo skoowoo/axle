@@ -50,7 +50,7 @@ axle acp
 
 ### 事件
 
-`session/update` 会发送文本、思考、工具调用（含 `kind` 与可读 `title`，如 `load_skill` 显示为 `Load skill: <name>`）。若会话存在可用 Agent Skills，`session/new` / `session/load` / `session/resume` 会在结果 `_meta.skills` 中返回清单，并推送标准 `available_commands_update`。客户端声明 `session.compaction` 或 `session.notices` 后，还会收到压缩与通知更新。用量通过 `usage_update` 发送。
+`session/update` 会发送文本、思考、工具调用（含 `kind` 与可读 `title`，如 `load_skill` 显示为 `Load skill: <name>`，MCP 工具显示为 `server / tool` 或其 `Title` 注解）。若会话存在可用 Agent Skills 或 MCP Servers，`session/new` / `session/load` / `session/resume` 会在结果 `_meta` 中返回 `skills` / `mcp` 状态清单，并为 skills 推送标准 `available_commands_update`。客户端声明 `session.compaction` 或 `session.notices` 后，还会收到压缩与通知更新。用量通过 `usage_update` 发送。
 
 完整生命周期事件同时以 `_local.axle/session/event` 通知发出，便于业务宿主消费 `step_*`、`steer`、`suspended` 等 Axle 事件。
 
@@ -65,6 +65,7 @@ axle acp
 | `_local.axle/session/cancel_pending` | 取消挂起动作 |
 | `_local.axle/session/compact` | 手动压缩当前会话 |
 | `_local.axle/session/skills` | 查询当前会话发现的 Agent Skills 清单 |
+| `_local.axle/session/mcp` | 查询当前会话的 MCP Server 连接状态与工具清单 |
 
 挂起时，`session/prompt` 仍返回标准 `stopReason: "end_turn"`，并在 `_meta` 中提供：
 

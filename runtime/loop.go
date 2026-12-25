@@ -1063,20 +1063,23 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 
 func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall) (ToolResult, error) {
 	started := time.Now()
-	e.emit(Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-
 	t, ok := toolMap[call.Name]
 	if !ok {
+		e.emit(Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 		return e.finishTool(sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
 
 	spec := t.Spec()
-	if len(spec.Meta) > 0 {
-		merged := make(map[string]any, len(spec.Meta)+len(call.Meta))
+	if len(spec.Meta) > 0 || spec.ReadOnly {
+		merged := make(map[string]any, len(spec.Meta)+len(call.Meta)+1)
 		maps.Copy(merged, spec.Meta)
+		if spec.ReadOnly {
+			merged["readOnly"] = true
+		}
 		maps.Copy(merged, call.Meta)
 		call.Meta = merged
 	}
+	e.emit(Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 
 	e.mu.RLock()
 	gk, ap := e.permission, e.approver

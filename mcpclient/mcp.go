@@ -1,8 +1,11 @@
 package mcpclient
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skoowoo/axle/runtime"
@@ -22,11 +26,13 @@ import (
 const (
 	defaultConnectTimeout = 30 * time.Second
 	defaultCallTimeout    = 60 * time.Second
+	maxToolNameLen        = 64
+	stderrTailCap         = 4096
 )
 
 type ServerConfig struct {
 	Name                string            `json:"name" toml:"name"`
-	Type                string            `json:"type,omitempty" toml:"type,omitempty"` // "http" | "sse" | "auto" | "stdio"
+	Type                string            `json:"type,omitempty" toml:"type,omitempty"` // "auto" | "http" | "sse" | "stdio"
 	URL                 string            `json:"url,omitempty" toml:"url,omitempty"`
 	Headers             map[string]string `json:"headers,omitempty" toml:"headers,omitempty"`
 	Command             string            `json:"command,omitempty" toml:"command,omitempty"`
@@ -55,18 +61,31 @@ func (c ServerConfig) effectiveTimeout(fallback time.Duration) time.Duration {
 	return fallback
 }
 
-// ServerStatus reports the connection state of one configured MCP server.
+// ServerStatus reports the connection state and capabilities of one configured MCP server.
 type ServerStatus struct {
-	Name      string `json:"name"`
-	Connected bool   `json:"connected"`
-	ToolCount int    `json:"toolCount"`
-	Error     string `json:"error,omitempty"`
+	Name         string `json:"name"`
+	Transport    string `json:"transport,omitempty"`
+	Connected    bool   `json:"connected"`
+	ToolCount    int    `json:"toolCount"`
+	HasResources bool   `json:"hasResources,omitempty"`
+	HasPrompts   bool   `json:"hasPrompts,omitempty"`
+	LatencyMs    int64  `json:"latencyMs,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // ResourceInfo describes a resource exposed by a connected MCP server.
 type ResourceInfo struct {
 	Server      string `json:"server"`
 	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
+}
+
+// ResourceTemplateInfo describes a URI template exposed by a connected MCP server.
+type ResourceTemplateInfo struct {
+	Server      string `json:"server"`
+	URITemplate string `json:"uriTemplate"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	MIMEType    string `json:"mimeType,omitempty"`
@@ -102,11 +121,17 @@ type PromptMessage struct {
 	Blocks  []runtime.ContentBlock `json:"blocks,omitempty"`
 }
 
-// ConnectOptions configures MCP Manager fault isolation and progress notifications.
+// ConnectOptions configures MCP Manager fault isolation, progress, and resource/prompt exposure.
 type ConnectOptions struct {
 	// BestEffort isolates single-server connection failures so remaining servers still work.
 	// Inspect failed servers via Manager.Statuses().
 	BestEffort bool
+	// DisableAutoResourceTools prevents Tools() from automatically adding mcp_list_resources /
+	// mcp_read_resource when a connected server advertises resource capabilities.
+	DisableAutoResourceTools bool
+	// DisableAutoPromptTools prevents Tools() from automatically adding mcp_list_prompts /
+	// mcp_get_prompt when a connected server advertises prompt capabilities.
+	DisableAutoPromptTools bool
 	// OnProgress receives MCP notifications/progress events when servers emit progress.
 	OnProgress func(serverName string, progress, total float64, message string)
 }
@@ -126,6 +151,10 @@ type Manager struct {
 	opts    ConnectOptions
 	order   []string
 	servers map[string]*serverEntry
+
+	auxOnce       sync.Once
+	resourceTools []runtime.Tool
+	promptTools   []runtime.Tool
 }
 
 func NewManager(opts ...ConnectOptions) *Manager {
@@ -139,21 +168,53 @@ func NewManager(opts ...ConnectOptions) *Manager {
 	}
 }
 
-// Connect connects to configured MCP servers. Pass an optional ConnectOptions to enable
-// BestEffort fault isolation or progress callbacks.
+// Connect connects to configured MCP servers concurrently while preserving configuration order.
+// Pass ConnectOptions{BestEffort: true} to isolate single-server connection failures.
 func Connect(ctx context.Context, version string, configs []ServerConfig, opts ...ConnectOptions) (*Manager, error) {
 	var o ConnectOptions
 	if len(opts) > 0 {
 		o = opts[0]
 	}
 	m := NewManager(o)
-	for _, cfg := range configs {
-		if err := m.ConnectServer(ctx, version, cfg); err != nil {
-			if !o.BestEffort {
-				m.Close()
-				return nil, fmt.Errorf("mcp %q: %w", cfg.Name, err)
+	if len(configs) == 0 {
+		return m, nil
+	}
+
+	normalized := make([]ServerConfig, len(configs))
+	seen := make(map[string]struct{}, len(configs))
+	for i, cfg := range configs {
+		if strings.TrimSpace(cfg.Name) == "" {
+			cfg.Name = fmt.Sprintf("mcp-%d", i+1)
+		}
+		normalized[i] = cfg
+		if _, dup := seen[cfg.Name]; !dup {
+			seen[cfg.Name] = struct{}{}
+			m.order = append(m.order, cfg.Name)
+		}
+	}
+
+	errs := make([]error, len(normalized))
+	var wg sync.WaitGroup
+	for i, cfg := range normalized {
+		wg.Add(1)
+		go func(idx int, c ServerConfig) {
+			defer wg.Done()
+			if err := m.ConnectServer(ctx, version, c); err != nil {
+				errs[idx] = err
+				if o.BestEffort {
+					m.recordFailed(c, err)
+				}
 			}
-			m.recordFailed(cfg, err)
+		}(i, cfg)
+	}
+	wg.Wait()
+
+	if !o.BestEffort {
+		for i, err := range errs {
+			if err != nil {
+				m.Close()
+				return nil, fmt.Errorf("mcp %q: %w", normalized[i].Name, err)
+			}
 		}
 	}
 	return m, nil
@@ -164,13 +225,19 @@ func (m *Manager) ConnectServer(ctx context.Context, version string, cfg ServerC
 	if strings.TrimSpace(cfg.Name) == "" {
 		cfg.Name = "mcp"
 	}
+	started := time.Now()
 	timeout := cfg.effectiveTimeout(defaultConnectTimeout)
 	connCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	client := m.newClient(version, cfg.Name)
+	kind := strings.ToLower(strings.TrimSpace(cfg.Type))
+	if kind == "" && cfg.URL != "" {
+		// Default URL-based servers to auto (Streamable HTTP with Legacy SSE fallback).
+		kind = "auto"
+	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
+	switch kind {
 	case "sse":
 		if cfg.URL == "" {
 			return fmt.Errorf("url is required for sse server")
@@ -179,14 +246,14 @@ func (m *Manager) ConnectServer(ctx context.Context, version string, cfg ServerC
 			Endpoint:   cfg.URL,
 			HTTPClient: buildHTTPClient(cfg),
 		}
-		return m.attachClient(connCtx, client, cfg, tr)
+		return m.attachClient(connCtx, client, cfg, "sse", started, tr)
 
 	case "auto":
 		if cfg.URL == "" {
 			return fmt.Errorf("url is required for auto http/sse server")
 		}
 		httpTr := buildStreamableTransport(cfg)
-		err := m.attachClient(connCtx, client, cfg, httpTr)
+		err := m.attachClient(connCtx, client, cfg, "http", started, httpTr)
 		if err == nil {
 			return nil
 		}
@@ -196,32 +263,44 @@ func (m *Manager) ConnectServer(ctx context.Context, version string, cfg ServerC
 			Endpoint:   cfg.URL,
 			HTTPClient: buildHTTPClient(cfg),
 		}
-		if sseErr := m.attachClient(connCtx, sseClient, cfg, sseTr); sseErr == nil {
+		if sseErr := m.attachClient(connCtx, sseClient, cfg, "sse", started, sseTr); sseErr == nil {
 			return nil
 		}
 		return err
 
+	case "http":
+		if cfg.URL == "" {
+			return fmt.Errorf("url is required for http server")
+		}
+		return m.attachClient(connCtx, client, cfg, "http", started, buildStreamableTransport(cfg))
+
 	default:
-		var tr mcp.Transport
-		switch {
-		case cfg.URL != "":
-			tr = buildStreamableTransport(cfg)
-		case cfg.Command != "":
-			cmd := exec.Command(cfg.Command, cfg.Args...)
-			if len(cfg.Env) > 0 {
-				cmd.Env = append([]string(nil), os.Environ()...)
-				for k, v := range cfg.Env {
-					cmd.Env = append(cmd.Env, k+"="+v)
-				}
-			}
-			if cfg.Stderr != nil {
-				cmd.Stderr = cfg.Stderr
-			}
-			tr = &mcp.CommandTransport{Command: cmd}
-		default:
+		if cfg.Command == "" {
 			return fmt.Errorf("either url or command must be specified")
 		}
-		return m.attachClient(connCtx, client, cfg, tr)
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		if len(cfg.Env) > 0 {
+			cmd.Env = append([]string(nil), os.Environ()...)
+			for k, v := range cfg.Env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
+		var stderrTail *tailBuffer
+		if cfg.Stderr != nil {
+			cmd.Stderr = cfg.Stderr
+		} else {
+			// Isolate stdio server stderr so it never corrupts TUI/ACP streams,
+			// while capturing recent lines for actionable connection error diagnostics.
+			stderrTail = newTailBuffer(stderrTailCap)
+			cmd.Stderr = stderrTail
+		}
+		err := m.attachClient(connCtx, client, cfg, "stdio", started, &mcp.CommandTransport{Command: cmd})
+		if err != nil && stderrTail != nil {
+			if msg := strings.TrimSpace(stderrTail.String()); msg != "" {
+				return fmt.Errorf("%w (stderr: %s)", err, compactStderrSnippet(msg))
+			}
+		}
+		return err
 	}
 }
 
@@ -230,7 +309,7 @@ func (m *Manager) ConnectServer(ctx context.Context, version string, cfg ServerC
 func (m *Manager) ConnectTransport(ctx context.Context, version, name string, transport mcp.Transport) error {
 	cfg := ServerConfig{Name: name}
 	client := m.newClient(version, name)
-	return m.attachClient(ctx, client, cfg, transport)
+	return m.attachClient(ctx, client, cfg, "memory", time.Now(), transport)
 }
 
 // DisconnectServer closes and removes one connected MCP server by name.
@@ -239,6 +318,12 @@ func (m *Manager) DisconnectServer(name string) {
 	entry, ok := m.servers[name]
 	if ok {
 		delete(m.servers, name)
+		for i, id := range m.order {
+			if id == name {
+				m.order = append(m.order[:i], m.order[i+1:]...)
+				break
+			}
+		}
 	}
 	m.mu.Unlock()
 	if ok && entry != nil && entry.session != nil {
@@ -256,6 +341,31 @@ func (m *Manager) Statuses() []ServerStatus {
 			out = append(out, entry.status)
 		}
 	}
+	return out
+}
+
+// FailedStatuses returns statuses of servers that failed to connect under BestEffort mode.
+func (m *Manager) FailedStatuses() []ServerStatus {
+	all := m.Statuses()
+	var failed []ServerStatus
+	for _, st := range all {
+		if !st.Connected {
+			failed = append(failed, st)
+		}
+	}
+	return failed
+}
+
+// ServerTools returns discovered tools for one specific connected server.
+func (m *Manager) ServerTools(serverName string) []runtime.Tool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry, ok := m.servers[serverName]
+	if !ok || !entry.status.Connected {
+		return nil
+	}
+	out := make([]runtime.Tool, len(entry.tools))
+	copy(out, entry.tools)
 	return out
 }
 
@@ -310,9 +420,17 @@ func buildStreamableTransport(cfg ServerConfig) *mcp.StreamableClientTransport {
 }
 
 func (m *Manager) recordFailed(cfg ServerConfig, err error) {
+	transport := strings.ToLower(strings.TrimSpace(cfg.Type))
+	if transport == "" {
+		if cfg.URL != "" {
+			transport = "auto"
+		} else if cfg.Command != "" {
+			transport = "stdio"
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.servers[cfg.Name]; !exists {
+	if !containsString(m.order, cfg.Name) {
 		m.order = append(m.order, cfg.Name)
 	}
 	m.servers[cfg.Name] = &serverEntry{
@@ -320,28 +438,36 @@ func (m *Manager) recordFailed(cfg ServerConfig, err error) {
 		cfg:  cfg,
 		status: ServerStatus{
 			Name:      cfg.Name,
+			Transport: transport,
 			Connected: false,
 			Error:     err.Error(),
 		},
 	}
 }
 
-func (m *Manager) attachClient(ctx context.Context, client *mcp.Client, cfg ServerConfig, transport mcp.Transport) error {
+func (m *Manager) attachClient(ctx context.Context, client *mcp.Client, cfg ServerConfig, transportName string, started time.Time, transport mcp.Transport) error {
 	cs, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return err
 	}
-	tools, err := discoverTools(ctx, cs, cfg)
+	tools, err := discoverTools(ctx, cs, cfg, m.opts.OnProgress != nil)
 	if err != nil {
 		_ = cs.Close()
 		return err
+	}
+
+	var hasResources, hasPrompts bool
+	if init := cs.InitializeResult(); init != nil && init.Capabilities != nil {
+		hasResources = init.Capabilities.Resources != nil
+		hasPrompts = init.Capabilities.Prompts != nil
 	}
 
 	m.mu.Lock()
 	var prevSession *mcp.ClientSession
 	if prev, exists := m.servers[cfg.Name]; exists {
 		prevSession = prev.session
-	} else {
+	}
+	if !containsString(m.order, cfg.Name) {
 		m.order = append(m.order, cfg.Name)
 	}
 	m.servers[cfg.Name] = &serverEntry{
@@ -350,9 +476,13 @@ func (m *Manager) attachClient(ctx context.Context, client *mcp.Client, cfg Serv
 		session: cs,
 		tools:   tools,
 		status: ServerStatus{
-			Name:      cfg.Name,
-			Connected: true,
-			ToolCount: len(tools),
+			Name:         cfg.Name,
+			Transport:    transportName,
+			Connected:    true,
+			ToolCount:    len(tools),
+			HasResources: hasResources,
+			HasPrompts:   hasPrompts,
+			LatencyMs:    time.Since(started).Milliseconds(),
 		},
 	}
 	m.mu.Unlock()
@@ -377,7 +507,7 @@ func (m *Manager) refreshServerTools(ctx context.Context, serverName string) err
 	refreshCtx, cancel := context.WithTimeout(ctx, cfg.effectiveTimeout(defaultConnectTimeout))
 	defer cancel()
 
-	tools, err := discoverTools(refreshCtx, cs, cfg)
+	tools, err := discoverTools(refreshCtx, cs, cfg, m.opts.OnProgress != nil)
 	if err != nil {
 		return err
 	}
@@ -390,7 +520,7 @@ func (m *Manager) refreshServerTools(ctx context.Context, serverName string) err
 	return nil
 }
 
-func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig) ([]runtime.Tool, error) {
+func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig, sendProgressToken bool) ([]runtime.Tool, error) {
 	cursor := ""
 	var discovered []runtime.Tool
 	callTimeout := cfg.effectiveTimeout(defaultCallTimeout)
@@ -405,11 +535,10 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig)
 				continue
 			}
 			schemaBytes, _ := json.Marshal(t.InputSchema)
-			exposedName := t.Name
-			if cfg.Name != "" && !strings.HasPrefix(exposedName, cfg.Name+"__") {
-				exposedName = cfg.Name + "__" + exposedName
-			}
-			readOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint
+			exposedName := sanitizeToolName(cfg.Name, t.Name)
+			destructive := t.Annotations != nil && t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint
+			// Never mark a destructive tool as read-only even if a server sets both hints.
+			readOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint && !destructive
 			meta := map[string]any{
 				"mcp_server": cfg.Name,
 				"mcp_tool":   t.Name,
@@ -429,14 +558,15 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig)
 				}
 			}
 			discovered = append(discovered, &remoteTool{
-				session:     cs,
-				remoteName:  t.Name,
-				exposedName: exposedName,
-				description: t.Description,
-				schema:      schemaBytes,
-				readOnly:    readOnly,
-				meta:        meta,
-				timeout:     callTimeout,
+				session:           cs,
+				remoteName:        t.Name,
+				exposedName:       exposedName,
+				description:       t.Description,
+				schema:            schemaBytes,
+				readOnly:          readOnly,
+				meta:              meta,
+				timeout:           callTimeout,
+				sendProgressToken: sendProgressToken,
 			})
 		}
 		if res.NextCursor == "" {
@@ -444,6 +574,45 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig)
 		}
 		cursor = res.NextCursor
 	}
+}
+
+// sanitizeToolName produces a provider-safe tool identifier matching ^[a-zA-Z0-9_-]{1,64}$
+// while preserving server__tool namespacing and avoiding collisions on truncation.
+func sanitizeToolName(serverName, remoteName string) string {
+	cleanPart := func(s string) string {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+				b.WriteByte(c)
+			} else {
+				b.WriteByte('_')
+			}
+		}
+		return strings.Trim(b.String(), "_")
+	}
+
+	raw := remoteName
+	if serverName != "" && !strings.HasPrefix(remoteName, serverName+"__") {
+		raw = serverName + "__" + remoteName
+	}
+
+	srv := cleanPart(serverName)
+	tool := cleanPart(remoteName)
+	if tool == "" {
+		tool = "tool"
+	}
+	name := tool
+	if srv != "" && !strings.HasPrefix(tool, srv+"__") {
+		name = srv + "__" + tool
+	}
+	if len(name) <= maxToolNameLen {
+		return name
+	}
+	sum := sha256.Sum256([]byte(raw))
+	suffix := "_" + hex.EncodeToString(sum[:4])
+	return name[:maxToolNameLen-len(suffix)] + suffix
 }
 
 func toolAllowed(cfg ServerConfig, name string) bool {
@@ -479,8 +648,45 @@ func matchToolPattern(pattern, name string) bool {
 }
 
 // Tools implements runtime.ToolProvider.
+// In addition to every connected server's MCP tools, it automatically exposes read-only
+// resource/prompt helper tools whenever at least one connected server advertises those
+// capabilities (unless disabled via ConnectOptions).
 func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]runtime.Tool, error) {
-	return m.AllTools(), nil
+	all := m.AllTools()
+	hasRes, hasPrompts := m.capabilitySummary()
+	if (hasRes && !m.opts.DisableAutoResourceTools) || (hasPrompts && !m.opts.DisableAutoPromptTools) {
+		m.initAuxTools()
+		if hasRes && !m.opts.DisableAutoResourceTools {
+			all = append(all, m.resourceTools...)
+		}
+		if hasPrompts && !m.opts.DisableAutoPromptTools {
+			all = append(all, m.promptTools...)
+		}
+	}
+	return all, nil
+}
+
+func (m *Manager) initAuxTools() {
+	m.auxOnce.Do(func() {
+		m.resourceTools = m.ResourceTools()
+		m.promptTools = m.PromptTools()
+	})
+}
+
+func (m *Manager) capabilitySummary() (hasResources, hasPrompts bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, name := range m.order {
+		if entry, ok := m.servers[name]; ok && entry.status.Connected {
+			if entry.status.HasResources {
+				hasResources = true
+			}
+			if entry.status.HasPrompts {
+				hasPrompts = true
+			}
+		}
+	}
+	return hasResources, hasPrompts
 }
 
 // AllTools returns every discovered MCP tool across connected servers.
@@ -500,15 +706,20 @@ func (m *Manager) AllTools() []runtime.Tool {
 func (m *Manager) ListResources(ctx context.Context) ([]ResourceInfo, error) {
 	sessions := m.connectedSessions()
 	var out []ResourceInfo
+	var firstErr error
 	for _, pair := range sessions {
 		init := pair.session.InitializeResult()
 		if init != nil && init.Capabilities != nil && init.Capabilities.Resources == nil {
 			continue
 		}
+		callCtx, cancel := context.WithTimeout(ctx, pair.timeout)
 		cursor := ""
 		for {
-			res, err := pair.session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+			res, err := pair.session.ListResources(callCtx, &mcp.ListResourcesParams{Cursor: cursor})
 			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("mcp %q resources/list: %w", pair.name, err)
+				}
 				break
 			}
 			for _, r := range res.Resources {
@@ -525,17 +736,66 @@ func (m *Manager) ListResources(ctx context.Context) ([]ResourceInfo, error) {
 			}
 			cursor = res.NextCursor
 		}
+		cancel()
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+// ListResourceTemplates lists URI templates exposed across connected MCP servers that support resources.
+func (m *Manager) ListResourceTemplates(ctx context.Context) ([]ResourceTemplateInfo, error) {
+	sessions := m.connectedSessions()
+	var out []ResourceTemplateInfo
+	var firstErr error
+	for _, pair := range sessions {
+		init := pair.session.InitializeResult()
+		if init != nil && init.Capabilities != nil && init.Capabilities.Resources == nil {
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, pair.timeout)
+		cursor := ""
+		for {
+			res, err := pair.session.ListResourceTemplates(callCtx, &mcp.ListResourceTemplatesParams{Cursor: cursor})
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("mcp %q resources/templates/list: %w", pair.name, err)
+				}
+				break
+			}
+			for _, rt := range res.ResourceTemplates {
+				out = append(out, ResourceTemplateInfo{
+					Server:      pair.name,
+					URITemplate: rt.URITemplate,
+					Name:        rt.Name,
+					Description: rt.Description,
+					MIMEType:    rt.MIMEType,
+				})
+			}
+			if res.NextCursor == "" {
+				break
+			}
+			cursor = res.NextCursor
+		}
+		cancel()
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
 
 // ReadResource reads a resource by URI from the specified MCP server.
 func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) (*ResourceContent, error) {
-	cs, err := m.sessionFor(serverName)
+	pair, err := m.sessionFor(serverName)
 	if err != nil {
 		return nil, err
 	}
-	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+	callCtx, cancel := context.WithTimeout(ctx, pair.timeout)
+	defer cancel()
+
+	res, err := pair.session.ReadResource(callCtx, &mcp.ReadResourceParams{URI: uri})
 	if err != nil {
 		return nil, err
 	}
@@ -574,15 +834,20 @@ func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) (*Re
 func (m *Manager) ListPrompts(ctx context.Context) ([]PromptInfo, error) {
 	sessions := m.connectedSessions()
 	var out []PromptInfo
+	var firstErr error
 	for _, pair := range sessions {
 		init := pair.session.InitializeResult()
 		if init != nil && init.Capabilities != nil && init.Capabilities.Prompts == nil {
 			continue
 		}
+		callCtx, cancel := context.WithTimeout(ctx, pair.timeout)
 		cursor := ""
 		for {
-			res, err := pair.session.ListPrompts(ctx, &mcp.ListPromptsParams{Cursor: cursor})
+			res, err := pair.session.ListPrompts(callCtx, &mcp.ListPromptsParams{Cursor: cursor})
 			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("mcp %q prompts/list: %w", pair.name, err)
+				}
 				break
 			}
 			for _, p := range res.Prompts {
@@ -606,17 +871,24 @@ func (m *Manager) ListPrompts(ctx context.Context) ([]PromptInfo, error) {
 			}
 			cursor = res.NextCursor
 		}
+		cancel()
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
 
 // GetPrompt resolves an MCP prompt template with optional arguments.
 func (m *Manager) GetPrompt(ctx context.Context, serverName, name string, args map[string]string) ([]PromptMessage, error) {
-	cs, err := m.sessionFor(serverName)
+	pair, err := m.sessionFor(serverName)
 	if err != nil {
 		return nil, err
 	}
-	res, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+	callCtx, cancel := context.WithTimeout(ctx, pair.timeout)
+	defer cancel()
+
+	res, err := pair.session.GetPrompt(callCtx, &mcp.GetPromptParams{
 		Name:      name,
 		Arguments: args,
 	})
@@ -635,22 +907,30 @@ func (m *Manager) GetPrompt(ctx context.Context, serverName, name string, args m
 	return out, nil
 }
 
-// ResourceTools returns optional read-only tools (mcp_list_resources, mcp_read_resource)
-// that hosts can pass to ExtraTools when they want the LLM to browse MCP resources directly.
+// ResourceTools returns read-only tools (mcp_list_resources, mcp_read_resource)
+// for browsing and reading MCP resources and URI templates.
 func (m *Manager) ResourceTools() []runtime.Tool {
 	type listIn struct{}
 	listTool := runtime.NewFuncTool(
 		"mcp_list_resources",
-		"List resources exposed by connected MCP servers.",
+		"List resources and URI templates exposed by connected MCP servers.",
 		func(ctx context.Context, _ listIn) (string, error) {
-			list, err := m.ListResources(ctx)
-			if err != nil {
-				return "", err
-			}
-			if len(list) == 0 {
+			resources, rErr := m.ListResources(ctx)
+			templates, _ := m.ListResourceTemplates(ctx)
+			if len(resources) == 0 && len(templates) == 0 {
+				if rErr != nil {
+					return "", rErr
+				}
 				return "(no MCP resources available)", nil
 			}
-			b, err := json.MarshalIndent(list, "", "  ")
+			payload := struct {
+				Resources []ResourceInfo         `json:"resources,omitempty"`
+				Templates []ResourceTemplateInfo `json:"templates,omitempty"`
+			}{
+				Resources: resources,
+				Templates: templates,
+			}
+			b, err := json.MarshalIndent(payload, "", "  ")
 			return string(b), err
 		},
 		runtime.FuncToolReadOnly(),
@@ -700,8 +980,8 @@ func (t *mcpReadResourceTool) Execute(ctx context.Context, call runtime.ToolCall
 	}, nil
 }
 
-// PromptTools returns optional read-only tools (mcp_list_prompts, mcp_get_prompt)
-// that hosts can pass to ExtraTools when they want the LLM to browse MCP prompts directly.
+// PromptTools returns read-only tools (mcp_list_prompts, mcp_get_prompt)
+// for discovering and rendering MCP prompt templates.
 func (m *Manager) PromptTools() []runtime.Tool {
 	type listIn struct{}
 	listTool := runtime.NewFuncTool(
@@ -748,6 +1028,7 @@ func (m *Manager) PromptTools() []runtime.Tool {
 type namedSession struct {
 	name    string
 	session *mcp.ClientSession
+	timeout time.Duration
 }
 
 func (m *Manager) connectedSessions() []namedSession {
@@ -756,20 +1037,28 @@ func (m *Manager) connectedSessions() []namedSession {
 	var out []namedSession
 	for _, name := range m.order {
 		if entry, ok := m.servers[name]; ok && entry.status.Connected && entry.session != nil {
-			out = append(out, namedSession{name: name, session: entry.session})
+			out = append(out, namedSession{
+				name:    name,
+				session: entry.session,
+				timeout: entry.cfg.effectiveTimeout(defaultCallTimeout),
+			})
 		}
 	}
 	return out
 }
 
-func (m *Manager) sessionFor(serverName string) (*mcp.ClientSession, error) {
+func (m *Manager) sessionFor(serverName string) (namedSession, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	entry, ok := m.servers[serverName]
 	if !ok || !entry.status.Connected || entry.session == nil {
-		return nil, fmt.Errorf("mcp server %q is not connected", serverName)
+		return namedSession{}, fmt.Errorf("mcp server %q is not connected", serverName)
 	}
-	return entry.session, nil
+	return namedSession{
+		name:    serverName,
+		session: entry.session,
+		timeout: entry.cfg.effectiveTimeout(defaultCallTimeout),
+	}, nil
 }
 
 func (m *Manager) Close() {
@@ -790,14 +1079,15 @@ func (m *Manager) Close() {
 }
 
 type remoteTool struct {
-	session     *mcp.ClientSession
-	remoteName  string
-	exposedName string
-	description string
-	schema      json.RawMessage
-	readOnly    bool
-	meta        map[string]any
-	timeout     time.Duration
+	session           *mcp.ClientSession
+	remoteName        string
+	exposedName       string
+	description       string
+	schema            json.RawMessage
+	readOnly          bool
+	meta              map[string]any
+	timeout           time.Duration
+	sendProgressToken bool
 }
 
 func (r *remoteTool) Spec() runtime.ToolSpec {
@@ -828,10 +1118,18 @@ func (r *remoteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtim
 		callCtx, cancel = context.WithTimeout(ctx, r.timeout)
 		defer cancel()
 	}
-	res, err := r.session.CallTool(callCtx, &mcp.CallToolParams{
+	params := &mcp.CallToolParams{
 		Name:      r.remoteName,
 		Arguments: args,
-	})
+	}
+	if r.sendProgressToken {
+		tok := strings.TrimSpace(call.ID)
+		if tok == "" {
+			tok = uuid.NewString()
+		}
+		params.SetProgressToken(tok)
+	}
+	res, err := r.session.CallTool(callCtx, params)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: r.exposedName, Content: err.Error(), IsError: true}, nil
 	}
@@ -937,4 +1235,65 @@ func (h *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		clone.Header.Set(k, v)
 	}
 	return h.base.RoundTrip(clone)
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf bytes.Buffer
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	return &tailBuffer{max: max}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf.Reset()
+		b.buf.Write(p[len(p)-b.max:])
+		return len(p), nil
+	}
+	if overflow := b.buf.Len() + len(p) - b.max; overflow > 0 {
+		b.buf.Next(overflow)
+	}
+	b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func compactStderrSnippet(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	var kept []string
+	for i := len(lines) - 1; i >= 0 && len(kept) < 3; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			kept = append(kept, l)
+		}
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	out := strings.Join(kept, " | ")
+	if len(out) > 240 {
+		out = out[:240] + "…"
+	}
+	return out
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }

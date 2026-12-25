@@ -179,3 +179,29 @@ func (s *Server) handleSkills(ctx context.Context, msg rpcMessage) {
 	}
 	s.reply(msg.ID, map[string]any{"skills": list}, nil)
 }
+
+func (s *Server) handleMCP(msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		return
+	}
+	sess.mu.Lock()
+	insp := sess.mcpInspector
+	sess.mu.Unlock()
+	var servers []MCPServerInfo
+	if insp != nil {
+		servers = insp()
+	}
+	if servers == nil {
+		servers = []MCPServerInfo{}
+	}
+	s.reply(msg.ID, map[string]any{"servers": servers}, nil)
+}
