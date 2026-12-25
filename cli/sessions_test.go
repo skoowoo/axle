@@ -48,7 +48,7 @@ func TestResolveCLISessionIDPrefixReuseAndCreate(t *testing.T) {
 
 func TestRenderSessionsListDisambiguatesCollidingShortIDs(t *testing.T) {
 	now := time.Now()
-	list := []session.SessionSummary{
+	list := []session.Summary{
 		{ID: "fef5d24f-9e7", Preview: "short accidental", UpdatedAt: now},
 		{ID: "fef5d24f-9e7a-4111-aaaa-111111111111", Preview: "full uuid", UpdatedAt: now.Add(-time.Minute)},
 		{ID: "2989096e-6f91-4222-bbbb-222222222222", Preview: "unique uuid", UpdatedAt: now.Add(-2 * time.Minute)},

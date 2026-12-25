@@ -1,4 +1,4 @@
-package runtime_test
+package tool_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
@@ -25,7 +26,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	researchTool, err := runtime.NewSubAgentTool(
+	researchTool, err := tool.NewSubAgentTool(
 		"researcher",
 		"Investigate topics in an isolated context",
 		subAgent,
@@ -53,7 +54,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 		runtime.WithProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(researchTool),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 	)
 	if err != nil {
 		t.Fatal(err)

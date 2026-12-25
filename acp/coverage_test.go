@@ -14,14 +14,16 @@ import (
 
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/workspace"
 )
 
 func echoFactory(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-	ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
+	ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 	return ag, nil, err
 }
 
@@ -92,7 +94,7 @@ func TestACPSetModelAndConfigOptionReachPrompt(t *testing.T) {
 				gotReasoning = req.Reasoning
 				mu.Unlock()
 			}}),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -129,15 +131,15 @@ func TestACPSystemPromptAndExtraDirs(t *testing.T) {
 	if got.Instructions != "review only" {
 		t.Fatalf("instructions = %q", got.Instructions)
 	}
-	if len(got.ExtraAllowedDirs) != 2 || got.ExtraAllowedDirs[0] != "/data" || got.ExtraAllowedDirs[1] != "/extra" {
-		t.Fatalf("extra dirs = %#v", got.ExtraAllowedDirs)
+	if len(got.ExtraWritableDirs) != 2 || got.ExtraWritableDirs[0] != "/data" || got.ExtraWritableDirs[1] != "/extra" {
+		t.Fatalf("extra dirs = %#v", got.ExtraWritableDirs)
 	}
 
 	serveACP(t, factory,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","systemPrompt":{"mode":"append","content":[{"type":"text","text":"be brief"}]},"_meta":{"sessionId":"sess-append"}}}`,
 	)
-	if !strings.Contains(got.Instructions, runtime.DefaultBaseInstructions) || !strings.Contains(got.Instructions, "be brief") {
+	if !strings.Contains(got.Instructions, prompt.DefaultBaseInstructions) || !strings.Contains(got.Instructions, "be brief") {
 		t.Fatalf("append instructions = %q", got.Instructions)
 	}
 }
@@ -152,7 +154,7 @@ func TestACPImageAndResourceReachModel(t *testing.T) {
 				last = req
 				mu.Unlock()
 			}}),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -187,7 +189,7 @@ func TestACPLoadWithoutReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithSessionStore(store), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithSessionStore(store), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 	serveACP(t, factory,
@@ -216,7 +218,7 @@ func TestACPNoPersistAndResponseFormat(t *testing.T) {
 				gotFormat = req.ResponseFormat
 			}}),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -247,7 +249,7 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(usageProvider{}),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 			runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(context.Context, runtime.CompactState) (bool, string) {
 				return true, "test"
 			})),
@@ -270,7 +272,7 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 	}
 
 	errRaw := serveACP(t, func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(errProvider{}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(errProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"notices":{}}}}}`,
@@ -295,7 +297,7 @@ func TestACPFollowUpPendingCancelAndCompact(t *testing.T) {
 			runtime.WithCompactor(runtime.CompactorFunc(func(context.Context, runtime.CompactState) (runtime.CompactOutput, error) {
 				return runtime.CompactOutput{Summary: "manual compact"}, nil
 			})),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -360,7 +362,7 @@ func TestACPManualCompact(t *testing.T) {
 			runtime.WithCompactor(runtime.CompactorFunc(func(context.Context, runtime.CompactState) (runtime.CompactOutput, error) {
 				return runtime.CompactOutput{Summary: "manual compact"}, nil
 			})),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -378,13 +380,13 @@ func TestACPManualCompact(t *testing.T) {
 }
 
 func TestACPPermissionAllowAndReject(t *testing.T) {
-	allowFS := env.NewMemFS(nil)
+	allowFS := workspace.NewMemFS(nil)
 	allowOut := runPermissionPrompt(t, allowFS, "allow_once")
 	if len(allowFS.Snapshot()) == 0 {
 		t.Fatalf("expected write after allow, output=%s", allowOut)
 	}
 
-	rejectFS := env.NewMemFS(nil)
+	rejectFS := workspace.NewMemFS(nil)
 	rejectOut := runPermissionPrompt(t, rejectFS, "reject_once")
 	if len(rejectFS.Snapshot()) != 0 {
 		t.Fatalf("expected reject to block write, files=%v output=%s", rejectFS.Snapshot(), rejectOut)
@@ -452,7 +454,7 @@ func TestACPAdminListDeleteAndModelLister(t *testing.T) {
 func TestACPCompactRejectsBusySession(t *testing.T) {
 	started := make(chan struct{})
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 	client := startACP(t, factory, nil)
@@ -559,29 +561,29 @@ func suspendFactory(store *session.JSONLStore) acp.SessionFactory {
 	return func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(deployProvider{}),
-			runtime.WithTools(runtime.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
+			runtime.WithTools(tool.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
 }
 
-func runPermissionPrompt(t *testing.T, memFS *env.MemFS, optionID string) string {
+func runPermissionPrompt(t *testing.T, memFS *workspace.MemFS, optionID string) string {
 	t.Helper()
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(writeProvider{}),
 			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.New(cfg.PermissionMode)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
 			runtime.WithApprover(cfg.Approver),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -730,8 +732,9 @@ func TestACPSkillsDiscoveryAvailableCommandsAndLoadSkillToolMeta(t *testing.T) {
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(&loadSkillOnceProvider{}),
-			runtime.WithSkillSource(src),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithSkillSources(src),
+			runtime.WithToolSources(skill.NewToolSource(src)),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -833,7 +836,7 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(&callMCPToolOnceProvider{}),
 			runtime.WithTools(mcpMockTool{}),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -879,7 +882,7 @@ func TestACPForkAndRewindExtensions(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}

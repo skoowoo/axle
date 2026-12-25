@@ -69,7 +69,7 @@ type ModelListCodec interface {
 	DecodeListModels(body []byte) ([]runtime.ModelInfo, error)
 }
 
-type Spec struct {
+type HTTPConfig struct {
 	ID           string
 	BaseURL      string
 	DefaultModel string
@@ -80,9 +80,9 @@ type Spec struct {
 	HTTPClient   *http.Client
 }
 
-// HTTPProvider implements runtime.Provider by composing Spec + WireCodec + AuthProvider.
+// HTTPProvider implements runtime.Provider by composing HTTPConfig + WireCodec + AuthProvider.
 type HTTPProvider struct {
-	spec Spec
+	cfg HTTPConfig
 }
 
 func defaultHTTPClient() *http.Client {
@@ -96,20 +96,20 @@ func defaultHTTPClient() *http.Client {
 	}
 }
 
-func NewHTTPProvider(spec Spec) *HTTPProvider {
-	spec.BaseURL = strings.TrimRight(spec.BaseURL, "/")
-	if spec.HTTPClient == nil {
-		spec.HTTPClient = defaultHTTPClient()
+func NewHTTPProvider(cfg HTTPConfig) *HTTPProvider {
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = defaultHTTPClient()
 	}
-	return &HTTPProvider{spec: spec}
+	return &HTTPProvider{cfg: cfg}
 }
 
-func (p *HTTPProvider) ID() string { return p.spec.ID }
+func (p *HTTPProvider) ID() string { return p.cfg.ID }
 
 // PresetModels returns statically known model metadata without making network requests.
 func (p *HTTPProvider) PresetModels() []runtime.ModelInfo {
-	out := make([]runtime.ModelInfo, len(p.spec.Models))
-	copy(out, p.spec.Models)
+	out := make([]runtime.ModelInfo, len(p.cfg.Models))
+	copy(out, p.cfg.Models)
 	return out
 }
 
@@ -128,7 +128,7 @@ func (p *HTTPProvider) ListModels(ctx context.Context) ([]runtime.ModelInfo, err
 func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, error) {
 	fallback := p.PresetModels()
 
-	lister, ok := p.spec.Codec.(ModelListCodec)
+	lister, ok := p.cfg.Codec.(ModelListCodec)
 	if !ok {
 		return fallback, nil
 	}
@@ -141,7 +141,7 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	if method == "" {
 		method = http.MethodGet
 	}
-	url := p.spec.BaseURL + enc.Path
+	url := p.cfg.BaseURL + enc.Path
 	if enc.Query != "" {
 		url += "?" + enc.Query
 	}
@@ -149,29 +149,29 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range p.spec.Headers {
+	for k, v := range p.cfg.Headers {
 		httpReq.Header.Set(k, v)
 	}
 	for k, v := range enc.Headers {
 		httpReq.Header.Set(k, v)
 	}
-	if p.spec.Auth != nil {
-		if err := p.spec.Auth.Apply(listCtx, httpReq); err != nil {
+	if p.cfg.Auth != nil {
+		if err := p.cfg.Auth.Apply(listCtx, httpReq); err != nil {
 			return nil, err
 		}
 	}
 
-	resp, err := p.spec.HTTPClient.Do(httpReq)
+	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, classifyHTTPError(p.spec.ID, resp.StatusCode, readErrorBody(resp.Body))
+		return nil, classifyHTTPError(p.cfg.ID, resp.StatusCode, readErrorBody(resp.Body))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
 	}
 	live, err := lister.DecodeListModels(body)
 	if err != nil {
@@ -187,7 +187,7 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	}
 	seen := make(map[string]bool, len(live)+len(fallback))
 	for i := range live {
-		live[i].Provider = p.spec.ID
+		live[i].Provider = p.cfg.ID
 		if k, ok := known[live[i].ID]; ok {
 			if live[i].Label == "" || live[i].Label == live[i].ID {
 				live[i].Label = k.Label
@@ -213,9 +213,9 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 
 func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	if req.Model == "" || req.Model == "default" {
-		req.Model = p.spec.DefaultModel
+		req.Model = p.cfg.DefaultModel
 	}
-	enc, err := p.spec.Codec.EncodeRequest(req)
+	enc, err := p.cfg.Codec.EncodeRequest(req)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +223,7 @@ func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (ru
 	if method == "" {
 		method = http.MethodPost
 	}
-	url := p.spec.BaseURL + enc.Path
+	url := p.cfg.BaseURL + enc.Path
 	if enc.Query != "" {
 		url += "?" + enc.Query
 	}
@@ -233,25 +233,25 @@ func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (ru
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	for k, v := range p.spec.Headers {
+	for k, v := range p.cfg.Headers {
 		httpReq.Header.Set(k, v)
 	}
 	for k, v := range enc.Headers {
 		httpReq.Header.Set(k, v)
 	}
-	if p.spec.Auth != nil {
-		if err := p.spec.Auth.Apply(ctx, httpReq); err != nil {
+	if p.cfg.Auth != nil {
+		if err := p.cfg.Auth.Apply(ctx, httpReq); err != nil {
 			return nil, err
 		}
 	}
 
-	resp, err := p.spec.HTTPClient.Do(httpReq)
+	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return nil, &APIError{Provider: p.spec.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
-		return nil, classifyHTTPError(p.spec.ID, resp.StatusCode, readErrorBody(resp.Body))
+		return nil, classifyHTTPError(p.cfg.ID, resp.StatusCode, readErrorBody(resp.Body))
 	}
-	return p.spec.Codec.DecodeStream(resp.Body), nil
+	return p.cfg.Codec.DecodeStream(resp.Body), nil
 }

@@ -43,9 +43,9 @@ CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描�
 具体步骤：
 
 1. **选模型。** 生产环境填 `provider.RouterConfig`；测试或自定义协议注入 `Provider`。
-2. **定工作区。** 设置 `Cwd`。需要额外可写或只读目录时，再填 `ExtraAllowedDirs` / `ReadOnlyDirs`。
+2. **定工作区。** 设置 `Cwd`。需要额外可写或只读目录时，再填 `ExtraWritableDirs` / `ReadOnlyDirs`。
 3. **挂能力。** 按需加入业务工具 `ExtraTools`、技能 `SkillSource`、MCP `MCPServers`。
-4. **定权限和会话。** 选择 `Permission`，需要落盘时设置 `SessionDir` 或 `SessionStore`。
+4. **定权限和会话。** 选择 `PermissionMode`，需要落盘时设置 `SessionDir` 或 `SessionStore`。
 5. **打开运行时。** `harness.Open` 返回 `*Harness`。
 6. **跑一轮对话。** `rt.Agent.Run` 传入 `SessionID` 和用户内容块。
 7. **收尾。** `defer rt.Close()`。
@@ -79,8 +79,8 @@ func main() {
 			DefaultModel: "deepseek/deepseek-flash",
 			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
-		Cwd:        ".",
-		Permission: permission.ModeBypass,
+		Cwd:            ".",
+		PermissionMode: permission.ModeBypass,
 		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
@@ -102,7 +102,7 @@ func main() {
 }
 ```
 
-未设置 `Permission` 时，默认策略会放行只读工具，并对其余工具发起审批。未设置 `Approver` 时，审批默认拒绝。示例里使用 `bypass`，便于本地直接跑通。
+未设置 `PermissionMode` 时，默认策略会放行只读工具，并对其余工具发起审批。未设置 `Approver` 时，审批默认拒绝。示例里使用 `bypass`，便于本地直接跑通。
 
 需要用标准环境变量补齐空字段时，调用 `RouterConfig.WithEnv()`。它只读取进程环境变量。
 
@@ -121,12 +121,12 @@ rt, err := harness.Open(ctx, harness.Config{
 		DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 	},
 	Cwd:          cwd,
-	SkillSource:  skills.NewFSSource(embeddedSkills, "skills"),
+	SkillSource:    skill.NewFSSource(embeddedSkills, "skills"),
 	ExtraTools:   hostTools,
 	MCPServers:   mcpServers,
 	MCPOptions:   mcpclient.ConnectOptions{BestEffort: true},
 	SessionDir:   sessionDir,
-	Permission:   permission.ModeSafe,
+	PermissionMode: permission.ModeSafe,
 	Approver:     hostApprover,
 	Instructions: instructions,
 	Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
@@ -151,12 +151,12 @@ _, err = rt.Agent.Run(ctx, runtime.RunInput{
 说明：
 
 - `DisableBuiltins: true` 可关闭 6 个内置工作区工具；`DisableBash: true` 只关闭 `bash`。
-- 技能来源可以是磁盘目录 `skills.NewDirSource`、嵌入文件系统 `skills.NewFSSource`、内存 `skills.NewStaticSource`，或宿主已筛选好的 `skills.NewPathSource`。
+- 技能来源可以是磁盘目录 `skill.NewDirSource`、嵌入文件系统 `skill.NewFSSource`、内存 `skill.NewStaticSource`，或宿主已筛选好的 `skill.NewPathSource`。
 - `BestEffort: true` 时，单个 MCP 服务连不上仍会继续启动。之后可用 `rt.MCP.Statuses()` 查看状态。
 - 需要让模型浏览 MCP 资源或提示词时，把 `rt.MCP.ResourceTools()` / `rt.MCP.PromptTools()` 放进 `ExtraTools`。
 - `SessionDir` 使用本地 JSONL；`SessionStore` 可换成自定义存储。未设置这两项时，会话保存在内存中。
 
-本地图片可用 `runtime.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
+本地图片可用 `workspace.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
 
 ### 4.2 接收运行事件
 
@@ -182,15 +182,15 @@ _, err = rt.Agent.Run(ctx, runtime.RunInput{
 需要按工具名、命令、路径或 MCP 注解做细粒度控制时，使用 `permission.NewRulePolicy`。规则按顺序匹配，未命中时回退到传入的默认策略：
 
 ```go
-pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), cwd,
+pol, err := permission.NewRulePolicy(permission.NewModePolicy(permission.ModeSafe), cwd,
 	permission.Rule{
-		Decision:     runtime.PermissionDeny,
+		Action:       runtime.PermissionDeny,
 		Reason:       "禁止强推",
 		Tools:        []string{"bash"},
 		CommandRegex: `git\s+push\s+.*(--force|-f)`,
 	},
 	permission.Rule{
-		Decision:        runtime.PermissionAllow,
+		Action:          runtime.PermissionAllow,
 		Tools:           []string{"bash"},
 		CommandPrefixes: []string{"git status", "go test"},
 	},
@@ -225,7 +225,7 @@ out, err := runtime.RunTyped[Decision](ctx, rt.Agent, runtime.RunInput{
 
 ### 5.2 子代理
 
-`runtime.NewSubAgentTool` 把一个独立 `*runtime.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
+`tool.NewSubAgentTool` 把一个独立 `*runtime.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
 
 ```go
 sub, err := runtime.New(
@@ -234,7 +234,7 @@ sub, err := runtime.New(
 	runtime.WithMaxSteps(12),
 	runtime.WithInstructions("仅返回简洁要点。"),
 )
-researcher, err := runtime.NewSubAgentTool(
+researcher, err := tool.NewSubAgentTool(
 	"researcher",
 	"在独立子上下文中调研并仅返回精炼结论",
 	sub,
@@ -273,8 +273,8 @@ rt.Agent.FollowUp(sessionID, runtime.TextBlock("顺便整理一份 Markdown 摘�
 
 ```go
 res, err := rt.Agent.Run(ctx, runtime.RunInput{SessionID: sid, Blocks: blocks})
-if res != nil && res.StopReason == "suspended" && res.Suspended != nil {
-	token := res.Suspended.Token // 发给审批卡片或回调方
+if res != nil && res.StopReason == "suspended" && res.PendingAction != nil {
+	token := res.PendingAction.Token // 发给审批卡片或回调方
 }
 
 approved := true
@@ -298,11 +298,11 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | `Provider` / `RouterConfig` | 二选一。前者用于测试或自定义协议，后者用于配置各家 API Key |
 | `Model` / `Reasoning` | 默认模型 ID，以及思考强度 |
 | `Cwd` | 工作区根目录。启用内置工具且留空时，使用进程当前目录 |
-| `ExtraAllowedDirs` / `ReadOnlyDirs` | 额外可写目录、只读目录 |
+| `ExtraWritableDirs` / `ReadOnlyDirs` | 额外可写目录、只读目录 |
 | `FS` / `WrapFS` / `Exec` / `Env` | 自定义文件系统、包装层、命令执行器和子进程环境 |
 | `DisableBuiltins` / `DisableBash` | 关闭全部内置工具，或只关闭 `bash` |
 
-隐藏某个目录树时，用 `env.DenyDirs(fs, dirs...)` 包一层文件系统。
+隐藏某个目录树时，用 `workspace.DenyDirs(fs, dirs...)` 包一层文件系统。
 
 ### 指令、技能与工具
 
@@ -311,7 +311,7 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | `Instructions` | 静态角色与业务指令，进入 System Prompt 前缀。详见 [Prompt 管理](./prompts.md) |
 | `ProjectContext` / `DisableProjectContext` | 默认加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或改成从数据库、内存加载 |
 | `SkillSource` | 按需加载的 Agent Skills。磁盘技能目录会自动设为只读 |
-| `ExtraTools` | 自定义 Go 工具。推荐 `runtime.NewFuncTool`，详见 [工具扩展](./tools.md) |
+| `ExtraTools` | 自定义 Go 工具。推荐 `tool.NewFuncTool`，详见 [工具扩展](./tools.md) |
 | `MCPServers` / `MCPOptions` | 通过代码接入 HTTP / SSE / Stdio / OAuth2 MCP |
 
 ### 会话、权限与扩展
@@ -319,9 +319,9 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | 字段 | 说明 |
 | :--- | :--- |
 | `SessionDir` / `SessionStore` | 本地 JSONL 目录，或自定义存储 |
-| `Permission` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调 |
+| `PermissionMode` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调 |
 | `Sink` | 流式事件出口 |
-| `AgentOptions` | 透传底层 `runtime.Option`，例如 `WithContextProvider`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptor` |
+| `AgentOptions` | 透传底层 `runtime.Option`，例如 `WithContextSources`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptors` |
 
 `Open` 默认启用三层长程压缩：上下文估算达 60% 时自动零成本折叠旧大体积工具输出（L1），达 80% 时用当前 Provider 生成通用 6 维度滚动 Checkpoint 并保留近期完整尾窗（L2），压缩后按需暴露只读工具 `recall_history`（L3）。需要自定义触发器、摘要模型或存储后端时，通过 `AgentOptions` 传入 `WithCompactTrigger` / `WithCompactor` 或自定义 `SessionStore`，详见 [会话架构与长程压缩](./sessions.md)。
 
@@ -343,7 +343,7 @@ ag, err := runtime.New(
 	runtime.WithModel("deepseek/deepseek-flash"),
 	runtime.WithCwd(cwd),
 	runtime.WithTools(hostTools...),
-	runtime.WithEventSink(sink),
+	runtime.WithEventSinks(sink),
 )
 ```
 

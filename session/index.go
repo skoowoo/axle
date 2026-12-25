@@ -15,8 +15,8 @@ import (
 const indexFileName = "index.json"
 
 type sessionIndexDoc struct {
-	Version  int                       `json:"version"`
-	Sessions map[string]SessionSummary `json:"sessions"`
+	Version  int                `json:"version"`
+	Sessions map[string]Summary `json:"sessions"`
 }
 
 func (s *JSONLStore) indexPath() string {
@@ -24,13 +24,13 @@ func (s *JSONLStore) indexPath() string {
 }
 
 func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
-	doc := sessionIndexDoc{Version: 1, Sessions: map[string]SessionSummary{}}
+	doc := sessionIndexDoc{Version: 1, Sessions: map[string]Summary{}}
 	b, err := os.ReadFile(s.indexPath())
 	if err != nil || len(b) == 0 {
 		return doc
 	}
 	if err := json.Unmarshal(b, &doc); err != nil || doc.Sessions == nil {
-		return sessionIndexDoc{Version: 1, Sessions: map[string]SessionSummary{}}
+		return sessionIndexDoc{Version: 1, Sessions: map[string]Summary{}}
 	}
 	return doc
 }
@@ -38,7 +38,7 @@ func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
 func (s *JSONLStore) saveIndexUnlocked(doc sessionIndexDoc) {
 	doc.Version = 1
 	if doc.Sessions == nil {
-		doc.Sessions = map[string]SessionSummary{}
+		doc.Sessions = map[string]Summary{}
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -72,7 +72,7 @@ func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.
 	doc := s.loadIndexUnlocked()
 	sum, exists := doc.Sessions[sessionID]
 	if !exists {
-		sum = SessionSummary{ID: sessionID}
+		sum = Summary{ID: sessionID}
 	}
 	applyRecordToSummary(&sum, rec)
 	if info, err := os.Stat(s.path(sessionID)); err == nil {
@@ -85,8 +85,8 @@ func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.
 	s.saveIndexUnlocked(doc)
 }
 
-func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) SessionSummary {
-	sum := SessionSummary{ID: sessionID}
+func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) Summary {
+	sum := Summary{ID: sessionID}
 	p := s.path(sessionID)
 	if info, err := os.Stat(p); err == nil {
 		sum.UpdatedAt = info.ModTime()
@@ -114,7 +114,7 @@ func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) SessionSummary {
 	return sum
 }
 
-func applyRecordToSummary(sum *SessionSummary, rec runtime.Record) {
+func applyRecordToSummary(sum *Summary, rec runtime.Record) {
 	if rec.ForkedFrom != nil && sum.ForkedFrom == nil {
 		cp := *rec.ForkedFrom
 		sum.ForkedFrom = &cp

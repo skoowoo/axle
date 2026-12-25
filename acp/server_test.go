@@ -12,9 +12,9 @@ import (
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/workspace"
 )
 
 type echoProvider struct{}
@@ -60,7 +60,7 @@ func TestACPInitializeNewPrompt(t *testing.T) {
 	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(echoProvider{}),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
@@ -99,7 +99,7 @@ func TestACPLoadReplaysHistory(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -137,7 +137,7 @@ func TestACPCancelRepliesWhenIDPresent(t *testing.T) {
 
 	var out bytes.Buffer
 	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -169,7 +169,7 @@ func (p blockProvider) Stream(ctx context.Context, _ runtime.ModelRequest) (runt
 func TestACPRejectsConcurrentPrompt(t *testing.T) {
 	started := make(chan struct{})
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -229,7 +229,7 @@ func (writeProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtim
 }
 
 func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
-	memFS := env.NewMemFS(nil)
+	memFS := workspace.NewMemFS(nil)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mode","permissionMode":"bypass"}}}`,
@@ -242,8 +242,8 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(writeProvider{}),
 			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.New(cfg.PermissionMode)),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
@@ -259,7 +259,7 @@ func TestACPInitializeAdvertisesV1Capabilities(t *testing.T) {
 	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{},"notices":{}}}}}` + "\n"
 	var out bytes.Buffer
 	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -282,7 +282,7 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 		ag, err := runtime.New(
 			runtime.WithProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}
@@ -313,7 +313,7 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 func TestACPSteerDuringRun(t *testing.T) {
 	started := make(chan struct{})
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -363,7 +363,7 @@ func TestACPResourceLinkAndMCPHeaderList(t *testing.T) {
 		} else {
 			gotHeaders = cfg.MCPServers[0].Headers
 		}
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSink(cfg.Sink))
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -408,15 +408,15 @@ func TestACPSuspendAndResume(t *testing.T) {
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(deployProvider{}),
-			runtime.WithTools(runtime.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
+			runtime.WithTools(tool.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
-			runtime.WithEventSink(cfg.Sink),
+			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
 	}

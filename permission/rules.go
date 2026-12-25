@@ -15,8 +15,8 @@ import (
 // Rule defines one declarative permission rule evaluated in order (first match wins).
 // All non-empty fields in a Rule must match for the rule to apply.
 type Rule struct {
-	Decision runtime.PermissionDecision
-	Reason   string
+	Action runtime.PermissionAction
+	Reason string
 
 	// Tools matches ToolCall.Name by exact name or filepath.Match glob (e.g. "write", "github__*").
 	Tools []string
@@ -34,22 +34,19 @@ type Rule struct {
 	CommandRegex string
 }
 
-// BoolPtr is a convenience helper for optional *bool fields in Rule.
-func BoolPtr(v bool) *bool { return &v }
-
 // AllowTools builds a rule allowing tools matching any pattern.
 func AllowTools(patterns ...string) Rule {
-	return Rule{Decision: runtime.PermissionAllow, Tools: patterns}
+	return Rule{Action: runtime.PermissionAllow, Tools: patterns}
 }
 
 // DenyTools builds a rule denying tools matching any pattern.
 func DenyTools(reason string, patterns ...string) Rule {
-	return Rule{Decision: runtime.PermissionDeny, Reason: reason, Tools: patterns}
+	return Rule{Action: runtime.PermissionDeny, Reason: reason, Tools: patterns}
 }
 
 // AskTools builds a rule requiring approval for tools matching any pattern.
 func AskTools(reason string, patterns ...string) Rule {
-	return Rule{Decision: runtime.PermissionAsk, Reason: reason, Tools: patterns}
+	return Rule{Action: runtime.PermissionAsk, Reason: reason, Tools: patterns}
 }
 
 type compiledRule struct {
@@ -71,7 +68,7 @@ type RulePolicy struct {
 // (defaults to ModeSafe when fallback is nil).
 func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule) (*RulePolicy, error) {
 	if fallback == nil {
-		fallback = New(ModeSafe)
+		fallback = NewModePolicy(ModeSafe)
 	}
 	absCwd := cwd
 	if absCwd != "" {
@@ -81,8 +78,8 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 	}
 	compiled := make([]compiledRule, 0, len(rules))
 	for i, r := range rules {
-		if r.Decision == "" {
-			return nil, fmt.Errorf("permission rule %d: decision is required", i)
+		if r.Action == "" {
+			return nil, fmt.Errorf("permission rule %d: action is required", i)
 		}
 		cr := compiledRule{rule: r}
 		if r.CommandRegex != "" {
@@ -101,7 +98,7 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 		}
 		if len(r.CommandPrefixes) > 0 {
 			cr.hasCmdPre = true
-			cr.agshEng = buildPrefixEngine(r.Decision, r.CommandPrefixes)
+			cr.agshEng = buildPrefixEngine(r.Action, r.CommandPrefixes)
 		}
 		compiled = append(compiled, cr)
 	}
@@ -112,7 +109,7 @@ func NewRulePolicy(fallback runtime.PermissionPolicy, cwd string, rules ...Rule)
 	}, nil
 }
 
-func buildPrefixEngine(dec runtime.PermissionDecision, prefixes []string) *agsh.DefaultEngine {
+func buildPrefixEngine(dec runtime.PermissionAction, prefixes []string) *agsh.DefaultEngine {
 	var act agsh.Action
 	var baseMode agsh.Mode
 	switch dec {
@@ -138,7 +135,7 @@ func buildPrefixEngine(dec runtime.PermissionDecision, prefixes []string) *agsh.
 	})
 }
 
-func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
+func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	isReadOnly := spec.ReadOnly || readOnlyTools[call.Name]
 	var pathVal, cmdVal string
 	var pathLoaded, cmdLoaded bool
@@ -162,10 +159,10 @@ func (p *RulePolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec r
 		cr := &p.rules[i]
 		if cr.matches(p.cwd, call, spec, isReadOnly, getPath, getCmd) {
 			reason := cr.rule.Reason
-			if reason == "" && cr.rule.Decision != runtime.PermissionAllow {
+			if reason == "" && cr.rule.Action != runtime.PermissionAllow {
 				reason = fmt.Sprintf("matched permission rule for tool %s", call.Name)
 			}
-			return runtime.PermissionVerdict{Decision: cr.rule.Decision, Reason: reason}, nil
+			return runtime.PermissionDecision{Action: cr.rule.Action, Reason: reason}, nil
 		}
 	}
 	return p.fallback.Evaluate(ctx, call, spec)
@@ -213,7 +210,7 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 		if cmd == "" {
 			return false
 		}
-		if cr.hasCmdPre && !matchCommandPrefixesViaAgsh(r.Decision, cr.agshEng, cmd, cwd) {
+		if cr.hasCmdPre && !matchCommandPrefixesViaAgsh(r.Action, cr.agshEng, cmd, cwd) {
 			return false
 		}
 		if cr.cmdRe != nil && !cr.cmdRe.MatchString(cmd) {
@@ -223,7 +220,7 @@ func (cr *compiledRule) matches(cwd string, call runtime.ToolCall, spec runtime.
 	return true
 }
 
-func matchCommandPrefixesViaAgsh(dec runtime.PermissionDecision, eng *agsh.DefaultEngine, cmd, cwd string) bool {
+func matchCommandPrefixesViaAgsh(dec runtime.PermissionAction, eng *agsh.DefaultEngine, cmd, cwd string) bool {
 	exp := agsh.Explain(eng, cmd, cwd)
 	if exp.ParseError != "" || len(exp.Commands) == 0 {
 		return false

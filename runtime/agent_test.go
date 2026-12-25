@@ -12,9 +12,9 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/workspace"
 )
 
 type scriptProvider struct {
@@ -56,7 +56,7 @@ func (s *sliceStream) Next() (runtime.ModelEvent, error) {
 func (s *sliceStream) Close() error { return nil }
 
 func TestAgentToolLoopAndMemFS(t *testing.T) {
-	memFS := env.NewMemFS(map[string]string{
+	memFS := workspace.NewMemFS(map[string]string{
 		"/notes/todo.md": "hello world\n",
 	})
 	prov := &scriptProvider{
@@ -82,8 +82,8 @@ func TestAgentToolLoopAndMemFS(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithModel("script/mock"),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
-		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				locations = append(locations, ev.ToolResult.Locations...)
 			}
@@ -178,7 +178,7 @@ func TestCustomCompactorAndJSONLSession(t *testing.T) {
 }
 
 func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
-	memFS := env.NewMemFS(nil)
+	memFS := workspace.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -196,7 +196,7 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeReadOnly)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeReadOnly)),
 	)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -212,7 +212,7 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 }
 
 func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
-	memFS := env.NewMemFS(map[string]string{
+	memFS := workspace.NewMemFS(map[string]string{
 		"/provider/presets.go": "func NewDeepSeek() {}\n",
 		"/provider/router.go":  "type Router struct{}\n",
 	})
@@ -242,8 +242,8 @@ func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
-		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				toolResults = append(toolResults, *ev.ToolResult)
 			}
@@ -269,7 +269,7 @@ func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
 }
 
 func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
-	memFS := env.NewMemFS(map[string]string{"/a.md": "hello\n"})
+	memFS := workspace.NewMemFS(map[string]string{"/a.md": "hello\n"})
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{{Type: runtime.ModelEventTextDelta, Delta: "seeded"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
@@ -287,7 +287,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
 		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 2, "step_limit"
 		})),
@@ -338,7 +338,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 }
 
 func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
-	memFS := env.NewMemFS(nil)
+	memFS := workspace.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -370,7 +370,7 @@ func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
 }
 
 func TestApproverErrorFailsRun(t *testing.T) {
-	memFS := env.NewMemFS(nil)
+	memFS := workspace.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -387,7 +387,7 @@ func TestApproverErrorFailsRun(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			return false, errors.New("approval required for write; re-run with --permission-mode bypass")
 		})),
@@ -417,6 +417,29 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("always use tabs"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Core runtime.New performs no implicit disk reads unless a ProjectContextSource is supplied.
+	provNoDisk := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	agPure, err := runtime.New(
+		runtime.WithProvider(provNoDisk),
+		runtime.WithCwd(dir),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	if _, err := agPure.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(provNoDisk.reqs) != 1 || strings.Contains(provNoDisk.reqs[0].System.StaticPrefix, "always use tabs") {
+		t.Fatalf("expected runtime.New without ProjectContextSource not to read AGENTS.md, got %+v", provNoDisk.reqs)
+	}
+
+	// Explicit workspace.ProjectContextSource loads AGENTS.md.
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
@@ -425,6 +448,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithCwd(dir),
+		runtime.WithProjectContext(workspace.ProjectContextSource()),
 	)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)

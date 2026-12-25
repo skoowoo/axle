@@ -8,112 +8,120 @@ import (
 type Option func(*Agent)
 
 func WithProvider(p Provider) Option {
-	return func(e *Agent) { e.provider = p }
+	return func(a *Agent) { a.provider = p }
 }
 
 func WithModel(model string) Option {
-	return func(e *Agent) { e.model = model }
+	return func(a *Agent) { a.model = model }
 }
 
 func WithContextWindow(tokens int) Option {
-	return func(e *Agent) { e.contextWindow = tokens }
+	return func(a *Agent) { a.contextWindow = tokens }
 }
 
 func WithReasoning(effort ReasoningEffort) Option {
-	return func(e *Agent) { e.reasoning = effort }
+	return func(a *Agent) { a.reasoning = effort }
 }
 
 func WithMaxTokens(n int) Option {
-	return func(e *Agent) { e.maxTokens = n }
+	return func(a *Agent) { a.maxTokens = n }
 }
 
 func WithCwd(cwd string) Option {
-	return func(e *Agent) { e.cwd = cwd }
+	return func(a *Agent) { a.cwd = cwd }
 }
 
-func WithExtraAllowedDirs(dirs ...string) Option {
-	return func(e *Agent) { e.extraDirs = append([]string(nil), dirs...) }
+func WithExtraWritableDirs(dirs ...string) Option {
+	return func(a *Agent) { a.extraWritableDirs = append([]string(nil), dirs...) }
 }
 
-// WithPermissionMode declares the active permission mode (e.g. "readonly", "safe", "bypass")
-// in the prompt's <environment> section so the model respects execution boundaries up front.
-func WithPermissionMode(mode string) Option {
-	return func(e *Agent) { e.permissionMode = mode }
+// WithPermissionModeHint annotates the prompt's <environment> section with a human-readable
+// permission mode hint (e.g. "readonly", "safe", "agsh", "bypass") so the model respects
+// execution boundaries up front. It does NOT enforce permissions; configure enforcement via
+// WithPermissionPolicy.
+func WithPermissionModeHint(mode string) Option {
+	return func(a *Agent) { a.permissionModeHint = mode }
 }
 
 // WithInstructions sets the static identity/business instructions in StaticPrefix
 // (replaces DefaultBaseInstructions). Pass an empty string to omit this section.
 func WithInstructions(s string) Option {
-	return func(e *Agent) { e.instructions = s }
+	return func(a *Agent) { a.instructions = s }
 }
 
 func WithRetryPolicy(rp RetryPolicy) Option {
-	return func(e *Agent) { e.retry = rp }
+	return func(a *Agent) { a.retry = rp }
 }
 
-func WithModelInterceptor(mi ...ModelInterceptor) Option {
-	return func(e *Agent) { e.modelInterceptors = append(e.modelInterceptors, mi...) }
+func WithModelInterceptors(mi ...ModelInterceptor) Option {
+	return func(a *Agent) { a.modelInterceptors = append(a.modelInterceptors, mi...) }
 }
 
 func WithPromptComposer(pc PromptComposer) Option {
-	return func(e *Agent) { e.promptComposer = pc }
+	return func(a *Agent) { a.promptComposer = pc }
 }
 
 // WithProjectContext overrides how project context (default: AGENTS.md / CLAUDE.md in cwd)
 // is loaded. Pass nil to disable automatic disk project-context loading.
 func WithProjectContext(src ProjectContextSource) Option {
-	return func(e *Agent) {
-		e.projectContext = src
-		e.projectContextSet = true
+	return func(a *Agent) {
+		a.projectContext = src
+		a.projectContextSet = true
 	}
 }
 
 func WithHistoryView(hv HistoryView) Option {
-	return func(e *Agent) { e.historyView = hv }
+	return func(a *Agent) { a.historyView = hv }
 }
 
 func WithTokenEstimator(te TokenEstimator) Option {
-	return func(e *Agent) { e.tokenEstimator = te }
+	return func(a *Agent) { a.tokenEstimator = te }
 }
 
 func WithCompactTrigger(ct CompactTrigger) Option {
-	return func(e *Agent) { e.compactTrigger = ct }
+	return func(a *Agent) { a.compactTrigger = ct }
 }
 
 func WithCompactor(c Compactor) Option {
-	return func(e *Agent) { e.compactor = c }
+	return func(a *Agent) { a.compactor = c }
 }
 
 func WithTools(tools ...Tool) Option {
-	return func(e *Agent) { e.staticTools = append(e.staticTools, tools...) }
+	return func(a *Agent) { a.staticTools = append(a.staticTools, tools...) }
 }
 
-func WithToolProvider(tp ToolProvider) Option {
-	return func(e *Agent) { e.toolProviders = append(e.toolProviders, tp) }
+func WithToolSources(sources ...ToolSource) Option {
+	return func(a *Agent) {
+		for _, ts := range sources {
+			if ts != nil {
+				a.toolSources = append(a.toolSources, ts)
+			}
+		}
+	}
 }
 
-func WithToolInterceptor(ti ...ToolInterceptor) Option {
-	return func(e *Agent) { e.toolInterceptors = append(e.toolInterceptors, ti...) }
+func WithToolInterceptors(ti ...ToolInterceptor) Option {
+	return func(a *Agent) { a.toolInterceptors = append(a.toolInterceptors, ti...) }
 }
 
 func WithOutputTruncator(ot OutputTruncator) Option {
-	return func(e *Agent) { e.truncator = ot }
+	return func(a *Agent) { a.truncator = ot }
 }
 
 func WithPermissionPolicy(policy PermissionPolicy) Option {
-	return func(e *Agent) { e.permission = policy }
+	return func(a *Agent) { a.permission = policy }
 }
 
-func WithApprover(a Approver) Option {
-	return func(e *Agent) { e.approver = a }
+func WithApprover(ap Approver) Option {
+	return func(a *Agent) { a.approver = ap }
 }
 
-// WithStopCondition appends one or more StopConditions (the first to trigger stops the run).
-func WithStopCondition(conds ...StopCondition) Option {
-	return func(e *Agent) {
+// WithStopConditions appends one or more StopConditions (the first to trigger stops the run).
+func WithStopConditions(conds ...StopCondition) Option {
+	return func(a *Agent) {
 		for _, sc := range conds {
 			if sc != nil {
-				e.stopConditions = append(e.stopConditions, sc)
+				a.stopConditions = append(a.stopConditions, sc)
 			}
 		}
 	}
@@ -166,27 +174,27 @@ func ComposeStopConditions(conds ...StopCondition) StopCondition {
 
 // WithMaxSteps sets the per-run step limit (default 64; <= 0 disables the step cap).
 func WithMaxSteps(n int) Option {
-	return func(e *Agent) { e.maxSteps = n }
+	return func(a *Agent) { a.maxSteps = n }
 }
 
 // WithMaxTotalTokens appends a cumulative token budget StopCondition.
 func WithMaxTotalTokens(limit int) Option {
-	return WithStopCondition(MaxTotalTokens(limit))
+	return WithStopConditions(MaxTotalTokens(limit))
 }
 
 // WithToolTimeout sets a per-tool execution timeout safety net (default 5m; <= 0 disables).
 func WithToolTimeout(d time.Duration) Option {
-	return func(e *Agent) {
-		e.toolTimeout = d
-		e.toolTimeoutSet = true
+	return func(a *Agent) {
+		a.toolTimeout = d
+		a.toolTimeoutSet = true
 	}
 }
 
 // WithMaxToolConcurrency bounds how many read-only tools execute concurrently in one step (default 8).
 func WithMaxToolConcurrency(n int) Option {
-	return func(e *Agent) {
+	return func(a *Agent) {
 		if n > 0 {
-			e.maxToolConcurrency = n
+			a.maxToolConcurrency = n
 		}
 	}
 }
@@ -194,40 +202,52 @@ func WithMaxToolConcurrency(n int) Option {
 // WithDoomLoopLimit stops a run if the exact same failing tool call repeats n consecutive times
 // (default 3; <= 0 disables doom-loop detection).
 func WithDoomLoopLimit(n int) Option {
-	return func(e *Agent) {
-		e.doomLoopLimit = n
-		e.doomLoopSet = true
+	return func(a *Agent) {
+		a.doomLoopLimit = n
+		a.doomLoopSet = true
 	}
 }
 
 func WithSessionStore(store SessionStore) Option {
-	return func(e *Agent) { e.sessions = store }
+	return func(a *Agent) { a.sessions = store }
 }
 
-func WithSkillSource(ss ...SkillSource) Option {
-	return func(e *Agent) { e.skillSources = append(e.skillSources, ss...) }
+func WithSkillSources(sources ...SkillSource) Option {
+	return func(a *Agent) {
+		for _, ss := range sources {
+			if ss != nil {
+				a.skillSources = append(a.skillSources, ss)
+			}
+		}
+	}
 }
 
-func WithEventSink(s EventSink) Option {
-	return func(e *Agent) { e.sinks = append(e.sinks, s) }
+func WithEventSinks(sinks ...EventSink) Option {
+	return func(a *Agent) {
+		for _, s := range sinks {
+			if s != nil {
+				a.sinks = append(a.sinks, s)
+			}
+		}
+	}
 }
 
-// WithContextProvider registers dynamic context/memory providers whose output is attached
+// WithContextSources registers dynamic context/memory sources whose output is attached
 // as an ephemeral <system-reminder> at the tail of each model request without invalidating
 // StaticPrefix or prior conversation history prompt caches.
-func WithContextProvider(cp ...ContextProvider) Option {
-	return func(e *Agent) {
-		for _, p := range cp {
-			if p != nil {
-				e.contextProviders = append(e.contextProviders, p)
+func WithContextSources(sources ...ContextSource) Option {
+	return func(a *Agent) {
+		for _, cs := range sources {
+			if cs != nil {
+				a.contextSources = append(a.contextSources, cs)
 			}
 		}
 	}
 }
 
 func WithDefaultRetry(maxAttempts int, baseDelay time.Duration) Option {
-	return func(e *Agent) {
-		e.retry = RetryPolicyFunc(func(attempt int, err error) RetryDecision {
+	return func(a *Agent) {
+		a.retry = RetryPolicyFunc(func(attempt int, err error) RetryDecision {
 			if attempt >= maxAttempts || err == nil || !retryableError(err) {
 				return RetryDecision{}
 			}

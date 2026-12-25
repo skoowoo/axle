@@ -41,17 +41,17 @@ type modePolicy struct {
 	delegateShell bool
 }
 
-// New builds a mode-based PermissionPolicy. For bash calls evaluated before
+// NewModePolicy builds a mode-based PermissionPolicy. For bash calls evaluated before
 // execution (e.g. Suspend/Resume or standalone policy tests), it delegates
 // command analysis to agsh/policy.Explain.
-func New(mode Mode) runtime.PermissionPolicy {
+func NewModePolicy(mode Mode) runtime.PermissionPolicy {
 	return modePolicy{mode: mode}
 }
 
-// NewWithDelegatedShell builds a mode-based PermissionPolicy for non-shell tools
+// NewModePolicyWithAgshShell builds a mode-based PermissionPolicy for non-shell tools
 // while allowing "bash" calls straight through to the agsh runtime, where agsh
 // performs post-expansion policy evaluation and invokes the bridged Approver.
-func NewWithDelegatedShell(mode Mode) runtime.PermissionPolicy {
+func NewModePolicyWithAgshShell(mode Mode) runtime.PermissionPolicy {
 	return modePolicy{mode: mode, delegateShell: true}
 }
 
@@ -80,13 +80,13 @@ func (p agshPolicy) mode() agsh.Mode {
 	return agsh.ModeSafe
 }
 
-func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
+func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	if call.Name == "ask_user" {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if call.Name == "bash" {
 		// Delegated to agsh runtime for post-expansion policy + sandbox enforcement.
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if p.eng == nil {
 		return modePolicy{mode: ModeSafe, delegateShell: true}.Evaluate(context.Background(), call, spec)
@@ -105,7 +105,7 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 	case "edit", "write":
 		target := extractPathArg(call.Input)
 		if target == "" {
-			return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "missing path for " + call.Name}, nil
+			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "missing path for " + call.Name}, nil
 		}
 		abs := resolvePolicyPath(p.cwd, target)
 		dec := p.eng.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: p.cwd})
@@ -113,36 +113,36 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 	}
 
 	if spec.ReadOnly || readOnlyTools[call.Name] {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if p.mode() == agsh.ModeReadOnly {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "readonly policy forbids " + call.Name}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "readonly policy forbids " + call.Name}, nil
 	}
 	if p.mode() == agsh.ModeBypass {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if isDestructiveSpec(spec) {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
 	}
-	return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
 }
 
-func verdictFromAgsh(dec agsh.Decision) runtime.PermissionVerdict {
+func verdictFromAgsh(dec agsh.Decision) runtime.PermissionDecision {
 	switch dec.Action {
 	case agsh.Allow:
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow, Reason: dec.Reason}
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow, Reason: dec.Reason}
 	case agsh.Deny:
 		reason := dec.Reason
 		if reason == "" {
 			reason = "denied by agsh path policy"
 		}
-		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: reason}
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: reason}
 	default:
 		reason := dec.Reason
 		if reason == "" {
 			reason = "requires approval by agsh path policy"
 		}
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: reason}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: reason}
 	}
 }
 
@@ -153,26 +153,26 @@ func resolvePolicyPath(cwd, target string) string {
 	return filepath.Clean(filepath.Join(cwd, target))
 }
 
-func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionVerdict, error) {
+func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	if m.mode == ModeBypass {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if spec.ReadOnly || readOnlyTools[call.Name] {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if call.Name == "bash" {
 		if m.delegateShell {
-			return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}, nil
+			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 		}
 		return evaluateBashViaAgsh(m.mode, call.Input), nil
 	}
 	if m.mode == ModeReadOnly {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
 	}
 	if isDestructiveSpec(spec) {
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
 	}
-	return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
 }
 
 func isDestructiveSpec(spec runtime.ToolSpec) bool {
@@ -183,13 +183,13 @@ func isDestructiveSpec(spec runtime.ToolSpec) bool {
 	return d
 }
 
-func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdict {
+func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionDecision {
 	cmd := strings.TrimSpace(ExtractBashCommand(raw))
 	if cmd == "" {
 		if mode == ModeReadOnly {
-			return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids empty bash command"}
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids empty bash command"}
 		}
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "requires approval for bash command"}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for bash command"}
 	}
 
 	eng := agshSafeEngine
@@ -199,21 +199,21 @@ func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionVerdi
 	exp := agsh.Explain(eng, cmd, "")
 	if exp.ParseError != "" {
 		if mode == ModeReadOnly {
-			return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
 		}
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: "bash syntax error requires approval: " + exp.ParseError}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "bash syntax error requires approval: " + exp.ParseError}
 	}
 
 	switch exp.Overall {
 	case agsh.Allow:
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAllow}
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}
 	case agsh.Deny:
-		return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids bash command")}
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids bash command")}
 	default:
 		if mode == ModeReadOnly {
-			return runtime.PermissionVerdict{Decision: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids dynamic or mutating bash command")}
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids dynamic or mutating bash command")}
 		}
-		return runtime.PermissionVerdict{Decision: runtime.PermissionAsk, Reason: firstReason(exp, "requires approval for bash command")}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: firstReason(exp, "requires approval for bash command")}
 	}
 }
 

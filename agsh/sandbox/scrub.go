@@ -5,9 +5,9 @@ import (
 	"strings"
 )
 
-// EnvScrubber strips denied and/or built-in sensitive environment variables
+// EnvFilter strips denied and/or built-in sensitive environment variables
 // before launching external child processes.
-type EnvScrubber struct {
+type EnvFilter struct {
 	denySensitive bool
 	allowExact    map[string]struct{}
 	allowGlobs    []string
@@ -15,17 +15,17 @@ type EnvScrubber struct {
 	denyGlobs     []string
 }
 
-// NewEnvScrubber creates an EnvScrubber with built-in sensitive key scrubbing enabled,
+// NewSensitiveEnvFilter creates an EnvFilter with built-in sensitive key filtering enabled,
 // preserving any keys explicitly listed in passThrough (exact name or */? glob).
-func NewEnvScrubber(passThrough []string) *EnvScrubber {
+func NewSensitiveEnvFilter(passThrough []string) *EnvFilter {
 	return NewEnvFilter(true, passThrough, nil)
 }
 
-// NewEnvFilter creates an EnvScrubber with configurable built-in sensitive scrubbing,
+// NewEnvFilter creates an EnvFilter with configurable built-in sensitive filtering,
 // explicit allowlist (takes precedence over deny/sensitive), and custom denylist.
 // Patterns in allow and deny support exact names or */? globs.
-func NewEnvFilter(denySensitive bool, allow, deny []string) *EnvScrubber {
-	s := &EnvScrubber{denySensitive: denySensitive}
+func NewEnvFilter(denySensitive bool, allow, deny []string) *EnvFilter {
+	s := &EnvFilter{denySensitive: denySensitive}
 	s.allowExact, s.allowGlobs = splitEnvPatterns(allow)
 	s.denyExact, s.denyGlobs = splitEnvPatterns(deny)
 	return s
@@ -65,9 +65,9 @@ func matchEnvPattern(key string, exact map[string]struct{}, globs []string) bool
 	return false
 }
 
-// Scrub filters env (KEY=VALUE entries), returning the cleaned environment and
+// Filter filters env (KEY=VALUE entries), returning the cleaned environment and
 // the names of stripped keys (never their values).
-func (s *EnvScrubber) Scrub(env []string) (cleaned []string, strippedKeys []string) {
+func (s *EnvFilter) Filter(env []string) (cleaned []string, strippedKeys []string) {
 	if len(env) == 0 {
 		return nil, nil
 	}
@@ -134,69 +134,69 @@ func toUpperASCII(s string) string {
 }
 
 var safeEnvKeys = map[string]struct{}{
-	"COLORTERM":     {},
-	"TERM":          {},
-	"TERM_PROGRAM":  {},
-	"GPG_TTY":       {},
-	"PATH":          {},
-	"HOME":          {},
-	"USER":          {},
-	"LOGNAME":       {},
-	"SHELL":         {},
-	"PWD":           {},
-	"OLDPWD":        {},
-	"TMPDIR":        {},
-	"LANG":          {},
-	"LC_ALL":        {},
-	"GOPATH":        {},
-	"GOROOT":        {},
-	"GOMODCACHE":    {},
-	"GOCACHE":       {},
-	"CARGO_HOME":    {},
-	"RUSTUP_HOME":   {},
+	"COLORTERM":       {},
+	"TERM":            {},
+	"TERM_PROGRAM":    {},
+	"GPG_TTY":         {},
+	"PATH":            {},
+	"HOME":            {},
+	"USER":            {},
+	"LOGNAME":         {},
+	"SHELL":           {},
+	"PWD":             {},
+	"OLDPWD":          {},
+	"TMPDIR":          {},
+	"LANG":            {},
+	"LC_ALL":          {},
+	"GOPATH":          {},
+	"GOROOT":          {},
+	"GOMODCACHE":      {},
+	"GOCACHE":         {},
+	"CARGO_HOME":      {},
+	"RUSTUP_HOME":     {},
 	"XDG_CACHE_HOME":  {},
 	"XDG_CONFIG_HOME": {},
 	"XDG_DATA_HOME":   {},
 }
 
 var exactSensitiveEnvKeys = map[string]struct{}{
-	"SSH_AUTH_SOCK":        {},
-	"SSH_AGENT_PID":        {},
-	"GPG_AGENT_INFO":       {},
-	"DOCKER_AUTH_CONFIG":   {},
-	"DATABASE_URL":         {},
-	"DB_URL":               {},
-	"REDIS_URL":            {},
-	"MONGODB_URI":          {},
-	"NPM_TOKEN":            {},
-	"NODE_AUTH_TOKEN":      {},
-	"GITHUB_TOKEN":         {},
-	"GH_TOKEN":             {},
-	"GITLAB_TOKEN":         {},
-	"GL_TOKEN":             {},
-	"PYPI_TOKEN":           {},
-	"TWINE_PASSWORD":       {},
-	"OPENAI_API_KEY":       {},
-	"ANTHROPIC_API_KEY":    {},
-	"GEMINI_API_KEY":       {},
-	"GOOGLE_API_KEY":       {},
-	"XAI_API_KEY":          {},
-	"GROK_API_KEY":         {},
-	"STRIPE_API_KEY":       {},
-	"STRIPE_SECRET_KEY":    {},
-	"SLACK_TOKEN":          {},
-	"SLACK_BOT_TOKEN":      {},
-	"DISCORD_TOKEN":        {},
-	"CLOUDFLARE_API_TOKEN": {},
-	"VERCEL_TOKEN":         {},
-	"NETLIFY_AUTH_TOKEN":   {},
-	"SENTRY_AUTH_TOKEN":    {},
-	"DATADOG_API_KEY":      {},
-	"DD_API_KEY":           {},
-	"HF_TOKEN":             {},
+	"SSH_AUTH_SOCK":          {},
+	"SSH_AGENT_PID":          {},
+	"GPG_AGENT_INFO":         {},
+	"DOCKER_AUTH_CONFIG":     {},
+	"DATABASE_URL":           {},
+	"DB_URL":                 {},
+	"REDIS_URL":              {},
+	"MONGODB_URI":            {},
+	"NPM_TOKEN":              {},
+	"NODE_AUTH_TOKEN":        {},
+	"GITHUB_TOKEN":           {},
+	"GH_TOKEN":               {},
+	"GITLAB_TOKEN":           {},
+	"GL_TOKEN":               {},
+	"PYPI_TOKEN":             {},
+	"TWINE_PASSWORD":         {},
+	"OPENAI_API_KEY":         {},
+	"ANTHROPIC_API_KEY":      {},
+	"GEMINI_API_KEY":         {},
+	"GOOGLE_API_KEY":         {},
+	"XAI_API_KEY":            {},
+	"GROK_API_KEY":           {},
+	"STRIPE_API_KEY":         {},
+	"STRIPE_SECRET_KEY":      {},
+	"SLACK_TOKEN":            {},
+	"SLACK_BOT_TOKEN":        {},
+	"DISCORD_TOKEN":          {},
+	"CLOUDFLARE_API_TOKEN":   {},
+	"VERCEL_TOKEN":           {},
+	"NETLIFY_AUTH_TOKEN":     {},
+	"SENTRY_AUTH_TOKEN":      {},
+	"DATADOG_API_KEY":        {},
+	"DD_API_KEY":             {},
+	"HF_TOKEN":               {},
 	"HUGGING_FACE_HUB_TOKEN": {},
-	"CURSOR_API_KEY":       {},
-	"KUBECONFIG":           {},
+	"CURSOR_API_KEY":         {},
+	"KUBECONFIG":             {},
 }
 
 var sensitiveEnvPrefixes = []string{

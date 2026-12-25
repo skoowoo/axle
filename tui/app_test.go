@@ -1,13 +1,13 @@
 package tui
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
@@ -349,17 +349,22 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	}
 }
 
-func TestBridgeBindAgshMutatesLiveEngine(t *testing.T) {
-	eng := agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeSafe})
-	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"go", "test", "./..."}}); dec.Action != agsh.Ask {
-		t.Fatalf("expected Ask before session allow, got %+v", dec)
+func TestBridgePolicyHooksAndSessionScopes(t *testing.T) {
+	b := NewBridge()
+	b.BindPolicy(PolicyHooks{
+		ConfigPath: "/tmp/agsh.json",
+		IsReadOnlyTool: func(name string, _ json.RawMessage) bool {
+			return name == "custom_ro"
+		},
+	})
+	if !b.IsReadOnlyTool("custom_ro", nil) {
+		t.Fatal("expected BindPolicy IsReadOnlyTool hook to be consulted")
 	}
-	applyScopeToAgsh(eng, "bash:go test")
-	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"go", "test", "./..."}}); dec.Action != agsh.Allow {
-		t.Fatalf("expected Allow directly in agsh engine after applyScopeToAgsh, got %+v", dec)
+	cfgPath, _, _ := b.PermissionSummary()
+	if cfgPath != "/tmp/agsh.json" {
+		t.Fatalf("ConfigPath = %q, want /tmp/agsh.json", cfgPath)
 	}
 
-	b := NewBridge()
 	b.allowedSession["bash:go build"] = true
 	b.allowedSession["bash:go test"] = true
 	ok, err := b.Approver().Approve(t.Context(), runtime.ToolCall{

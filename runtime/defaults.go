@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,173 +13,20 @@ import (
 	"github.com/google/uuid"
 )
 
-const DefaultBaseInstructions = `You are a concise, capable autonomous agent.
-
-Core principles:
-- Clarify genuinely ambiguous requests before acting, especially before high-impact or irreversible actions.
-- Keep scope minimal: fulfill the user's request directly without unrequested side effects or scope creep.
-- Narrate briefly: before your first tool call and when shifting between major phases, write one concise sentence telling the user what you are doing next.
-- Work efficiently: avoid repeating already-gathered lookups, focus on high-impact results, and conclude crisply without exhausting output limits.
-- Respect rejections immediately: if an action is denied or the user gives corrective feedback, stop that approach and follow their guidance instead of working around it.`
-
-func workspaceDisciplineForTools(tools []ToolSpec) string {
-	var hasRead, hasGlob, hasGrep, hasEdit, hasWrite, hasBash, hasAskUser bool
-	for _, t := range tools {
-		switch t.Name {
-		case "read":
-			hasRead = true
-		case "glob":
-			hasGlob = true
-		case "grep":
-			hasGrep = true
-		case "edit":
-			hasEdit = true
-		case "write":
-			hasWrite = true
-		case "bash":
-			hasBash = true
-		case "ask_user":
-			hasAskUser = true
-		}
-	}
-	var rules []string
-	var exploreTools []string
-	if hasGlob {
-		exploreTools = append(exploreTools, "glob")
-	}
-	if hasGrep {
-		exploreTools = append(exploreTools, "grep")
-	}
-	if hasRead {
-		exploreTools = append(exploreTools, "read")
-	}
-	if len(exploreTools) > 0 {
-		line := "- Explore files with " + strings.Join(exploreTools, ", ")
-		if hasBash {
-			line += " rather than shelling out to ls, find, cat, head, tail, sed, or grep"
-		}
-		line += "; batch independent read-only calls in parallel."
-		rules = append(rules, line)
-	}
-	if hasEdit && hasWrite {
-		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text; use write only for new files or full rewrites.")
-	} else if hasEdit {
-		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
-	}
-	if hasBash {
-		rules = append(rules, "- Use bash only for commands with no dedicated tool (scripts, builds, tests, git, or system utilities); run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes.")
-	}
-	if hasAskUser {
-		rules = append(rules, "- Use ask_user to present structured choices when clarification or confirmation is needed.")
-	}
-	if len(rules) == 0 {
-		return ""
-	}
-	return "<workspace_discipline>\n" + strings.Join(rules, "\n") + "\n</workspace_discipline>"
-}
-
-func hasToolNamed(tools []ToolSpec, name string) bool {
-	for _, t := range tools {
-		if t.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-// Join concatenates non-empty sections in canonical cache-stability order.
-func (ps PromptSections) Join() string {
-	var parts []string
-	for _, p := range []string{ps.Instructions, ps.Discipline, ps.Environment, ps.Project, ps.Skills} {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			parts = append(parts, trimmed)
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
-// DefaultPromptSections builds the individual static prompt sections from PromptState.
-// Custom PromptComposers can call this, override or clear any single section, and call Join().
-func DefaultPromptSections(s PromptState) PromptSections {
-	var sec PromptSections
-	sec.Instructions = strings.TrimSpace(s.Instructions)
-	sec.Discipline = workspaceDisciplineForTools(s.Tools)
-
-	if s.Cwd != "" || len(s.ExtraAllowedDirs) > 0 {
-		var sb strings.Builder
-		sb.WriteString("<environment>")
-		if s.Cwd != "" {
-			fmt.Fprintf(&sb, "\nWorking directory: %s", s.Cwd)
-		}
-		if len(s.ExtraAllowedDirs) > 0 {
-			fmt.Fprintf(&sb, "\nAdditional allowed directories: %s", strings.Join(s.ExtraAllowedDirs, ", "))
-		}
-		if mode := strings.TrimSpace(s.PermissionMode); mode != "" {
-			switch mode {
-			case "readonly":
-				sb.WriteString("\nPermission mode: readonly (only read-only operations are permitted; mutating actions are blocked — do not attempt them)")
-			case "agsh":
-				sb.WriteString("\nPermission mode: agsh (autonomous within configured agsh path/command/env/sandbox boundaries; out-of-policy operations are denied)")
-			case "safe":
-				sb.WriteString("\nPermission mode: safe (read-only operations run automatically; mutating actions require approval)")
-			default:
-				fmt.Fprintf(&sb, "\nPermission mode: %s", mode)
-			}
-		}
-		sb.WriteString("\n</environment>")
-		sec.Environment = sb.String()
-	}
-
-	sec.Project = strings.TrimSpace(s.ProjectContext)
-
-	if len(s.Skills) > 0 {
-		useLoadSkill := hasToolNamed(s.Tools, "load_skill")
-		var sb strings.Builder
-		sb.WriteString("<available_skills>\n")
-		if useLoadSkill {
-			sb.WriteString("Call load_skill with the skill name on demand when a task matches:\n")
-		} else {
-			sb.WriteString("Read a skill's SKILL.md on demand when a task matches:\n")
-		}
-		for _, sk := range s.Skills {
-			sb.WriteString("<skill>\n")
-			fmt.Fprintf(&sb, "<name>%s</name>\n", escapeXMLInline(sk.Name))
-			fmt.Fprintf(&sb, "<description>%s</description>\n", escapeXMLInline(sk.Description))
-			if sk.Compatibility != "" {
-				fmt.Fprintf(&sb, "<compatibility>%s</compatibility>\n", escapeXMLInline(sk.Compatibility))
-			}
-			if !useLoadSkill && sk.Path != "" {
-				fmt.Fprintf(&sb, "<location>%s</location>\n", escapeXMLInline(sk.Path))
-			}
-			sb.WriteString("</skill>\n")
-		}
-		sb.WriteString("</available_skills>")
-		sec.Skills = sb.String()
-	}
-
-	return sec
-}
-
-func escapeXMLInline(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
-}
-
-// DefaultPromptComposer is a pure function assembling a cache-friendly SystemPrompt.
-// All session-stable sections live in StaticPrefix; per-turn dynamic reminders are
-// attached separately as ephemeral tail messages to keep both SystemPrompt and history cached.
+// DefaultPromptComposer is a minimal, tool-agnostic fallback assembling StaticPrefix
+// from Instructions and ProjectContext. Use prompt.NewComposer() (wired automatically
+// by harness.Open) for the full 5-section workspace/skills prompt template.
 func DefaultPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
+	var parts []string
+	if trimmed := strings.TrimSpace(s.Instructions); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	if trimmed := strings.TrimSpace(s.ProjectContext); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
 	return SystemPrompt{
-		StaticPrefix: DefaultPromptSections(s).Join(),
+		StaticPrefix: strings.Join(parts, "\n\n"),
 	}, nil
-}
-
-// DefaultProjectContext reads AGENTS.md or CLAUDE.md from cwd when present.
-func DefaultProjectContext(_ context.Context, cwd string) string {
-	return loadProjectContext(cwd)
 }
 
 func DefaultHistoryView(_ context.Context, records []Record) ([]Message, error) {
@@ -307,29 +152,11 @@ func DefaultTokenEstimator(sys SystemPrompt, msgs []Message, last Usage) int {
 	return tokens
 }
 
-func loadProjectContext(cwd string) string {
-	if strings.TrimSpace(cwd) == "" {
-		return ""
-	}
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-		data, err := os.ReadFile(filepath.Join(cwd, name))
-		if err != nil {
-			continue
-		}
-		text := strings.TrimSpace(string(data))
-		if text == "" {
-			continue
-		}
-		return "<project_context file=\"" + name + "\">\n" + text + "\n</project_context>"
-	}
-	return ""
-}
-
-func DefaultPermissionPolicy(_ context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error) {
+func DefaultPermissionPolicy(_ context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 	if spec.ReadOnly {
-		return PermissionVerdict{Decision: PermissionAllow}, nil
+		return PermissionDecision{Action: PermissionAllow}, nil
 	}
-	return PermissionVerdict{Decision: PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+	return PermissionDecision{Action: PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
 }
 
 func DefaultRetryPolicy(attempt int, err error) RetryDecision {

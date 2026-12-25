@@ -1,4 +1,4 @@
-package env
+package workspace
 
 import (
 	"context"
@@ -38,7 +38,7 @@ type AgshConfig struct {
 	Stateful          bool
 }
 
-// DefaultAgshConfig returns axle's unified 8/10 autonomous workspace security baseline
+// DefaultAgshFileConfig returns axle's unified 8/10 autonomous workspace security baseline
 // shared by Headless, TUI, and ACP when no .axle/agsh.json or ~/.config/axle/agsh.json exists:
 //   - Allows workspace reads/writes, scripts (python/node/sh), network tools (curl/wget),
 //     custom binaries, and single-file rm under OS sandbox + PathGuard containment.
@@ -47,7 +47,7 @@ type AgshConfig struct {
 //   - Marks destructive operations (rm -r/-rf, git reset --hard, git restore ., git clean -f,
 //     git push --force, etc.) and external publishing (git push, npm/docker/cargo publish) as Ask
 //     so interactive clients confirm them and Headless fails closed.
-func DefaultAgshConfig() agsh.FileConfig {
+func DefaultAgshFileConfig() agsh.FileConfig {
 	return agsh.FileConfig{
 		Mode: "bypass",
 		Command: agsh.CommandFileConfig{

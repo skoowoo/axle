@@ -242,8 +242,8 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	}
 
 	envList := flattenEnviron(hc.Env)
-	if s.envScrubber != nil {
-		envList, _ = s.envScrubber.Scrub(envList)
+	if s.envFilter != nil {
+		envList, _ = s.envFilter.Filter(envList)
 	}
 
 	cmd := exec.CommandContext(ctx, path, args[1:]...)

@@ -21,6 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 const (
@@ -145,7 +146,7 @@ type serverEntry struct {
 }
 
 // Manager connects to configured MCP servers in-memory (no project disk files)
-// and exposes their tools via runtime.ToolProvider alongside Resources/Prompts APIs.
+// and exposes their tools via runtime.ToolSource alongside Resources/Prompts APIs.
 type Manager struct {
 	mu      sync.RWMutex
 	opts    ConnectOptions
@@ -647,12 +648,12 @@ func matchToolPattern(pattern, name string) bool {
 	return ok
 }
 
-// Tools implements runtime.ToolProvider.
+// Tools implements runtime.ToolSource.
 // In addition to every connected server's MCP tools, it automatically exposes read-only
 // resource/prompt helper tools whenever at least one connected server advertises those
 // capabilities (unless disabled via ConnectOptions).
 func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]runtime.Tool, error) {
-	all := m.AllTools()
+	all := m.RemoteTools()
 	hasRes, hasPrompts := m.capabilitySummary()
 	if (hasRes && !m.opts.DisableAutoResourceTools) || (hasPrompts && !m.opts.DisableAutoPromptTools) {
 		m.initAuxTools()
@@ -689,8 +690,9 @@ func (m *Manager) capabilitySummary() (hasResources, hasPrompts bool) {
 	return hasResources, hasPrompts
 }
 
-// AllTools returns every discovered MCP tool across connected servers.
-func (m *Manager) AllTools() []runtime.Tool {
+// RemoteTools returns every discovered MCP tool across connected servers
+// (excluding auto-generated resource/prompt helper tools).
+func (m *Manager) RemoteTools() []runtime.Tool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var all []runtime.Tool
@@ -911,7 +913,7 @@ func (m *Manager) GetPrompt(ctx context.Context, serverName, name string, args m
 // for browsing and reading MCP resources and URI templates.
 func (m *Manager) ResourceTools() []runtime.Tool {
 	type listIn struct{}
-	listTool := runtime.NewFuncTool(
+	listTool := tool.NewFuncTool(
 		"mcp_list_resources",
 		"List resources and URI templates exposed by connected MCP servers.",
 		func(ctx context.Context, _ listIn) (string, error) {
@@ -933,7 +935,7 @@ func (m *Manager) ResourceTools() []runtime.Tool {
 			b, err := json.MarshalIndent(payload, "", "  ")
 			return string(b), err
 		},
-		runtime.FuncToolReadOnly(),
+		tool.FuncToolReadOnly(),
 	)
 
 	readTool := &mcpReadResourceTool{mgr: m}
@@ -984,7 +986,7 @@ func (t *mcpReadResourceTool) Execute(ctx context.Context, call runtime.ToolCall
 // for discovering and rendering MCP prompt templates.
 func (m *Manager) PromptTools() []runtime.Tool {
 	type listIn struct{}
-	listTool := runtime.NewFuncTool(
+	listTool := tool.NewFuncTool(
 		"mcp_list_prompts",
 		"List prompt templates exposed by connected MCP servers.",
 		func(ctx context.Context, _ listIn) (string, error) {
@@ -998,7 +1000,7 @@ func (m *Manager) PromptTools() []runtime.Tool {
 			b, err := json.MarshalIndent(list, "", "  ")
 			return string(b), err
 		},
-		runtime.FuncToolReadOnly(),
+		tool.FuncToolReadOnly(),
 	)
 
 	type getIn struct {
@@ -1006,7 +1008,7 @@ func (m *Manager) PromptTools() []runtime.Tool {
 		Name   string            `json:"name" jsonschema:"Prompt template name"`
 		Args   map[string]string `json:"args,omitempty" jsonschema:"Optional prompt arguments"`
 	}
-	getTool := runtime.NewFuncTool(
+	getTool := tool.NewFuncTool(
 		"mcp_get_prompt",
 		"Retrieve and render a prompt template from a connected MCP server.",
 		func(ctx context.Context, in getIn) (string, error) {
@@ -1020,7 +1022,7 @@ func (m *Manager) PromptTools() []runtime.Tool {
 			}
 			return strings.TrimSpace(sb.String()), nil
 		},
-		runtime.FuncToolReadOnly(),
+		tool.FuncToolReadOnly(),
 	)
 	return []runtime.Tool{listTool, getTool}
 }

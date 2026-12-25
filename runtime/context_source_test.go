@@ -8,12 +8,13 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) {
-	echoTool := runtime.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
+	echoTool := tool.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -37,10 +38,10 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(echoTool),
 		runtime.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
-		runtime.WithContextProvider(runtime.ContextProviderFunc(func(_ context.Context, st runtime.ContextState) (string, error) {
+		runtime.WithContextSources(runtime.ContextSourceFunc(func(_ context.Context, st runtime.ContextState) (string, error) {
 			return fmt.Sprintf("<memory step=%d>User prefers concise Chinese.</memory>", st.Step), nil
 		})),
-		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			switch ev.Type {
 			case runtime.EventRunStart, runtime.EventStepStart, runtime.EventStepEnd, runtime.EventRunEnd:
 				order = append(order, ev.Type)
@@ -56,9 +57,9 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 
 	const sid = "cache-prefix-test"
 	if _, err := ag.Run(context.Background(), runtime.RunInput{
-		SessionID:    sid,
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hello")},
-		Instructions: "Limit answer to 2 bullets.",
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hello")},
+		Reminder:  "Limit answer to 2 bullets.",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 	}
 
 	// 1. Instructions live at the front of StaticPrefix, and StaticPrefix
-	// stays 100% byte-identical across steps even when ContextProvider output changes per step!
+	// stays 100% byte-identical across steps even when ContextSource output changes per step!
 	sys0 := prov.reqs[0].System
 	sys1 := prov.reqs[1].System
 	if !strings.HasPrefix(sys0.StaticPrefix, "You are a Go security auditor. Always cite file and line numbers.") {
@@ -104,47 +105,5 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		if r.Message != nil && strings.Contains(r.Message.Text(), "<system-reminder>") {
 			t.Fatalf("ephemeral <system-reminder> leaked into persisted session: %+v", r.Message)
 		}
-	}
-}
-
-func TestDefaultPromptSectionsAreIndependentAndCustomizable(t *testing.T) {
-	// Pure business agent without Cwd or workspace tools has neither Environment nor Discipline.
-	secPure := runtime.DefaultPromptSections(runtime.PromptState{
-		Instructions: "You are a support bot.",
-		Tools:        []runtime.ToolSpec{{Name: "lookup_ticket"}},
-	})
-	if secPure.Environment != "" || secPure.Discipline != "" {
-		t.Fatalf("expected empty Environment and Discipline, got env=%q disc=%q", secPure.Environment, secPure.Discipline)
-	}
-
-	// Environment depends ONLY on Cwd / ExtraAllowedDirs, regardless of registered tools.
-	secEnvOnly := runtime.DefaultPromptSections(runtime.PromptState{
-		Cwd:          "/workspace/app",
-		Instructions: "You are a custom agent.",
-		Tools:        []runtime.ToolSpec{{Name: "custom_tool"}},
-	})
-	if !strings.Contains(secEnvOnly.Environment, "/workspace/app") || secEnvOnly.Discipline != "" {
-		t.Fatalf("Environment should be independent of built-in tools: env=%q disc=%q", secEnvOnly.Environment, secEnvOnly.Discipline)
-	}
-
-	// Discipline depends ONLY on built-in workspace tools, regardless of Cwd.
-	secDiscOnly := runtime.DefaultPromptSections(runtime.PromptState{
-		Instructions: "You are a Go reviewer.",
-		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
-	})
-	if secDiscOnly.Environment != "" || !strings.Contains(secDiscOnly.Discipline, "Explore files with read") {
-		t.Fatalf("Discipline should be independent of Cwd: env=%q disc=%q", secDiscOnly.Environment, secDiscOnly.Discipline)
-	}
-
-	// Each section can be individually cleared before Join().
-	secBoth := runtime.DefaultPromptSections(runtime.PromptState{
-		Cwd:          "/repo/axle",
-		Instructions: "You are a Go reviewer.",
-		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
-	})
-	secBoth.Discipline = ""
-	joined := secBoth.Join()
-	if strings.Contains(joined, "<workspace_discipline>") || !strings.Contains(joined, "/repo/axle") {
-		t.Fatalf("expected custom section override to remove Discipline while keeping Environment: %q", joined)
 	}
 }

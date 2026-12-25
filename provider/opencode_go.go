@@ -35,7 +35,7 @@ func NewOpenCodeGo(cfg OpenCodeGoConfig) *HTTPProvider {
 	if ua == "" {
 		ua = defaultOpenCodeUserAgent
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           "opencode-go",
 		BaseURL:      base,
 		DefaultModel: DefaultOpenCodeGoModel,

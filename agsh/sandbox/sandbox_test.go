@@ -126,7 +126,7 @@ func TestQuoteSBPLStringInjectionDefense(t *testing.T) {
 	}
 }
 
-func TestEnvScrubber(t *testing.T) {
+func TestEnvFilter(t *testing.T) {
 	env := []string{
 		"PATH=/usr/bin:/bin",
 		"HOME=/Users/dev",
@@ -142,8 +142,8 @@ func TestEnvScrubber(t *testing.T) {
 		"KEEP_ME_TOKEN=allowed-explicitly",
 	}
 
-	scrubber := NewEnvScrubber([]string{"KEEP_ME_TOKEN"})
-	cleaned, stripped := scrubber.Scrub(env)
+	filter := NewSensitiveEnvFilter([]string{"KEEP_ME_TOKEN"})
+	cleaned, stripped := filter.Filter(env)
 
 	joined := strings.Join(cleaned, "\n")
 	for _, mustKeep := range []string{"PATH=", "HOME=", "TERM=", "COLORTERM=", "GOPATH=", "KEEP_ME_TOKEN=allowed-explicitly"} {
@@ -200,17 +200,17 @@ func TestDoctorAndResolve(t *testing.T) {
 	}
 }
 
-func BenchmarkEnvScrubber(b *testing.B) {
+func BenchmarkEnvFilter(b *testing.B) {
 	env := []string{
 		"PATH=/usr/bin:/bin", "HOME=/Users/dev", "USER=dev", "SHELL=/bin/zsh",
 		"TERM=dumb", "CI=1", "NO_COLOR=1", "GOPATH=/Users/dev/go",
 		"OPENAI_API_KEY=sk-1", "GITHUB_TOKEN=ghp_1", "SSH_AUTH_SOCK=/tmp/s",
 	}
-	scrubber := NewEnvScrubber([]string{"GITHUB_TOKEN"})
+	filter := NewSensitiveEnvFilter([]string{"GITHUB_TOKEN"})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		cleaned, _ := scrubber.Scrub(env)
+		cleaned, _ := filter.Filter(env)
 		if len(cleaned) == 0 {
 			b.Fatal("unexpected")
 		}

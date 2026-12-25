@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	axlecfg "github.com/skoowoo/axle/config"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/skills"
+	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -42,8 +43,8 @@ func newSkillsListCmd() *cobra.Command {
 			if cwd == "" {
 				cwd, _ = os.Getwd()
 			}
-			dirs := DefaultSkillDirs(cwd, skillsDirs...)
-			src := skills.NewDirSource(dirs...)
+			dirs := axlecfg.DefaultSkillDirs(cwd, skillsDirs...)
+			src := skill.NewDirSource(dirs...)
 			list, err := src.List(cmd.Context())
 			if err != nil {
 				return err
@@ -112,7 +113,7 @@ func newSkillsShowCmd() *cobra.Command {
 			if len(args) == 2 {
 				relPath = args[1]
 			}
-			src := skills.NewDirSource(DefaultSkillDirs(cwd, skillsDirs...)...)
+			src := skill.NewDirSource(axlecfg.DefaultSkillDirs(cwd, skillsDirs...)...)
 			content, err := src.ReadSkill(cmd.Context(), args[0], relPath)
 			if err != nil {
 				return err
@@ -148,8 +149,8 @@ func newSkillsValidateCmd() *cobra.Command {
 			if cwd == "" {
 				cwd, _ = os.Getwd()
 			}
-			dirs := DefaultSkillDirs(cwd, skillsDirs...)
-			src := skills.NewDirSource(dirs...)
+			dirs := axlecfg.DefaultSkillDirs(cwd, skillsDirs...)
+			src := skill.NewDirSource(dirs...)
 			results := src.Validate(cmd.Context())
 
 			invalid := 0
@@ -161,7 +162,7 @@ func newSkillsValidateCmd() *cobra.Command {
 
 			if asJSON {
 				if results == nil {
-					results = []skills.ValidationResult{}
+					results = []skill.ValidationResult{}
 				}
 				b, err := json.MarshalIndent(results, "", "  ")
 				if err != nil {
@@ -301,11 +302,11 @@ func renderSkillShow(w io.Writer, meta runtime.SkillMeta, raw string, resources 
 		fmt.Fprintf(w, "%s %s\n", th.Muted.Render("resources:"), strings.Join(resources, ", "))
 	}
 	fmt.Fprintln(w, th.Muted.Render(strings.Repeat("─", min(width, 64))))
-	body := skills.StripFrontmatter(raw)
+	body := skill.StripFrontmatter(raw)
 	fmt.Fprintln(w, tui.RenderMarkdown(body, th, width))
 }
 
-func renderSkillsValidation(w io.Writer, results []skills.ValidationResult, styled bool) {
+func renderSkillsValidation(w io.Writer, results []skill.ValidationResult, styled bool) {
 	var th tui.Theme
 	if styled {
 		th = tui.DefaultTheme()
@@ -329,7 +330,7 @@ func renderSkillsValidation(w io.Writer, results []skills.ValidationResult, styl
 	}
 
 	// Print valid skills first and failing skills at the bottom right above the summary.
-	ordered := make([]skills.ValidationResult, 0, len(results))
+	ordered := make([]skill.ValidationResult, 0, len(results))
 	for _, r := range results {
 		if r.Valid {
 			ordered = append(ordered, r)

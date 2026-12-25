@@ -1,4 +1,4 @@
-package skills
+package skill
 
 import (
 	"context"
@@ -253,6 +253,20 @@ func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 		out[i] = e.meta
 	}
 	return out, nil
+}
+
+// LookupSkill implements runtime.SkillMetaLookup for FSSource.
+func (s *FSSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
+	entries, err := s.scan()
+	if err != nil {
+		return runtime.SkillMeta{}, false
+	}
+	for _, e := range entries {
+		if e.meta.Name == name {
+			return e.meta, true
+		}
+	}
+	return runtime.SkillMeta{}, false
 }
 
 func (s *FSSource) findDir(name string) (string, error) {

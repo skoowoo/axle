@@ -64,12 +64,12 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 	sess.mu.Unlock()
 
 	in := runtime.RunInput{
-		SessionID:    p.SessionID,
-		Blocks:       blocks,
-		Model:        model,
-		Reasoning:    reasoning,
-		Instructions: p.Meta.Instructions,
-		NoPersist:    p.Meta.NoPersist,
+		SessionID: p.SessionID,
+		Blocks:    blocks,
+		Model:     model,
+		Reasoning: reasoning,
+		Reminder:  p.Meta.Instructions,
+		NoPersist: p.Meta.NoPersist,
 	}
 	if format := parseResponseFormat(p.Meta.ResponseFormat); format != nil {
 		in.ResponseFormat = format
@@ -125,8 +125,8 @@ func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *runti
 		"durationMs":            res.Duration.Milliseconds(),
 		"local.axle/stopReason": res.StopReason,
 	}
-	if res.Suspended != nil {
-		meta["local.axle/suspended"] = res.Suspended
+	if res.PendingAction != nil {
+		meta["local.axle/suspended"] = res.PendingAction
 	}
 	s.reply(id, map[string]any{
 		"stopReason": mapStopReason(res.StopReason),

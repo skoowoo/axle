@@ -70,8 +70,8 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(toolA, toolB),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
-		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSteer {
 				evMu.Lock()
 				steerEvents = append(steerEvents, ev)

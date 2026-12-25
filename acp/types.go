@@ -55,19 +55,20 @@ type MCPServerInfo struct {
 
 // SessionFactory creates an Agent for a session given its runtime parameters.
 type SessionConfig struct {
-	SessionID        string
-	Cwd              string
-	Model            string
-	Reasoning        runtime.ReasoningEffort
-	PermissionMode   permission.Mode
-	Instructions     string
-	ExtraAllowedDirs []string
-	SkillsDirs       []string
-	MCPServers       []MCPServerSpec
-	ApprovalMode     string // "callback" (default) or "suspend"
-	Approver         runtime.Approver
-	Sink             runtime.EventSink
-	RegisterMCP      func(inspector func() []MCPServerInfo)
+	SessionID          string
+	Cwd                string
+	Model              string
+	Reasoning          runtime.ReasoningEffort
+	PermissionMode     permission.Mode
+	Instructions       string
+	ExtraWritableDirs  []string
+	SkillsDirs         []string
+	MCPServers         []MCPServerSpec
+	ApprovalMode       string // "callback" (default) or "suspend"
+	Approver           runtime.Approver
+	Sink               runtime.EventSink
+	RegisterMCP        func(inspector func() []MCPServerInfo)
+	RegisterModeSetter func(setter func(permission.Mode) error)
 }
 
 type MCPServerSpec struct {
@@ -172,6 +173,7 @@ type activeSession struct {
 	ag           *runtime.Agent
 	cleanup      func()
 	mcpInspector func() []MCPServerInfo
+	modeSetter   func(permission.Mode) error
 	busy         bool
 	runCtx       context.Context
 	cancelFn     context.CancelFunc

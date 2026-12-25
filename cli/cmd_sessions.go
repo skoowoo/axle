@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	axlecfg "github.com/skoowoo/axle/config"
 	"io"
 	"os"
 	"strings"
@@ -43,19 +44,19 @@ func newSessionsListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Short:   "List saved sessions (oldest first, most recent at bottom)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
 			if store == nil {
 				return nil
 			}
-			list, err := store.ListSessions()
+			list, err := store.List()
 			if err != nil {
 				return err
 			}
 			if cwdFilter != "" {
-				var filtered []session.SessionSummary
+				var filtered []session.Summary
 				for _, s := range list {
 					if s.Cwd == cwdFilter {
 						filtered = append(filtered, s)
@@ -68,7 +69,7 @@ func newSessionsListCmd() *cobra.Command {
 			}
 			if asJSON {
 				if list == nil {
-					list = []session.SessionSummary{}
+					list = []session.Summary{}
 				}
 				b, err := json.MarshalIndent(list, "", "  ")
 				if err != nil {
@@ -101,7 +102,7 @@ func newSessionsShowCmd() *cobra.Command {
 		Short: "Print records of a saved session (supports unique ID prefix)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -169,7 +170,7 @@ func newSessionsForkCmd() *cobra.Command {
 		Short: "Fork a session into a new independent linear session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -195,7 +196,7 @@ func newSessionsRenameCmd() *cobra.Command {
 		Short: "Set a human-friendly title for a saved session",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -219,7 +220,7 @@ func newSessionsRewindCmd() *cobra.Command {
 		Short: "Append a rewind marker rolling the session's active timeline back to a record",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -242,7 +243,7 @@ func newSessionsRepairCmd() *cobra.Command {
 		Short: "Drop corrupted JSONL lines from a saved session file",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -267,7 +268,7 @@ func newSessionsDeleteCmd() *cobra.Command {
 		Short:   "Delete a saved session (supports unique ID prefix)",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			store, err := OpenSessionStore(LoadConfig())
+			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
 			if err != nil {
 				return err
 			}
@@ -284,7 +285,7 @@ func newSessionsDeleteCmd() *cobra.Command {
 	}
 }
 
-func renderSessionsList(w io.Writer, list []session.SessionSummary, styled bool, width int) {
+func renderSessionsList(w io.Writer, list []session.Summary, styled bool, width int) {
 	var th tui.Theme
 	if styled {
 		th = tui.DefaultTheme()
@@ -301,7 +302,7 @@ func renderSessionsList(w io.Writer, list []session.SessionSummary, styled bool,
 	titleWidth := max(width-6, 36)
 
 	// Display oldest-to-newest so the most recent sessions stay right above the shell prompt.
-	ordered := make([]session.SessionSummary, len(list))
+	ordered := make([]session.Summary, len(list))
 	for i := range list {
 		ordered[i] = list[len(list)-1-i]
 	}
@@ -353,7 +354,7 @@ func shortID(id string) string {
 
 // displaySessionIDs returns compact 12-char IDs for list rendering, expanding
 // any colliding entries to their full ID so two distinct sessions never render identically.
-func displaySessionIDs(list []session.SessionSummary) []string {
+func displaySessionIDs(list []session.Summary) []string {
 	counts := make(map[string]int, len(list))
 	for _, s := range list {
 		counts[shortID(s.ID)]++

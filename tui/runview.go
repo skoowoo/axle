@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -10,7 +11,6 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
@@ -190,7 +190,7 @@ func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
 }
 
 // ApplyEvent updates live state and optionally returns completed lines to print above the view.
-func (r *runView) ApplyEvent(ev runtime.Event, cwd string, pol agsh.PolicyEngine, th Theme, width int) string {
+func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(string, json.RawMessage) bool, th Theme, width int) string {
 	switch ev.Type {
 	case runtime.EventStepStart:
 		r.statusText = "Thinking…"
@@ -216,7 +216,12 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, pol agsh.PolicyEngine
 			r.textBuf.Reset()
 		}
 		if ev.ToolCall != nil {
-			isRO := permission.IsReadOnlyToolCallWithEngine(pol, ev.ToolCall.Name, ev.ToolCall.Input)
+			isRO := false
+			if isReadOnly != nil {
+				isRO = isReadOnly(ev.ToolCall.Name, ev.ToolCall.Input)
+			} else {
+				isRO = permission.IsReadOnlyToolCall(ev.ToolCall.Name, ev.ToolCall.Input)
+			}
 			if !isRO {
 				if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
 					lines = append(lines, roLine)

@@ -234,7 +234,7 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 				s.emitNotice(sessionID, "info", "Status", ev.Status)
 			}
 		case runtime.EventSuspended:
-			s.emitNotice(sessionID, "warning", "Session suspended", suspendedText(ev.Pending))
+			s.emitNotice(sessionID, "warning", "Session suspended", suspendedText(ev.PendingAction))
 		}
 	})
 }

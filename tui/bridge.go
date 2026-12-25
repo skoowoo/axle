@@ -2,13 +2,13 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -64,7 +64,7 @@ type (
 	}
 
 	sessionsLoadedMsg struct {
-		Sessions []session.SessionSummary
+		Sessions []session.Summary
 		Err      error
 		Open     bool
 	}
@@ -82,16 +82,22 @@ type (
 	}
 )
 
+// PolicyHooks decouples the TUI from the underlying permission/sandbox implementation.
+// Hosts supply callbacks for live session grants, persistent rule writes, and read-only classification.
+type PolicyHooks struct {
+	ConfigPath     string
+	AllowSession   func(scopeKey string)
+	AllowAlways    func(scopeKey string) error
+	IsReadOnlyTool func(name string, raw json.RawMessage) bool
+}
+
 // Bridge connects synchronous Agent callbacks (EventSink / Approver / QuestionPrompter)
-// to Bubble Tea messages, delegating dynamic session/persistent allow rules directly to
-// the live agsh.DefaultEngine and agsh.json policy file.
+// to Bubble Tea messages.
 type Bridge struct {
 	mu             sync.Mutex
 	prog           *tea.Program
-	agshEngine     *agsh.DefaultEngine
-	agshConfigPath string
-	onAllowAlways  func(scopeKey string) error
-	allowedSession map[string]bool // fallback for non-agsh tools (e.g. MCP) + display tracking
+	policy         PolicyHooks
+	allowedSession map[string]bool // session-level cache & display tracking
 	savedAlways    map[string]bool
 	textBuf        string
 	thoughtBuf     string
@@ -105,31 +111,32 @@ func NewBridge() *Bridge {
 	}
 }
 
-// BindAgsh connects the live agsh.DefaultEngine and agsh.json persistence callback
-// so TUI [a] (session) and [p] (always) approvals mutate agsh policy directly.
-func (b *Bridge) BindAgsh(eng *agsh.DefaultEngine, configPath string, onSave func(scopeKey string) error) {
+// BindPolicy connects host-supplied policy hooks so TUI [a] (session) and [p] (always)
+// approvals update the live policy engine without coupling tui to a concrete backend.
+func (b *Bridge) BindPolicy(hooks PolicyHooks) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.agshEngine = eng
-	b.agshConfigPath = configPath
-	b.onAllowAlways = onSave
+	b.policy = hooks
 }
 
-// PolicyEngine returns the live agsh.PolicyEngine when bound (may be nil).
-func (b *Bridge) PolicyEngine() agsh.PolicyEngine {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.agshEngine == nil {
-		return nil
+// IsReadOnlyTool reports whether a tool call should be grouped as read-only exploration.
+func (b *Bridge) IsReadOnlyTool(name string, raw json.RawMessage) bool {
+	if b != nil {
+		b.mu.Lock()
+		fn := b.policy.IsReadOnlyTool
+		b.mu.Unlock()
+		if fn != nil {
+			return fn(name, raw)
+		}
 	}
-	return b.agshEngine
+	return permission.IsReadOnlyToolCall(name, raw)
 }
 
-// PermissionSummary returns the active agsh.json path and rules granted during this session.
+// PermissionSummary returns the active policy config path and rules granted during this session.
 func (b *Bridge) PermissionSummary() (configPath string, saved, session []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	configPath = b.agshConfigPath
+	configPath = b.policy.ConfigPath
 	for k := range b.savedAlways {
 		saved = append(saved, k)
 	}
@@ -265,22 +272,6 @@ func resolveApprovalMeta(call runtime.ToolCall, reason string) (dangerous bool, 
 	return false, "", "", nil, subItems
 }
 
-// applyScopeToAgsh updates the live agsh.DefaultEngine directly for workspace/shell scopes.
-func applyScopeToAgsh(eng *agsh.DefaultEngine, scopeKey string) {
-	if eng == nil || scopeKey == "" {
-		return
-	}
-	if prefix, ok := strings.CutPrefix(scopeKey, "bash:"); ok {
-		if p := strings.TrimSpace(prefix); p != "" {
-			eng.Allow(p)
-		}
-		return
-	}
-	if scopeKey == "edit" || scopeKey == "write" {
-		eng.AllowWrite(".")
-	}
-}
-
 func (b *Bridge) Approver() runtime.Approver {
 	return runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		// Compute policy/scope metadata before acquiring b.mu so streaming deltas never contend with parsing.
@@ -308,7 +299,7 @@ func (b *Bridge) Approver() runtime.Approver {
 			}
 		}
 		p := b.prog
-		canPersist := b.onAllowAlways != nil && (strings.HasPrefix(scopeKey, "bash:") || scopeKey == "edit" || scopeKey == "write")
+		canPersist := b.policy.AllowAlways != nil && (strings.HasPrefix(scopeKey, "bash:") || scopeKey == "edit" || scopeKey == "write")
 		b.mu.Unlock()
 		if p == nil {
 			if err := ctx.Err(); err != nil {
@@ -337,12 +328,13 @@ func (b *Bridge) Approver() runtime.Approver {
 			if dec.Allowed && hasScope && (dec.AllowAlways || dec.AllowSession) {
 				b.mu.Lock()
 				b.allowedSession[scopeKey] = true
-				eng := b.agshEngine
-				saveFn := b.onAllowAlways
+				allowSessionFn := b.policy.AllowSession
+				saveFn := b.policy.AllowAlways
 				b.mu.Unlock()
 
-				// Mutate live agsh engine directly so future commands/edits pass natively.
-				applyScopeToAgsh(eng, scopeKey)
+				if allowSessionFn != nil {
+					allowSessionFn(scopeKey)
+				}
 
 				if dec.AllowAlways && saveFn != nil {
 					if err := saveFn(scopeKey); err != nil {

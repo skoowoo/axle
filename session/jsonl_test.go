@@ -65,7 +65,7 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	list, err := store.ListSessions()
+	list, err := store.List()
 	if err != nil || len(list) != 1 {
 		t.Fatalf("ListSessions = %v, %v", list, err)
 	}
@@ -73,7 +73,7 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 		t.Fatalf("preview = %q, want %q", list[0].Preview, "hello world second line")
 	}
 
-	latest, err := store.LatestSessionID()
+	latest, err := store.LatestID()
 	if err != nil || latest != id1 {
 		t.Fatalf("LatestSessionID = %q, %v; want %q", latest, err, id1)
 	}
@@ -84,7 +84,7 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 	if err := store.Delete("missing"); err == nil {
 		t.Fatal("expected deleting missing session to fail")
 	}
-	if latest, err := store.LatestSessionID(); err != nil || latest != "" {
+	if latest, err := store.LatestID(); err != nil || latest != "" {
 		t.Fatalf("LatestSessionID after delete = %q, %v", latest, err)
 	}
 }
@@ -173,7 +173,7 @@ func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
 	if err != nil || resolved != id {
 		t.Fatalf("ResolveID = %q, %v", resolved, err)
 	}
-	list, err := store.ListSessions()
+	list, err := store.List()
 	if err != nil || len(list) != 1 || list[0].Title != "Build Debugging" || list[0].Cwd != "/repo/a" || list[0].TurnCount != 2 {
 		t.Fatalf("unexpected indexed summary: %+v err=%v", list, err)
 	}

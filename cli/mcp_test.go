@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	axlecfg "github.com/skoowoo/axle/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 func TestSaveMCPServerPersistsAllFields(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.toml")
-	err := saveMCPServerAt(p, mcpclient.ServerConfig{
+	err := axlecfg.SaveMCPServerAt(p, mcpclient.ServerConfig{
 		Name:                "docs",
 		Type:                "auto",
 		URL:                 "https://mcp.example.com",

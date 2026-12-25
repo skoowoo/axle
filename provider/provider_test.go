@@ -185,7 +185,7 @@ func TestAPIErrorClassification(t *testing.T) {
 	})
 
 	makeProv := func(caseName string) *provider.HTTPProvider {
-		return provider.NewHTTPProvider(provider.Spec{
+		return provider.NewHTTPProvider(provider.HTTPConfig{
 			ID:         "test",
 			BaseURL:    "https://api.example.test",
 			Headers:    map[string]string{"X-Case": caseName},

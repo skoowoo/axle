@@ -63,7 +63,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		}
 	}
 
-	pol, err := permission.NewRulePolicy(permission.New(permission.ModeSafe), storeDir,
+	pol, err := permission.NewRulePolicy(permission.NewModePolicy(permission.ModeSafe), storeDir,
 		permission.AllowTools("read_info", "notify"),
 		permission.AskTools("deploy requires human signoff", "deploy"),
 	)
@@ -107,11 +107,11 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run returned unexpected error on suspend: %v", err)
 	}
-	if res1.StopReason != "suspended" || res1.Suspended == nil {
+	if res1.StopReason != "suspended" || res1.PendingAction == nil {
 		t.Fatalf("expected suspended result, got %+v", res1)
 	}
-	if res1.Suspended.Kind != runtime.SuspendKindApproval || res1.Suspended.ToolCall.Name != "deploy" {
-		t.Fatalf("unexpected PendingAction: %+v", res1.Suspended)
+	if res1.PendingAction.Kind != runtime.SuspendKindApproval || res1.PendingAction.ToolCall.Name != "deploy" {
+		t.Fatalf("unexpected PendingAction: %+v", res1.PendingAction)
 	}
 	if readCalls.Load() != 1 || deployCalls.Load() != 0 || notifyCalls.Load() != 0 {
 		t.Fatalf("unexpected call counts before resume: read=%d deploy=%d notify=%d", readCalls.Load(), deployCalls.Load(), notifyCalls.Load())
@@ -151,7 +151,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 	}
 
 	pending, err := ag2.PendingAction(ctx, sid)
-	if err != nil || pending == nil || pending.Token != res1.Suspended.Token {
+	if err != nil || pending == nil || pending.Token != res1.PendingAction.Token {
 		t.Fatalf("Process 2 PendingAction mismatch: pending=%+v err=%v", pending, err)
 	}
 
@@ -235,7 +235,7 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(delTool),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -246,14 +246,14 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 		SessionID: "reject-sess",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("delete the staging db")},
 	})
-	if err != nil || res1.Suspended == nil {
+	if err != nil || res1.PendingAction == nil {
 		t.Fatalf("expected suspension, res=%+v err=%v", res1, err)
 	}
 
 	denied := false
 	res2, err := ag.Resume(ctx, runtime.ResumeInput{
 		SessionID:    "reject-sess",
-		Token:        res1.Suspended.Token,
+		Token:        res1.PendingAction.Token,
 		Approved:     &denied,
 		RejectReason: "wait until Monday",
 	})
@@ -294,7 +294,7 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ciTool),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -306,7 +306,7 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 		SessionID: "two-stage",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("run CI on main")},
 	})
-	if err != nil || res1.Suspended == nil || res1.Suspended.Kind != runtime.SuspendKindApproval {
+	if err != nil || res1.PendingAction == nil || res1.PendingAction.Kind != runtime.SuspendKindApproval {
 		t.Fatalf("stage 1 expected approval suspend, got res=%+v err=%v", res1, err)
 	}
 
@@ -314,23 +314,23 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 	approved := true
 	res2, err := ag.Resume(ctx, runtime.ResumeInput{
 		SessionID: "two-stage",
-		Token:     res1.Suspended.Token,
+		Token:     res1.PendingAction.Token,
 		Approved:  &approved,
 	})
-	if err != nil || res2.Suspended == nil || res2.Suspended.Kind != runtime.SuspendKindTool {
+	if err != nil || res2.PendingAction == nil || res2.PendingAction.Kind != runtime.SuspendKindTool {
 		t.Fatalf("stage 2 expected tool suspend, got res=%+v err=%v", res2, err)
 	}
-	if res2.Suspended.Token == res1.Suspended.Token {
+	if res2.PendingAction.Token == res1.PendingAction.Token {
 		t.Fatalf("expected fresh token for stage 2 suspension")
 	}
-	if res2.Suspended.Payload["jobId"] != "job-42" {
-		t.Fatalf("missing payload jobId: %+v", res2.Suspended.Payload)
+	if res2.PendingAction.Payload["jobId"] != "job-42" {
+		t.Fatalf("missing payload jobId: %+v", res2.PendingAction.Payload)
 	}
 
 	// Stage 3: webhook supplies tool output (omitting ToolCallID/Name to test auto-fill).
 	res3, err := ag.Resume(ctx, runtime.ResumeInput{
 		SessionID:  "two-stage",
-		Token:      res2.Suspended.Token,
+		Token:      res2.PendingAction.Token,
 		ToolResult: &runtime.ToolResult{Content: "CI green (38/38 tests passed)"},
 	})
 	if err != nil {
@@ -378,7 +378,7 @@ func TestCancelPendingUnblocksSessionForNewRuns(t *testing.T) {
 		SessionID: sid,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("start job")},
 	})
-	if err != nil || res1.Suspended == nil {
+	if err != nil || res1.PendingAction == nil {
 		t.Fatalf("expected suspend, res=%+v err=%v", res1, err)
 	}
 

@@ -12,17 +12,18 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func TestToolPanicRecoveryAndTimeout(t *testing.T) {
-	panicTool := runtime.NewFuncTool("boom", "panics", func(context.Context, struct{}) (string, error) {
+	panicTool := tool.NewFuncTool("boom", "panics", func(context.Context, struct{}) (string, error) {
 		panic("kaboom")
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
-	slowTool := runtime.NewFuncTool("slow", "hangs", func(ctx context.Context, _ struct{}) (string, error) {
+	slowTool := tool.NewFuncTool("slow", "hangs", func(ctx context.Context, _ struct{}) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -40,7 +41,7 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(panicTool, slowTool),
 		runtime.WithToolTimeout(30*time.Millisecond),
-		runtime.WithPermissionPolicy(permission.New(permission.ModeBypass)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -73,9 +74,9 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 }
 
 func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
-	failTool := runtime.NewFuncTool("broken", "always fails", func(context.Context, struct{}) (string, error) {
+	failTool := tool.NewFuncTool("broken", "always fails", func(context.Context, struct{}) (string, error) {
 		return "", errors.New("connection refused")
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
 	makeCall := func(id string) []runtime.ModelEvent {
 		return []runtime.ModelEvent{

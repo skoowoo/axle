@@ -96,11 +96,11 @@ func RunTyped[T any](ctx context.Context, ag *Agent, in RunInput, opts ...TypedO
 
 	runIn := in
 	runIn.ResponseFormat = rf
-	baseInstr := strings.TrimSpace(runIn.Instructions)
-	if baseInstr != "" {
-		runIn.Instructions = baseInstr + "\n\n" + schemaGuidance
+	baseReminder := strings.TrimSpace(runIn.Reminder)
+	if baseReminder != "" {
+		runIn.Reminder = baseReminder + "\n\n" + schemaGuidance
 	} else {
-		runIn.Instructions = schemaGuidance
+		runIn.Reminder = schemaGuidance
 	}
 
 	// If NoPersist was requested and retries > 0, use a temporary in-memory session across repair turns

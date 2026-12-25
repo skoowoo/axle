@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	axlecfg "github.com/skoowoo/axle/config"
 	"io"
 	"os"
 	"sort"
@@ -43,8 +44,8 @@ func newMCPListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Short:   "List configured MCP servers from config.toml",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg := LoadConfig()
-			servers := MergeMCPServers(cfg.MCPServers, nil)
+			cfg := axlecfg.Load()
+			servers := axlecfg.MergeMCPServers(cfg.MCPServers, nil)
 			if asJSON {
 				if servers == nil {
 					servers = []mcpclient.ServerConfig{}
@@ -124,7 +125,7 @@ func newMCPAddCmd() *cobra.Command {
 			default:
 				return fmt.Errorf("specify --url <url> or -- <command> [args...]")
 			}
-			if err := SaveMCPServer(sc); err != nil {
+			if err := axlecfg.SaveMCPServer(sc); err != nil {
 				return err
 			}
 			fmt.Fprintf(os.Stdout, "saved MCP server %s (%s)\n", sc.Name, sc.Type)
@@ -149,7 +150,7 @@ func newMCPRemoveCmd() *cobra.Command {
 		Short:   "Remove an MCP server from config.toml",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			removed, err := RemoveMCPServer(args[0])
+			removed, err := axlecfg.RemoveMCPServer(args[0])
 			if err != nil {
 				return err
 			}
@@ -236,7 +237,7 @@ func newMCPToolsCmd() *cobra.Command {
 			defer mgr.Close()
 
 			if asJSON {
-				tools := mgr.AllTools()
+				tools := mgr.RemoteTools()
 				specs := make([]runtime.ToolSpec, 0, len(tools))
 				for _, t := range tools {
 					specs = append(specs, t.Spec())
@@ -376,12 +377,12 @@ func newMCPPromptsCmd() *cobra.Command {
 }
 
 func loadFilteredMCPServers(mcpConfigJSON string, args []string) ([]mcpclient.ServerConfig, error) {
-	cfg := LoadConfig()
-	inline, err := ParseMCPConfigJSON(mcpConfigJSON)
+	cfg := axlecfg.Load()
+	inline, err := axlecfg.ParseMCPConfigJSON(mcpConfigJSON)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --mcp-config: %w", err)
 	}
-	servers := MergeMCPServers(cfg.MCPServers, inline)
+	servers := axlecfg.MergeMCPServers(cfg.MCPServers, inline)
 	if len(args) == 1 {
 		var filtered []mcpclient.ServerConfig
 		for _, sc := range servers {

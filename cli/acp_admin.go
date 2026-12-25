@@ -15,7 +15,7 @@ func (a acpSessionAdmin) ListSessions(_ context.Context, cwd string) ([]acp.Sess
 	if a.store == nil {
 		return nil, nil
 	}
-	list, err := a.store.ListSessions()
+	list, err := a.store.List()
 	if err != nil {
 		return nil, err
 	}

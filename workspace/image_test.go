@@ -1,11 +1,11 @@
-package runtime_test
+package workspace_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/workspace"
 )
 
 func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
@@ -20,7 +20,7 @@ func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blocks, err := runtime.ImageFileBlocks([]string{inside}, runtime.ImageFileOptions{Root: root})
+	blocks, err := workspace.ImageFileBlocks([]string{inside}, workspace.ImageFileOptions{Root: root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,10 +28,10 @@ func TestImageFileBlocksReadsAndEnforcesRoot(t *testing.T) {
 		t.Fatalf("unexpected blocks: %+v", blocks)
 	}
 
-	if _, err := runtime.ImageFileBlocks([]string{outside}, runtime.ImageFileOptions{Root: root}); err == nil {
+	if _, err := workspace.ImageFileBlocks([]string{outside}, workspace.ImageFileOptions{Root: root}); err == nil {
 		t.Fatal("expected outside-root image to fail")
 	}
-	skipped, err := runtime.ImageFileBlocks([]string{outside, inside}, runtime.ImageFileOptions{Root: root, SkipInvalid: true})
+	skipped, err := workspace.ImageFileBlocks([]string{outside, inside}, workspace.ImageFileOptions{Root: root, SkipInvalid: true})
 	if err != nil {
 		t.Fatal(err)
 	}

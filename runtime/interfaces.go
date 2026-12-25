@@ -91,24 +91,14 @@ type RetryPolicyFunc func(attempt int, err error) RetryDecision
 func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f(attempt, err) }
 
 type PromptState struct {
-	Cwd              string
-	ExtraAllowedDirs []string
-	PermissionMode   string // optional: "readonly", "safe", "bypass"
-	Instructions     string // static identity/business instructions (defaults to DefaultBaseInstructions)
-	ProjectContext   string
-	Skills           []SkillMeta
-	Tools            []ToolSpec
-	Meta             map[string]any
-}
-
-// PromptSections breaks the default StaticPrefix into individually customizable sections.
-// Call DefaultPromptSections(state), edit any field, and call Join() inside a custom PromptComposer.
-type PromptSections struct {
-	Instructions string // static identity & business instructions
-	Discipline   string // built-in workspace tool discipline (auto-derived from Tools)
-	Environment  string // workspace directory declaration (only when workspace tools are registered)
-	Project      string // project context (e.g. AGENTS.md / CLAUDE.md or custom source)
-	Skills       string // <skills> lazy-load index
+	Cwd                string
+	ExtraWritableDirs  []string
+	PermissionModeHint string // optional prompt hint: "readonly", "safe", "agsh", "bypass"
+	Instructions       string // static identity/business instructions
+	ProjectContext     string
+	Skills             []SkillMeta
+	Tools              []ToolSpec
+	Meta               map[string]any
 }
 
 type ProjectContextSource interface {
@@ -191,7 +181,14 @@ type Tool interface {
 	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
 }
 
-type ToolProvider interface {
+// Reserved runtime metadata keys injected into step metadata passed to ToolSource.Tools.
+const (
+	MetaKeySessionID           = "axle.session_id"
+	MetaKeyHasSkills           = "axle.has_skills"
+	MetaKeyHasCompactedHistory = "axle.has_compacted_history"
+)
+
+type ToolSource interface {
 	Tools(ctx context.Context, step int, meta map[string]any) ([]Tool, error)
 }
 
@@ -207,26 +204,26 @@ type OutputTruncatorFunc func(toolName, output string) string
 
 func (f OutputTruncatorFunc) Truncate(toolName, output string) string { return f(toolName, output) }
 
-type PermissionDecision string
+type PermissionAction string
 
 const (
-	PermissionAllow PermissionDecision = "allow"
-	PermissionDeny  PermissionDecision = "deny"
-	PermissionAsk   PermissionDecision = "ask"
+	PermissionAllow PermissionAction = "allow"
+	PermissionDeny  PermissionAction = "deny"
+	PermissionAsk   PermissionAction = "ask"
 )
 
-type PermissionVerdict struct {
-	Decision PermissionDecision
-	Reason   string
+type PermissionDecision struct {
+	Action PermissionAction
+	Reason string
 }
 
 type PermissionPolicy interface {
-	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error)
+	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
 }
 
-type PermissionPolicyFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error)
+type PermissionPolicyFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
 
-func (f PermissionPolicyFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionVerdict, error) {
+func (f PermissionPolicyFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 	return f(ctx, call, spec)
 }
 
@@ -336,6 +333,12 @@ type SkillResourceLister interface {
 	ListSkillResources(ctx context.Context, name string) ([]string, error)
 }
 
+// SkillMetaLookup is an optional SkillSource extension that returns cached metadata
+// for a skill by name without rescanning the underlying storage.
+type SkillMetaLookup interface {
+	LookupSkill(name string) (SkillMeta, bool)
+}
+
 type EventSink interface {
 	Emit(ev Event)
 }
@@ -344,7 +347,7 @@ type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
 
-// ContextState carries read-only context passed to ContextProvider.Provide.
+// ContextState carries read-only context passed to ContextSource.Provide.
 type ContextState struct {
 	SessionID string
 	Step      int
@@ -354,15 +357,15 @@ type ContextState struct {
 	Meta      map[string]any
 }
 
-// ContextProvider dynamically injects per-run or per-step context (such as recalled memories,
+// ContextSource dynamically injects per-run or per-step context (such as recalled memories,
 // user preferences, or live external state) as an ephemeral <system-reminder> at the tail
 // of the request messages so both StaticPrefix and prior conversation history stay cache-hot.
-type ContextProvider interface {
+type ContextSource interface {
 	Provide(ctx context.Context, state ContextState) (string, error)
 }
 
-type ContextProviderFunc func(ctx context.Context, state ContextState) (string, error)
+type ContextSourceFunc func(ctx context.Context, state ContextState) (string, error)
 
-func (f ContextProviderFunc) Provide(ctx context.Context, state ContextState) (string, error) {
+func (f ContextSourceFunc) Provide(ctx context.Context, state ContextState) (string, error) {
 	return f(ctx, state)
 }

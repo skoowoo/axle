@@ -83,7 +83,7 @@ func TestBuildRouterDefaultsToFirstRegisteredProviderAndSharesClient(t *testing.
 
 	ant := r.providers["anthropic"].(*HTTPProvider)
 	oc := r.providers["opencode-go"].(*HTTPProvider)
-	if ant.spec.HTTPClient == nil || ant.spec.HTTPClient != oc.spec.HTTPClient {
+	if ant.cfg.HTTPClient == nil || ant.cfg.HTTPClient != oc.cfg.HTTPClient {
 		t.Fatalf("expected providers built by BuildRouter to share one default http.Client")
 	}
 }

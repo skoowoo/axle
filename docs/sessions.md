@@ -7,7 +7,7 @@ Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理�
 3. **存储与大对象分离**：超长工具输出与图片自动外置到内容寻址 `blobs/<sha256>`，读取时只水合最近活跃窗口，长会话依然轻量。
 4. **三层上下文压缩（L1 + L2 + L3）**：先零成本折叠旧工具输出，再做通用 6 维度滚动 Checkpoint（保留近期完整尾窗），压缩后按需暴露只读工具 `recall_history` 精确回溯原文。
 
-> **与跨会话 Memory 的边界**：`session` 专注单个会话内的历史持久化、分支回滚与长程上下文连续性；跨会话长期记忆由宿主通过 `runtime.WithContextProvider`（见 [Prompt 管理](./prompts.md)）解耦注入，不在会话存储层耦合。
+> **与跨会话 Memory 的边界**：`session` 专注单个会话内的历史持久化、分支回滚与长程上下文连续性；跨会话长期记忆由宿主通过 `runtime.WithContextSources`（见 [Prompt 管理](./prompts.md)）解耦注入，不在会话存储层耦合。
 
 ---
 
@@ -48,7 +48,7 @@ Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理�
 
 ### 1.3 自愈索引、文件锁与崩溃修复
 
-- **`index.json` 自愈**：每次 `ListSessions` 会比对 `.jsonl` 文件的实际字节数与 `mtime`；若索引缺失、损坏或与磁盘不一致，自动重扫对应 `.jsonl` 重建索引并原子落盘（临时文件 + `rename`）。
+- **`index.json` 自愈**：每次 `List` 会比对 `.jsonl` 文件的实际字节数与 `mtime`；若索引缺失、损坏或与磁盘不一致，自动重扫对应 `.jsonl` 重建索引并原子落盘（临时文件 + `rename`）。
 - **并发与崩溃容错**：单会话读写受进程内互斥锁与跨进程文件锁保护；若进程异常崩溃导致最后一行写入截断，可调用 `JSONLStore.Repair`（或 `axle sessions repair <id>`）原子移除损坏行并重建索引。
 
 ---
@@ -108,7 +108,7 @@ Axle 在单会话变长时采用渐进式三层策略，尽量**推迟破坏性�
 
 ### 3.2 L2：滚动 Checkpoint + 尾窗保留（Rolling Compaction）
 
-当 L1 折叠后估算用量仍达到阈值（默认 `compact.ThresholdTrigger(0.80)`），或用户主动执行 `/compact`（`Agent.Compact`），或模型返回上下文溢出错误（被动兜底）时，执行 L2 压缩：
+当 L1 折叠后估算用量仍达到阈值（默认 `session.ThresholdTrigger(0.80)`），或用户主动执行 `/compact`（`Agent.Compact`），或模型返回上下文溢出错误（被动兜底）时，执行 L2 压缩：
 
 1. **尾窗保留（`KeepFrom`）**：
    `selectCompactTail` 从当前活跃窗口末尾沿 `RoleUser` 边界回溯，保留约 **1/6 上下文窗口**（无窗口配置时默认 16,000 tokens）的完整近期对话，避免刚讨论完的上下文被突然抹平。
@@ -118,7 +118,7 @@ Axle 在单会话变长时采用渐进式三层策略，尽量**推迟破坏性�
    ```text
    [上一版 Checkpoint] + [上一轮 KeepFrom 保留的尾窗] + [本轮新增并已老化的对话]
    ```
-   `compact.SummaryCompactor` 只对这段逻辑前缀做增量合并，既**不重复摘要已经压缩过的远古记录**，也**不遗漏上一轮的保留尾窗**；若输入超过 `MaxInputChars`，优先保住开头的 `[Previous checkpoint]`，只按 UTF-8 rune 边界裁剪中间过旧对话。
+   `session.SummaryCompactor` 只对这段逻辑前缀做增量合并，既**不重复摘要已经压缩过的远古记录**，也**不遗漏上一轮的保留尾窗**；若输入超过 `MaxInputChars`，优先保住开头的 `[Previous checkpoint]`，只按 UTF-8 rune 边界裁剪中间过旧对话。
 3. **通用 6 维度 Checkpoint 结构与淘汰规则**：
    针对 Axle“通用个人助理 + 强编码能力”定位，默认提示词采用 6 个固定维度（空章节省略，目标控制在 ~1200 tokens 内，默认 `MaxOutputTokens: 2048`）：
 
@@ -156,7 +156,7 @@ rt, err := harness.Open(ctx, harness.Config{
 	RouterConfig: routerCfg,
 	Cwd:          cwd,
 	SessionStore: store, // 或直接填 SessionDir: "/path/to/sessions"
-	Permission:   permission.ModeSafe,
+	PermissionMode: permission.ModeSafe,
 })
 if err != nil {
 	return err
@@ -183,7 +183,7 @@ raw, err := rt.Agent.LoadSession(ctx, res.SessionID)
 effective := runtime.EffectiveRecords(raw)
 ```
 
-> 使用 `harness.Open` 时，默认自动启用 `compact.ThresholdTrigger(0.80)` 与 `compact.SummaryCompactor`（使用当前 Router/Provider）。未设置 `SessionDir` / `SessionStore` 时，会话仅保存在进程内存中。
+> 使用 `harness.Open` 时，默认自动启用 `session.ThresholdTrigger(0.80)` 与 `session.SummaryCompactor`（使用当前 Router/Provider）。未设置 `SessionDir` / `SessionStore` 时，会话仅保存在进程内存中。
 
 ### 4.2 可替换的扩展接口
 
@@ -194,13 +194,13 @@ effective := runtime.EffectiveRecords(raw)
 | `runtime.SessionForker`（可选） | `session.JSONLStore.Fork` | 底层存储原生高效分叉（未实现时 `Agent.Fork` 自动降级为通用拷贝） |
 | `runtime.HistoryView` | `runtime.DefaultHistoryView` | 自定义消息裁剪、过滤旧思考块或适配特定模型格式 |
 | `runtime.TokenEstimator` | `runtime.DefaultTokenEstimator` | 接入精确 tokenizer 或厂商 `count_tokens` 接口 |
-| `runtime.CompactTrigger` | `compact.ThresholdTrigger(0.80)` | 按步数、字节数或空闲时机自定义压缩触发条件 |
-| `runtime.Compactor` | `compact.SummaryCompactor` | 指定更便宜的小模型做摘要、定制 Checkpoint 模板或纯代码规则压缩 |
+| `runtime.CompactTrigger` | `session.ThresholdTrigger(0.80)` | 按步数、字节数或空闲时机自定义压缩触发条件 |
+| `runtime.Compactor` | `session.SummaryCompactor` | 指定更便宜的小模型做摘要、定制 Checkpoint 模板或纯代码规则压缩 |
 
 ### 4.3 自定义压缩器示例（用便宜模型做摘要）
 
 ```go
-compactor := &compact.SummaryCompactor{
+compactor := &session.SummaryCompactor{
 	Provider:        router,
 	Model:           "deepseek/deepseek-flash", // 独立指定廉价高速模型做摘要
 	MaxInputChars:   120_000,
@@ -212,7 +212,7 @@ rt, err := harness.Open(ctx, harness.Config{
 	RouterConfig: routerCfg,
 	SessionDir:   sessionDir,
 	AgentOptions: []runtime.Option{
-		runtime.WithCompactTrigger(compact.ThresholdTrigger(0.75)),
+		runtime.WithCompactTrigger(session.ThresholdTrigger(0.75)),
 		runtime.WithCompactor(compactor),
 	},
 })

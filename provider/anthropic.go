@@ -14,7 +14,7 @@ func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 	if base == "" {
 		base = "https://api.anthropic.com"
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           "anthropic",
 		BaseURL:      base,
 		DefaultModel: "claude-sonnet-4-5",

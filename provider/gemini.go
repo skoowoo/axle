@@ -15,7 +15,7 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com/v1beta"
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           "google",
 		BaseURL:      base,
 		DefaultModel: "gemini-2.5-pro",

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	axlecfg "github.com/skoowoo/axle/config"
 	"os"
 	"strings"
 
@@ -23,7 +24,7 @@ func newConfigPathCmd() *cobra.Command {
 		Use:   "path",
 		Short: "Print config.toml file path",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			p, err := ConfigPath()
+			p, err := axlecfg.ConfigPath()
 			if err != nil {
 				return err
 			}
@@ -38,8 +39,8 @@ func newConfigShowCmd() *cobra.Command {
 		Use:   "show",
 		Short: "Show effective configuration (with API keys masked)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg := LoadConfig()
-			p, _ := ConfigPath()
+			cfg := axlecfg.Load()
+			p, _ := axlecfg.ConfigPath()
 			fmt.Fprintf(os.Stdout, "config_file:   %s\n", p)
 			fmt.Fprintf(os.Stdout, "data_dir:      %s\n", cfg.DataDir)
 			fmt.Fprintf(os.Stdout, "default_model: %s\n", cfg.DefaultModel)
@@ -53,7 +54,7 @@ func newConfigShowCmd() *cobra.Command {
 				fromEnv := bp.APIKeyEnv != "" && os.Getenv(bp.APIKeyEnv) != ""
 				printProviderLine(bp.ID, ep.APIKey, ep.BaseURL, fromEnv)
 			}
-			servers := MergeMCPServers(cfg.MCPServers, nil)
+			servers := axlecfg.MergeMCPServers(cfg.MCPServers, nil)
 			if len(servers) > 0 {
 				fmt.Fprintln(os.Stdout, "\nmcp_servers:")
 				for _, sc := range servers {
@@ -75,7 +76,7 @@ func newConfigSetModelCmd() *cobra.Command {
 		Short: "Persist default_model in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if err := SaveDefaultModel(args[0]); err != nil {
+			if err := axlecfg.SaveDefaultModel(args[0]); err != nil {
 				return err
 			}
 			fmt.Fprintf(os.Stdout, "default_model = %s\n", args[0])

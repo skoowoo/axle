@@ -1,4 +1,4 @@
-package env
+package workspace
 
 import (
 	"context"
@@ -237,9 +237,9 @@ func TestAgshExecBlocksGitHooksRedirect(t *testing.T) {
 	}
 }
 
-func TestDefaultAgshConfigAutonomyAndBoundaries(t *testing.T) {
+func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 	ws := t.TempDir()
-	fc := DefaultAgshConfig()
+	fc := DefaultAgshFileConfig()
 	exec, err := NewAgshExec(AgshConfig{
 		FileConfig: &fc,
 		DefaultCwd: ws,

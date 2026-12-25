@@ -1,6 +1,7 @@
 package cli
 
 import (
+	axlecfg "github.com/skoowoo/axle/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,7 @@ func TestSaveDefaultModelPreservesExistingConfig(t *testing.T) {
 	if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
 		t.Fatalf("write initial: %v", err)
 	}
-	if err := saveDefaultModelAt(p, "deepseek/deepseek-flash"); err != nil {
+	if err := axlecfg.SaveDefaultModelAt(p, "deepseek/deepseek-flash"); err != nil {
 		t.Fatalf("saveDefaultModelAt: %v", err)
 	}
 	got, err := os.ReadFile(p)
@@ -41,7 +42,7 @@ func TestLoadConfigDefaultsDeepSeekFlash(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("OPENCODE_API_KEY", "")
 	t.Setenv("AXLE_COMPAT_BASE_URL", "")
-	cfg := LoadConfig()
+	cfg := axlecfg.Load()
 	if cfg.DefaultModel != "deepseek/deepseek-flash" {
 		t.Fatalf("default model = %q, want deepseek/deepseek-flash", cfg.DefaultModel)
 	}
@@ -49,17 +50,17 @@ func TestLoadConfigDefaultsDeepSeekFlash(t *testing.T) {
 
 func TestSaveAndRemoveMCPServer(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.toml")
-	if err := saveDefaultModelAt(p, "deepseek/deepseek-flash"); err != nil {
+	if err := axlecfg.SaveDefaultModelAt(p, "deepseek/deepseek-flash"); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveMCPServerAt(p, mcpclient.ServerConfig{
+	if err := axlecfg.SaveMCPServerAt(p, mcpclient.ServerConfig{
 		Name: "docs",
 		Type: "http",
 		URL:  "https://mcp.example.com",
 	}); err != nil {
 		t.Fatalf("saveMCPServerAt: %v", err)
 	}
-	if err := saveMCPServerAt(p, mcpclient.ServerConfig{
+	if err := axlecfg.SaveMCPServerAt(p, mcpclient.ServerConfig{
 		Name:    "fs",
 		Type:    "stdio",
 		Command: "npx",
@@ -77,11 +78,11 @@ func TestSaveAndRemoveMCPServer(t *testing.T) {
 		t.Fatalf("unexpected config.toml:\n%s", text)
 	}
 
-	removed, err := removeMCPServerAt(p, "docs")
+	removed, err := axlecfg.RemoveMCPServerAt(p, "docs")
 	if err != nil || !removed {
 		t.Fatalf("removeMCPServerAt = %v, %v", removed, err)
 	}
-	removedAgain, err := removeMCPServerAt(p, "docs")
+	removedAgain, err := axlecfg.RemoveMCPServerAt(p, "docs")
 	if err != nil || removedAgain {
 		t.Fatalf("second remove = %v, %v", removedAgain, err)
 	}
@@ -96,7 +97,7 @@ func TestMergeMCPServersPrecedence(t *testing.T) {
 		{Name: "b", Type: "http", URL: "https://b.new"},
 		{Name: "c", Type: "http", URL: "https://c.new"},
 	}
-	merged := MergeMCPServers(base, overrides)
+	merged := axlecfg.MergeMCPServers(base, overrides)
 	if len(merged) != 3 {
 		t.Fatalf("len = %d, want 3", len(merged))
 	}

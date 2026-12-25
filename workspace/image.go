@@ -1,4 +1,4 @@
-package runtime
+package workspace
 
 import (
 	"encoding/base64"
@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/skoowoo/axle/runtime"
 )
 
 const DefaultMaxImageBytes = 10 << 20
@@ -20,25 +22,25 @@ type ImageFileOptions struct {
 }
 
 // ImageFileBlock reads one local image and returns a base64 image block.
-func ImageFileBlock(path string, opts ImageFileOptions) (ContentBlock, error) {
+func ImageFileBlock(path string, opts ImageFileOptions) (runtime.ContentBlock, error) {
 	blocks, err := ImageFileBlocks([]string{path}, opts)
 	if err != nil {
-		return ContentBlock{}, err
+		return runtime.ContentBlock{}, err
 	}
 	if len(blocks) == 0 {
-		return ContentBlock{}, fmt.Errorf("image %s was skipped", path)
+		return runtime.ContentBlock{}, fmt.Errorf("image %s was skipped", path)
 	}
 	return blocks[0], nil
 }
 
 // ImageFileBlocks reads local image files into base64 content blocks.
-func ImageFileBlocks(paths []string, opts ImageFileOptions) ([]ContentBlock, error) {
+func ImageFileBlocks(paths []string, opts ImageFileOptions) ([]runtime.ContentBlock, error) {
 	maxFile := opts.MaxFileBytes
 	if maxFile <= 0 {
 		maxFile = DefaultMaxImageBytes
 	}
 	var (
-		out   []ContentBlock
+		out   []runtime.ContentBlock
 		total int64
 	)
 	for _, raw := range paths {
@@ -64,10 +66,10 @@ func ImageFileBlocks(paths []string, opts ImageFileOptions) ([]ContentBlock, err
 	return out, nil
 }
 
-func readImageFile(path, root string, maxFile int64) (ContentBlock, int64, error) {
+func readImageFile(path, root string, maxFile int64) (runtime.ContentBlock, int64, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return ContentBlock{}, 0, fmt.Errorf("empty image path")
+		return runtime.ContentBlock{}, 0, fmt.Errorf("empty image path")
 	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -75,31 +77,31 @@ func readImageFile(path, root string, maxFile int64) (ContentBlock, int64, error
 	}
 	st, err := os.Stat(real)
 	if err != nil {
-		return ContentBlock{}, 0, err
+		return runtime.ContentBlock{}, 0, err
 	}
 	if st.IsDir() || !st.Mode().IsRegular() {
-		return ContentBlock{}, 0, fmt.Errorf("image %s is not a regular file", path)
+		return runtime.ContentBlock{}, 0, fmt.Errorf("image %s is not a regular file", path)
 	}
 	if root != "" {
 		if err := ensureInsideRoot(real, root); err != nil {
-			return ContentBlock{}, 0, err
+			return runtime.ContentBlock{}, 0, err
 		}
 	}
 	if st.Size() > maxFile {
-		return ContentBlock{}, 0, fmt.Errorf("image %s exceeds %d bytes", path, maxFile)
+		return runtime.ContentBlock{}, 0, fmt.Errorf("image %s exceeds %d bytes", path, maxFile)
 	}
 	data, err := os.ReadFile(real)
 	if err != nil {
-		return ContentBlock{}, 0, err
+		return runtime.ContentBlock{}, 0, err
 	}
 	mime := SniffImageMIME(data)
 	if mime == "" {
 		mime = mimeFromExt(real)
 	}
 	if mime == "" {
-		return ContentBlock{}, 0, fmt.Errorf("unsupported image format: %s", path)
+		return runtime.ContentBlock{}, 0, fmt.Errorf("unsupported image format: %s", path)
 	}
-	return ImageBase64Block(mime, base64.StdEncoding.EncodeToString(data)), int64(len(data)), nil
+	return runtime.ImageBase64Block(mime, base64.StdEncoding.EncodeToString(data)), int64(len(data)), nil
 }
 
 func ensureInsideRoot(path, root string) error {

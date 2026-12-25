@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -78,21 +79,21 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	}
 
 	cfg := SessionConfig{
-		SessionID:        sid,
-		Cwd:              cwd,
-		Model:            p.Meta.Model,
-		Reasoning:        runtime.ReasoningEffort(p.Meta.Reasoning),
-		PermissionMode:   permission.Mode(p.Meta.PermissionMode),
-		Instructions:     strings.TrimSpace(p.Meta.Instructions),
-		ExtraAllowedDirs: append([]string{}, p.AdditionalDirectories...),
-		SkillsDirs:       p.Meta.SkillsDirs,
-		MCPServers:       p.MCPServers,
-		ApprovalMode:     p.Meta.ApprovalMode,
+		SessionID:         sid,
+		Cwd:               cwd,
+		Model:             p.Meta.Model,
+		Reasoning:         runtime.ReasoningEffort(p.Meta.Reasoning),
+		PermissionMode:    permission.Mode(p.Meta.PermissionMode),
+		Instructions:      strings.TrimSpace(p.Meta.Instructions),
+		ExtraWritableDirs: append([]string{}, p.AdditionalDirectories...),
+		SkillsDirs:        p.Meta.SkillsDirs,
+		MCPServers:        p.MCPServers,
+		ApprovalMode:      p.Meta.ApprovalMode,
 	}
 	if cfg.PermissionMode == "" {
 		cfg.PermissionMode = permission.ModeSafe
 	}
-	cfg.ExtraAllowedDirs = append(cfg.ExtraAllowedDirs, p.Meta.ExtraAllowedDirs...)
+	cfg.ExtraWritableDirs = append(cfg.ExtraWritableDirs, p.Meta.ExtraAllowedDirs...)
 	if text := systemPromptText(p.SystemPrompt); text != "" {
 		cfg.Instructions = applySystemPrompt(p.SystemPrompt.Mode, text)
 	}
@@ -112,6 +113,10 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	cfg.RegisterMCP = func(fn func() []MCPServerInfo) {
 		mcpInspector = fn
 	}
+	var modeSetter func(permission.Mode) error
+	cfg.RegisterModeSetter = func(fn func(permission.Mode) error) {
+		modeSetter = fn
+	}
 
 	ag, cleanup, err := s.factory(ctx, cfg)
 	if err != nil {
@@ -123,7 +128,13 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if prev, ok := s.sessions[sid]; ok {
 		s.closeSessionLocked(prev)
 	}
-	s.sessions[sid] = &activeSession{cfg: cfg, ag: ag, cleanup: cleanup, mcpInspector: mcpInspector}
+	s.sessions[sid] = &activeSession{
+		cfg:          cfg,
+		ag:           ag,
+		cleanup:      cleanup,
+		mcpInspector: mcpInspector,
+		modeSetter:   modeSetter,
+	}
 	s.sessMu.Unlock()
 
 	if kind == sessionLoad {
@@ -179,7 +190,7 @@ func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
 		s.sessMu.Lock()
 		for id, sess := range s.sessions {
 			sess.mu.Lock()
-			infos = append(infos, SessionInfo{SessionID: id, Cwd: sess.cfg.Cwd, AdditionalDirectories: sess.cfg.ExtraAllowedDirs})
+			infos = append(infos, SessionInfo{SessionID: id, Cwd: sess.cfg.Cwd, AdditionalDirectories: sess.cfg.ExtraWritableDirs})
 			sess.mu.Unlock()
 		}
 		s.sessMu.Unlock()
@@ -324,15 +335,25 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 	sess.cfg.Reasoning = cfg.Reasoning
 	sess.cfg.PermissionMode = cfg.PermissionMode
 	ag := sess.ag
+	setter := sess.modeSetter
 	sess.mu.Unlock()
-	if ag != nil && cfg.PermissionMode != "" {
-		ag.SetPermissionPolicy(permission.New(cfg.PermissionMode))
+	if cfg.PermissionMode != "" {
+		if setter != nil {
+			if err := setter(cfg.PermissionMode); err != nil {
+				s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+				return
+			}
+		} else if ag != nil {
+			ag.SetPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode))
+			ag.SetPermissionModeHint(string(cfg.PermissionMode))
+		}
 	}
 	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(context.Background(), cfg)}, nil)
 }
 
 func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
-	switch permission.Mode(modeID) {
+	mode := permission.Mode(modeID)
+	switch mode {
 	case permission.ModeBypass, permission.ModeSafe, permission.ModeReadOnly:
 	default:
 		return &rpcError{Code: -32602, Message: "unknown mode: " + modeID}
@@ -342,11 +363,19 @@ func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
 		return &rpcError{Code: -32004, Message: "unknown session"}
 	}
 	sess.mu.Lock()
-	sess.cfg.PermissionMode = permission.Mode(modeID)
+	sess.cfg.PermissionMode = mode
 	ag := sess.ag
+	setter := sess.modeSetter
 	sess.mu.Unlock()
+	if setter != nil {
+		if err := setter(mode); err != nil {
+			return &rpcError{Code: -32602, Message: err.Error()}
+		}
+		return nil
+	}
 	if ag != nil {
-		ag.SetPermissionPolicy(permission.New(permission.Mode(modeID)))
+		ag.SetPermissionPolicy(permission.NewModePolicy(mode))
+		ag.SetPermissionModeHint(string(mode))
 	}
 	return nil
 }
@@ -389,5 +418,5 @@ func applySystemPrompt(mode, text string) string {
 	if mode == "override" {
 		return text
 	}
-	return strings.TrimSpace(runtime.DefaultBaseInstructions + "\n\n" + text)
+	return strings.TrimSpace(prompt.DefaultBaseInstructions + "\n\n" + text)
 }

@@ -12,6 +12,38 @@
 - **长程会话与分层压缩**：线性追加 JSONL + 内容寻址 `blobs/` + 自愈索引，支持无损回滚（Rewind）、独立分叉（Fork）与 L1/L2/L3 渐进压缩及历史回溯。
 - **自带参考宿主**：交互式终端（TUI）、脚本单次执行模式（`-p`）、标准 ACP（JSON-RPC 2.0）Server。
 
+## 架构概览
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│ Surfaces                                                        │
+│   CLI · TUI · ACP · Go SDK                                      │
+└────────────────────────────────┬────────────────────────────────┘
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Harness                                                         │
+└────────────────────────────────┬────────────────────────────────┘
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Core Runtime                                                    │
+│   Agent Loop · Events · Interceptors                            │
+└─────────┬──────────────────────┬──────────────────────┬─────────┘
+          │                      │                      │
+          ▼                      ▼                      ▼
+┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
+│ Capabilities      │  │ Safety            │  │ Context           │
+│   LLM Providers   │  │   Permission      │  │   Prompt          │
+│   Tools           │  │   FS / Exec       │  │   Session         │
+│   MCP             │  │   agsh            │  │                   │
+│   Skills          │  │                   │  │                   │
+└───────────────────┘  └───────────────────┘  └───────────────────┘
+```
+
+- `runtime/` 是零 UI/CLI 依赖的纯编排内核，`harness/` 将其与默认实现装配为可嵌入 SDK，`cli/`、`tui/`、`acp/` 仅作为参考宿主隔离本地配置与目录扫描。
+- 文件类内置工具（`read`/`glob`/`grep`/`edit`/`write`）基于 `workspace.FS` 原生执行，`bash` 工具运行在 `agsh/` 沙箱解释器中，两者通过 `agsh.PathGuard` 与 `permission/` 共享同一套安全边界。
+
 ## 作为 Go SDK 嵌入
 
 ```go
@@ -29,13 +61,13 @@ import (
 )
 
 func main() {
-	rt, err := harness.Open(context.Background(), harness.Config{
+	h, err := harness.Open(context.Background(), harness.Config{
 		RouterConfig: provider.RouterConfig{
 			DefaultModel: "deepseek/deepseek-flash",
 			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
-		Cwd:        ".",
-		Permission: permission.ModeBypass,
+		Cwd:            ".",
+		PermissionMode: permission.ModeBypass,
 		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
@@ -45,9 +77,9 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	defer rt.Close()
+	defer h.Close()
 
-	_, err = rt.Agent.Run(context.Background(), runtime.RunInput{
+	_, err = h.Agent.Run(context.Background(), runtime.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("你好，用一句话介绍你自己")},
 	})
 	if err != nil {

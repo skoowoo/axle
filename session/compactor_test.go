@@ -1,4 +1,4 @@
-package compact_test
+package session_test
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/compact"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
 )
 
 type mockCompactProvider struct {
@@ -46,7 +46,7 @@ func (s *compactStream) Close() error { return nil }
 
 func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 	prov := &mockCompactProvider{}
-	comp := &compact.SummaryCompactor{
+	comp := &session.SummaryCompactor{
 		Provider:      prov,
 		MaxInputChars: 200,
 	}
@@ -99,7 +99,7 @@ func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 
 func TestRollingCompactionPreservesPreviousKeptTailAndSkipsAncientTurns(t *testing.T) {
 	prov := &mockCompactProvider{}
-	comp := &compact.SummaryCompactor{Provider: prov}
+	comp := &session.SummaryCompactor{Provider: prov}
 
 	// Simulate physical JSONL log after Compact #1 (which kept u2 verbatim via KeepFrom="u2"):
 	//   u1 (already compacted) -> u2 (kept tail) -> Compact#1(KeepFrom="u2") -> u3 (new turn)
@@ -149,7 +149,7 @@ func TestRollingCompactionPreservesPreviousKeptTailAndSkipsAncientTurns(t *testi
 
 func TestRollingCompactionPreservesPreviousCheckpointWhenOverInputBudget(t *testing.T) {
 	prov := &mockCompactProvider{}
-	comp := &compact.SummaryCompactor{
+	comp := &session.SummaryCompactor{
 		Provider:      prov,
 		MaxInputChars: 300,
 	}

@@ -24,7 +24,7 @@
 
 ## 2. 注册自定义 Go 工具（推荐 `NewFuncTool`）
 
-用泛型函数 `runtime.NewFuncTool` 几行代码就能注册强类型工具，JSON Schema 生成与参数反序列化会自动完成：
+用泛型函数 `tool.NewFuncTool` 几行代码就能注册强类型工具，JSON Schema 生成与参数反序列化会自动完成：
 
 ```go
 type WeatherIn struct {
@@ -32,13 +32,13 @@ type WeatherIn struct {
     Unit string `json:"unit,omitempty" jsonschema:"celsius or fahrenheit"`
 }
 
-weatherTool := runtime.NewFuncTool(
+weatherTool := tool.NewFuncTool(
     "get_weather",
     "Get current weather for a city",
     func(ctx context.Context, in WeatherIn) (string, error) {
         return fmt.Sprintf("%s: 22°C, sunny", in.City), nil
     },
-    runtime.FuncToolReadOnly(), // 标记为只读（允许并发，且在 safe 模式下免审批）
+    tool.FuncToolReadOnly(), // 标记为只读（允许并发，且在 safe 模式下免审批）
 )
 
 ag, _ := runtime.New(
@@ -65,11 +65,11 @@ ag, _ := runtime.New(
 
 ---
 
-## 4. 动态工具（`ToolProvider`）与 MCP
+## 4. 动态工具（`ToolSource`）与 MCP
 
 ### 按步动态决定可用工具
 
-实现 `runtime.ToolProvider` 可以根据当前步数 `step` 或业务元数据 `meta` 动态返回工具集：
+实现 `runtime.ToolSource` 可以根据当前步数 `step` 或业务元数据 `meta` 动态返回工具集：
 
 ```go
 type StageTools struct{}
@@ -98,7 +98,7 @@ defer mgr.Close()
 
 ag, _ := runtime.New(
     runtime.WithProvider(router),
-    runtime.WithToolProvider(mgr),
+    runtime.WithToolSources(mgr),
     // 如需让模型直接读取 MCP Resources 或 Prompts，可按需追加：
     // runtime.WithTools(mgr.ResourceTools()...),
     // runtime.WithTools(mgr.PromptTools()...),
@@ -109,6 +109,6 @@ ag, _ := runtime.New(
 
 ## 5. 拦截器、权限与输出截断
 
-- **工具拦截器**：`runtime.WithToolInterceptor(mw)` 像 HTTP 中间件一样包裹工具执行，适合做审计日志、耗时统计、参数改写或错误包装。
-- **权限与审批**：`runtime.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `runtime.WithApprover(...)` 处理。默认策略 `runtime.DefaultPermissionPolicy` 会自动放行只读工具、拒绝非只读工具；可通过 `permission.New(...)` 或声明式 `permission.NewRulePolicy(...)` 按需配置。
+- **工具拦截器**：`runtime.WithToolInterceptors(mw)` 像 HTTP 中间件一样包裹工具执行，适合做审计日志、耗时统计、参数改写或错误包装。
+- **权限与审批**：`runtime.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `runtime.WithApprover(...)` 处理。默认策略 `runtime.DefaultPermissionPolicy` 会自动放行只读工具、对非只读工具要求审批；可通过 `permission.NewModePolicy(...)` 或声明式 `permission.NewRulePolicy(...)` 按需配置。
 - **输出截断**：`runtime.WithOutputTruncator(...)` 限制超长工具输出，防止撑爆上下文；默认 `runtime.DefaultOutputTruncator` 按 32KB 保留首尾截断。

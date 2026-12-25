@@ -366,7 +366,7 @@ func (s *JSONLStore) ResolveID(prefix string) (string, error) {
 	}
 	s.mu.Unlock()
 
-	list, err := s.ListSessions()
+	list, err := s.List()
 	if err != nil {
 		return "", err
 	}
@@ -445,7 +445,7 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	return dropped, nil
 }
 
-type SessionSummary struct {
+type Summary struct {
 	ID         string              `json:"id"`
 	Title      string              `json:"title,omitempty"`
 	Cwd        string              `json:"cwd,omitempty"`
@@ -458,7 +458,7 @@ type SessionSummary struct {
 }
 
 // DisplayTitle returns the user-assigned Title when present, falling back to the first user message preview.
-func (sum SessionSummary) DisplayTitle() string {
+func (sum Summary) DisplayTitle() string {
 	if strings.TrimSpace(sum.Title) != "" {
 		return sum.Title
 	}
@@ -485,8 +485,8 @@ func (s *JSONLStore) Delete(sessionID string) error {
 	return nil
 }
 
-func (s *JSONLStore) LatestSessionID() (string, error) {
-	list, err := s.ListSessions()
+func (s *JSONLStore) LatestID() (string, error) {
+	list, err := s.List()
 	if err != nil {
 		return "", err
 	}
@@ -496,7 +496,7 @@ func (s *JSONLStore) LatestSessionID() (string, error) {
 	return list[0].ID, nil
 }
 
-func (s *JSONLStore) ListSessions() ([]SessionSummary, error) {
+func (s *JSONLStore) List() ([]Summary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -507,7 +507,7 @@ func (s *JSONLStore) ListSessions() ([]SessionSummary, error) {
 	doc := s.loadIndexUnlocked()
 	dirty := false
 	present := make(map[string]struct{}, len(entries))
-	out := make([]SessionSummary, 0, len(entries))
+	out := make([]Summary, 0, len(entries))
 
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {

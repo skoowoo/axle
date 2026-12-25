@@ -36,8 +36,8 @@ func isValidBlobRef(ref string) bool {
 	return true
 }
 
-// PutBlob writes data into the content-addressed blob store and returns its SHA-256 ref.
-func (s *JSONLStore) PutBlob(data []byte) (string, error) {
+// WriteBlob writes data into the content-addressed blob store and returns its SHA-256 ref.
+func (s *JSONLStore) WriteBlob(data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	ref := hex.EncodeToString(sum[:])
 	dir := s.blobsDir()
@@ -110,7 +110,7 @@ func (s *JSONLStore) externalizeBlock(b runtime.ContentBlock) (runtime.ContentBl
 	switch b.Type {
 	case runtime.BlockImage:
 		if b.ImageData != "" {
-			ref, err := s.PutBlob([]byte(b.ImageData))
+			ref, err := s.WriteBlob([]byte(b.ImageData))
 			if err != nil {
 				return b, err
 			}
@@ -121,7 +121,7 @@ func (s *JSONLStore) externalizeBlock(b runtime.ContentBlock) (runtime.ContentBl
 		if b.ToolResult != nil {
 			tr := *b.ToolResult
 			if len(tr.Content) > blobOffloadThreshold && tr.BlobRef == "" {
-				ref, err := s.PutBlob([]byte(tr.Content))
+				ref, err := s.WriteBlob([]byte(tr.Content))
 				if err != nil {
 					return b, err
 				}

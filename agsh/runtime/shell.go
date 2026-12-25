@@ -80,7 +80,7 @@ type Shell struct {
 	networkMode    sandbox.NetworkMode
 	denyTempWrite  bool
 	denyCacheWrite bool
-	envScrubber    *sandbox.EnvScrubber
+	envFilter      *sandbox.EnvFilter
 	builtins       *builtin.Registry
 	audit          audit.Sink
 
@@ -131,9 +131,9 @@ func New(cfg Config) (*Shell, error) {
 	}
 	sbName := sb.Capabilities().Name
 
-	var scrubber *sandbox.EnvScrubber
+	var envFilter *sandbox.EnvFilter
 	if cfg.Env.DenySensitive || len(cfg.Env.Deny) > 0 {
-		scrubber = sandbox.NewEnvFilter(cfg.Env.DenySensitive, cfg.Env.Allow, cfg.Env.Deny)
+		envFilter = sandbox.NewEnvFilter(cfg.Env.DenySensitive, cfg.Env.Allow, cfg.Env.Deny)
 	}
 
 	aud := cfg.Audit
@@ -156,7 +156,7 @@ func New(cfg Config) (*Shell, error) {
 		networkMode:    cfg.Sandbox.Network,
 		denyTempWrite:  cfg.Sandbox.DenyTempWrite,
 		denyCacheWrite: cfg.Sandbox.DenyCacheWrite,
-		envScrubber:    scrubber,
+		envFilter:      envFilter,
 		builtins:       cfg.Builtins,
 		audit:          aud,
 		outCfg:         cfg.Output,

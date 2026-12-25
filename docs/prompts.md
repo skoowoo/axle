@@ -9,21 +9,21 @@ Axle 把发给模型的指令分成两类，分别放在不同位置，目的是
 
 ## 1. 静态 System Prompt 的 5 个段落
 
-默认组装器 `runtime.DefaultPromptComposer` 会调用 `runtime.DefaultPromptSections(state)`，按稳定度从高到低依次拼出 5 个**彼此独立**的段落，全部放入 `StaticPrefix`（哪一项有配置就生成哪一段，互不依赖）：
+默认组装器 `prompt.DefaultComposer`（由 `harness.Open` 自动注入）会调用 `prompt.DefaultSections(state)`，按稳定度从高到低依次拼出 5 个**彼此独立**的段落，全部放入 `StaticPrefix`（哪一项有配置就生成哪一段，互不依赖）：
 
-| 顺序 | 段落（`PromptSections` 字段） | 决定因素 | 说明 |
+| 顺序 | 段落（`prompt.Sections` 字段） | 决定因素 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 1 | `Instructions` | `WithInstructions` | 角色与静态业务指令（默认 `runtime.DefaultBaseInstructions`） |
+| 1 | `Instructions` | `WithInstructions` | 角色与静态业务指令（默认 `prompt.DefaultBaseInstructions`） |
 | 2 | `Discipline` | 已注册的内置工作区工具 | 按已注册的 `read`/`glob`/`grep`/`edit`/`write`/`bash` 生成 `<workspace_discipline>`；未注册则为空 |
-| 3 | `Environment` | `WithCwd` / `WithExtraAllowedDirs` | 生成 `<environment>` 声明工作目录与额外目录；未配置目录则为空 |
+| 3 | `Environment` | `WithCwd` / `WithExtraWritableDirs` | 生成 `<environment>` 声明工作目录与额外目录；未配置目录则为空 |
 | 4 | `Project` | `WithProjectContext` | 项目级上下文（默认在设置了 `Cwd` 时读取 `AGENTS.md` 或 `CLAUDE.md`）；传 `WithProjectContext(nil)` 可关闭 |
-| 5 | `Skills` | `WithSkillSource` | 生成 `<available_skills>` 列出可用技能名称、简介与兼容性，按需通过 `load_skill`（或 `read`）加载完整 `SKILL.md`；未配置则为空 |
+| 5 | `Skills` | `WithSkillSources` | 生成 `<available_skills>` 列出可用技能名称、简介与兼容性，按需通过 `load_skill`（或 `read`）加载完整 `SKILL.md`；未配置则为空 |
 
 ### 为什么动态上下文不写进 System Prompt？
 
 大模型的前缀缓存按 `Tools → System → 历史消息` 的顺序匹配。如果每轮都在 System Prompt 里塞入不同的时间或记忆召回，排在后面的整段历史消息缓存都会全部失效。
 
-因此 Axle 默认将 `RunInput.Instructions`（单轮临时要求）和 `WithContextProvider`（动态记忆/RAG）合并为 `<system-reminder>`，只在发请求时临时挂在消息列表最后：
+因此 Axle 默认将 `RunInput.Reminder`（单轮临时要求）和 `WithContextSources`（动态记忆/RAG）合并为 `<system-reminder>`，只在发请求时临时挂在消息列表最后：
 - **不写入会话存储**，下一轮不会残留过期提醒；
 - **保护缓存前缀**：前面的 `Tools + System + 历史消息` 保持字节级一致（Anthropic 也会自动把消息缓存断点打在 `<system-reminder>` 之前）。
 
@@ -50,16 +50,16 @@ ag, _ := runtime.New(
 // 动态记忆 / RAG / 实时状态（自动作为临时 <system-reminder> 挂在请求末尾）
 ag, _ := runtime.New(
     runtime.WithProvider(router),
-    runtime.WithContextProvider(runtime.ContextProviderFunc(func(ctx context.Context, st runtime.ContextState) (string, error) {
+    runtime.WithContextSources(runtime.ContextSourceFunc(func(ctx context.Context, st runtime.ContextState) (string, error) {
         return "<memory>\n用户偏好简洁中文回答。\n</memory>", nil
     })),
 )
 
 // 单轮临时要求（仅本轮生效，不落盘，不改变 System Prompt）
 _, err := ag.Run(ctx, runtime.RunInput{
-    SessionID:    sid,
-    Blocks:       []runtime.ContentBlock{runtime.TextBlock("检查当前变更")},
-    Instructions: "本轮回答控制在 3 条以内。",
+    SessionID: sid,
+    Blocks:    []runtime.ContentBlock{runtime.TextBlock("检查当前变更")},
+    Reminder:  "本轮回答控制在 3 条以内。",
 })
 ```
 
@@ -75,13 +75,13 @@ runtime.WithProjectContext(runtime.ProjectContextFunc(func(ctx context.Context, 
 }))
 ```
 
-### 方式 D：单独修改或关闭某一段（`DefaultPromptSections`）
+### 方式 D：单独修改或关闭某一段（`prompt.DefaultSections`）
 
 不需要重写整套组装逻辑，拿到默认 5 个段落后直接改写或清空其中任意一段即可：
 
 ```go
 runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-    sec := runtime.DefaultPromptSections(s)
+    sec := prompt.DefaultSections(s)
     sec.Discipline = "" // 仅关闭内置工具使用规范，其余段落保持不变
     return runtime.SystemPrompt{
         StaticPrefix: sec.Join(),
@@ -100,9 +100,11 @@ runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s 
 Skills 用来存放“只有特定任务才用得到”的操作指南和脚本，避免把所有说明一次性塞进 System Prompt：
 
 ```go
-runtime.WithSkillSource(
-    skills.NewDirSource(".agents/skills", "/path/to/shared/skills"),
-)
+src := skill.NewDirSource(".agents/skills", "/path/to/shared/skills")
+// 若使用 harness.Open，只需传入 SkillSource，会自动注册 load_skill 工具；
+// 直接使用底层 runtime.New 时，同时注册 skill.NewToolSource(src) 即可按需暴露 load_skill：
+runtime.WithSkillSources(src),
+runtime.WithToolSources(skill.NewToolSource(src)),
 ```
 
-启动时只把每个 `SKILL.md` 的 `name`、`description`（及可选 `compatibility`）写进 `<available_skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取剥离 frontmatter 后的完整正文和配套文件。也可以用 `skills.NewFSSource(embedFS, "skills")`、`skills.NewStaticSource(...)` 或宿主已筛选好的 `skills.NewPathSource(...)` 加载，无需让 Axle 自己扫描技能目录。
+启动时只把每个 `SKILL.md` 的 `name`、`description`（及可选 `compatibility`）写进 `<available_skills>` 目录；任务命中时，模型再通过 `load_skill`（或 `read`）按需读取剥离 frontmatter 后的完整正文和配套文件。也可以用 `skill.NewFSSource(embedFS, "skills")`、`skill.NewStaticSource(...)` 或宿主已筛选好的 `skill.NewPathSource(...)` 加载，无需让 Axle 自己扫描技能目录。

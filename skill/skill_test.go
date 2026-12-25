@@ -1,4 +1,4 @@
-package skills_test
+package skill_test
 
 import (
 	"context"
@@ -10,8 +10,9 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/skills"
+	"github.com/skoowoo/axle/skill"
 )
 
 func TestDirSourceFrontmatterMultilineAndFields(t *testing.T) {
@@ -44,7 +45,7 @@ Always run health checks.
 		t.Fatal(err)
 	}
 
-	src := skills.NewDirSource(dir)
+	src := skill.NewDirSource(dir)
 	list, err := src.List(context.Background())
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -109,7 +110,7 @@ func TestDirSourceFollowsSymlinksAndHandlesCycles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := skills.NewDirSource(scanRoot)
+	src := skill.NewDirSource(scanRoot)
 	list, err := src.List(context.Background())
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -129,7 +130,7 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 		},
 	}
 
-	fsSrc := skills.NewFSSource(mem, "skills")
+	fsSrc := skill.NewFSSource(mem, "skills")
 	list, err := fsSrc.List(context.Background())
 	if err != nil || len(list) != 1 || list[0].Name != "triage" {
 		t.Fatalf("FSSource List = %+v, err=%v", list, err)
@@ -146,7 +147,7 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 	}
 
 	// Verify agent automatically exposes load_skill without any disk read tool.
-	staticSrc := skills.NewStaticSource(skills.StaticSkill{
+	staticSrc := skill.NewStaticSource(skill.StaticSkill{
 		Name:        "briefing",
 		Description: "Generate daily executive briefing",
 		Content:     "Use 3 bullets max.",
@@ -168,7 +169,9 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
-		runtime.WithSkillSource(staticSrc),
+		runtime.WithPromptComposer(prompt.NewComposer()),
+		runtime.WithSkillSources(staticSrc),
+		runtime.WithToolSources(skill.NewToolSource(staticSrc)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -205,17 +208,17 @@ func TestSkillValidationAndSpecCompliance(t *testing.T) {
 		Compatibility: "Requires kubectl",
 		Path:          "/tmp/skills/deploy-app/SKILL.md",
 	}
-	if issues := skills.Validate(valid); len(issues) != 0 {
+	if issues := skill.Validate(valid); len(issues) != 0 {
 		t.Fatalf("expected valid skill, got issues: %+v", issues)
 	}
 
 	invalid := runtime.SkillMeta{
 		Name:          "Deploy--App",
 		Description:   "",
-		Compatibility: strings.Repeat("x", skills.MaxCompatibilityLength+1),
+		Compatibility: strings.Repeat("x", skill.MaxCompatibilityLength+1),
 		Path:          "/tmp/skills/other-dir/SKILL.md",
 	}
-	issues := skills.Validate(invalid)
+	issues := skill.Validate(invalid)
 	if len(issues) < 3 {
 		t.Fatalf("expected multiple validation issues, got %+v", issues)
 	}
@@ -244,7 +247,7 @@ func TestDirSourceSkipsMissingDescriptionAndStopsAtSkillRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := skills.NewDirSource(dir)
+	src := skill.NewDirSource(dir)
 	list, err := src.List(context.Background())
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -255,14 +258,14 @@ func TestDirSourceSkipsMissingDescriptionAndStopsAtSkillRoot(t *testing.T) {
 }
 
 func TestStaticSourceDedupeNormalizeAndErrSkillNotFound(t *testing.T) {
-	src := skills.NewStaticSource(
-		skills.StaticSkill{
+	src := skill.NewStaticSource(
+		skill.StaticSkill{
 			Name:        "alpha",
 			Description: "first",
 			Content:     "---\nname: alpha\ndescription: first\n---\n# Alpha Body\n",
 			Resources:   map[string]string{"./references/a.md": "ref-a"},
 		},
-		skills.StaticSkill{
+		skill.StaticSkill{
 			Name:        "alpha",
 			Description: "duplicate ignored",
 			Content:     "dup",
@@ -287,7 +290,7 @@ func TestStaticSourceDedupeNormalizeAndErrSkillNotFound(t *testing.T) {
 
 func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 	// 1. Empty DirSource must NOT expose load_skill tool to the model.
-	emptySrc := skills.NewDirSource(t.TempDir())
+	emptySrc := skill.NewDirSource(t.TempDir())
 	prov1 := &skillScriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{
@@ -299,7 +302,8 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 	ag1, err := runtime.New(
 		runtime.WithProvider(prov1),
 		runtime.WithProjectContext(nil),
-		runtime.WithSkillSource(emptySrc),
+		runtime.WithSkillSources(emptySrc),
+		runtime.WithToolSources(skill.NewToolSource(emptySrc)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -316,14 +320,14 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 	}
 
 	// 2. Multi-source load_skill: strip frontmatter, include companion files, and don't mask resource errors.
-	srcA := skills.NewStaticSource(skills.StaticSkill{
+	srcA := skill.NewStaticSource(skill.StaticSkill{
 		Name:         "deploy",
 		Description:  "Deploy service",
 		AllowedTools: []string{"read", "bash"},
 		Content:      "---\nname: deploy\ndescription: Deploy service\n---\nRun ./deploy.sh\n",
 		Resources:    map[string]string{"references/checklist.md": "check"},
 	})
-	srcB := skills.NewStaticSource(skills.StaticSkill{
+	srcB := skill.NewStaticSource(skill.StaticSkill{
 		Name:        "other",
 		Description: "Other skill",
 		Content:     "other body",
@@ -348,7 +352,8 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 	ag2, err := runtime.New(
 		runtime.WithProvider(prov2),
 		runtime.WithProjectContext(nil),
-		runtime.WithSkillSource(srcA, srcB),
+		runtime.WithSkillSources(srcA, srcB),
+		runtime.WithToolSources(skill.NewToolSource(srcA, srcB)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -410,7 +415,7 @@ func TestDirSourceValidateCatchesBrokenAndInvalidSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := skills.NewDirSource(dir)
+	src := skill.NewDirSource(dir)
 	listed, err := src.List(context.Background())
 	if err != nil || len(listed) != 1 || listed[0].Name != "valid-skill" {
 		t.Fatalf("List should return only valid-skill, got %+v err=%v", listed, err)
@@ -420,7 +425,7 @@ func TestDirSourceValidateCatchesBrokenAndInvalidSkills(t *testing.T) {
 	if len(results) != 3 {
 		t.Fatalf("Validate should inspect all 3 SKILL.md files including broken ones, got %+v", results)
 	}
-	byName := map[string]skills.ValidationResult{}
+	byName := map[string]skill.ValidationResult{}
 	for _, r := range results {
 		byName[r.Name] = r
 	}

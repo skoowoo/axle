@@ -9,7 +9,6 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/uuid"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
@@ -198,11 +197,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.println(a.theme.Muted.Render(msg.Text))
 
 	case agentEventMsg:
-		var pol agsh.PolicyEngine
-		if a.cfg.Bridge != nil {
-			pol = a.cfg.Bridge.PolicyEngine()
-		}
-		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, pol, a.theme, a.width); line != "" {
+		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.cfg.Bridge.IsReadOnlyTool, a.theme, a.width); line != "" {
 			return a, a.println(line)
 		}
 		return a, nil
@@ -706,7 +701,7 @@ func (a *App) openModelPicker() tea.Cmd {
 	return nil
 }
 
-func (a *App) openSessionPicker(sessions []session.SessionSummary) {
+func (a *App) openSessionPicker(sessions []session.Summary) {
 	items := make([]PickerItem, 0, len(sessions))
 	for _, s := range sessions {
 		short := s.ID
@@ -800,7 +795,7 @@ func (a *App) fetchSessionsCmd(open bool) tea.Cmd {
 		if a.cfg.Store == nil {
 			return sessionsLoadedMsg{Open: open}
 		}
-		list, err := a.cfg.Store.ListSessions()
+		list, err := a.cfg.Store.List()
 		return sessionsLoadedMsg{Sessions: list, Err: err, Open: open}
 	}
 }

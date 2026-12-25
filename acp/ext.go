@@ -69,13 +69,13 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 	sess.mu.Unlock()
 
 	res, err := ag.Resume(runCtx, runtime.ResumeInput{
-		SessionID:    p.SessionID,
-		Token:        p.Token,
-		Approved:     p.Approved,
-		ToolResult:   p.ToolResult,
-		Model:        p.Meta.Model,
-		Reasoning:    runtime.ReasoningEffort(p.Meta.Reasoning),
-		Instructions: p.Meta.Instructions,
+		SessionID:  p.SessionID,
+		Token:      p.Token,
+		Approved:   p.Approved,
+		ToolResult: p.ToolResult,
+		Model:      p.Meta.Model,
+		Reasoning:  runtime.ReasoningEffort(p.Meta.Reasoning),
+		Reminder:   p.Meta.Instructions,
 	})
 	s.markIdle(p.SessionID)
 	s.replyRun(msg.ID, runCtx, res, err)

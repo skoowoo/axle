@@ -1,4 +1,4 @@
-package runtime
+package tool
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type FuncToolOption func(*funcToolCfg)
@@ -20,13 +21,13 @@ func FuncToolReadOnly() FuncToolOption {
 }
 
 type funcTool[In any] struct {
-	spec ToolSpec
+	spec runtime.ToolSpec
 	fn   func(ctx context.Context, in In) (string, error)
 }
 
-// NewFuncTool creates a strongly-typed Tool whose JSON Schema is derived automatically from In.
+// NewFuncTool creates a strongly-typed runtime.Tool whose JSON Schema is derived automatically from In.
 // Use struct tags `json:"..."` and `jsonschema:"description"` to document parameters.
-func NewFuncTool[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...FuncToolOption) Tool {
+func NewFuncTool[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...FuncToolOption) runtime.Tool {
 	var cfg funcToolCfg
 	for _, opt := range opts {
 		if opt != nil {
@@ -40,7 +41,7 @@ func NewFuncTool[In any](name, description string, fn func(ctx context.Context, 
 		}
 	}
 	return &funcTool[In]{
-		spec: ToolSpec{
+		spec: runtime.ToolSpec{
 			Name:        name,
 			Description: description,
 			InputSchema: schemaBytes,
@@ -50,13 +51,13 @@ func NewFuncTool[In any](name, description string, fn func(ctx context.Context, 
 	}
 }
 
-func (t *funcTool[In]) Spec() ToolSpec { return t.spec }
+func (t *funcTool[In]) Spec() runtime.ToolSpec { return t.spec }
 
-func (t *funcTool[In]) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
+func (t *funcTool[In]) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in In
 	if len(call.Input) > 0 {
 		if err := json.Unmarshal(call.Input, &in); err != nil {
-			return ToolResult{
+			return runtime.ToolResult{
 				ToolCallID: call.ID,
 				Name:       t.spec.Name,
 				Content:    fmt.Sprintf("invalid arguments: %v", err),
@@ -66,14 +67,14 @@ func (t *funcTool[In]) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 	}
 	out, err := t.fn(ctx, in)
 	if err != nil {
-		return ToolResult{
+		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       t.spec.Name,
 			Content:    err.Error(),
 			IsError:    true,
 		}, nil
 	}
-	return ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       t.spec.Name,
 		Content:    out,

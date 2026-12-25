@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/workspace"
 )
 
 func TestAskUserToolSelectionAndCancellation(t *testing.T) {
@@ -64,7 +64,7 @@ func TestGrepToolContextLines(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gt := &GrepTool{FS: env.NewLocalFS(dir)}
+	gt := &GrepTool{FS: workspace.NewLocalFS(dir)}
 	res, err := gt.Execute(context.Background(), runtime.ToolCall{
 		ID:    "g1",
 		Name:  "grep",

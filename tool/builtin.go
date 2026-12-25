@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/workspace"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 	maxReadImageBytes = 5 << 20
 )
 
-func DefaultBuiltins(fs env.FS, exec env.Exec) []runtime.Tool {
+func DefaultBuiltins(fs workspace.FS, exec workspace.Exec) []runtime.Tool {
 	tools := []runtime.Tool{
 		&ReadTool{FS: fs},
 		&GlobTool{FS: fs},
@@ -39,7 +39,7 @@ func DefaultBuiltins(fs env.FS, exec env.Exec) []runtime.Tool {
 }
 
 type ReadTool struct {
-	FS env.FS
+	FS workspace.FS
 }
 
 func (t *ReadTool) Spec() runtime.ToolSpec {
@@ -91,7 +91,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
 	head = head[:n]
-	if mime := sniffImageMIME(head); mime != "" {
+	if mime := workspace.SniffImageMIME(head); mime != "" {
 		summary := fmt.Sprintf("[image %s, %d bytes]", mime, info.Size())
 		var blocks []runtime.ContentBlock
 		if info.Size() <= maxReadImageBytes {
@@ -170,7 +170,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 }
 
 type GlobTool struct {
-	FS env.FS
+	FS workspace.FS
 }
 
 func (t *GlobTool) Spec() runtime.ToolSpec {
@@ -275,7 +275,7 @@ func matchGlob(pattern, rel string) bool {
 }
 
 type GrepTool struct {
-	FS env.FS
+	FS workspace.FS
 }
 
 func (t *GrepTool) Spec() runtime.ToolSpec {
@@ -342,22 +342,6 @@ func (t *GrepTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: out}, nil
 }
 
-func sniffImageMIME(data []byte) string {
-	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
-		return "image/png"
-	}
-	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-		return "image/jpeg"
-	}
-	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
-		return "image/gif"
-	}
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
-		return "image/webp"
-	}
-	return ""
-}
-
 func isBinary(data []byte) bool {
 	n := len(data)
 	if n > 512 {
@@ -372,7 +356,7 @@ func isBinary(data []byte) bool {
 }
 
 type EditTool struct {
-	FS env.FS
+	FS workspace.FS
 }
 
 func (t *EditTool) Spec() runtime.ToolSpec {
@@ -465,7 +449,7 @@ func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 }
 
 type WriteTool struct {
-	FS env.FS
+	FS workspace.FS
 }
 
 func (t *WriteTool) Spec() runtime.ToolSpec {
@@ -513,7 +497,7 @@ func (t *WriteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime
 }
 
 type BashTool struct {
-	Exec env.Exec
+	Exec workspace.Exec
 }
 
 func (t *BashTool) Spec() runtime.ToolSpec {
@@ -542,7 +526,7 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if strings.TrimSpace(in.Command) == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "command is required", IsError: true}, nil
 	}
-	res, err := t.Exec.Run(ctx, env.ExecRequest{
+	res, err := t.Exec.Run(ctx, workspace.ExecRequest{
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
 	})

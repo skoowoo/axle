@@ -13,14 +13,15 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/agsh"
-	"github.com/skoowoo/axle/compact"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/workspace"
 )
 
 // Config is the host-facing assembly input for one Agent.
@@ -31,15 +32,15 @@ type Config struct {
 	Model        string
 	Reasoning    runtime.ReasoningEffort
 
-	Cwd              string
-	ExtraAllowedDirs []string
-	ReadOnlyDirs     []string
-	FS               env.FS
-	WrapFS           func(env.FS) env.FS
-	// Exec optionally injects a custom env.Exec (for tests or bespoke hosts).
-	// When nil, Open creates an agsh-backed env.AgshExec configured from Shell.
-	Exec  env.Exec
-	Shell *env.AgshConfig
+	Cwd               string
+	ExtraWritableDirs []string
+	ReadOnlyDirs      []string
+	FS                workspace.FS
+	WrapFS            func(workspace.FS) workspace.FS
+	// Exec optionally injects a custom workspace.Exec (for tests or bespoke hosts).
+	// When nil, Open creates an agsh-backed workspace.AgshExec configured from Shell.
+	Exec  workspace.Exec
+	Shell *workspace.AgshConfig
 	Env   []string
 
 	// Built-in workspace tools (read, glob, grep, edit, write, bash) are enabled by default.
@@ -60,50 +61,94 @@ type Config struct {
 	SessionStore runtime.SessionStore
 	SessionDir   string
 
-	Permission       permission.Mode
-	PermissionPolicy runtime.PermissionPolicy // if set, takes precedence over Permission mode
+	PermissionMode   permission.Mode
+	PermissionPolicy runtime.PermissionPolicy // if set, takes precedence over PermissionMode
 	Approver         runtime.Approver
-	Prompter         tool.QuestionPrompter // if set, enables the built-in ask_user tool
+	QuestionPrompter tool.QuestionPrompter // if set, enables the built-in ask_user tool
 	Instructions     string                // if non-empty, replaces DefaultBaseInstructions in StaticPrefix
 	Sink             runtime.EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
-	// any low-level runtime.Option (e.g. WithContextProvider, WithCompactor, WithStopCondition,
-	// WithToolInterceptor) without abandoning harness.Open.
+	// any low-level runtime.Option (e.g. WithContextSources, WithCompactor, WithStopConditions,
+	// WithToolInterceptors) without abandoning harness.Open.
 	AgentOptions []runtime.Option
 }
 
 // Harness is an assembled Agent plus the resources Open created.
 type Harness struct {
-	Agent  *runtime.Agent
-	Router *provider.Router
-	Store  runtime.SessionStore
-	MCP    *mcpclient.Manager
-	jsonl  *session.JSONLStore
-	agsh   *env.AgshExec
-	close  func()
+	Agent         *runtime.Agent
+	Router        *provider.Router
+	Store         runtime.SessionStore
+	MCP           *mcpclient.Manager
+	jsonl         *session.JSONLStore
+	agsh          *workspace.AgshExec
+	cwd           string
+	shellFC       *agsh.FileConfig
+	delegateShell bool
+	close         func()
+}
+
+// SetPermissionMode updates the active permission mode across both the Agent's
+// PermissionPolicy/prompt hint and the backing agsh PolicyEngine (preserving all
+// PathGuard, deny, and ask guardrails).
+func (h *Harness) SetPermissionMode(mode permission.Mode) error {
+	if h == nil || h.Agent == nil {
+		return nil
+	}
+	var agMode agsh.Mode
+	switch mode {
+	case permission.ModeReadOnly:
+		agMode = agsh.ModeReadOnly
+	case permission.ModeBypass:
+		agMode = agsh.ModeBypass
+	case permission.ModeSafe:
+		agMode = agsh.ModeSafe
+	default:
+		return fmt.Errorf("unknown permission mode: %q", mode)
+	}
+	if eng := h.AgshEngine(); eng != nil {
+		if h.delegateShell {
+			eng.SetMode(agMode)
+		} else if mode == permission.ModeReadOnly {
+			eng.SetMode(agsh.ModeReadOnly)
+		} else {
+			eng.SetMode(agsh.ModeBypass)
+		}
+		if h.shellFC != nil && h.delegateShell {
+			h.Agent.SetPermissionPolicy(permission.NewAgshPolicy(eng, h.cwd))
+			h.Agent.SetPermissionModeHint(describeAgshPromptMode(agMode, h.shellFC))
+			return nil
+		}
+	}
+	h.Agent.SetPermissionModeHint(string(mode))
+	if h.delegateShell {
+		h.Agent.SetPermissionPolicy(permission.NewModePolicyWithAgshShell(mode))
+	} else {
+		h.Agent.SetPermissionPolicy(permission.NewModePolicy(mode))
+	}
+	return nil
 }
 
 // AgshEngine returns the live mutable *agsh.DefaultEngine backing this Harness (nil if bash is disabled or custom Exec is injected).
-func (r *Harness) AgshEngine() *agsh.DefaultEngine {
-	if r == nil || r.agsh == nil {
+func (h *Harness) AgshEngine() *agsh.DefaultEngine {
+	if h == nil || h.agsh == nil {
 		return nil
 	}
-	return r.agsh.Engine()
+	return h.agsh.Engine()
 }
 
 // JSONLStore returns the on-disk session store when Open created one.
-func (r *Harness) JSONLStore() *session.JSONLStore {
-	if r == nil {
+func (h *Harness) JSONLStore() *session.JSONLStore {
+	if h == nil {
 		return nil
 	}
-	return r.jsonl
+	return h.jsonl
 }
 
 // Close releases MCP connections and shell resources opened by Open.
-func (r *Harness) Close() {
-	if r != nil && r.close != nil {
-		r.close()
+func (h *Harness) Close() {
+	if h != nil && h.close != nil {
+		h.close()
 	}
 }
 
@@ -151,6 +196,9 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		}
 		store = jsonl
 	}
+	if store == nil {
+		store = session.NewMemoryStore()
+	}
 
 	// Delegate shell command policy and post-expansion approval directly to agsh
 	// whenever we own the built-in agsh executor and are not running under
@@ -159,22 +207,22 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		cfg.Exec == nil && cfg.PermissionPolicy == nil &&
 		!runtime.IsSuspendApprover(cfg.Approver)
 
-	rwDirs := append([]string(nil), cfg.ExtraAllowedDirs...)
+	rwDirs := append([]string(nil), cfg.ExtraWritableDirs...)
 	var tools []runtime.Tool
 	var closeShell func() error
-	var agExecRef *env.AgshExec
+	var agExecRef *workspace.AgshExec
 	if !cfg.DisableBuiltins {
 		roDirs := append([]string(nil), cfg.ReadOnlyDirs...)
 		if cfg.SkillSource != nil {
 			roDirs = append(roDirs, skillDirsFromSource(ctx, cfg.SkillSource)...)
 		}
 
-		var bashExec env.Exec
+		var bashExec workspace.Exec
 		if !cfg.DisableBash {
 			bashExec = cfg.Exec
 			if bashExec == nil {
 				agCfg := buildAgshConfig(cfg, cwd, rwDirs, delegateShellToAgsh)
-				agExec, err := env.NewAgshExec(agCfg)
+				agExec, err := workspace.NewAgshExec(agCfg)
 				if err != nil {
 					return nil, fmt.Errorf("axle agsh: %w", err)
 				}
@@ -184,9 +232,9 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			}
 		}
 
-		var fs env.FS = cfg.FS
+		var fs workspace.FS = cfg.FS
 		if fs == nil {
-			localFS := env.NewLocalFS(cwd, rwDirs...)
+			localFS := workspace.NewLocalFS(cwd, rwDirs...)
 			if len(roDirs) > 0 {
 				localFS.WithReadOnlyDirs(roDirs...)
 			}
@@ -203,8 +251,8 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 
 		tools = tool.DefaultBuiltins(fs, bashExec)
 	}
-	if cfg.Prompter != nil {
-		tools = append(tools, tool.NewAskUserTool(cfg.Prompter))
+	if cfg.QuestionPrompter != nil {
+		tools = append(tools, tool.NewAskUserTool(cfg.QuestionPrompter))
 	}
 	if len(cfg.ExtraTools) > 0 {
 		tools = append(tools, cfg.ExtraTools...)
@@ -216,50 +264,61 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		runtime.WithContextWindow(contextWindow),
 		runtime.WithReasoning(cfg.Reasoning),
 		runtime.WithCwd(cwd),
-		runtime.WithExtraAllowedDirs(rwDirs...),
+		runtime.WithExtraWritableDirs(rwDirs...),
+		runtime.WithPromptComposer(prompt.NewComposer()),
 		runtime.WithTools(tools...),
-		runtime.WithCompactTrigger(compact.ThresholdTrigger(0.80)),
-		runtime.WithCompactor(&compact.SummaryCompactor{Provider: prov}),
+		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
+		runtime.WithCompactor(&session.SummaryCompactor{Provider: prov}),
 	}
 	if strings.TrimSpace(cfg.Instructions) != "" {
 		opts = append(opts, runtime.WithInstructions(cfg.Instructions))
+	} else {
+		opts = append(opts, runtime.WithInstructions(prompt.DefaultBaseInstructions))
 	}
 	if cfg.DisableProjectContext {
 		opts = append(opts, runtime.WithProjectContext(nil))
 	} else if cfg.ProjectContext != nil {
 		opts = append(opts, runtime.WithProjectContext(cfg.ProjectContext))
+	} else if cwd != "" {
+		opts = append(opts, runtime.WithProjectContext(workspace.ProjectContextSource()))
 	}
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
-		if cfg.Permission != "" {
-			opts = append(opts, runtime.WithPermissionMode(string(cfg.Permission)))
+		if cfg.PermissionMode != "" {
+			opts = append(opts, runtime.WithPermissionModeHint(string(cfg.PermissionMode)))
 		}
 	} else if cfg.Shell != nil && cfg.Shell.FileConfig != nil && delegateShellToAgsh && agExecRef != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewAgshPolicy(agExecRef.Policy(), cwd)))
-		opts = append(opts, runtime.WithPermissionMode(describeAgshPromptMode(agExecRef.PolicyMode(), cfg.Shell.FileConfig)))
+		opts = append(opts, runtime.WithPermissionModeHint(describeAgshPromptMode(agExecRef.PolicyMode(), cfg.Shell.FileConfig)))
 	} else {
-		effectivePerm := cfg.Permission
+		effectivePerm := cfg.PermissionMode
 		if effectivePerm == "" {
 			effectivePerm = permission.ModeSafe
 		}
-		opts = append(opts, runtime.WithPermissionMode(string(effectivePerm)))
+		opts = append(opts, runtime.WithPermissionModeHint(string(effectivePerm)))
 		if delegateShellToAgsh {
-			opts = append(opts, runtime.WithPermissionPolicy(permission.NewWithDelegatedShell(effectivePerm)))
+			opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicyWithAgshShell(effectivePerm)))
 		} else {
-			opts = append(opts, runtime.WithPermissionPolicy(permission.New(effectivePerm)))
+			opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectivePerm)))
 		}
 	}
 	if cfg.SkillSource != nil {
-		opts = append(opts, runtime.WithSkillSource(cfg.SkillSource))
+		opts = append(opts,
+			runtime.WithSkillSources(cfg.SkillSource),
+			runtime.WithToolSources(skill.NewToolSource(cfg.SkillSource)),
+		)
 	}
 	if store != nil {
-		opts = append(opts, runtime.WithSessionStore(store))
+		opts = append(opts,
+			runtime.WithSessionStore(store),
+			runtime.WithToolSources(session.NewRecallToolSource(store)),
+		)
 	}
 	if cfg.Approver != nil {
 		opts = append(opts, runtime.WithApprover(cfg.Approver))
 	}
 	if cfg.Sink != nil {
-		opts = append(opts, runtime.WithEventSink(cfg.Sink))
+		opts = append(opts, runtime.WithEventSinks(cfg.Sink))
 	}
 
 	var mcpMgr *mcpclient.Manager
@@ -283,7 +342,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			return nil, err
 		}
 		mcpMgr = mgr
-		opts = append(opts, runtime.WithToolProvider(mgr))
+		opts = append(opts, runtime.WithToolSources(mgr))
 	}
 
 	if len(cfg.AgentOptions) > 0 {
@@ -300,13 +359,20 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		}
 		return nil, err
 	}
+	var shellFC *agsh.FileConfig
+	if cfg.Shell != nil {
+		shellFC = cfg.Shell.FileConfig
+	}
 	return &Harness{
-		Agent:  ag,
-		Router: router,
-		Store:  store,
-		MCP:    mcpMgr,
-		jsonl:  jsonl,
-		agsh:   agExecRef,
+		Agent:         ag,
+		Router:        router,
+		Store:         store,
+		MCP:           mcpMgr,
+		jsonl:         jsonl,
+		agsh:          agExecRef,
+		cwd:           cwd,
+		shellFC:       shellFC,
+		delegateShell: delegateShellToAgsh,
 		close: func() {
 			if mcpMgr != nil {
 				mcpMgr.Close()
@@ -319,11 +385,11 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 }
 
 func describeAgshPromptMode(mode agsh.Mode, fc *agsh.FileConfig) string {
-	return env.DescribeAgshMode(mode, fc)
+	return workspace.DescribeAgshMode(mode, fc)
 }
 
-func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgsh bool) env.AgshConfig {
-	var agCfg env.AgshConfig
+func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgsh bool) workspace.AgshConfig {
+	var agCfg workspace.AgshConfig
 	if cfg.Shell != nil {
 		agCfg = *cfg.Shell
 	}
@@ -340,7 +406,7 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 	if agCfg.FileConfig == nil && !agCfg.ModeSet && !agCfg.ReadOnly {
 		agCfg.ModeSet = true
 		if delegateShellToAgsh {
-			switch cfg.Permission {
+			switch cfg.PermissionMode {
 			case permission.ModeReadOnly:
 				agCfg.Mode = agsh.ModeReadOnly
 			case permission.ModeBypass:
@@ -352,7 +418,7 @@ func buildAgshConfig(cfg Config, cwd string, rwDirs []string, delegateShellToAgs
 			// When axle's tool-level policy/SuspendApprover has already gated the
 			// bash tool call, keep agsh's PathGuard + OS sandbox enforcing while
 			// mirroring ModeReadOnly for defense in depth.
-			if cfg.Permission == permission.ModeReadOnly && cfg.PermissionPolicy == nil {
+			if cfg.PermissionMode == permission.ModeReadOnly && cfg.PermissionPolicy == nil {
 				agCfg.Mode = agsh.ModeReadOnly
 			} else {
 				agCfg.Mode = agsh.ModeBypass

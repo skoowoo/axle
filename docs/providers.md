@@ -166,7 +166,7 @@ router.Register(local)
 通过 `provider.AuthFunc` 在每次请求发出前动态签名或刷新短期 Token，无需重启 Agent：
 
 ```go
-corpGateway := provider.NewHTTPProvider(provider.Spec{
+corpGateway := provider.NewHTTPProvider(provider.HTTPConfig{
 	ID:           "corp",
 	BaseURL:      "https://llm-gateway.internal/v1",
 	DefaultModel: "corp-coder-v1",
@@ -187,4 +187,4 @@ corpGateway := provider.NewHTTPProvider(provider.Spec{
 
 - **基于 HTTP/SSE 的新协议**：只需实现 2 个方法的 `provider.WireCodec`（`EncodeRequest` / `DecodeStream`）和可选的 `provider.ModelListCodec`（`EncodeListModels` / `DecodeListModels`），交给 `provider.NewHTTPProvider(spec)` 即可直接复用连接池、代理、超时、鉴权、模型合并与错误归类。
 - **非 HTTP 协议（gRPC / 本地 CGo / 测试 Mock）**：直接实现 3 个方法的 `runtime.Provider`（`ID`、`Stream`、`ListModels`），通过 `harness.Config.Provider` 或 `runtime.WithProvider` 注入。
-- **请求级拦截与观测**：无需改写 Provider，直接传入 `runtime.WithModelInterceptor` 即可在 `Provider.Stream` 外层实现日志审计、多供应商自动降级（Fallback）、限流或自定义缓存。
+- **请求级拦截与观测**：无需改写 Provider，直接传入 `runtime.WithModelInterceptors` 即可在 `Provider.Stream` 外层实现日志审计、多供应商自动降级（Fallback）、限流或自定义缓存。

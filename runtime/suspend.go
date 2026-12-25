@@ -113,7 +113,7 @@ type SuspendCheckpoint struct {
 	OriginalOrder    []string        `json:"originalOrder,omitempty"`
 	Model            string          `json:"model,omitempty"`
 	Reasoning        ReasoningEffort `json:"reasoning,omitempty"`
-	Instructions     string          `json:"instructions,omitempty"`
+	Reminder         string          `json:"reminder,omitempty"`
 	ResponseFormat   *ResponseFormat `json:"responseFormat,omitempty"`
 	KeepFrom         string          `json:"keepFrom,omitempty"`
 	Meta             map[string]any  `json:"meta,omitempty"`
@@ -135,7 +135,7 @@ type ResumeInput struct {
 	// Optional overrides; unset fields inherit from the persisted checkpoint or Agent defaults.
 	Model          string
 	Reasoning      ReasoningEffort
-	Instructions   string
+	Reminder       string
 	ResponseFormat *ResponseFormat
 	Meta           map[string]any
 }
@@ -319,9 +319,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	if in.Reasoning != "" && in.Reasoning != ReasoningDefault {
 		reasoning = in.Reasoning
 	}
-	runInstr := cp.Instructions
-	if strings.TrimSpace(in.Instructions) != "" {
-		runInstr = strings.TrimSpace(in.Instructions)
+	runReminder := cp.Reminder
+	if strings.TrimSpace(in.Reminder) != "" {
+		runReminder = strings.TrimSpace(in.Reminder)
 	}
 	respFmt := cp.ResponseFormat
 	if in.ResponseFormat != nil {
@@ -341,11 +341,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	sq := e.registerActiveRun(in.SessionID)
 	defer e.unregisterActiveRun(in.SessionID, sq)
 
-	var recallTool Tool
-	if HasCompactedOrPrunedHistory(records) {
-		recallTool = e.buildRecallTool(e.sessions, in.SessionID)
-	}
-	tools, err := e.resolveTools(ctx, 1, meta, len(runSkills) > 0, recallTool)
+	tools, err := e.resolveTools(ctx, 1, in.SessionID, len(runSkills) > 0, HasCompactedOrPrunedHistory(records), meta)
 	if err != nil {
 		return e.failRun(in.SessionID, 0, Usage{}, 0, started, err)
 	}
@@ -385,7 +381,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 			OriginalOrder:  cp.OriginalOrder,
 			Model:          model,
 			Reasoning:      reasoning,
-			Instructions:   runInstr,
+			Reminder:       runReminder,
 			ResponseFormat: respFmt,
 			KeepFrom:       cp.KeepFrom,
 			Meta:           meta,
@@ -516,7 +512,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		sessionID:      in.SessionID,
 		model:          model,
 		reasoning:      reasoning,
-		runInstr:       runInstr,
+		runReminder:    runReminder,
 		responseFormat: respFmt,
 		projectCtx:     projectCtx,
 		runSkills:      runSkills,
@@ -537,7 +533,7 @@ type suspendPersistInput struct {
 	OriginalOrder  []string
 	Model          string
 	Reasoning      ReasoningEffort
-	Instructions   string
+	Reminder       string
 	ResponseFormat *ResponseFormat
 	KeepFrom       string
 	Meta           map[string]any
@@ -571,7 +567,7 @@ func (e *Agent) persistSuspend(
 		OriginalOrder:    in.OriginalOrder,
 		Model:            in.Model,
 		Reasoning:        in.Reasoning,
-		Instructions:     in.Instructions,
+		Reminder:         in.Reminder,
 		ResponseFormat:   in.ResponseFormat,
 		KeepFrom:         in.KeepFrom,
 		Meta:             in.Meta,
@@ -585,11 +581,11 @@ func (e *Agent) persistSuspend(
 		return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 	}
 	e.emit(Event{
-		Type:       EventSuspended,
-		SessionID:  sessionID,
-		Step:       steps,
-		Pending:    &action,
-		StopReason: "suspended",
+		Type:          EventSuspended,
+		SessionID:     sessionID,
+		Step:          steps,
+		PendingAction: &action,
+		StopReason:    "suspended",
 	})
 	e.emit(Event{
 		Type:       EventRunEnd,
@@ -607,7 +603,7 @@ func (e *Agent) persistSuspend(
 		LastInputTokens: lastUsage.PromptTokens(),
 		ContextWindow:   e.ContextWindow(),
 		StopReason:      "suspended",
-		Suspended:       &action,
+		PendingAction:   &action,
 		Duration:        time.Since(started),
 	}, nil
 }

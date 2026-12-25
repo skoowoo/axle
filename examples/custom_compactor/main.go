@@ -7,12 +7,12 @@ import (
 
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/env"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/workspace"
 )
 
 func main() {
-	memFS := env.NewMemFS(map[string]string{
+	memFS := workspace.NewMemFS(map[string]string{
 		"/README.md": "# Demo\n",
 	})
 	router := provider.NewRouter("anthropic",
@@ -31,7 +31,7 @@ func main() {
 				Summary: fmt.Sprintf("Compacted %d records for session %s.", len(s.Records), s.SessionID),
 			}, nil
 		})),
-		runtime.WithEventSink(runtime.EventSinkFunc(func(ev runtime.Event) {
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}

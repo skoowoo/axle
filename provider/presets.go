@@ -27,7 +27,7 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 	if base == "" {
 		base = "https://api.deepseek.com"
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           "deepseek",
 		BaseURL:      base,
 		DefaultModel: "deepseek-flash",
@@ -49,7 +49,7 @@ func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 	if base == "" {
 		base = "https://api.openai.com/v1"
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           "openai",
 		BaseURL:      base,
 		DefaultModel: "gpt-5",
@@ -86,7 +86,7 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *HTTPProvider {
 	if cfg.Dialect != nil {
 		dialect = *cfg.Dialect
 	}
-	return NewHTTPProvider(Spec{
+	return NewHTTPProvider(HTTPConfig{
 		ID:           id,
 		BaseURL:      cfg.BaseURL,
 		DefaultModel: cfg.DefaultModel,

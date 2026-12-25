@@ -1,4 +1,4 @@
-package runtime
+package tool
 
 import (
 	"context"
@@ -6,18 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/skoowoo/axle/runtime"
 )
 
 type subAgentTool struct {
-	spec ToolSpec
-	sub  *Agent
+	spec runtime.ToolSpec
+	sub  *runtime.Agent
 }
 
-// NewSubAgentTool wraps an assembled *Agent as a standard Tool.
+// NewSubAgentTool wraps an assembled *runtime.Agent as a standard runtime.Tool.
 // Each invocation runs in an isolated ephemeral session (NoPersist: true) so a
-// single *Agent instance can be safely reused across concurrent calls, returning
+// single *runtime.Agent instance can be safely reused across concurrent calls, returning
 // only the final distilled answer to the parent agent.
-func NewSubAgentTool(name, description string, sub *Agent, readOnly bool) (Tool, error) {
+func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool) (runtime.Tool, error) {
 	if sub == nil {
 		return nil, errors.New("axle: subagent is required")
 	}
@@ -29,7 +31,7 @@ func NewSubAgentTool(name, description string, sub *Agent, readOnly bool) (Tool,
 	if description == "" {
 		description = "Delegate a focused subtask to an isolated sub-agent and return only its concise final result."
 	}
-	spec := ToolSpec{
+	spec := runtime.ToolSpec{
 		Name:        name,
 		Description: description,
 		ReadOnly:    readOnly,
@@ -46,19 +48,19 @@ func NewSubAgentTool(name, description string, sub *Agent, readOnly bool) (Tool,
 	return &subAgentTool{spec: spec, sub: sub}, nil
 }
 
-func (t *subAgentTool) Spec() ToolSpec { return t.spec }
+func (t *subAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
-func (t *subAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
+func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	var in struct {
 		Task    string `json:"task"`
 		Context string `json:"context"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "invalid arguments: " + err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
 	task := strings.TrimSpace(in.Task)
 	if task == "" {
-		return ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "task is required", IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "task is required", IsError: true}, nil
 	}
 
 	prompt := task
@@ -66,18 +68,18 @@ func (t *subAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 		prompt = fmt.Sprintf("Context:\n%s\n\nTask:\n%s", c, task)
 	}
 
-	res, err := t.sub.Run(ctx, RunInput{
-		Blocks:    []ContentBlock{TextBlock(prompt)},
+	res, err := t.sub.Run(ctx, runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 		NoPersist: true,
 	})
 	if err != nil {
-		return ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
+		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
 	}
 	content := strings.TrimSpace(res.Message.Text())
 	if content == "" {
 		content = fmt.Sprintf("(sub-agent finished with stop_reason=%s)", res.StopReason)
 	}
-	return ToolResult{
+	return runtime.ToolResult{
 		ToolCallID: call.ID,
 		Name:       t.spec.Name,
 		Content:    content,

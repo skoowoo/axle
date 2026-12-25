@@ -1,22 +1,59 @@
-package runtime_test
+package tool_test
 
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
+
+type scriptProvider struct {
+	turns [][]runtime.ModelEvent
+	reqs  []runtime.ModelRequest
+}
+
+func (p *scriptProvider) ID() string { return "script" }
+
+func (p *scriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
+
+func (p *scriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.reqs = append(p.reqs, req)
+	idx := len(p.reqs) - 1
+	var evs []runtime.ModelEvent
+	if idx < len(p.turns) {
+		evs = p.turns[idx]
+	}
+	return &sliceStream{evs: evs}, nil
+}
+
+type sliceStream struct {
+	evs []runtime.ModelEvent
+	idx int
+}
+
+func (s *sliceStream) Next() (runtime.ModelEvent, error) {
+	if s.idx >= len(s.evs) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.idx]
+	s.idx++
+	return ev, nil
+}
+
+func (s *sliceStream) Close() error { return nil }
 
 func TestFuncToolSchemaAndExecution(t *testing.T) {
 	type AddIn struct {
 		A int `json:"a" jsonschema:"first number"`
 		B int `json:"b" jsonschema:"second number"`
 	}
-	tl := runtime.NewFuncTool("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
+	tl := tool.NewFuncTool("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
 		return json.Number(string(rune('0' + in.A + in.B))).String(), nil
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
 	sp := tl.Spec()
 	if !sp.ReadOnly || sp.Name != "add" {
@@ -37,12 +74,12 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 
 func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	type Empty struct{}
-	first := runtime.NewFuncTool("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
+	first := tool.NewFuncTool("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
 		return "v1", nil
-	}, runtime.FuncToolReadOnly())
-	override := runtime.NewFuncTool("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
+	}, tool.FuncToolReadOnly())
+	override := tool.NewFuncTool("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
 		return "v2", nil
-	}, runtime.FuncToolReadOnly())
+	}, tool.FuncToolReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{

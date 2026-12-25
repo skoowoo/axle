@@ -246,19 +246,19 @@ const (
 )
 
 type Event struct {
-	Type       EventType      `json:"type"`
-	SessionID  string         `json:"sessionId,omitempty"`
-	Step       int            `json:"step,omitempty"`
-	Delta      string         `json:"delta,omitempty"`
-	Status     string         `json:"status,omitempty"`
-	Message    *Message       `json:"message,omitempty"`
-	ToolCall   *ToolCall      `json:"toolCall,omitempty"`
-	ToolResult *ToolResult    `json:"toolResult,omitempty"`
-	Pending    *PendingAction `json:"pending,omitempty"`
-	Usage      *Usage         `json:"usage,omitempty"`
-	DurationMs int64          `json:"durationMs,omitempty"`
-	TTFTMs     int64          `json:"ttftMs,omitempty"`
-	Error      string         `json:"error,omitempty"`
-	StopReason string         `json:"stopReason,omitempty"`
-	Meta       map[string]any `json:"meta,omitempty"`
+	Type          EventType      `json:"type"`
+	SessionID     string         `json:"sessionId,omitempty"`
+	Step          int            `json:"step,omitempty"`
+	Delta         string         `json:"delta,omitempty"`
+	Status        string         `json:"status,omitempty"`
+	Message       *Message       `json:"message,omitempty"`
+	ToolCall      *ToolCall      `json:"toolCall,omitempty"`
+	ToolResult    *ToolResult    `json:"toolResult,omitempty"`
+	PendingAction *PendingAction `json:"pending,omitempty"`
+	Usage         *Usage         `json:"usage,omitempty"`
+	DurationMs    int64          `json:"durationMs,omitempty"`
+	TTFTMs        int64          `json:"ttftMs,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	StopReason    string         `json:"stopReason,omitempty"`
+	Meta          map[string]any `json:"meta,omitempty"`
 }
