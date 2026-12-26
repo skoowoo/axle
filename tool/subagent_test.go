@@ -56,7 +56,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 		runtime.WithProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(researchTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +163,7 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 		runtime.WithProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -481,7 +481,7 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 		runtime.WithProvider(childProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(mutTool, suspTool, askTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			approverCalls.Add(1)
 			return true, nil

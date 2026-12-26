@@ -1,17 +1,18 @@
 # Permissions, Approvals & Security Boundaries
 
-Axle's permission model has just **two stages**:
+Axle's permission model is built on **two orthogonal dimensions**:
 
-1. **Policy (`PermissionPolicy` / `agsh`)** decides whether a tool call is **`Allow`**, **`Deny`**, or **`Ask`**.
-2. **Approver (`runtime.Approver`)** runs **only on `Ask`**. If unset, every `Ask` fails closed (`Deny`).
+1. **Restriction Level (`PermissionMode` / `agsh.FileConfig` / `PermissionPolicy`)** defines the autonomous fence (`Allow`), soft fence (`Ask`), and hard red lines (`Deny`).
+2. **Approval Behavior (`runtime.Approver`)** decides what happens when an action hits a soft fence (`Ask`): if `Approver` is set, prompt or suspend for human confirmation; if `Approver` is `nil`, fail closed (`Deny`). Hard red lines and OS kernel sandbox blocks always fail closed and can never be bypassed by approval.
 
 ```text
-PermissionPolicy > Workspace.Shell > PermissionMode > Default baseline
+PermissionPolicy > Workspace.Shell > PermissionMode (default: standard)
 ```
 
-- **Local files & shell (`read`/`edit`/`write`/`bash`)**: Governed by `agsh` as the single source of truth (PathGuard + shell AST + env scrubbing + OS sandbox).
+- **Command policy (Shell AST + post-expansion `argv`)**: Governed by `agsh` command rules (`Mode`, `Allow`/`Ask`/`Deny`, `DenyCatastrophicRM`).
+- **Path boundaries**: Enforced by the OS kernel sandbox (Seatbelt / Landlock) for child processes and by `agsh.PathGuard` for host-process I/O (`LocalFS` `read`/`edit`/`write`, shell redirections, `cd`) — no best-effort user-space `argv` path guessing.
 - **Custom Go & MCP tools**: Governed by `PermissionMode` or `PermissionPolicyFunc`.
-- **Approval UX**: Governed by `Approver` (blocking prompt, cross-process suspend, or unattended deny).
+- **Approval UX**: Governed solely by `Approver` (blocking prompt, cross-process suspend, or unattended fail-closed when `nil`).
 
 ---
 
@@ -19,44 +20,39 @@ PermissionPolicy > Workspace.Shell > PermissionMode > Default baseline
 
 | Goal | What to Configure |
 | :--- | :--- |
-| Safe out-of-the-box autonomy with hard red lines | Nothing (default 8/10 baseline) |
-| Read-only / ask on every write / allow everything | `Config.PermissionMode` (`ModeReadOnly` / `ModeAsk` / `ModeBypass`) |
+| Safe out-of-the-box 8/10 autonomy with hard red lines | Nothing (default `permission.ModeStandard`) |
+| Pick one of 4 monotonic restriction levels | `Config.PermissionMode` (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`) |
 | Terminal prompt / IM approval card | `Config.Approver` (`ApproverFunc` / `SuspendApprover()`) |
+| Unattended fail-closed execution | Omit `Approver` (or wrap with `permission.DenyOnAsk(pol)`) |
 | Custom rules for Go or MCP tools | `Config.PermissionPolicy` (`PermissionPolicyFunc`) |
-| Fine-grained paths, shell rules, or no-network sandbox | `Config.Workspace.Shell` (`agsh.FileConfig`) |
-| Unattended jobs / zero-approval sub-agents | Omit `Approver`, or wrap with `permission.DenyOnAsk(pol)` |
+| Fine-grained paths, shell rules, strict read isolation, or no-network sandbox | `Config.Workspace.Shell` (`agsh.FileConfig`, optionally starting from `permission.FileConfig(mode)`) |
 
 ---
 
-## 2. Five Integration Patterns
+## 2. Four Built-In Restriction Levels (`PermissionMode`)
 
-### 2.1 Default 8/10 Baseline (Zero Config)
+Levels are ordered monotonically from strictest to loosest. All four keep hard red lines (`sudo`/`dd`/catastrophic `rm`, `.git/hooks`, `.git/config`, `.axle/agsh.json`, `~/.config/axle`, sensitive host paths/env vars) and OS sandbox workspace write containment:
 
-Leaving `PermissionMode`, `PermissionPolicy`, and `Approver` unset activates `workspace.DefaultAgshFileConfig()`:
+| Level | Allowed Autonomously (`Allow`) | Soft Fence (`Ask` → `Approver`, or `Deny` if `nil`) | Hard Red Lines & OS Sandbox (`Deny`) |
+| :--- | :--- | :--- | :--- |
+| `permission.ModeReadOnly` | Read-only tools and read-only commands | None (all mutations are `Deny`, never prompts) | All writes, mutations, non-read-only tools; OS sandbox `AllowWrite: false`, `Network: none` |
+| `permission.ModeSupervised` | Read-only tools and read-only commands | All writes (`edit`/`write`), mutating/unknown/network commands, non-read-only custom/MCP tools | Hard red lines, out-of-workspace writes, sensitive paths/env |
+| `permission.ModeStandard` *(default, 8/10)* | Workspace `read`/`edit`/`write`, builds/tests/scripts (`go`, `python`, `node`, `curl`, `git`), single-file `rm`, non-destructive custom/MCP tools | Destructive commands (`rm -rf`, `git reset --hard`, `git restore .`, `git clean -f`), publishing (`git push`, `npm/docker/cargo publish`), `destructiveHint` custom/MCP tools | Hard red lines, out-of-workspace writes, sensitive paths/env (`RestrictReads: false` so standard toolchains work frictionlessly) |
+| `permission.ModePermissive` | Workspace `read`/`edit`/`write`, non-red-line commands (including `rm -rf <subdir>`, `git push`), custom/MCP tools | None (never prompts) | Minimum hard red lines + OS sandbox workspace write containment & sensitive path denies |
 
-- **Allow**: In-workspace reads/writes/edits, standard build/test/script commands (`go test`, `python`, `node`, `curl`, etc.), and single-file `rm`.
-- **Deny (hard red lines)**: Out-of-workspace writes, OS sandbox escapes, sensitive paths (`~/.ssh`, `~/.aws`, etc.) and sensitive env vars, `sudo`/`dd`/catastrophic `rm`, and writes to `.git/hooks`, `.git/config`, or `.axle/agsh.json`.
-- **Ask (high-impact)**: Destructive commands (`rm -rf`, `git reset --hard`, `git restore .`, `git clean -f`) and publishing (`git push`, `npm publish`, `docker push`, `cargo publish`). Denied automatically if no `Approver` is set.
-
-### 2.2 Coarse-Grained Modes (`PermissionMode`)
-
-| Mode | Read-Only Tools & `bash` | Writes, Mutating `bash`, & Action Tools |
-| :--- | :--- | :--- |
-| `permission.ModeReadOnly` | Allow | **Deny** |
-| `permission.ModeAsk` | Allow | **Ask** |
-| `permission.ModeBypass` | Allow | **Allow** (keeps `agsh` PathGuard & OS sandbox) |
-
-Switch modes live at runtime (e.g., from an IDE or ACP client):
+Switch levels live at runtime (e.g., from an IDE or ACP client):
 
 ```go
 err := h.SetPermissionMode(permission.ModeReadOnly)
 ```
 
-This atomically updates the agent's policy, prompt mode hint, and underlying `agsh` engine while preserving PathGuard and hard-deny rules.
+This atomically updates the agent's policy, prompt mode hint, backing `agsh` engine rules, and OS sandbox network posture while preserving custom rules, session approvals, and PathGuard boundaries.
 
-### 2.3 Approval Callbacks (`Approver`)
+---
 
-#### Synchronous (Terminal / Desktop)
+## 3. Approval Callbacks (`Approver`)
+
+### Synchronous (Terminal / Desktop)
 
 ```go
 Approver: runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
@@ -68,7 +64,7 @@ Approver: runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, 
 }),
 ```
 
-#### Asynchronous Cross-Process (Web / IM Cards / Serverless)
+### Asynchronous Cross-Process (Web / IM Cards / Serverless)
 
 Pair `runtime.SuspendApprover()` with a persistent `SessionDir` (or `SessionStore`). On `Ask`, `Run` persists a checkpoint and returns immediately with `StopReason == "suspended"`; any process can later call `Agent.Resume` with the one-time `Token` (or `Agent.CancelPending` on timeout). See [Embedding Guide §5.4](./embed.md#54-cross-process-suspend-and-resume) and [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
 
@@ -78,12 +74,16 @@ Pair `runtime.SuspendApprover()` with a persistent `SessionDir` (or `SessionStor
 | **Restarts** | State lost on process exit | Resumable from any process via `Token` |
 | **`bash` timing** | Post-expansion inside `agsh` | Pre-flight suspend in `runtime`, executes in `agsh` after approval |
 
-### 2.4 Custom Tool & MCP Rules (`PermissionPolicy`)
+---
+
+## 4. Fine-Grained Control (`PermissionPolicy` & `Workspace.Shell`)
+
+### Custom Tool & MCP Rules (`PermissionPolicy`)
 
 Wrap a base policy with `runtime.PermissionPolicyFunc` to gate custom Go or MCP tools by name, arguments, or metadata (such as `destructiveHint`):
 
 ```go
-base := permission.NewModePolicy(permission.ModeAsk)
+base := permission.NewModePolicy(permission.ModeSupervised)
 
 PermissionPolicy: runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	if strings.HasPrefix(call.Name, "github__list_") {
@@ -98,13 +98,14 @@ PermissionPolicy: runtime.PermissionPolicyFunc(func(ctx context.Context, call ru
 
 > To keep `agsh` workspace file boundaries alongside custom tool rules, compile your `agsh.FileConfig` first and use `permission.NewAgshPolicy(eng, cwd)` as `base`.
 
-### 2.5 Fine-Grained Path, Shell & Network Controls (`Workspace.Shell`)
+### Fine-Grained Path, Shell & OS Sandbox Controls (`Workspace.Shell`)
 
-Customize `workspace.DefaultAgshFileConfig()` and pass it via `Workspace.Shell`. The same config constrains both file tools and `bash`:
+Start from any built-in level via `permission.FileConfig(mode)` (or `workspace.DefaultAgshFileConfig()`), customize any field (for example enabling strict OS kernel read isolation `RestrictReads: true`, disabling network `Network: "none"`, or turning off sandboxing in a container `Backend: "off"`), and pass it via `Workspace.Shell`:
 
 ```go
-fc := workspace.DefaultAgshFileConfig()
+fc, _ := permission.FileConfig(permission.ModeStandard)
 fc.Sandbox.Network = "none"                            // "none" | "localhost" | "all"
+fc.Path.RestrictReads = true                           // opt into OS kernel strict read isolation
 fc.Path.DenyRead = append(fc.Path.DenyRead, "secrets/")
 fc.Command.Allow = append(fc.Command.Allow, "git push")
 
@@ -119,22 +120,22 @@ h, err := harness.Open(ctx, harness.Config{
 
 ---
 
-## 3. Sub-Agent Security Model
+## 5. Sub-Agent Security Model
 
 Sub-agents (`harness.NewSubAgentTool`) are structurally locked down for autonomous, low-harm work:
 - **Zero approval**: All `Ask` decisions become `Deny` (`permission.DenyOnAsk`), `ask_user` is stripped, and `Suspend` is forbidden.
 - **No nesting**: Sub-agents can never spawn nested sub-agents.
-- **Isolated temp workspace**: Uses `workspace.SubAgentAgshFileConfig()` — writes limited to the ephemeral temp dir (`DenyTempWrite: true`), reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
+- **Isolated temp workspace**: Uses `workspace.SubAgentAgshFileConfig()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes limited to the ephemeral temp dir (`DenyTempWrite: true`), OS kernel reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
 
 ---
 
-## 4. Declarative Policy Files (CLI / TUI / ACP)
+## 6. Declarative Policy Files (CLI / TUI / ACP)
 
 When running the CLI, TUI, or ACP server, `agsh` loads policy JSON in precedence order:
 
 1. `--shell-config <path>`
 2. `<cwd>/.axle/agsh.json` (project policy)
 3. `~/.config/axle/agsh.json` (user policy)
-4. Built-in 8/10 baseline (`workspace.DefaultAgshFileConfig()`)
+4. Built-in `standard` 8/10 baseline (`permission.FileConfig(permission.ModeStandard)`)
 
 See [CLI Guide](./cli.md) and [`agsh` Documentation](../agsh/README.md).

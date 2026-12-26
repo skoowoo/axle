@@ -82,7 +82,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
 		Tools:            []runtime.Tool{publishTool},
-		PermissionMode:   permission.ModeAsk,        // non-read-only tool triggers Ask
+		PermissionMode:   permission.ModeSupervised, // non-read-only tool triggers Ask
 		Approver:         runtime.SuspendApprover(), // suspend instead of blocking a goroutine
 	})
 	if err != nil {
@@ -120,7 +120,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
 		Tools:            []runtime.Tool{publishTool},
-		PermissionMode:   permission.ModeAsk,
+		PermissionMode:   permission.ModeSupervised,
 		Approver:         runtime.SuspendApprover(),
 	})
 	if err != nil {
@@ -171,7 +171,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
 		Tools:            []runtime.Tool{deployTool},
-		PermissionMode:   permission.ModeBypass, // tool itself decides to suspend, no approval needed
+		PermissionMode:   permission.ModePermissive, // tool itself decides to suspend, no approval needed
 	})
 	if err != nil {
 		return err
@@ -209,7 +209,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
 		Tools:            []runtime.Tool{deployTool},
-		PermissionMode:   permission.ModeBypass,
+		PermissionMode:   permission.ModePermissive,
 	})
 	if err != nil {
 		return err

@@ -290,6 +290,20 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 		t.Fatalf("expected general sh -c to succeed under 8/10 baseline, got res=%+v err=%v", res2, err)
 	}
 
+	// Default 8/10 baseline keeps RestrictReads=false (for toolchain frictionlessness)
+	// while still enforcing workspace write boundaries and sensitive path denies.
+	if fc.Path.RestrictReads {
+		t.Fatalf("expected DefaultAgshFileConfig RestrictReads=false")
+	}
+	if !fc.Path.DenySensitivePaths {
+		t.Fatalf("expected DefaultAgshFileConfig DenySensitivePaths=true")
+	}
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "outside.txt")
+	if r, err := exec.Run(context.Background(), ExecRequest{Command: "echo bad > " + outsideFile}); err != nil || r.ExitCode != 126 {
+		t.Fatalf("expected outside write redirect blocked, got res=%+v err=%v", r, err)
+	}
+
 	// Red-line hard denies (privilege escalation, catastrophic rm in any flag spelling,
 	// .git/config, .axle/agsh.json) must stay Denied even under AllowApprover.
 	allowExec, err := NewAgshExec(AgshConfig{
@@ -333,9 +347,13 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 		t.Fatalf("expected rm -rf sub allowed once approved, got res=%+v err=%v", r, err)
 	}
 
-	// DescribeAgshMode distinguishes guarded bypass ("agsh") from bare bypass ("bypass").
-	if got := DescribeAgshMode(agsh.ModeBypass, &fc); got != "agsh" {
-		t.Fatalf("expected guarded bypass -> agsh, got %q", got)
+	// DescribeAgshMode maps presets cleanly to standard / permissive / bypass / supervised / readonly.
+	if got := DescribeAgshMode(agsh.ModeBypass, &fc); got != "standard" {
+		t.Fatalf("expected standard baseline -> standard, got %q", got)
+	}
+	permFC := agsh.FileConfig{Mode: "bypass", Command: agsh.CommandFileConfig{DenyCatastrophicRM: true}}
+	if got := DescribeAgshMode(agsh.ModeBypass, &permFC); got != "permissive" {
+		t.Fatalf("expected permissive bypass -> permissive, got %q", got)
 	}
 	bare := agsh.FileConfig{Mode: "bypass"}
 	if got := DescribeAgshMode(agsh.ModeBypass, &bare); got != "bypass" {
@@ -345,6 +363,10 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 	ro.Mode = "readonly"
 	if got := DescribeAgshMode(agsh.ModeReadOnly, &ro); got != "readonly" {
 		t.Fatalf("expected readonly override -> readonly, got %q", got)
+	}
+	sup := agsh.FileConfig{Mode: "ask"}
+	if got := DescribeAgshMode(agsh.ModeAsk, &sup); got != "supervised" {
+		t.Fatalf("expected ask -> supervised, got %q", got)
 	}
 }
 

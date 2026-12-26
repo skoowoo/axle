@@ -97,7 +97,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		ApprovalMode:      p.Meta.ApprovalMode,
 	}
 	if cfg.PermissionMode == "" {
-		cfg.PermissionMode = permission.ModeAsk
+		cfg.PermissionMode = permission.ModeStandard
 	}
 	cfg.ExtraWritableDirs = append(cfg.ExtraWritableDirs, p.Meta.ExtraAllowedDirs...)
 	if text := systemPromptText(p.SystemPrompt); text != "" {
@@ -272,7 +272,7 @@ func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
 }
 
 func (s *Server) handleSessionOptions(ctx context.Context, msg rpcMessage) {
-	cfg := SessionConfig{PermissionMode: permission.ModeAsk}
+	cfg := SessionConfig{PermissionMode: permission.ModeStandard}
 	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
 }
 
@@ -390,10 +390,8 @@ func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, 
 }
 
 func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
-	mode := permission.Mode(modeID)
-	switch mode {
-	case permission.ModeBypass, permission.ModeAsk, permission.ModeReadOnly:
-	default:
+	mode, ok := permission.ParseMode(modeID)
+	if !ok {
 		return &rpcError{Code: -32602, Message: "unknown mode: " + modeID}
 	}
 	sess := s.getSession(sessionID)
@@ -427,14 +425,15 @@ func (s *Server) sessionStateResult(ctx context.Context, cfg SessionConfig) map[
 
 func modeState(mode permission.Mode) map[string]any {
 	if mode == "" {
-		mode = permission.ModeAsk
+		mode = permission.ModeStandard
 	}
 	return map[string]any{
 		"currentModeId": string(mode),
 		"availableModes": []map[string]string{
-			{"id": string(permission.ModeAsk), "name": "Ask", "description": "Allow read-only tools and read-only shell commands; ask before writes or mutating commands"},
-			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Allow read-only tools and read-only shell commands; deny writes or mutating commands"},
-			{"id": string(permission.ModeBypass), "name": "Bypass", "description": "Allow all tools without asking"},
+			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Allow only read-only tools and read-only commands; deny all writes and mutations"},
+			{"id": string(permission.ModeSupervised), "name": "Supervised", "description": "Allow read-only tools and commands; ask before writes, mutations, or non-read-only tools"},
+			{"id": string(permission.ModeStandard), "name": "Standard", "description": "Autonomous within the workspace; ask on destructive commands, publishing, or destructive tools"},
+			{"id": string(permission.ModePermissive), "name": "Permissive", "description": "Autonomous within the workspace without prompts; keeps hard red lines and OS sandbox"},
 		},
 	}
 }

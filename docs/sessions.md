@@ -103,7 +103,7 @@ Runs when usage still meets the trigger after L1 (default `session.ThresholdTrig
 ### 3.3 L3: On-Demand History Recall (`recall_history`)
 
 - **Conditional injection**: Exposed only when `runtime.HasCompactedOrPrunedHistory(records)` is `true`, adding zero tool-schema overhead to short sessions.
-- **Read-only permission**: Automatically allowed under `ask` / `readonly` permission modes without prompting for approval.
+- **Read-only permission**: Automatically allowed under `supervised` / `readonly` permission modes without prompting for approval.
 
 | Mode | Arguments | Behavior |
 | :--- | :--- | :--- |
@@ -127,7 +127,7 @@ h, err := harness.Open(ctx, harness.Config{
 	Router:         routerCfg,
 	Cwd:            cwd,
 	SessionStore:   store, // Or set SessionDir: "/path/to/sessions" directly
-	PermissionMode: permission.ModeAsk,
+	PermissionMode: permission.ModeSupervised,
 })
 if err != nil {
 	return err

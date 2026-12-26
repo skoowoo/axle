@@ -50,7 +50,7 @@ func TestPickerUpDownWrapAndSelect(t *testing.T) {
 }
 
 func TestSlashMenuNavigationAndExecute(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "standard"})
 	app.cachedModels = []runtime.ModelInfo{
 		{ID: "deepseek/deepseek-flash", Label: "DeepSeek Flash"},
 	}
@@ -80,7 +80,7 @@ func TestSlashMenuNavigationAndExecute(t *testing.T) {
 }
 
 func TestAppApprovalHandshake(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "standard"})
 	replyCh := make(chan approvalDecision, 1)
 
 	m, _ := app.Update(approvalReqMsg{
@@ -215,7 +215,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 }
 
 func TestHardwareCursorForIME(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "standard"})
 	v1 := app.View()
 	if v1.Cursor == nil {
 		t.Fatalf("expected hardware cursor to be set for IME anchoring")
@@ -253,7 +253,7 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 		t.Fatalf("load_skill path summary = %q", got)
 	}
 
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "standard"})
 	// Verify PickerSkill selection prefills composer cleanly.
 	cmd := app.applyPickerChoice(PickerSkill, PickerItem{
 		ID:      "deploy-app",
@@ -290,7 +290,7 @@ func TestMCPToolSummaryAndSlashMCPCommand(t *testing.T) {
 }
 
 func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 
 	// 1. Dangerous command: shows DANGEROUS badge, hides session/always allow, wraps long command, supports [r] reject+reason.
 	replyCh := make(chan approvalDecision, 1)
@@ -391,7 +391,7 @@ func TestBridgePolicyHooksAndSessionScopes(t *testing.T) {
 }
 
 func TestAskUserInteractiveCard(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 	replyCh := make(chan tool.QuestionAnswer, 1)
 	m, _ := app.Update(questionReqMsg{
 		Req: tool.QuestionRequest{
@@ -460,7 +460,7 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 }
 
 func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 	app.run.Start(nil)
 	app.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
 
@@ -482,7 +482,7 @@ func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
 }
 
 func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 
 	q1Ch := make(chan tool.QuestionAnswer, 1)
 	q2Ch := make(chan tool.QuestionAnswer, 1)
@@ -652,7 +652,7 @@ func TestStreamingHeightClampAndCodeBlockWrap(t *testing.T) {
 }
 
 func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 
 	// Approval rejection mode sets hardware cursor and supports Backspace.
 	m, _ := app.Update(approvalReqMsg{
@@ -676,7 +676,7 @@ func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
 	}
 
 	// Freeform ask_user mode sets hardware cursor and supports Backspace.
-	app2 := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	app2 := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 	m, _ = app2.Update(questionReqMsg{
 		Req:     tool.QuestionRequest{Question: "Branch name?", AllowFreeform: true},
 		ReplyCh: make(chan tool.QuestionAnswer, 1),

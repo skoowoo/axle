@@ -19,10 +19,10 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	projCfg := filepath.Join(ws, ".axle", "agsh.json")
 	explicitCfg := filepath.Join(t.TempDir(), "custom.json")
 
-	// 1. Neither project nor home exists -> built-in unified 8/10 default.
+	// 1. Neither project nor home exists -> built-in unified 8/10 default (standard).
 	fc, label, loaded, err := resolveShellConfigWithHome("", ws, homeCfg)
-	if err != nil || fc.Mode != "bypass" || label != "agsh" || loaded != "" || !fc.Command.DenyCatastrophicRM || len(fc.Command.AskCategories) == 0 || len(fc.Command.Deny) == 0 {
-		t.Fatalf("expected built-in agsh default, got mode=%q label=%q loaded=%q denyCatRM=%v askCats=%v deny=%d err=%v", fc.Mode, label, loaded, fc.Command.DenyCatastrophicRM, fc.Command.AskCategories, len(fc.Command.Deny), err)
+	if err != nil || fc.Mode != "bypass" || label != "standard" || loaded != "" || !fc.Command.DenyCatastrophicRM || len(fc.Command.AskCategories) == 0 || len(fc.Command.Deny) == 0 {
+		t.Fatalf("expected built-in standard default, got mode=%q label=%q loaded=%q denyCatRM=%v askCats=%v deny=%d err=%v", fc.Mode, label, loaded, fc.Command.DenyCatastrophicRM, fc.Command.AskCategories, len(fc.Command.Deny), err)
 	}
 
 	// 1b. Bare bypass config without guardrails displays as "bypass", not "agsh".

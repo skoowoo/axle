@@ -362,9 +362,13 @@ func newACPCmd() *cobra.Command {
 					approver = runtime.SuspendApprover()
 				}
 				var shellCfg *workspace.AgshConfig
-				if fc, _, loadedPath, serr := resolveShellConfig("", sc.Cwd); serr == nil {
-					if sc.PermissionMode != "" {
-						fc.Mode = string(sc.PermissionMode)
+				var loadedPath string
+				if fc, _, lp, serr := resolveShellConfig("", sc.Cwd); serr == nil {
+					loadedPath = lp
+					if loadedPath == "" && sc.PermissionMode != "" {
+						if preset, ok := permission.FileConfig(sc.PermissionMode); ok {
+							fc = preset
+						}
 					}
 					shellCfg = &workspace.AgshConfig{
 						FileConfig: &fc,
@@ -397,6 +401,12 @@ func newACPCmd() *cobra.Command {
 				})
 				if err != nil {
 					return nil, nil, err
+				}
+				if loadedPath != "" && sc.PermissionMode != "" && sc.PermissionMode != permission.ModeStandard {
+					if merr := rt.SetPermissionMode(sc.PermissionMode); merr != nil {
+						_ = rt.Close()
+						return nil, nil, merr
+					}
 				}
 				if sc.RegisterMCP != nil && rt.MCP != nil {
 					mgr := rt.MCP

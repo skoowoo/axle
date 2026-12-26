@@ -34,39 +34,59 @@ func compileSeatbeltProfile(p Profile) (string, error) {
 	if !p.RestrictReads {
 		sb.WriteString("(allow file-read*)\n")
 	} else {
-		// Allow metadata traversal of parent directories so tools can resolve paths.
+		// Allow metadata traversal of parent directories so tools can resolve paths,
+		// and root inode read required by macOS dyld/libSystem during process startup.
 		sb.WriteString("(allow file-read-metadata)\n")
+		sb.WriteString("(allow file-read* (literal \"/\"))\n")
+		readSeen := make(map[string]struct{}, 32)
+		emitReadSubpath := func(raw string) error {
+			if raw == "" {
+				return nil
+			}
+			for _, expanded := range expandPathVariants(raw) {
+				if _, ok := readSeen[expanded]; ok {
+					continue
+				}
+				readSeen[expanded] = struct{}{}
+				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		for _, sysDir := range darwinSystemReadDirs {
-			if err := writeSubpathRule(&sb, "allow", "file-read*", sysDir); err != nil {
+			if err := emitReadSubpath(sysDir); err != nil {
 				return "", err
 			}
 		}
-		if p.WorkspaceRoot != "" {
-			for _, expanded := range expandPathVariants(p.WorkspaceRoot) {
-				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
+		if !p.DenyTempWrite {
+			if err := emitReadSubpath(os.TempDir()); err != nil {
+				return "", err
+			}
+		}
+		if !p.DenyCacheWrite {
+			for _, cd := range defaultCacheDirs() {
+				if err := emitReadSubpath(cd); err != nil {
 					return "", err
 				}
 			}
 		}
+		if err := emitReadSubpath(p.WorkspaceRoot); err != nil {
+			return "", err
+		}
 		if p.Dir != "" && p.Dir != p.WorkspaceRoot {
-			for _, expanded := range expandPathVariants(p.Dir) {
-				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
-					return "", err
-				}
+			if err := emitReadSubpath(p.Dir); err != nil {
+				return "", err
 			}
 		}
 		for _, rp := range p.ReadablePaths {
-			for _, expanded := range expandPathVariants(rp) {
-				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
-					return "", err
-				}
+			if err := emitReadSubpath(rp); err != nil {
+				return "", err
 			}
 		}
 		for _, wp := range p.WritablePaths {
-			for _, expanded := range expandPathVariants(wp) {
-				if err := writeSubpathRule(&sb, "allow", "file-read*", expanded); err != nil {
-					return "", err
-				}
+			if err := emitReadSubpath(wp); err != nil {
+				return "", err
 			}
 		}
 	}
@@ -162,7 +182,8 @@ func collectWritablePaths(p Profile) []string {
 }
 
 // expandPathVariants returns cleaned path plus its symlink-resolved counterpart
-// (critical on macOS where /tmp -> /private/tmp and /var -> /private/var).
+// (resolving the longest existing ancestor so non-existent denied paths like
+// .git/config or .hylo under /var -> /private/var are also covered).
 func expandPathVariants(p string) []string {
 	abs := p
 	if !filepath.IsAbs(abs) {
@@ -171,13 +192,26 @@ func expandPathVariants(p string) []string {
 		}
 	}
 	cleaned := filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		resolved = filepath.Clean(resolved)
-		if resolved != cleaned {
-			return []string{cleaned, resolved}
-		}
+	if resolved := resolveAncestorSymlinks(cleaned); resolved != cleaned {
+		return []string{cleaned, resolved}
 	}
 	return []string{cleaned}
+}
+
+func resolveAncestorSymlinks(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(r)
+	}
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	for dir != "/" && dir != "." && dir != "" {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Clean(filepath.Join(r, base))
+		}
+		base = filepath.Join(filepath.Base(dir), base)
+		dir = filepath.Dir(dir)
+	}
+	return p
 }
 
 func writeSubpathRule(sb *strings.Builder, verb, op, path string) error {
@@ -245,11 +279,13 @@ var darwinSystemReadDirs = []string{
 	"/bin",
 	"/sbin",
 	"/Library",
+	"/Applications",
 	"/opt",
 	"/dev",
 	"/private/etc",
 	"/private/var/db",
 	"/private/var/run",
+	"/private/var/select",
 	"/private/tmp",
 	"/tmp",
 }

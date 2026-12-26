@@ -93,7 +93,7 @@ func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f
 type PromptState struct {
 	Cwd                string
 	ExtraWritableDirs  []string
-	PermissionModeHint string // optional prompt hint: "readonly", "ask", "agsh", "bypass"
+	PermissionModeHint string // optional prompt hint: "readonly", "supervised", "standard", "permissive"
 	Instructions       string // static identity/business instructions
 	ProjectContext     string
 	Skills             []SkillMeta

@@ -41,7 +41,7 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(panicTool, slowTool),
 		runtime.WithToolTimeout(30*time.Millisecond),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
 	)
 	if err != nil {
 		t.Fatal(err)

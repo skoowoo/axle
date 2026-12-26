@@ -17,18 +17,18 @@ Host  ◀──  session/request_permission  ──▶  approve / deny
 | Method | Behavior |
 | :--- | :--- |
 | `initialize` | Negotiates capabilities; returns `protocolVersion: 1` and `agentCapabilities._meta` |
-| `session/new` | Creates a session (`cwd`, `mcpServers`, `additionalDirectories`, `systemPrompt`, `configOptions`); defaults to mode `ask` |
+| `session/new` | Creates a session (`cwd`, `mcpServers`, `additionalDirectories`, `systemPrompt`, `configOptions`); defaults to mode `standard` |
 | `session/load` | Loads a session and replays history (set `_meta.replay: false` to skip replay) |
 | `session/resume` | Resumes an existing session without replaying history |
 | `session/list` / `session/close` / `session/delete` | Lists, closes, or deletes sessions |
 | `session/options` | Returns configurable options for a session |
 | `session/prompt` | Runs a turn; accepts `text`, `image`, `resource`, and `resource_link` blocks |
 | `session/cancel` | Cancels the active turn |
-| `session/set_mode` | Switches permission mode between `ask`, `readonly`, and `bypass` |
+| `session/set_mode` | Switches permission mode between `readonly`, `supervised`, `standard`, and `permissive` |
 | `session/set_config_option` | Switches `model`, `reasoning`, or `mode` |
 | `session/set_model` | Legacy model-switching method for older clients |
 
-- **Approvals**: `session/new` defaults to permission mode `ask`. In default `callback` mode, approvals block via `session/request_permission`.
+- **Approvals**: `session/new` defaults to permission mode `standard` (8/10 baseline). In default `callback` mode, soft-fence actions block via `session/request_permission`.
 - **Custom tools**: Inject application tools through `session/new.mcpServers`. HTTP MCP `headers` accept either ACP's `[{name, value}]` array or a JSON object map.
 
 ---
@@ -39,7 +39,7 @@ Standard ACP fields always take precedence over `_meta` fields.
 
 | Request | `_meta` Keys |
 | :--- | :--- |
-| `session/new`, `load`, `resume` | `sessionId`, `model`, `reasoning`, `permissionMode` (`ask`/`readonly`/`bypass`), `instructions` (static), `skillsDirs`, `extraAllowedDirs`, `approvalMode` (`callback` default or `suspend`), `replay` (`session/load` only) |
+| `session/new`, `load`, `resume` | `sessionId`, `model`, `reasoning`, `permissionMode` (`readonly`/`supervised`/`standard`/`permissive`), `instructions` (static), `skillsDirs`, `extraAllowedDirs`, `approvalMode` (`callback` default or `suspend`), `replay` (`session/load` only) |
 | `session/prompt` | `instructions` (ephemeral per-turn reminder), `model`, `reasoning`, `noPersist`, `responseFormat` (JSON Schema or `{"name", "schema", "strict"}`) |
 
 ---

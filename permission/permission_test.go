@@ -14,18 +14,18 @@ import (
 func TestModePolicyAndDenyOnAsk(t *testing.T) {
 	ctx := context.Background()
 
-	safe := permission.NewModePolicy(permission.ModeAsk)
-	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true}); v.Action != runtime.PermissionAllow {
-		t.Fatalf("safe mode should allow read-only tool, got %+v", v)
+	sup := permission.NewModePolicy(permission.ModeSupervised)
+	if v, _ := sup.Evaluate(ctx, runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("supervised mode should allow read-only tool, got %+v", v)
 	}
-	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"git status"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
-		t.Fatalf("safe mode should allow read-only bash, got %+v", v)
+	if v, _ := sup.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"git status"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("supervised mode should allow read-only bash, got %+v", v)
 	}
-	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
-		t.Fatalf("safe mode should ask on mutating bash, got %+v", v)
+	if v, _ := sup.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("supervised mode should ask on mutating bash, got %+v", v)
 	}
-	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAsk {
-		t.Fatalf("safe mode should ask on write, got %+v", v)
+	if v, _ := sup.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("supervised mode should ask on write, got %+v", v)
 	}
 
 	ro := permission.NewModePolicy(permission.ModeReadOnly)
@@ -36,12 +36,32 @@ func TestModePolicyAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("readonly mode should deny mutating bash, got %+v", v)
 	}
 
-	bypass := permission.NewModePolicy(permission.ModeBypass)
-	if v, _ := bypass.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
-		t.Fatalf("bypass mode should allow write, got %+v", v)
+	std := permission.NewModePolicy(permission.ModeStandard)
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("standard mode should allow workspace write, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on destructive bash, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"sudo ls"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionDeny {
+		t.Fatalf("standard mode should hard-deny sudo, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, runtime.ToolSpec{Name: "github__delete", Meta: map[string]any{"destructiveHint": true}}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on destructive MCP tool, got %+v", v)
 	}
 
-	noAsk := permission.DenyOnAsk(safe)
+	perm := permission.NewModePolicy(permission.ModePermissive)
+	if v, _ := perm.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("permissive mode should allow write, got %+v", v)
+	}
+	if v, _ := perm.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("permissive mode should allow rm -rf subdir without asking, got %+v", v)
+	}
+	if v, _ := perm.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"sudo ls"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionDeny {
+		t.Fatalf("permissive mode should still hard-deny sudo red line, got %+v", v)
+	}
+
+	noAsk := permission.DenyOnAsk(sup)
 	if v, _ := noAsk.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionDeny {
 		t.Fatalf("DenyOnAsk should convert Ask to Deny, got %+v", v)
 	}
@@ -152,11 +172,30 @@ func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
 		t.Fatalf("expected outside write denied, got %+v", v)
 	}
 
-	// Switching the live engine to ModeAsk asks on normal workspace writes while keeping .git/hooks denied.
-	eng.SetMode(agsh.ModeAsk)
+	// Destructive MCP tools ask under standard baseline, and allow after switching to permissive.
+	destSpec := runtime.ToolSpec{Name: "github__delete", Meta: map[string]any{"destructiveHint": true}}
+	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
+	if v.Action != runtime.PermissionAsk {
+		t.Fatalf("expected destructive MCP tool to ask in standard mode, got %+v", v)
+	}
+	if err := permission.ApplyModeToEngine(eng, permission.ModePermissive); err != nil {
+		t.Fatal(err)
+	}
+	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
+	if v.Action != runtime.PermissionAllow {
+		t.Fatalf("expected destructive MCP tool allowed in permissive mode, got %+v", v)
+	}
+	if err := permission.ApplyModeToEngine(eng, permission.ModeStandard); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switching the live engine to supervised asks on normal workspace writes while keeping .git/hooks denied.
+	if err := permission.ApplyModeToEngine(eng, permission.ModeSupervised); err != nil {
+		t.Fatal(err)
+	}
 	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionAsk {
-		t.Fatalf("expected safe agsh policy to ask on workspace write, got %+v", v)
+		t.Fatalf("expected supervised agsh policy to ask on workspace write, got %+v", v)
 	}
 	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
 	if v.Action != runtime.PermissionDeny {

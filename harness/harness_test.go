@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/workspace"
@@ -72,7 +73,7 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 		Model:          "mock/test",
 		Cwd:            cwd,
 		Skills:         []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}},
-		PermissionMode: permission.ModeBypass,
+		PermissionMode: permission.ModePermissive,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +113,7 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            t.TempDir(),
-		PermissionMode: permission.ModeBypass,
+		PermissionMode: permission.ModePermissive,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +157,7 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 		Model:          "mock/test",
 		Cwd:            cwd,
 		Skills:         []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}},
-		PermissionMode: permission.ModeBypass,
+		PermissionMode: permission.ModePermissive,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +209,7 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            cwd,
-		PermissionMode: permission.ModeBypass,
+		PermissionMode: permission.ModePermissive,
 		Workspace: &WorkspaceConfig{
 			WrapFS: func(fs workspace.FS) workspace.FS {
 				return denyFS{inner: fs, deny: secret}
@@ -270,7 +271,7 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		Model:          "mock/test",
 		Cwd:            cwd,
 		Skills:         []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}},
-		PermissionMode: permission.ModeBypass,
+		PermissionMode: permission.ModePermissive,
 		Workspace: &WorkspaceConfig{
 			DisableProjectContext: true,
 		},
@@ -489,7 +490,7 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            cwd,
-		PermissionMode: permission.ModeAsk,
+		PermissionMode: permission.ModeSupervised,
 		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
 			approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
 			return true, nil
@@ -651,11 +652,26 @@ func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
 	if got := eng.Mode().String(); got != "readonly" {
 		t.Fatalf("agsh mode = %q, want readonly", got)
 	}
-	if err := h.SetPermissionMode(permission.ModeAsk); err != nil {
-		t.Fatalf("SetPermissionMode(safe): %v", err)
+	if err := h.SetPermissionMode(permission.ModeSupervised); err != nil {
+		t.Fatalf("SetPermissionMode(supervised): %v", err)
 	}
 	if got := eng.Mode().String(); got != "ask" {
 		t.Fatalf("agsh mode = %q, want ask", got)
+	}
+	if err := h.SetPermissionMode(permission.ModePermissive); err != nil {
+		t.Fatalf("SetPermissionMode(permissive): %v", err)
+	}
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != agsh.Allow {
+		t.Fatalf("permissive mode should allow rm -rf sub, got %+v", dec)
+	}
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"sudo", "ls"}, Cwd: cwd}); dec.Action != agsh.Deny {
+		t.Fatalf("permissive mode should keep sudo denied, got %+v", dec)
+	}
+	if err := h.SetPermissionMode(permission.ModeStandard); err != nil {
+		t.Fatalf("SetPermissionMode(standard): %v", err)
+	}
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != agsh.Ask {
+		t.Fatalf("standard mode should restore destructive ask on rm -rf sub, got %+v", dec)
 	}
 	if err := h.SetPermissionMode("invalid"); err == nil {
 		t.Fatal("expected invalid permission mode to fail")

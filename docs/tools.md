@@ -36,7 +36,7 @@ weatherTool := tool.NewFuncTool(
     func(ctx context.Context, in WeatherIn) (string, error) {
         return fmt.Sprintf("%s: 22C, sunny", in.City), nil
     },
-    tool.FuncToolReadOnly(), // Enables concurrency and skips approval in ask mode (ModeAsk)
+    tool.FuncToolReadOnly(), // Enables concurrency and skips approval in supervised mode (ModeSupervised)
 )
 
 ag, _ := runtime.New(

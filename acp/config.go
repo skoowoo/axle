@@ -34,14 +34,14 @@ func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, i
 				cfg.Reasoning = runtime.ReasoningEffort(value)
 			}
 		case "mode", "permissionMode":
-			switch permission.Mode(value) {
-			case permission.ModeBypass, permission.ModeAsk, permission.ModeReadOnly:
-				cfg.PermissionMode = permission.Mode(value)
-			case "":
-			default:
-				if !initial {
-					return fmt.Errorf("unknown mode %q", value)
-				}
+			if value == "" {
+				continue
+			}
+			parsed, ok := permission.ParseMode(value)
+			if ok {
+				cfg.PermissionMode = parsed
+			} else if !initial {
+				return fmt.Errorf("unknown mode %q", value)
 			}
 		default:
 			if !initial {
@@ -66,7 +66,7 @@ func configValue(opt configOptionIn) string {
 func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[string]any {
 	mode := cfg.PermissionMode
 	if mode == "" {
-		mode = permission.ModeAsk
+		mode = permission.ModeStandard
 	}
 	reasoning := string(cfg.Reasoning)
 	if reasoning == "" {
@@ -74,9 +74,10 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 	}
 	opts := []map[string]any{
 		selectOption("mode", "Permission mode", "mode", string(mode), [][2]string{
-			{string(permission.ModeAsk), "Ask"},
 			{string(permission.ModeReadOnly), "Read-only"},
-			{string(permission.ModeBypass), "Bypass"},
+			{string(permission.ModeSupervised), "Supervised"},
+			{string(permission.ModeStandard), "Standard"},
+			{string(permission.ModePermissive), "Permissive"},
 		}),
 		selectOption("reasoning", "Reasoning", "thought_level", reasoning, [][2]string{
 			{string(runtime.ReasoningDefault), "Default"},

@@ -106,6 +106,55 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 	if strings.Contains(permissive, "deny file-read-data") {
 		t.Fatalf("permissive profile must not emit hardcoded sensitive read denies:\n%s", permissive)
 	}
+
+	// 6. RestrictReads grants matching read access for temp/cache dirs when allowed for write,
+	//    and omits them when DenyTempWrite/DenyCacheWrite are set; includes /Applications & Linux /run,/sys,/opt.
+	strictRead, err := compileSeatbeltProfile(Profile{
+		WorkspaceRoot: ws,
+		Dir:           ws,
+		AllowWrite:    true,
+		RestrictReads: true,
+		Network:       NetworkAll,
+	})
+	if err != nil {
+		t.Fatalf("strictRead compile: %v", err)
+	}
+	if !strings.Contains(strictRead, `(allow file-read* (subpath "/Applications"))`) {
+		t.Fatalf("expected /Applications in macOS system read dirs:\n%s", strictRead)
+	}
+	if cacheDirs := defaultCacheDirs(); len(cacheDirs) > 0 {
+		if !strings.Contains(strictRead, `(allow file-read* (subpath "`+cacheDirs[0]+`"`) {
+			t.Fatalf("expected cache dir %q readable under RestrictReads when DenyCacheWrite=false:\n%s", cacheDirs[0], strictRead)
+		}
+		strictNoCache, err := compileSeatbeltProfile(Profile{
+			WorkspaceRoot:  ws,
+			Dir:            ws,
+			AllowWrite:     true,
+			RestrictReads:  true,
+			DenyTempWrite:  true,
+			DenyCacheWrite: true,
+			Network:        NetworkNone,
+		})
+		if err != nil {
+			t.Fatalf("strictNoCache compile: %v", err)
+		}
+		if strings.Contains(strictNoCache, cacheDirs[0]) {
+			t.Fatalf("DenyCacheWrite=true must omit cache dir %q from RestrictReads:\n%s", cacheDirs[0], strictNoCache)
+		}
+	}
+	llStrict := buildLandlockSpec(Profile{WorkspaceRoot: ws, AllowWrite: true, RestrictReads: true})
+	for _, wantDir := range []string{"/run", "/sys", "/opt"} {
+		found := false
+		for _, p := range llStrict.ReadPaths {
+			if p == wantDir {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected Linux Landlock ReadPaths to include %q, got %v", wantDir, llStrict.ReadPaths)
+		}
+	}
 }
 
 func TestQuoteSBPLStringInjectionDefense(t *testing.T) {

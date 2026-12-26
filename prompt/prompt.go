@@ -65,10 +65,12 @@ func DefaultSections(s runtime.PromptState) Sections {
 			switch mode {
 			case "readonly":
 				sb.WriteString("\nPermission mode: readonly (only read-only operations are permitted; mutating actions are blocked — do not attempt them)")
-			case "agsh":
-				sb.WriteString("\nPermission mode: agsh (autonomous within configured agsh path/command/env/sandbox boundaries; out-of-policy operations are denied)")
-			case "ask":
-				sb.WriteString("\nPermission mode: ask (read-only operations run automatically; mutating actions require approval)")
+			case "supervised":
+				sb.WriteString("\nPermission mode: supervised (read-only operations run automatically; writes and mutating actions require approval)")
+			case "standard":
+				sb.WriteString("\nPermission mode: standard (autonomous within workspace boundaries; destructive or publishing actions require approval)")
+			case "permissive":
+				sb.WriteString("\nPermission mode: permissive (autonomous within workspace boundaries without prompts; hard safety red lines still apply)")
 			default:
 				fmt.Fprintf(&sb, "\nPermission mode: %s", mode)
 			}

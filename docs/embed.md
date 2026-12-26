@@ -68,7 +68,7 @@ h, err := harness.Open(ctx, harness.Config{
 	MCPServers:     mcpServers,
 	MCPOptions:     mcpclient.ConnectOptions{BestEffort: true},
 	SessionDir:     sessionDir,
-	PermissionMode: permission.ModeAsk,
+	PermissionMode: permission.ModeSupervised,
 	Approver:       hostApprover,
 	Sink:           eventSink,
 	AgentOptions: []runtime.Option{
@@ -170,7 +170,7 @@ For web backends, IM approval cards, or webhooks where blocking a goroutine is i
 // Process A: suspends immediately and exits
 hA, _ := harness.Open(ctx, harness.Config{
 	SessionDir:     "/data/sessions",
-	PermissionMode: permission.ModeAsk,
+	PermissionMode: permission.ModeSupervised,
 	Approver:       runtime.SuspendApprover(),
 	Tools:          myTools,
 })

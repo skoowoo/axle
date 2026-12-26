@@ -232,7 +232,7 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mode","permissionMode":"bypass"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-mode","permissionMode":"permissive"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"sess-mode","modeId":"readonly"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-mode","prompt":[{"type":"text","text":"write"}]}}`,
 	}, "\n") + "\n"
@@ -413,7 +413,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
@@ -424,7 +424,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 	var first bytes.Buffer
 	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-suspend","approvalMode":"suspend","permissionMode":"ask"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-suspend","approvalMode":"suspend","permissionMode":"supervised"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-suspend","prompt":[{"type":"text","text":"deploy"}]}}`,
 	}, "\n")+"\n"), &first)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -454,7 +454,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 	var second bytes.Buffer
 	srv = acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-suspend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"ask"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-suspend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"supervised"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"_local.axle/session/resume","params":{"sessionId":"sess-suspend","token":"` + token + `","approved":true}}`,
 	}, "\n")+"\n"), &second)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -487,7 +487,7 @@ func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *test
 	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
 		`{not valid json`,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"s-cfg","permissionMode":"ask"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"s-cfg","permissionMode":"supervised"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":"s-cfg","modelId":"deepseek/deepseek-flash"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s-cfg","configId":"reasoning","value":"high"}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"s-cfg","configId":"mode","value":"readonly"}}`,

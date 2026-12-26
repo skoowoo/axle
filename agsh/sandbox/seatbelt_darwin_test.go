@@ -91,3 +91,57 @@ func TestSeatbeltKernelEnforcement(t *testing.T) {
 		t.Fatalf("kernel should have blocked outbound TCP under NetworkNone (out=%s)", string(out))
 	}
 }
+
+func TestSeatbeltKernelRestrictReads(t *testing.T) {
+	sb := Seatbelt{}
+	caps := sb.Capabilities()
+	if !caps.Available || !caps.Enforcing {
+		t.Skipf("skipping live Seatbelt kernel test (not enforcing in current environment: %s)", caps.Detail)
+	}
+
+	ws := t.TempDir()
+	outside := t.TempDir()
+	allowed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "in.txt"), []byte("in-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("out-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowed, "ref.txt"), []byte("ref-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prof := Profile{
+		WorkspaceRoot:  ws,
+		Dir:            ws,
+		AllowWrite:     true,
+		RestrictReads:  true,
+		DenyTempWrite:  true,
+		DenyCacheWrite: true,
+		ReadablePaths:  []string{allowed},
+		Network:        NetworkNone,
+	}
+	runSandboxed := func(bin string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(context.Background(), bin, args...)
+		cmd.Dir = ws
+		wrapped, err := sb.WrapCommand(context.Background(), cmd, prof)
+		if err != nil {
+			t.Fatalf("WrapCommand: %v", err)
+		}
+		return wrapped.CombinedOutput()
+	}
+
+	if out, err := runSandboxed("/bin/cat", filepath.Join(ws, "in.txt")); err != nil || string(out) != "in-ok" {
+		t.Fatalf("read inside workspace failed: err=%v out=%q", err, string(out))
+	}
+	if out, err := runSandboxed("/bin/cat", filepath.Join(allowed, "ref.txt")); err != nil || string(out) != "ref-ok" {
+		t.Fatalf("read inside ReadablePaths failed: err=%v out=%q", err, string(out))
+	}
+	if out, err := runSandboxed("/bin/ls", outside); err == nil {
+		t.Fatalf("kernel should have blocked ls outside workspace (out=%s)", string(out))
+	}
+	if out, err := runSandboxed("/bin/cat", filepath.Join(outside, "secret.txt")); err == nil {
+		t.Fatalf("kernel should have blocked cat outside workspace (out=%s)", string(out))
+	}
+}

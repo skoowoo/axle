@@ -83,7 +83,7 @@ func TestAgentToolLoopAndMemFS(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithModel("script/mock"),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				locations = append(locations, ev.ToolResult.Locations...)
@@ -243,7 +243,7 @@ func TestConcurrentReadOnlyBatch(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				toolResults = append(toolResults, *ev.ToolResult)
@@ -288,7 +288,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeBypass)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
 		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 2, "step_limit"
 		})),
@@ -388,7 +388,7 @@ func TestApproverErrorFailsRun(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			return false, errors.New("approval required for write; re-run with --permission-mode bypass")
 		})),

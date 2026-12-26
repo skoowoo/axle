@@ -63,10 +63,10 @@ type Config struct {
 	// Session, Permission & Interaction
 	SessionDir       string                   // on-disk JSONL session directory (ignored when SessionStore is set)
 	SessionStore     runtime.SessionStore     // custom session store (defaults to in-memory)
-	PermissionMode   permission.Mode          // optional explicit mode (ask/readonly/bypass); empty uses agsh 8/10 baseline
-	PermissionPolicy runtime.PermissionPolicy // takes precedence over PermissionMode and default agsh policy
-	Approver         runtime.Approver
-	QuestionPrompter tool.QuestionPrompter // when set, enables the built-in ask_user tool
+	PermissionMode   permission.Mode          // restriction level: readonly|supervised|standard (default)|permissive
+	PermissionPolicy runtime.PermissionPolicy // takes precedence over PermissionMode and Workspace.Shell
+	Approver         runtime.Approver         // orthogonal approval handler: nil fails closed on Ask, non-nil prompts/suspends
+	QuestionPrompter tool.QuestionPrompter    // when set, enables the built-in ask_user tool
 	Sink             runtime.EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
@@ -112,39 +112,35 @@ func (h *Harness) RunText(ctx context.Context, sessionID, text string) (*runtime
 	})
 }
 
-// SetPermissionMode updates the active permission mode across both the Agent's
-// PermissionPolicy/prompt hint and the backing agsh PolicyEngine (preserving all
-// PathGuard, deny, and ask guardrails).
+// SetPermissionMode updates the active restriction level (readonly / supervised /
+// standard / permissive) across both the Agent's PermissionPolicy/prompt hint
+// and the backing agsh engine + OS sandbox network posture (preserving custom
+// rules, session approvals, and PathGuard boundaries).
 func (h *Harness) SetPermissionMode(mode permission.Mode) error {
 	if h == nil || h.Agent == nil {
 		return nil
 	}
-	var agMode agsh.Mode
-	switch mode {
-	case permission.ModeReadOnly:
-		agMode = agsh.ModeReadOnly
-	case permission.ModeBypass:
-		agMode = agsh.ModeBypass
-	case permission.ModeAsk:
-		agMode = agsh.ModeAsk
-	default:
-		return fmt.Errorf("unknown permission mode: %q", mode)
+	parsed, ok := permission.ParseMode(string(mode))
+	if !ok {
+		return fmt.Errorf("unknown permission mode: %q (want readonly|supervised|standard|permissive)", mode)
 	}
-	if eng := h.AgshEngine(); eng != nil {
+	if h.agsh != nil {
 		if h.delegateShell {
-			eng.SetMode(agMode)
-			h.Agent.SetPermissionPolicy(permission.NewAgshPolicy(eng, h.cwd))
-			h.Agent.SetPermissionModeHint(workspace.DescribeAgshMode(agMode, h.shellFC))
+			if err := h.agsh.ApplyMode(parsed); err != nil {
+				return err
+			}
+			h.Agent.SetPermissionPolicy(permission.NewAgshPolicy(h.agsh.Policy(), h.cwd))
+			h.Agent.SetPermissionModeHint(string(parsed))
 			return nil
 		}
-		if mode == permission.ModeReadOnly {
-			eng.SetMode(agsh.ModeReadOnly)
+		if parsed == permission.ModeReadOnly {
+			_ = h.agsh.ApplyMode(permission.ModeReadOnly)
 		} else {
-			eng.SetMode(agsh.ModeBypass)
+			_ = h.agsh.ApplyMode(permission.ModePermissive)
 		}
 	}
-	h.Agent.SetPermissionPolicy(permission.NewModePolicy(mode))
-	h.Agent.SetPermissionModeHint(string(mode))
+	h.Agent.SetPermissionPolicy(permission.NewModePolicy(parsed))
+	h.Agent.SetPermissionModeHint(string(parsed))
 	return nil
 }
 
@@ -251,16 +247,35 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		ws.Exec == nil && cfg.PermissionPolicy == nil &&
 		!runtime.IsSuspendApprover(cfg.Approver)
 
-	// When no explicit PermissionMode, PermissionPolicy, or Shell config is supplied,
-	// apply axle's unified 8/10 autonomous workspace security baseline across both
-	// explicit workspaces and auto-created temporary workspaces.
+	// Validate PermissionMode up front when explicitly supplied.
+	effectiveLevel := permission.ModeStandard
+	if cfg.PermissionMode != "" {
+		parsed, ok := permission.ParseMode(string(cfg.PermissionMode))
+		if !ok {
+			cleanupOnErr(nil, nil)
+			return nil, fmt.Errorf("axle: unknown permission mode %q (want readonly|supervised|standard|permissive)", cfg.PermissionMode)
+		}
+		effectiveLevel = parsed
+	}
+
+	// Resolve declarative agsh.FileConfig in precedence order:
+	//   Workspace.Shell.FileConfig > PermissionMode preset (defaults to standard 8/10 baseline).
 	var effectiveShellFC *agsh.FileConfig
 	if ws.Shell != nil && ws.Shell.FileConfig != nil {
 		effectiveShellFC = ws.Shell.FileConfig
-	} else if !cfg.DisableWorkspace && cfg.PermissionPolicy == nil && cfg.PermissionMode == "" &&
-		(ws.Shell == nil || (!ws.Shell.ModeSet && !ws.Shell.ReadOnly)) {
-		defFC := workspace.DefaultAgshFileConfig()
-		effectiveShellFC = &defFC
+	} else if !cfg.DisableWorkspace && (ws.Shell == nil || (!ws.Shell.ModeSet && !ws.Shell.ReadOnly)) {
+		preset, _ := permission.FileConfig(effectiveLevel)
+		if !delegateShellToAgsh {
+			// When axle's tool-level PermissionPolicy or SuspendApprover gates bash
+			// pre-flight, keep agsh's red-line denies, PathGuard, and OS sandbox active
+			// without double-prompting inside agsh (mirroring readonly for defense in depth).
+			if effectiveLevel != permission.ModeReadOnly || cfg.PermissionPolicy != nil {
+				preset.Mode = "bypass"
+				preset.Command.Ask = nil
+				preset.Command.AskCategories = nil
+			}
+		}
+		effectiveShellFC = &preset
 	}
 
 	rwDirs := append([]string(nil), ws.ExtraWritableDirs...)
@@ -276,7 +291,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 
 		bashExec := ws.Exec
 		if bashExec == nil {
-			agCfg := buildAgshConfig(cfg, ws, effectiveShellFC, cwd, rwDirs, delegateShellToAgsh)
+			agCfg := buildAgshConfig(cfg, ws, effectiveShellFC, cwd, roDirs, rwDirs, delegateShellToAgsh)
 			agExec, err := workspace.NewAgshExec(agCfg)
 			if err != nil {
 				cleanupOnErr(nil, nil)
@@ -342,19 +357,15 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
 		if cfg.PermissionMode != "" {
-			opts = append(opts, runtime.WithPermissionModeHint(string(cfg.PermissionMode)))
+			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
 		}
 	} else if delegateShellToAgsh && agExecRef != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewAgshPolicy(agExecRef.Policy(), cwd)))
 		opts = append(opts, runtime.WithPermissionModeHint(workspace.DescribeAgshMode(agExecRef.PolicyMode(), effectiveShellFC)))
 	} else {
-		effectivePerm := cfg.PermissionMode
-		if effectivePerm == "" {
-			effectivePerm = permission.ModeAsk
-		}
-		opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectivePerm)))
+		opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectiveLevel)))
 		if !cfg.DisableWorkspace || cfg.PermissionMode != "" {
-			opts = append(opts, runtime.WithPermissionModeHint(string(effectivePerm)))
+			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
 		}
 	}
 
@@ -437,6 +448,7 @@ func buildAgshConfig(
 	ws WorkspaceConfig,
 	effectiveShellFC *agsh.FileConfig,
 	cwd string,
+	roDirs []string,
 	rwDirs []string,
 	delegateShellToAgsh bool,
 ) workspace.AgshConfig {
@@ -450,6 +462,9 @@ func buildAgshConfig(
 	if strings.TrimSpace(agCfg.DefaultCwd) == "" {
 		agCfg.DefaultCwd = cwd
 	}
+	if len(roDirs) > 0 {
+		agCfg.ExtraReadableDirs = append(append([]string(nil), agCfg.ExtraReadableDirs...), roDirs...)
+	}
 	if len(agCfg.ExtraWritableDirs) == 0 && len(rwDirs) > 0 {
 		agCfg.ExtraWritableDirs = rwDirs
 	}
@@ -460,10 +475,10 @@ func buildAgshConfig(
 			switch cfg.PermissionMode {
 			case permission.ModeReadOnly:
 				agCfg.Mode = agsh.ModeReadOnly
-			case permission.ModeBypass:
-				agCfg.Mode = agsh.ModeBypass
-			default:
+			case permission.ModeSupervised:
 				agCfg.Mode = agsh.ModeAsk
+			default:
+				agCfg.Mode = agsh.ModeBypass
 			}
 		} else {
 			// When axle's tool-level policy/SuspendApprover has already gated the

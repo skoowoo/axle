@@ -162,7 +162,7 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		Model:            "mock/parent",
 		DisableWorkspace: true,
 		Tools:            []runtime.Tool{sub},
-		PermissionMode:   permission.ModeAsk, // parent must auto-allow isolated read-only subagent without prompting
+		PermissionMode:   permission.ModeSupervised, // parent must auto-allow isolated read-only subagent without prompting
 		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSubAgent {
 				mu.Lock()
@@ -427,7 +427,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("expected error for invalid network mode")
 	}
 
-	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeAsk))
+	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeSupervised))
 	dec, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
 	if err != nil {
 		t.Fatal(err)

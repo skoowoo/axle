@@ -70,7 +70,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		case "deploy":
 			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "deploy requires human signoff"}, nil
 		default:
-			return permission.NewModePolicy(permission.ModeAsk).Evaluate(ctx, call, spec)
+			return permission.NewModePolicy(permission.ModeSupervised).Evaluate(ctx, call, spec)
 		}
 	})
 
@@ -238,7 +238,7 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(delTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -297,7 +297,7 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ciTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {

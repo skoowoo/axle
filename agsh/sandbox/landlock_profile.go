@@ -47,6 +47,14 @@ func buildLandlockSpec(p Profile) landlockSpec {
 		// keeping writes strictly locked to WorkspaceRoot + WritablePaths + /tmp.
 		addRead("/")
 	} else {
+		if !p.DenyTempWrite {
+			addRead(os.TempDir())
+		}
+		if !p.DenyCacheWrite {
+			for _, cd := range defaultCacheDirs() {
+				addRead(cd)
+			}
+		}
 		if p.WorkspaceRoot != "" {
 			addRead(p.WorkspaceRoot)
 		}
@@ -127,6 +135,11 @@ var linuxSystemReadDirs = []string{
 	"/lib64",
 	"/etc",
 	"/proc",
+	"/sys",
+	"/run",
+	"/opt",
+	"/nix/store",
 	"/dev",
 	"/tmp",
+	"/var/tmp",
 }

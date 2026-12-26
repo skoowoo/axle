@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -20,6 +22,7 @@ type AgshConfig struct {
 	// env, sandbox, output, audit) as the single source of truth for execution boundaries.
 	FileConfig        *agsh.FileConfig
 	DefaultCwd        string
+	ExtraReadableDirs []string
 	ExtraWritableDirs []string
 	Mode              agsh.Mode       // defaults to ModeAsk when ModeSet is false and ReadOnly is false
 	ModeSet           bool            // true when Mode was explicitly configured
@@ -40,47 +43,22 @@ type AgshConfig struct {
 	Stateful          bool
 }
 
-// DefaultAgshFileConfig returns axle's unified 8/10 autonomous workspace security baseline
-// shared by Headless, TUI, and ACP when no .axle/agsh.json or ~/.config/axle/agsh.json exists:
+// DefaultAgshFileConfig returns axle's default 8/10 autonomous workspace security baseline
+// (permission.ModeStandard) shared by Headless, TUI, and ACP when no .axle/agsh.json or
+// ~/.config/axle/agsh.json exists:
 //   - Allows workspace reads/writes, scripts (python/node/sh), network tools (curl/wget),
 //     custom binaries, and single-file rm under OS sandbox + PathGuard containment.
+//   - Keeps OS sandbox RestrictReads=false so standard toolchains (go, cargo, node, python,
+//     git) work frictionlessly while kernel-enforcing workspace write containment and
+//     sensitive-path read denies (~/.ssh, ~/.aws, ~/.config/axle, Keychains, etc.).
 //   - Hard-denies privilege escalation, system destruction, catastrophic recursive rm targets,
 //     writes outside workspace, .axle/agsh.json, .git/hooks, .git/config, and host credentials.
 //   - Marks destructive operations (rm -r/-rf, git reset --hard, git restore ., git clean -f,
 //     git push --force, etc.) and external publishing (git push, npm/docker/cargo publish) as Ask
 //     so interactive clients confirm them and Headless fails closed.
 func DefaultAgshFileConfig() agsh.FileConfig {
-	return agsh.FileConfig{
-		Mode: "bypass",
-		Command: agsh.CommandFileConfig{
-			DenyCatastrophicRM: true,
-			Deny: []string{
-				"sudo", "su", "doas", "runuser",
-				"mkfs*", "fdisk", "parted", "diskutil", "dd",
-				"shutdown", "reboot", "halt", "poweroff",
-			},
-			AskCategories: []string{"destructive"},
-			Ask: []string{
-				"git push",
-				"npm publish",
-				"docker push",
-				"cargo publish",
-			},
-		},
-		Path: agsh.PathFileConfig{
-			Root:               ".",
-			DenyWrite:          []string{".axle/agsh.json", ".git/hooks", ".git/config"},
-			DenySensitivePaths: true,
-		},
-		Env: agsh.EnvFileConfig{
-			NonInteractive: true,
-			DenySensitive:  true,
-		},
-		Sandbox: agsh.SandboxFileConfig{
-			Backend: "auto",
-			Network: "all",
-		},
-	}
+	fc, _ := permission.FileConfig(permission.ModeStandard)
+	return fc
 }
 
 // SubAgentAgshFileConfig returns the autonomous, zero-approval agsh policy for
@@ -109,14 +87,27 @@ func SubAgentAgshFileConfig(allowReadPaths ...string) agsh.FileConfig {
 	return fc
 }
 
-// DescribeAgshMode returns the user-facing policy label for a compiled agsh mode
-// and optional FileConfig. Guarded bypass configs (with explicit deny/ask/path
-// guardrails) display as "agsh" so users distinguish guarded autonomy from raw "bypass".
+// DescribeAgshMode returns the user-facing restriction level label for a compiled agsh mode
+// and optional FileConfig: readonly, supervised, standard, permissive, allowlist, or bypass.
 func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
-	if mode == agsh.ModeBypass && fc != nil && hasAgshGuardrails(*fc) {
-		return "agsh"
+	switch mode {
+	case agsh.ModeReadOnly:
+		return string(permission.ModeReadOnly)
+	case agsh.ModeAsk:
+		return string(permission.ModeSupervised)
+	case agsh.ModeBypass:
+		if fc != nil {
+			if hasAgshAskGuardrails(*fc) {
+				return string(permission.ModeStandard)
+			}
+			if hasAgshGuardrails(*fc) {
+				return string(permission.ModePermissive)
+			}
+		}
+		return "bypass"
+	default:
+		return mode.String()
 	}
-	return mode.String()
 }
 
 // DescribeAgshFileConfig returns the user-facing policy label for a declarative FileConfig.
@@ -132,16 +123,21 @@ func DescribeAgshFileConfig(fc agsh.FileConfig) string {
 	return DescribeAgshMode(mode, &fc)
 }
 
+func hasAgshAskGuardrails(fc agsh.FileConfig) bool {
+	return len(fc.Command.Ask) > 0 ||
+		len(fc.Command.AskCategories) > 0 ||
+		len(fc.Path.AskRead) > 0 ||
+		len(fc.Path.AskWrite) > 0
+}
+
 func hasAgshGuardrails(fc agsh.FileConfig) bool {
 	return fc.Command.DenyCatastrophicRM ||
 		len(fc.Command.Deny) > 0 ||
-		len(fc.Command.Ask) > 0 ||
 		len(fc.Command.DenyCategories) > 0 ||
-		len(fc.Command.AskCategories) > 0 ||
 		fc.Path.DenySensitivePaths ||
 		len(fc.Path.DenyWrite) > 0 ||
 		len(fc.Path.DenyRead) > 0 ||
-		len(fc.Path.AskWrite) > 0
+		hasAgshAskGuardrails(fc)
 }
 
 // AgshExec is axle's built-in env.Exec powered by the independent agsh
@@ -154,7 +150,8 @@ type AgshExec struct {
 	pol            agsh.PolicyEngine
 	pathGuard      *agsh.PathGuard
 	osSandbox      agsh.Sandbox
-	netMode        agsh.NetworkMode
+	baseNetMode    agsh.NetworkMode
+	netMode        atomic.Uint32
 	denyTempWrite  bool
 	denyCacheWrite bool
 	envCfg         agsh.EnvConfig
@@ -241,6 +238,7 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
 		Root:          absCwd,
 		RestrictReads: cfg.RestrictReads,
+		ReadableExtra: cfg.ExtraReadableDirs,
 		WritableExtra: cfg.ExtraWritableDirs,
 		Rules:         pathRules,
 	})
@@ -274,14 +272,14 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 		cfg.DefaultTimeout = 2 * time.Minute
 	}
 
-	return &AgshExec{
-		cfg:       cfg,
-		cwd:       absCwd,
-		mode:      mode,
-		pol:       pol,
-		pathGuard: pg,
-		osSandbox: sb,
-		netMode:   netMode,
+	exec := &AgshExec{
+		cfg:         cfg,
+		cwd:         absCwd,
+		mode:        mode,
+		pol:         pol,
+		pathGuard:   pg,
+		osSandbox:   sb,
+		baseNetMode: netMode,
 		envCfg: agsh.EnvConfig{
 			DenySensitive: cfg.ScrubEnv,
 			Allow:         cfg.PassEnv,
@@ -289,13 +287,21 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 		approver:  cfg.Approver,
 		auditSink: sink,
 		outCfg:    outCfg,
-	}, nil
+	}
+	if mode == agsh.ModeReadOnly && strings.TrimSpace(cfg.Network) == "" {
+		exec.baseNetMode = agsh.NetworkAll
+	}
+	exec.netMode.Store(uint32(netMode))
+	return exec, nil
 }
 
 func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error) {
 	rtCfg, eng, err := cfg.FileConfig.BuildConfig(absCwd, "")
 	if err != nil {
 		return nil, fmt.Errorf("agsh exec: %w", err)
+	}
+	if len(cfg.ExtraReadableDirs) > 0 {
+		eng.AllowRead(cfg.ExtraReadableDirs...)
 	}
 	if len(cfg.ExtraWritableDirs) > 0 {
 		eng.AllowWrite(cfg.ExtraWritableDirs...)
@@ -336,21 +342,44 @@ func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error)
 		outCfg.Sanitize = true
 	}
 
-	return &AgshExec{
+	baseNet := rtCfg.Sandbox.Network
+	if eng.Mode() == agsh.ModeReadOnly && baseNet == agsh.NetworkNone {
+		baseNet = agsh.NetworkAll
+	}
+	exec := &AgshExec{
 		cfg:            cfg,
 		cwd:            rtCfg.Dir,
 		mode:           eng.Mode(),
 		pol:            eng,
 		pathGuard:      eng.PathGuard(),
 		osSandbox:      rtCfg.Sandbox.Backend,
-		netMode:        rtCfg.Sandbox.Network,
+		baseNetMode:    baseNet,
 		denyTempWrite:  rtCfg.Sandbox.DenyTempWrite,
 		denyCacheWrite: rtCfg.Sandbox.DenyCacheWrite,
 		envCfg:         rtCfg.Env,
 		approver:       cfg.Approver,
 		auditSink:      rtCfg.Audit,
 		outCfg:         outCfg,
-	}, nil
+	}
+	exec.netMode.Store(uint32(rtCfg.Sandbox.Network))
+	return exec, nil
+}
+
+// ApplyMode updates the live agsh engine and OS sandbox network posture to match
+// one of axle's four restriction levels while preserving custom rules and PathGuard.
+func (a *AgshExec) ApplyMode(mode permission.Mode) error {
+	if a == nil {
+		return nil
+	}
+	if err := permission.ApplyModeToEngine(a.Engine(), mode); err != nil {
+		return err
+	}
+	if mode == permission.ModeReadOnly {
+		a.netMode.Store(uint32(agsh.NetworkNone))
+	} else {
+		a.netMode.Store(uint32(a.baseNetMode))
+	}
+	return nil
 }
 
 // Engine returns the underlying mutable *agsh.DefaultEngine when present.
@@ -518,7 +547,7 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 		Env:           envCfg,
 		Sandbox: agsh.SandboxConfig{
 			Backend:        a.osSandbox,
-			Network:        a.netMode,
+			Network:        agsh.NetworkMode(a.netMode.Load()),
 			DenyTempWrite:  a.denyTempWrite,
 			DenyCacheWrite: a.denyCacheWrite,
 		},
