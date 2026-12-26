@@ -19,6 +19,8 @@ import (
 
 const (
 	defaultReadLines  = 500
+	maxReadCountLines = 2000
+	maxReadCountBytes = 256 << 10
 	maxEditFileBytes  = 8 << 20
 	maxWriteBytes     = 8 << 20
 	maxReadImageBytes = 5 << 20
@@ -79,6 +81,14 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
+	if info.IsDir() {
+		return runtime.ToolResult{
+			ToolCallID: call.ID,
+			Name:       "read",
+			Content:    fmt.Sprintf("path %q is a directory; use glob to list its contents", in.Path),
+			IsError:    true,
+		}, nil
+	}
 	f, err := t.FS.Open(in.Path)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
@@ -135,12 +145,15 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	lineNo := 0
 	shown := 0
 	more := 0
+	moreBytes := 0
+	moreTruncated := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 		}
 		line, err := r.ReadBytes('\n')
 		if len(line) > 0 {
+			rawLen := len(line)
 			line = bytes.TrimSuffix(line, []byte{'\n'})
 			line = bytes.TrimSuffix(line, []byte{'\r'})
 			if lineNo >= start && shown < limit {
@@ -148,6 +161,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 				shown++
 			} else if lineNo >= start+limit {
 				more++
+				moreBytes += rawLen
 			}
 			lineNo++
 		}
@@ -157,9 +171,19 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		if err != nil {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 		}
+		if more >= maxReadCountLines || moreBytes >= maxReadCountBytes {
+			if _, perr := r.Peek(1); perr == nil {
+				moreTruncated = true
+			}
+			break
+		}
 	}
 	if more > 0 {
-		fmt.Fprintf(&sb, "... (%d more lines)\n", more)
+		if moreTruncated {
+			fmt.Fprintf(&sb, "... (more than %d additional lines; use offset=%d to read further)\n", more, start+shown+1)
+		} else {
+			fmt.Fprintf(&sb, "... (%d more lines)\n", more)
+		}
 	}
 	return runtime.ToolResult{
 		ToolCallID: call.ID,
@@ -428,6 +452,9 @@ func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	}
 	content := string(data)
 	for i, ed := range in.Edits {
+		if ed.OldText == "" {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text must not be empty", i+1), IsError: true}, nil
+		}
 		count := strings.Count(content, ed.OldText)
 		if count == 0 {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: fmt.Sprintf("edit %d: old_text not found", i+1), IsError: true}, nil
@@ -437,7 +464,11 @@ func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		}
 		content = strings.Replace(content, ed.OldText, ed.NewText, 1)
 	}
-	if err := t.FS.WriteFile(in.Path, []byte(content), 0o644); err != nil {
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := t.FS.WriteFile(in.Path, []byte(content), perm); err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
 	return runtime.ToolResult{

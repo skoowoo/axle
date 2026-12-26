@@ -67,6 +67,9 @@ func (t *funcTool[In]) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	}
 	out, err := t.fn(ctx, in)
 	if err != nil {
+		if _, isSuspend := runtime.AsSuspendError(err); isSuspend {
+			return runtime.ToolResult{}, err
+		}
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       t.spec.Name,

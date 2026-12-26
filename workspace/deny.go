@@ -34,6 +34,9 @@ func DenyDirs(inner FS, dirs ...string) FS {
 }
 
 func resolveDenyRoot(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(resolved)
+	}
 	parent, base := filepath.Dir(dir), filepath.Base(dir)
 	if resolved, err := filepath.EvalSymlinks(parent); err == nil {
 		return filepath.Clean(filepath.Join(resolved, base))

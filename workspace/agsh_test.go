@@ -153,6 +153,36 @@ func TestAgshExecStatefulMode(t *testing.T) {
 	}
 }
 
+func TestAgshExecStatefulCloseWithAuditLog(t *testing.T) {
+	ws := t.TempDir()
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	exec, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws,
+		Mode:       agsh.ModeBypass,
+		ModeSet:    true,
+		Stateful:   true,
+		AuditLog:   auditPath,
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec: %v", err)
+	}
+	res, err := exec.Run(context.Background(), ExecRequest{Command: "echo audited"})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("run failed: res=%+v err=%v", res, err)
+	}
+	if err := exec.Close(); err != nil {
+		t.Fatalf("first Close returned error (possible double-close on audit sink): %v", err)
+	}
+	if err := exec.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got: %v", err)
+	}
+	data, err := os.ReadFile(auditPath)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("expected non-empty audit log, err=%v len=%d", err, len(data))
+	}
+}
+
 func TestAgshExecPreflightBatchApproval(t *testing.T) {
 	ws := t.TempDir()
 	var calls []agsh.ApprovalRequest

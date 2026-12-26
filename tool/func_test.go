@@ -147,3 +147,60 @@ func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 		t.Fatalf("unexpected dynamic suffix: %q", sys.DynamicSuffix)
 	}
 }
+
+func TestFuncToolPropagatesSuspendError(t *testing.T) {
+	type WaitIn struct {
+		Task string `json:"task"`
+	}
+	waitTool := tool.NewFuncTool("wait_external", "Suspend until external callback completes", func(_ context.Context, in WaitIn) (string, error) {
+		return "", runtime.Suspend("awaiting "+in.Task, nil)
+	})
+
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "wait_external", Input: json.RawMessage(`{"task":"ci-job"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "all green"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(waitTool),
+		runtime.WithPermissionPolicy(runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("kick off job")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.StopReason != "suspended" || res.PendingAction == nil {
+		t.Fatalf("expected suspended run, got stop=%s pending=%+v", res.StopReason, res.PendingAction)
+	}
+	if res.PendingAction.Kind != runtime.SuspendKindTool || res.PendingAction.Reason != "awaiting ci-job" {
+		t.Fatalf("unexpected pending action: %+v", res.PendingAction)
+	}
+
+	res2, err := ag.Resume(context.Background(), runtime.ResumeInput{
+		SessionID:  res.SessionID,
+		Token:      res.PendingAction.Token,
+		ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "wait_external", Content: "passed"},
+	})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res2.PendingAction != nil || res2.Message.Text() != "all green" {
+		t.Fatalf("unexpected resumed result: %+v", res2)
+	}
+}

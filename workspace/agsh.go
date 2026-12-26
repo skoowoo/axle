@@ -400,13 +400,17 @@ func (a *AgshExec) Close() error {
 		return nil
 	}
 	a.statefulMu.Lock()
-	if a.statefulSh != nil {
-		_ = a.statefulSh.Close()
-		a.statefulSh = nil
-	}
+	sh := a.statefulSh
+	a.statefulSh = nil
+	sink := a.auditSink
+	a.auditSink = nil
 	a.statefulMu.Unlock()
-	if a.auditSink != nil {
-		return a.auditSink.Close()
+	if sh != nil {
+		// Shell.Close already closes the shared audit sink.
+		return sh.Close()
+	}
+	if sink != nil {
+		return sink.Close()
 	}
 	return nil
 }

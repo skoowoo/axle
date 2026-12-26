@@ -45,3 +45,26 @@ func TestDenyDirsBlocksPrivateTree(t *testing.T) {
 		}
 	}
 }
+
+func TestDenyDirsResolvesSymlinkedDenyTarget(t *testing.T) {
+	root := t.TempDir()
+	realSecret := filepath.Join(root, "real_secret")
+	if err := os.MkdirAll(realSecret, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realSecret, "token.txt"), []byte("topsecret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkSecret := filepath.Join(root, "link_secret")
+	if err := os.Symlink(realSecret, linkSecret); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	fs := DenyDirs(NewLocalFS(root), linkSecret)
+	if _, err := fs.ReadFile("link_secret/token.txt"); err == nil {
+		t.Fatal("expected symlinked denied directory read to fail")
+	}
+	if _, err := fs.ReadFile("real_secret/token.txt"); err == nil {
+		t.Fatal("expected resolved target of symlinked denied directory to be denied")
+	}
+}
