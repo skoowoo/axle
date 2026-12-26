@@ -44,20 +44,21 @@ func applyScopeToAgsh(eng *agsh.DefaultEngine, scopeKey string) {
 }
 
 type HarnessParams struct {
-	Version          string
-	Config           Config
-	Cwd              string
-	ExtraDirs        []string
-	SkillsDirs       []string
-	Model            string
-	Reasoning        runtime.ReasoningEffort
-	PermissionMode   permission.Mode
-	Shell            *workspace.AgshConfig
-	Instructions     string
-	MCPServers       []mcpclient.ServerConfig
-	Approver         runtime.Approver
-	QuestionPrompter tool.QuestionPrompter
-	Sink             runtime.EventSink
+	Version           string
+	Config            Config
+	Cwd               string
+	ExtraDirs         []string
+	SkillsDirs        []string
+	Model             string
+	Reasoning         runtime.ReasoningEffort
+	PermissionMode    permission.Mode
+	Shell             *workspace.AgshConfig
+	Instructions      string
+	MCPServers        []mcpclient.ServerConfig
+	Approver          runtime.Approver
+	QuestionPrompter  tool.QuestionPrompter
+	Sink              runtime.EventSink
+	ModelInterceptors []runtime.ModelInterceptor
 }
 
 // resolveShellConfig loads axle's declarative agsh policy in precedence order:
@@ -106,6 +107,10 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*harness.Harness, error
 	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
 		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
 	}
+	var agentOpts []runtime.Option
+	if len(p.ModelInterceptors) > 0 {
+		agentOpts = append(agentOpts, runtime.WithModelInterceptors(p.ModelInterceptors...))
+	}
 	return harness.Open(ctx, harness.Config{
 		Router:    routerCfg,
 		Model:     p.Model,
@@ -125,6 +130,7 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*harness.Harness, error
 		QuestionPrompter: p.QuestionPrompter,
 		Sink:             p.Sink,
 		SessionDir:       sessionDir,
+		AgentOptions:     agentOpts,
 	})
 }
 

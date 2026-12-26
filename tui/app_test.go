@@ -3,12 +3,16 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
@@ -650,7 +654,7 @@ func TestStreamingHeightClampAndCodeBlockWrap(t *testing.T) {
 func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
 	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 
-	// Approval rejection mode sets hardware cursor and supports Ctrl+U.
+	// Approval rejection mode sets hardware cursor and supports Backspace.
 	m, _ := app.Update(approvalReqMsg{
 		Call:    runtime.ToolCall{ID: "a1", Name: "bash", Input: []byte(`{"command":"rm -rf build"}`)},
 		Reason:  "destructive",
@@ -659,34 +663,34 @@ func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
 	app = m.(*App)
 	m, _ = app.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
 	app = m.(*App)
-	m, _ = app.Update(tea.KeyPressMsg{Text: "no thanks"})
+	m, _ = app.Update(tea.KeyPressMsg{Text: "no"})
 	app = m.(*App)
 	v := app.View()
 	if v.Cursor == nil {
 		t.Fatal("expected hardware cursor in approval reject reason mode")
 	}
-	m, _ = app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
 	app = m.(*App)
-	if app.run.rejectBuf != "" {
-		t.Fatalf("expected Ctrl+U to clear rejectBuf, got %q", app.run.rejectBuf)
+	if app.run.rejectBuf != "n" {
+		t.Fatalf("expected Backspace to edit rejectBuf, got %q", app.run.rejectBuf)
 	}
 
-	// Freeform ask_user mode sets hardware cursor and supports Ctrl+U.
+	// Freeform ask_user mode sets hardware cursor and supports Backspace.
 	app2 := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 	m, _ = app2.Update(questionReqMsg{
 		Req:     tool.QuestionRequest{Question: "Branch name?", AllowFreeform: true},
 		ReplyCh: make(chan tool.QuestionAnswer, 1),
 	})
 	app2 = m.(*App)
-	m, _ = app2.Update(tea.KeyPressMsg{Text: "feat/ux"})
+	m, _ = app2.Update(tea.KeyPressMsg{Text: "ux"})
 	app2 = m.(*App)
 	if app2.View().Cursor == nil {
 		t.Fatal("expected hardware cursor in ask_user freeform mode")
 	}
-	m, _ = app2.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m, _ = app2.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
 	app2 = m.(*App)
-	if app2.run.qCustomBuf != "" {
-		t.Fatalf("expected Ctrl+U to clear qCustomBuf, got %q", app2.run.qCustomBuf)
+	if app2.run.qCustomBuf != "u" {
+		t.Fatalf("expected Backspace to edit qCustomBuf, got %q", app2.run.qCustomBuf)
 	}
 }
 
@@ -751,5 +755,50 @@ func TestShortenHomeRespectsPathBoundary(t *testing.T) {
 	sibling := home + "extra/proj"
 	if got := ShortenHome(sibling); strings.HasPrefix(got, "~") {
 		t.Fatalf("ShortenHome must not match sibling prefix %q -> %q", sibling, got)
+	}
+}
+
+type emptyStream struct{}
+
+func (emptyStream) Next() (runtime.ModelEvent, error) { return runtime.ModelEvent{}, io.EOF }
+func (emptyStream) Close() error                      { return nil }
+
+func TestSlashContextInspectAndDump(t *testing.T) {
+	rec := prompt.NewContextRecorder()
+	wrapped := rec.Interceptor()(func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+		return emptyStream{}, nil
+	})
+	_, _ = wrapped(context.Background(), runtime.ModelRequest{
+		SessionID: "sess-ctx-test",
+		Model:     "deepseek/deepseek-flash",
+		System:    runtime.SystemPrompt{StaticPrefix: "Static rules."},
+		Tools:     []runtime.ToolSpec{{Name: "read", Description: "Read file", ReadOnly: true}},
+		Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+
+	app := NewApp(Config{
+		Model:           "deepseek/deepseek-flash",
+		ContextRecorder: rec,
+	})
+	if cmd := app.handleSlash("/context"); cmd == nil {
+		t.Fatal("expected /context to return println cmd")
+	}
+
+	outFile := filepath.Join(t.TempDir(), "dump.md")
+	if cmd := app.handleSlash("/context dump " + outFile); cmd == nil {
+		t.Fatal("expected /context dump to return println cmd")
+	}
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read dumped context: %v", err)
+	}
+	if !strings.Contains(string(data), "Static rules.") || !strings.Contains(string(data), "deepseek/deepseek-flash") {
+		t.Fatalf("unexpected dumped context:\n%s", string(data))
+	}
+
+	// /new resets recorded context.
+	app.handleSlash("/new")
+	if _, _, _, ok := rec.Last(); ok {
+		t.Fatal("expected /new to reset ContextRecorder")
 	}
 }

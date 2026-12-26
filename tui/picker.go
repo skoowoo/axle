@@ -117,15 +117,11 @@ func (p *Picker) Update(msg tea.KeyPressMsg) (selected *PickerItem, closed bool)
 	switch msg.String() {
 	case "ctrl+c":
 		return nil, true
-	case "ctrl+p", "shift+tab":
+	case "shift+tab":
 		p.moveUp()
 		return nil, false
-	case "ctrl+n", "tab":
+	case "tab":
 		p.moveDown()
-		return nil, false
-	case "ctrl+u":
-		p.Query = ""
-		p.applyFilter()
 		return nil, false
 	}
 

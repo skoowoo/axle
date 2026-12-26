@@ -123,6 +123,30 @@ func TestResolveCLICwdSafetyAndNormalization(t *testing.T) {
 	}
 }
 
+func TestDumpContextInterceptorValidation(t *testing.T) {
+	if _, err := buildDumpContextInterceptor("-", false); err == nil {
+		t.Fatal("expected --dump-context - to be rejected in TUI mode")
+	}
+	if ic, err := buildDumpContextInterceptor("-", true); err != nil || ic == nil {
+		t.Fatalf("expected --dump-context - allowed in headless/acp mode, err=%v", err)
+	}
+	if ic, err := buildDumpContextInterceptor(t.TempDir(), false); err != nil || ic == nil {
+		t.Fatalf("expected directory target allowed in TUI mode, err=%v", err)
+	}
+}
+
+func TestPromptSubcommandOfflinePreview(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("Rule: keep it simple.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newPromptCmd()
+	cmd.SetArgs([]string{"--cwd", ws})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("axle prompt failed offline: %v", err)
+	}
+}
+
 func emitSampleHeadlessRun(sink runtime.EventSink) {
 	sink.Emit(runtime.Event{Type: runtime.EventStepStart, Step: 1})
 	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "plan the review"})

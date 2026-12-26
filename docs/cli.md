@@ -16,17 +16,16 @@ axle --session-id <id>  # Open or resume a specific session (unique prefix suppo
 axle -m deepseek/deepseek-flash
 ```
 
-| Shortcut / Command | Action |
+| Command | Action |
 | :--- | :--- |
-| `Ctrl+K` / `/model` | Switch model (persisted as `default_model`) |
-| `Ctrl+R` / `/resume` | Pick and resume a previous session |
-| `Ctrl+T` / `Ctrl+O` | Expand or collapse thinking traces / latest tool output |
-| `Ctrl+C` | Abort active run, clear input, or press twice to exit |
-| `/new` / `/exit` / `/help` | Start a new session / exit / show help |
+| `/model` | Switch model (persisted as `default_model`) |
+| `/resume` | Pick and resume a previous session |
+| `/new` / `/clear` / `/exit` / `/help` | Start a new session / clear screen / exit / show help |
 | `/fork [title]` / `/rename <title>` | Fork into a new session / rename the current session |
 | `/skills [name]` | Browse discovered Agent Skills or inspect one skill |
 | `/mcp [server]` | Inspect configured MCP servers, status, and tools |
 | `/permissions` | Inspect the active `agsh` policy and session allow rules |
+| `/context [dump [path]]` | Inspect latest LLM prompt context, token breakdown, and cache hash (or dump to a file) |
 | `/compact` | Compact the current session context |
 | `/reasoning` | Switch reasoning effort (`default`, `off`, `low`, `medium`, `high`, etc.) |
 
@@ -47,8 +46,9 @@ axle -c -p "Explain how read-only tools run concurrently"
 # Stream structured JSONL events to stdout
 axle -p "List all Go packages" --format json
 
-# Override policy, attach images, or skip session persistence
+# Override policy, dump per-step LLM context, attach images, or skip session persistence
 axle -p "Fix the failing tests" --shell-config .axle/agsh.json
+axle -p "Review runtime/loop.go" --dump-context ./tmp/ctx  # or '-' for stderr; also AXLE_DUMP_CONTEXT
 axle -p "Explain this screenshot" -i ./error.png --no-session
 ```
 
@@ -67,6 +67,14 @@ axle -p "Explain this screenshot" -i ./error.png --no-session
 ---
 
 ## 2. Subcommands
+
+### `axle prompt`
+
+Preview the assembled static system prompt, per-section sizes, and registered tools for a workspace with zero LLM calls or API keys (see [Prompt Management & Customization](./prompts.md#4-debugging-and-inspecting-assembled-context)):
+
+```sh
+axle prompt [--cwd <dir>] [--schemas] [--json]
+```
 
 ### `axle models`
 
@@ -170,4 +178,4 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
-**Environment variables**: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `AXLE_MODEL`, `AXLE_DATA_DIR`, `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`.
+**Environment variables**: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `AXLE_MODEL`, `AXLE_DATA_DIR`, `AXLE_DUMP_CONTEXT`, `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`.

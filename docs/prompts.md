@@ -108,3 +108,74 @@ runtime.WithToolSources(skill.NewToolSource(src)),
 ```
 
 Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS, "skills")`, `skill.NewStaticSource(...)`, and host-filtered `skill.NewPathSource(...)`.
+
+---
+
+## 4. Debugging and Inspecting Assembled Context
+
+To see the **exact** context sent to the LLM at every loop step—after prompt composition, L1/L2 compaction, dynamic tool resolution (`load_skill`, `recall_history`, MCP), and ephemeral `<system-reminder>` injection—Axle provides built-in inspection tools with zero overhead when unused.
+
+Every diagnostic view includes:
+- **Token breakdown**: Estimated tokens across `system`, `tools`, `history`, and `reminder`.
+- **Prompt cache health (`prefix_hash`)**: Short SHA-256 hash over `StaticPrefix + Tools`, flagging `unchanged — cache-hot` vs. `CHANGED — cache miss` across steps.
+- **Cross-step folding & image sanitization**: Unchanged `StaticPrefix` and `Tools` collapse on subsequent steps by default, and base64 images render as `[image <mime> · ~size]`.
+
+### 4.1 Zero-Cost Dry-Run Preview (`axle prompt`)
+
+Inspect the assembled static system prompt, section sizes, and registered tools for any directory **without an API key or LLM call**:
+
+```sh
+axle prompt                          # Section breakdown + full StaticPrefix + tools
+axle prompt --schemas                # Include full JSON tool schemas
+axle prompt --json                   # Machine-readable JSON output
+```
+
+### 4.2 Per-Step Context Dumps (`--dump-context` / `AXLE_DUMP_CONTEXT`)
+
+Works across **TUI**, **Headless (`-p`)**, and **ACP** without disturbing interactive UIs or protocol streams:
+
+```sh
+# Write one 0600 file per step (e.g. 001-a1b2c3d4-step1.md) — ideal for editor search & diffing
+axle --dump-context ./tmp/ctx
+axle -p "Review runtime/loop.go" --dump-context ./tmp/ctx
+axle acp --dump-context ./tmp/ctx
+
+# Stream directly to stderr in headless mode (stdout remains clean)
+axle -p "Review runtime/loop.go" --dump-context -
+
+# Or enable globally via environment variable
+export AXLE_DUMP_CONTEXT=./tmp/ctx
+```
+
+### 4.3 Interactive TUI Inspection (`/context`)
+
+Inside the TUI (even mid-run):
+- `/context` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
+- `/context dump [path]` — Writes the full assembled `ModelRequest` to `path` (or a temp `.md` file if omitted) for reading in your editor.
+
+### 4.4 Go SDK Interceptors (`prompt` package)
+
+Context dumping plugs directly into `runtime.WithModelInterceptors` (keeping `runtime/` pure and I/O-free):
+
+```go
+// Write one readable Markdown (or JSON) file per LLM step
+h, err := harness.Open(ctx, harness.Config{
+	Router: routerCfg,
+	AgentOptions: []runtime.Option{
+		runtime.WithModelInterceptors(prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
+			// Full: true,               // Disable cross-step prefix folding
+			// IncludeToolSchemas: true, // Print tool JSON schemas
+			// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)
+		})),
+	},
+})
+
+// Or stream to any io.Writer (e.g. os.Stderr or a logger buffer)
+runtime.WithModelInterceptors(prompt.DumpToWriter(os.Stderr, prompt.DebugOptions{}))
+
+// Or capture the latest request in memory for on-demand inspection
+rec := prompt.NewContextRecorder()
+runtime.WithModelInterceptors(rec.Interceptor())
+// Later: req, step, prevHash, ok := rec.Last()
+//        text := prompt.FormatRequest(req, prompt.DebugOptions{Step: step, PrevPrefixHash: prevHash, Full: true})
+```

@@ -81,7 +81,7 @@ Live results are automatically merged with static presets to populate `Label`, `
 | Method | Network Call | Failure Behavior | Typical Use Case |
 | :--- | :--- | :--- | :--- |
 | `Router.LookupPresetModel(spec)` | No | Returns `false` on miss | Zero-latency context window lookup during `harness.Open` |
-| `Router.ListModels(ctx)` | Yes (concurrent) | Falls back to static presets per failing provider | TUI model picker (`/model`, `Ctrl+K`) |
+| `Router.ListModels(ctx)` | Yes (concurrent) | Falls back to static presets per failing provider | TUI model picker (`/model`) |
 | `Router.ListModelsReport(ctx)` | Yes (concurrent) | Returns merged list + per-provider error map | `axle models` diagnostics and health checks |
 | `HTTPProvider.FetchModels(ctx)` | Yes (5s timeout) | Returns `*provider.APIError` directly | Probing a single provider's key and connectivity |
 

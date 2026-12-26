@@ -199,7 +199,7 @@ All host surfaces share the same `JSONLStore` format and L1/L2/L3 compaction pip
 
 | Capability | CLI Subcommand / Flags | TUI Interaction | ACP Method |
 | :--- | :--- | :--- | :--- |
-| List & Resume | `axle sessions list` / `axle -c` / `--session-id <id>` | `Ctrl+R` / `/resume` | `session/list` / `session/load` / `session/resume` |
+| List & Resume | `axle sessions list` / `axle -c` / `--session-id <id>` | `/resume` | `session/list` / `session/load` / `session/resume` |
 | Inspect Details | `axle sessions show <id> [--json]` | — | `session/load` (auto-replays history) |
 | Independent Fork | `axle sessions fork <id> [--at <rec>]` / `axle --fork <id>` | `/fork [title]` | `_local.axle/session/fork` |
 | Rename | `axle sessions rename <id> <title>` | `/rename <title>` | — |

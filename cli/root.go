@@ -16,6 +16,7 @@ import (
 	axlecfg "github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -44,6 +45,7 @@ func NewRootCmd() *cobra.Command {
 		imagePaths       []string
 		mcpConfigJSON    string
 		systemPromptFile string
+		dumpContext      string
 		verbosity        int
 	)
 
@@ -133,11 +135,28 @@ func NewRootCmd() *cobra.Command {
 			var prompter tool.QuestionPrompter
 			var bridge *tui.Bridge
 			var textSink *headlessTextSink
+			var ctxRecorder *prompt.ContextRecorder
+			var modelInterceptors []runtime.ModelInterceptor
+
+			dumpTarget := strings.TrimSpace(dumpContext)
+			if dumpTarget == "" {
+				dumpTarget = strings.TrimSpace(os.Getenv("AXLE_DUMP_CONTEXT"))
+			}
+			if dumpTarget != "" {
+				ic, derr := buildDumpContextInterceptor(dumpTarget, isOneShot)
+				if derr != nil {
+					return derr
+				}
+				modelInterceptors = append(modelInterceptors, ic)
+			}
+
 			if !isOneShot {
 				bridge = tui.NewBridge()
 				sink = bridge.Sink()
 				prompter = bridge.Prompter()
 				approver = bridge.Approver()
+				ctxRecorder = prompt.NewContextRecorder()
+				modelInterceptors = append(modelInterceptors, ctxRecorder.Interceptor())
 			} else if format == "json" {
 				js := newHeadlessJSONSink(os.Stdout, noSession)
 				sink = js
@@ -166,19 +185,20 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			h, err := BuildHarness(cmd.Context(), HarnessParams{
-				Version:          Version,
-				Config:           cfg,
-				Cwd:              resolvedCwd,
-				ExtraDirs:        extraDirs,
-				SkillsDirs:       skillsDirs,
-				Model:            model,
-				Reasoning:        runtime.ReasoningEffort(reasoning),
-				Shell:            &workspace.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules},
-				Instructions:     instructions,
-				MCPServers:       mcpServers,
-				Approver:         approver,
-				QuestionPrompter: prompter,
-				Sink:             sink,
+				Version:           Version,
+				Config:            cfg,
+				Cwd:               resolvedCwd,
+				ExtraDirs:         extraDirs,
+				SkillsDirs:        skillsDirs,
+				Model:             model,
+				Reasoning:         runtime.ReasoningEffort(reasoning),
+				Shell:             &workspace.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules},
+				Instructions:      instructions,
+				MCPServers:        mcpServers,
+				Approver:          approver,
+				QuestionPrompter:  prompter,
+				Sink:              sink,
+				ModelInterceptors: modelInterceptors,
 			})
 			if err != nil {
 				return err
@@ -216,18 +236,19 @@ func NewRootCmd() *cobra.Command {
 			if !isOneShot {
 				jsonl, _ := rt.Store.(*session.JSONLStore)
 				return tui.Run(tui.Config{
-					Agent:          rt.Agent,
-					Router:         rt.Router,
-					Store:          jsonl,
-					MCP:            rt.MCP,
-					Bridge:         bridge,
-					Cwd:            resolvedCwd,
-					SessionID:      sessionID,
-					Model:          model,
-					Reasoning:      runtime.ReasoningEffort(reasoning),
-					PermissionMode: modeLabel,
-					StartupNotices: startupNotices,
-					OnModelChange:  axlecfg.SaveDefaultModel,
+					Agent:           rt.Agent,
+					Router:          rt.Router,
+					Store:           jsonl,
+					MCP:             rt.MCP,
+					Bridge:          bridge,
+					ContextRecorder: ctxRecorder,
+					Cwd:             resolvedCwd,
+					SessionID:       sessionID,
+					Model:           model,
+					Reasoning:       runtime.ReasoningEffort(reasoning),
+					PermissionMode:  modeLabel,
+					StartupNotices:  startupNotices,
+					OnModelChange:   axlecfg.SaveDefaultModel,
 				})
 			}
 
@@ -277,10 +298,12 @@ func NewRootCmd() *cobra.Command {
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
 	f.StringVar(&mcpConfigJSON, "mcp-config", "", "Inline JSON MCP server configuration")
 	f.StringVar(&systemPromptFile, "system-prompt-file", "", "Load static system instructions from file")
+	f.StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr in -p mode; also AXLE_DUMP_CONTEXT)")
 	f.CountVarP(&verbosity, "verbose", "v", "Headless verbosity to stderr: -v progress, -vv detailed tools, -vvv raw thinking & args")
 
 	cmd.AddCommand(
 		newACPCmd(),
+		newPromptCmd(),
 		newModelsCmd(),
 		newSessionsCmd(),
 		newSkillsCmd(),
@@ -292,13 +315,26 @@ func NewRootCmd() *cobra.Command {
 }
 
 func newACPCmd() *cobra.Command {
-	return &cobra.Command{
+	var dumpContext string
+	cmd := &cobra.Command{
 		Use:   "acp",
 		Short: "Run as an ACP (Agent Client Protocol) JSON-RPC 2.0 server over stdio",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := axlecfg.LoadStrict()
 			if err != nil {
 				return err
+			}
+			var acpInterceptors []runtime.ModelInterceptor
+			dumpTarget := strings.TrimSpace(dumpContext)
+			if dumpTarget == "" {
+				dumpTarget = strings.TrimSpace(os.Getenv("AXLE_DUMP_CONTEXT"))
+			}
+			if dumpTarget != "" {
+				ic, derr := buildDumpContextInterceptor(dumpTarget, true)
+				if derr != nil {
+					return derr
+				}
+				acpInterceptors = append(acpInterceptors, ic)
 			}
 			factory := func(ctx context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
 				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
@@ -344,19 +380,20 @@ func newACPCmd() *cobra.Command {
 					}
 				}
 				rt, err := BuildHarness(ctx, HarnessParams{
-					Version:        Version,
-					Config:         cfg,
-					Cwd:            sc.Cwd,
-					ExtraDirs:      sc.ExtraWritableDirs,
-					SkillsDirs:     sc.SkillsDirs,
-					Model:          sc.Model,
-					Reasoning:      sc.Reasoning,
-					PermissionMode: sc.PermissionMode,
-					Shell:          shellCfg,
-					Instructions:   sc.Instructions,
-					MCPServers:     mcpList,
-					Approver:       approver,
-					Sink:           sc.Sink,
+					Version:           Version,
+					Config:            cfg,
+					Cwd:               sc.Cwd,
+					ExtraDirs:         sc.ExtraWritableDirs,
+					SkillsDirs:        sc.SkillsDirs,
+					Model:             sc.Model,
+					Reasoning:         sc.Reasoning,
+					PermissionMode:    sc.PermissionMode,
+					Shell:             shellCfg,
+					Instructions:      sc.Instructions,
+					MCPServers:        mcpList,
+					Approver:          approver,
+					Sink:              sc.Sink,
+					ModelInterceptors: acpInterceptors,
 				})
 				if err != nil {
 					return nil, nil, err
@@ -400,6 +437,23 @@ func newACPCmd() *cobra.Command {
 			return srv.Serve(cmd.Context())
 		},
 	}
+	cmd.Flags().StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr; also AXLE_DUMP_CONTEXT)")
+	return cmd
+}
+
+func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.ModelInterceptor, error) {
+	target = strings.TrimSpace(target)
+	if target == "-" {
+		if !allowStderr {
+			return nil, fmt.Errorf("--dump-context - is only supported in headless (-p) or acp mode; pass a directory path for TUI")
+		}
+		return prompt.DumpToWriter(os.Stderr, prompt.DebugOptions{}), nil
+	}
+	abs, err := normalizeCLIPath(target)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --dump-context %q: %w", target, err)
+	}
+	return prompt.DumpToDir(abs, prompt.DebugOptions{}), nil
 }
 
 func newModelsCmd() *cobra.Command {

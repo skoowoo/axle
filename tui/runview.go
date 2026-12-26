@@ -48,10 +48,6 @@ type runView struct {
 	activeOrder []string
 	thoughtBuf  strings.Builder
 	textBuf     strings.Builder
-	lastThought string
-	showThought bool
-	lastTool    string
-	showTool    bool
 	ro          roGroup
 
 	pending      *approvalReqMsg
@@ -184,7 +180,7 @@ func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
 			header += ": " + truncateDisplay(preview, max(width-46, 20))
 		}
 		out = th.Success.Render("  ✓ ") + header +
-			th.Muted.Render(fmt.Sprintf("  (%dms · Ctrl+O details)", r.ro.totalMs))
+			th.Muted.Render(fmt.Sprintf("  (%dms)", r.ro.totalMs))
 	}
 	r.ro.reset()
 	return out
@@ -253,7 +249,6 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 		if summary != "" {
 			display = fmt.Sprintf("%-5s %s", name, truncateDisplay(summary, max(width-28, 24)))
 		}
-		r.lastTool = ev.ToolResult.Content
 
 		// ask_user already prints a clean Q&A (or cancelled) summary in HandleQuestionKey.
 		if name == "ask_user" && (!ev.ToolResult.IsError || strings.Contains(ev.ToolResult.Content, "User cancelled")) {
@@ -274,7 +269,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 		}
 
 		line := th.Success.Render("  ✓ ") + display + th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
-		if isRO && !r.showTool {
+		if isRO {
 			if r.ro.count == 0 {
 				r.ro.firstLine = line
 			}
@@ -297,9 +292,6 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 		var lines []string
 		if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
 			lines = append(lines, roLine)
-		}
-		if r.showTool && r.lastTool != "" {
-			line += "\n" + th.Muted.Render(truncateDisplay(r.lastTool, max(width-6, 32)))
 		}
 		lines = append(lines, line)
 		return strings.Join(lines, "\n")
@@ -353,13 +345,8 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 		blocks = append(blocks, roLine)
 	}
 	if r.thoughtBuf.Len() > 0 {
-		r.lastThought = r.thoughtBuf.String()
 		elapsed := time.Since(r.started).Seconds()
-		summary := th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars · Ctrl+T)", elapsed, len(r.lastThought)))
-		if r.showThought {
-			summary += "\n" + th.Thought.Render(r.lastThought)
-		}
-		blocks = append(blocks, summary)
+		blocks = append(blocks, th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars)", elapsed, r.thoughtBuf.Len())))
 	}
 	if r.textBuf.Len() > 0 {
 		blocks = append(blocks, RenderMarkdown(r.textBuf.String(), th, width))
@@ -416,9 +403,6 @@ func (r *runView) HandleApprovalKey(msg tea.KeyPressMsg, cwd string, th Theme, w
 			return true, th.Danger.Render("  ↳ denied: " + shortTarget)
 		case "backspace":
 			r.rejectBuf = popLastRune(r.rejectBuf)
-			return true, ""
-		case "ctrl+u":
-			r.rejectBuf = ""
 			return true, ""
 		default:
 			if msg.Text != "" {
@@ -531,9 +515,6 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 			return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(truncateDisplay(ans, max(width/2, 24)))
 		case "backspace":
 			r.qCustomBuf = popLastRune(r.qCustomBuf)
-			return true, ""
-		case "ctrl+u":
-			r.qCustomBuf = ""
 			return true, ""
 		default:
 			if msg.Text != "" {
@@ -724,7 +705,7 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 		cur.Shape = tea.CursorBar
 		cur.Blink = true
 		body.WriteString(th.Danger.Render("  Reject reason: ") + th.Bold.Render(r.rejectBuf) + "\n")
-		body.WriteString(th.Muted.Render("  Enter send feedback · Ctrl+U clear · Esc back"))
+		body.WriteString(th.Muted.Render("  Enter send feedback · Esc back"))
 	} else {
 		var actions []string
 		actions = append(actions, th.Accent.Render("[y]")+" once")
@@ -768,9 +749,9 @@ func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) 
 		cur.Shape = tea.CursorBar
 		cur.Blink = true
 		body.WriteString("  " + th.Accent.Render("Answer: ") + th.Bold.Render(r.qCustomBuf) + "\n")
-		hint := "  Enter submit · Ctrl+U clear · Esc cancel"
+		hint := "  Enter submit · Esc cancel"
 		if len(q.Req.Options) > 0 {
-			hint = "  Enter submit · Ctrl+U clear · Esc back to options"
+			hint = "  Enter submit · Esc back to options"
 		}
 		body.WriteString(th.Muted.Render(hint))
 		return th.QuestionBox.Width(boxW).Render(body.String()), cur

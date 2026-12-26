@@ -91,7 +91,7 @@ See the [Embedding Guide](./docs/embed.md) for full SDK integration, or call `ru
 go build -o axle ./cmd/axle
 export DEEPSEEK_API_KEY="sk-..."   # or ANTHROPIC / OPENAI / GEMINI / OPENCODE / AXLE_COMPAT_*
 
-./axle                             # Interactive TUI (Ctrl+K models, Ctrl+R sessions, / commands)
+./axle                             # Interactive TUI (type / to browse commands)
 ./axle -p "Summarize this repo"    # Headless single-shot (final answer to stdout; add -v / --format json)
 ./axle models                      # List live available models
 ./axle acp                         # Run as ACP v1 server over stdio

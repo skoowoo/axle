@@ -3,6 +3,8 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -11,24 +13,26 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
 type Config struct {
-	Agent          *runtime.Agent
-	Router         *provider.Router
-	Store          *session.JSONLStore
-	MCP            *mcpclient.Manager
-	Bridge         *Bridge
-	Cwd            string
-	SessionID      string
-	Model          string
-	Reasoning      runtime.ReasoningEffort
-	PermissionMode string
-	StartupNotices []string
-	OnModelChange  func(model string) error
+	Agent           *runtime.Agent
+	Router          *provider.Router
+	Store           *session.JSONLStore
+	MCP             *mcpclient.Manager
+	Bridge          *Bridge
+	ContextRecorder *prompt.ContextRecorder
+	Cwd             string
+	SessionID       string
+	Model           string
+	Reasoning       runtime.ReasoningEffort
+	PermissionMode  string
+	StartupNotices  []string
+	OnModelChange   func(model string) error
 }
 
 type App struct {
@@ -309,51 +313,6 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		a.lastCtrlC = time.Now()
 		return a, a.println(a.theme.Muted.Render("· press Ctrl+C again to quit"))
-
-	case "ctrl+d":
-		if !a.run.running && strings.TrimSpace(a.composer.Value()) == "" {
-			return a, tea.Quit
-		}
-
-	case "ctrl+k":
-		if !a.run.running {
-			if len(a.cachedModels) > 0 {
-				return a, a.openModelPicker()
-			}
-			return a, a.fetchModelsCmd(true)
-		}
-
-	case "ctrl+r":
-		if !a.run.running {
-			return a, a.fetchSessionsCmd(true)
-		}
-
-	case "ctrl+t":
-		a.run.showThought = !a.run.showThought
-		state := "off"
-		if a.run.showThought {
-			state = "on"
-		}
-		note := a.theme.Muted.Render("· thinking details: " + state)
-		if a.run.lastThought != "" && a.run.showThought {
-			note += "\n" + a.theme.Thought.Render(a.run.lastThought) + "\n"
-		}
-		return a, a.println(note)
-
-	case "ctrl+o":
-		a.run.showTool = !a.run.showTool
-		state := "off"
-		if a.run.showTool {
-			state = "on"
-		}
-		note := a.theme.Muted.Render("· tool details: " + state)
-		if a.run.lastTool != "" && a.run.showTool {
-			note += "\n" + a.theme.Muted.Render(a.run.lastTool) + "\n"
-		}
-		return a, a.println(note)
-
-	case "ctrl+l":
-		return a, tea.ClearScreen
 	}
 
 	if a.run.running {
@@ -361,6 +320,9 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if submitted != "" {
 			fields := strings.Fields(submitted)
 			if len(fields) == 1 && (fields[0] == "/help" || fields[0] == "/permissions") {
+				return a, a.handleSlash(submitted)
+			}
+			if len(fields) > 0 && fields[0] == "/context" {
 				return a, a.handleSlash(submitted)
 			}
 			if len(fields) > 0 && isKnownSlashCommand(fields[0]) && fields[0] != "/help" {
@@ -392,7 +354,7 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return tea.ClearScreen
 	case "/help":
 		var sb strings.Builder
-		sb.WriteString(a.theme.Bold.Render("Commands & Shortcuts") + "\n")
+		sb.WriteString(a.theme.Bold.Render("Commands") + "\n")
 		for _, c := range slashCommands {
 			fmt.Fprintf(&sb, "  %-14s %s\n", a.theme.Accent.Render(c.Name), a.theme.Muted.Render(c.Desc))
 		}
@@ -421,6 +383,8 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.handleRenameSlash(fields[1:])
 	case "/permissions":
 		return a.handlePermissionsSlash(fields[1:])
+	case "/context":
+		return a.handleContextSlash(fields[1:])
 	case "/compact":
 		return a.compactCmd()
 	case "/reasoning":
@@ -658,6 +622,99 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	return a.println(strings.TrimRight(sb.String(), "\n"))
 }
 
+func (a *App) handleContextSlash(args []string) tea.Cmd {
+	if a.cfg.ContextRecorder == nil {
+		return a.println(a.theme.Muted.Render("· context recorder is not active"))
+	}
+	req, step, prevHash, ok := a.cfg.ContextRecorder.Last()
+	if !ok {
+		return a.println(a.theme.Muted.Render("· no model request recorded yet (send a message first, or run `axle prompt` from your shell)"))
+	}
+
+	if len(args) > 0 {
+		if strings.ToLower(args[0]) != "dump" {
+			return a.println(a.theme.Warning.Render("· usage: /context or /context dump [path]"))
+		}
+		outPath := ""
+		if len(args) >= 2 {
+			outPath = strings.TrimSpace(strings.Join(args[1:], " "))
+		}
+		if outPath == "" {
+			sid := req.SessionID
+			if len(sid) > 8 {
+				sid = sid[:8]
+			}
+			if sid == "" {
+				sid = "session"
+			}
+			outPath = filepath.Join(os.TempDir(), fmt.Sprintf("axle-context-%s-step%d.md", sid, step))
+		} else if outPath == "~" || strings.HasPrefix(outPath, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if outPath == "~" {
+					outPath = home
+				} else {
+					outPath = filepath.Join(home, outPath[2:])
+				}
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
+		}
+		content := prompt.FormatRequest(req, prompt.DebugOptions{
+			Step:           step,
+			PrevPrefixHash: prevHash,
+			Full:           true,
+		})
+		if err := os.WriteFile(outPath, []byte(content), 0o600); err != nil {
+			return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
+		}
+		return a.println(a.theme.Success.Render("· context dumped → ") + ShortenHome(outPath))
+	}
+
+	stats := prompt.AnalyzeRequest(req)
+	cacheLabel := "initial"
+	if prevHash != "" {
+		if prevHash == stats.PrefixHash {
+			cacheLabel = a.theme.Success.Render("cache-hot ✓")
+		} else {
+			cacheLabel = a.theme.Warning.Render("prefix changed ⚠")
+		}
+	}
+
+	cw := 0
+	if a.cfg.Agent != nil {
+		cw = a.cfg.Agent.ContextWindow()
+	}
+	tokenLine := fmt.Sprintf("~%s", formatTokens(stats.TotalTokens))
+	if cw > 0 {
+		tokenLine += fmt.Sprintf(" / %s (%d%%)", formatTokens(cw), stats.TotalTokens*100/cw)
+	}
+
+	toolNames := make([]string, 0, len(req.Tools))
+	for _, t := range req.Tools {
+		toolNames = append(toolNames, t.Name)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(a.theme.Bold.Render(fmt.Sprintf("Last Model Context (step %d)", step)) + "\n")
+	sb.WriteString(a.theme.Muted.Render("  model:    ") + req.Model + "\n")
+	sb.WriteString(a.theme.Muted.Render("  prefix:   ") + stats.PrefixHash + " (" + cacheLabel + ")\n")
+	sb.WriteString(a.theme.Muted.Render("  tokens:   ") + tokenLine +
+		a.theme.Muted.Render(fmt.Sprintf("  [system %s · tools %s · history %s · reminder %s]",
+			formatTokens(stats.SystemTokens), formatTokens(stats.ToolTokens),
+			formatTokens(stats.HistoryTokens), formatTokens(stats.ReminderTokens))) + "\n")
+	sb.WriteString(a.theme.Muted.Render("  messages: ") + fmt.Sprintf("%d", stats.MessageCount))
+	if stats.HasReminder {
+		sb.WriteString(a.theme.Muted.Render(" (includes ephemeral <system-reminder>)"))
+	}
+	sb.WriteByte('\n')
+	if len(toolNames) > 0 {
+		sb.WriteString(a.theme.Muted.Render(fmt.Sprintf("  tools (%d): ", len(toolNames))) + strings.Join(toolNames, ", ") + "\n")
+	}
+	sb.WriteString(a.theme.Muted.Render("  tip:      run /context dump [path] to save the full assembled prompt"))
+	return a.println(sb.String())
+}
+
 func (a *App) startRun(prompt string) tea.Cmd {
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.run.Start(cancel)
@@ -681,6 +738,9 @@ func (a *App) resetUsageStats() {
 	a.lastInputTokens = 0
 	a.lastCacheRead = 0
 	a.lastTotalIn = 0
+	if a.cfg.ContextRecorder != nil {
+		a.cfg.ContextRecorder.Reset()
+	}
 }
 
 func (a *App) openPicker(p *Picker) {
@@ -957,7 +1017,7 @@ func (a *App) statusBar() string {
 	if a.run.running {
 		optional = append(optional, "Ctrl+C stop")
 	} else {
-		optional = append(optional, "Ctrl+T thought · Ctrl+O tools")
+		optional = append(optional, "/ commands")
 	}
 
 	// Keep the status bar strictly single-line within terminal width so inline view height never jitters.

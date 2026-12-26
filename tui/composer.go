@@ -14,18 +14,19 @@ type slashCmd struct {
 }
 
 var slashCommands = []slashCmd{
-	{"/model", "Switch provider/model (Ctrl+K)"},
+	{"/model", "Switch provider/model"},
 	{"/skills", "Browse and use available skills"},
 	{"/mcp", "Inspect connected MCP servers & tools"},
 	{"/reasoning", "Set reasoning effort"},
 	{"/permissions", "Show active agsh security policy"},
-	{"/resume", "Resume a previous session (Ctrl+R)"},
+	{"/context", "Inspect prompt context & cache stats (/context dump [path])"},
+	{"/resume", "Resume a previous session"},
 	{"/fork", "Fork current session into a new session"},
 	{"/rename", "Rename current session"},
 	{"/compact", "Compact current session context"},
 	{"/new", "Start a fresh session"},
 	{"/clear", "Clear screen"},
-	{"/help", "Show shortcuts & commands"},
+	{"/help", "Show available commands"},
 	{"/exit", "Quit axle"},
 }
 
@@ -103,7 +104,7 @@ func (c *composer) matchingSlash() []slashCmd {
 	}
 	var out []slashCmd
 	for _, cmd := range slashCommands {
-		if c.running && cmd.Name != "/help" && cmd.Name != "/permissions" {
+		if c.running && cmd.Name != "/help" && cmd.Name != "/permissions" && cmd.Name != "/context" {
 			continue
 		}
 		if strings.HasPrefix(cmd.Name, val) {
