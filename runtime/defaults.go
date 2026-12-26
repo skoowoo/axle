@@ -167,9 +167,8 @@ func DefaultRetryPolicy(attempt int, err error) RetryDecision {
 }
 
 func retryableError(err error) bool {
-	var r interface{ Retryable() bool }
-	if errors.As(err, &r) {
-		return r.Retryable()
+	if _, retryable := ClassifyError(err); retryable {
+		return true
 	}
 	var ne net.Error
 	return errors.As(err, &ne) && (ne.Timeout() || ne.Temporary())

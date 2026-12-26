@@ -2,7 +2,57 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
+)
+
+// ErrorKind classifies provider and runtime failures into stable, product-usable categories.
+type ErrorKind string
+
+const (
+	ErrKindAuth            ErrorKind = "auth"
+	ErrKindRateLimit       ErrorKind = "rate_limit"
+	ErrKindContextOverflow ErrorKind = "context_overflow"
+	ErrKindBadRequest      ErrorKind = "bad_request"
+	ErrKindServer          ErrorKind = "server"
+	ErrKindNetwork         ErrorKind = "network"
+	ErrKindUnknown         ErrorKind = "unknown"
+)
+
+// ClassifiedError is implemented by provider or tool errors to expose structured
+// error classification and retryability to the runtime and EventSinks.
+type ClassifiedError interface {
+	error
+	ErrorKind() ErrorKind
+	Retryable() bool
+}
+
+// ClassifyError extracts structured ErrorKind and retryability from err.
+func ClassifyError(err error) (ErrorKind, bool) {
+	if err == nil {
+		return "", false
+	}
+	var ce ClassifiedError
+	if errors.As(err, &ce) {
+		return ce.ErrorKind(), ce.Retryable()
+	}
+	var r interface{ Retryable() bool }
+	if errors.As(err, &r) {
+		return ErrKindUnknown, r.Retryable()
+	}
+	return ErrKindUnknown, false
+}
+
+// Standard RunResult.StopReason and Event.StopReason values.
+const (
+	StopEndTurn     = "end_turn"
+	StopMaxSteps    = "max_steps"
+	StopMaxTokens   = "max_tokens"
+	StopTokenBudget = "token_budget"
+	StopDoomLoop    = "doom_loop"
+	StopSuspended   = "suspended"
+	StopCancelled   = "cancelled"
+	StopError       = "error"
 )
 
 type Role string
@@ -244,6 +294,13 @@ const (
 	EventRunEnd       EventType = "run_end"
 )
 
+// CompactInfo carries structured context compaction telemetry on EventCompactEnd.
+type CompactInfo struct {
+	BeforeTokens int    `json:"beforeTokens,omitempty"`
+	AfterTokens  int    `json:"afterTokens,omitempty"`
+	KeepFrom     string `json:"keepFrom,omitempty"`
+}
+
 // SubAgentEvent wraps a child sub-agent event forwarded to the parent's EventSink.
 type SubAgentEvent struct {
 	Name       string `json:"name"`
@@ -263,10 +320,13 @@ type Event struct {
 	ToolResult    *ToolResult    `json:"toolResult,omitempty"`
 	PendingAction *PendingAction `json:"pending,omitempty"`
 	SubAgent      *SubAgentEvent `json:"subagent,omitempty"`
+	Compact       *CompactInfo   `json:"compact,omitempty"`
 	Usage         *Usage         `json:"usage,omitempty"`
 	DurationMs    int64          `json:"durationMs,omitempty"`
 	TTFTMs        int64          `json:"ttftMs,omitempty"`
 	Error         string         `json:"error,omitempty"`
+	ErrorKind     ErrorKind      `json:"errorKind,omitempty"`
+	Retryable     bool           `json:"retryable,omitempty"`
 	StopReason    string         `json:"stopReason,omitempty"`
 	Meta          map[string]any `json:"meta,omitempty"`
 }

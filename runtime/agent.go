@@ -27,7 +27,17 @@ type RunInput struct {
 	Reminder       string // optional per-turn ephemeral reminder (<system-reminder>) appended to request tail
 	ResponseFormat *ResponseFormat
 	NoPersist      bool
+	Sink           EventSink // optional per-run EventSink (serialized alongside Agent-level sinks)
+	Approver       Approver  // optional per-run Approver override (e.g. DenyApprover() for unattended turns or SuspendApprover())
 	Meta           map[string]any
+}
+
+// RunInfo exposes immutable per-invocation metadata to tools, interceptors,
+// approvers, and context sources via RunInfoFromContext.
+type RunInfo struct {
+	RunID     string
+	SessionID string
+	Meta      map[string]any
 }
 
 type RunResult struct {
@@ -120,6 +130,16 @@ func (e *Agent) ContextWindow() int {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.contextWindow
+}
+
+// SetProvider atomically replaces the Agent's backing model Provider for future model calls.
+func (e *Agent) SetProvider(p Provider) {
+	if p == nil {
+		return
+	}
+	e.mu.Lock()
+	e.provider = p
+	e.mu.Unlock()
 }
 
 func (e *Agent) SetContextWindow(tokens int) {
@@ -379,15 +399,31 @@ func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {
 type runCtxKey struct{}
 
 type runContextState struct {
-	runID  string
-	emitMu sync.Mutex
+	runID     string
+	sessionID string
+	meta      map[string]any
+	sink      EventSink
+	approver  Approver
+	emitMu    sync.Mutex
 }
 
-func withRunContext(ctx context.Context, runID string) context.Context {
+func withRunContext(ctx context.Context, runID, sessionID string, sink EventSink, approver Approver, meta map[string]any) (context.Context, *runContextState) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, runCtxKey{}, &runContextState{runID: runID})
+	var cp map[string]any
+	if len(meta) > 0 {
+		cp = make(map[string]any, len(meta))
+		maps.Copy(cp, meta)
+	}
+	st := &runContextState{
+		runID:     runID,
+		sessionID: sessionID,
+		meta:      cp,
+		sink:      sink,
+		approver:  approver,
+	}
+	return context.WithValue(ctx, runCtxKey{}, st), st
 }
 
 func runContextFrom(ctx context.Context) *runContextState {
@@ -403,6 +439,61 @@ func runIDFromContext(ctx context.Context) string {
 		return st.runID
 	}
 	return ""
+}
+
+// RunInfoFromContext returns the active RunInfo (RunID, SessionID, Meta) for tools,
+// interceptors, approvers, and context sources invoked during Agent.Run or Agent.Resume.
+func RunInfoFromContext(ctx context.Context) (RunInfo, bool) {
+	st := runContextFrom(ctx)
+	if st == nil {
+		return RunInfo{}, false
+	}
+	var metaCopy map[string]any
+	if len(st.meta) > 0 {
+		metaCopy = make(map[string]any, len(st.meta))
+		maps.Copy(metaCopy, st.meta)
+	}
+	return RunInfo{
+		RunID:     st.runID,
+		SessionID: st.sessionID,
+		Meta:      metaCopy,
+	}, true
+}
+
+// RunApproverFromContext returns the per-run Approver override attached via RunInput or ResumeInput.
+func RunApproverFromContext(ctx context.Context) (Approver, bool) {
+	st := runContextFrom(ctx)
+	if st == nil || st.approver == nil {
+		return nil, false
+	}
+	return st.approver, true
+}
+
+type denyApprover struct{}
+
+func (denyApprover) Approve(_ context.Context, _ ToolCall, _ string) (bool, error) {
+	return false, nil
+}
+
+// DenyApprover returns a fail-closed Approver that rejects every Ask decision without
+// prompting or suspending. Pass it in RunInput.Approver to run unattended turns on a
+// shared interactive Agent/Harness.
+func DenyApprover() Approver { return denyApprover{} }
+
+type approvedToolCallKey struct{}
+
+func withApprovedCall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, approvedToolCallKey{}, true)
+}
+
+// IsApprovedCall reports whether the current tool invocation was already explicitly
+// approved via Agent.Resume (used by delegated executors such as agsh to avoid re-prompting).
+func IsApprovedCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(approvedToolCallKey{}).(bool)
+	return v
 }
 
 func (e *Agent) emit(ctx context.Context, ev Event) {
@@ -425,6 +516,9 @@ func (e *Agent) emit(ctx context.Context, ev Event) {
 		if s != nil {
 			s.Emit(ev)
 		}
+	}
+	if rc != nil && rc.sink != nil {
+		rc.sink.Emit(ev)
 	}
 	if rc != nil {
 		rc.emitMu.Unlock()

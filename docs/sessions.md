@@ -148,6 +148,12 @@ forkID, err := h.Agent.Fork(ctx, res.SessionID, "", "")
 
 // 4. Load session history records
 records, err := h.Agent.LoadSession(ctx, res.SessionID)
+
+// 5. Delete a session and reclaim unreferenced content-addressed blobs
+if err := store.Delete(res.SessionID); err != nil {
+	return err
+}
+gcReport, err := store.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
 ```
 
 > `harness.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `SessionDir` and `SessionStore` keeps sessions in memory only.

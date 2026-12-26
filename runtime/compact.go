@@ -90,7 +90,7 @@ func (e *Agent) maybeCompact(
 	if !ok {
 		return records, nil, nil
 	}
-	return e.runCompact(ctx, store, sessionID, step, records, cState, effectiveKeepFrom, reason)
+	return e.runCompact(ctx, store, sessionID, step, sysPrompt, records, cState, effectiveKeepFrom, reason)
 }
 
 func (e *Agent) forceCompact(
@@ -138,7 +138,7 @@ func (e *Agent) forceCompact(
 		StepsSinceLastCompact: stepsSinceCompact(records),
 		Meta:                  meta,
 	}
-	return e.runCompact(ctx, store, sessionID, step, records, cState, effectiveKeepFrom, reason)
+	return e.runCompact(ctx, store, sessionID, step, sysPrompt, records, cState, effectiveKeepFrom, reason)
 }
 
 func (e *Agent) runCompact(
@@ -146,6 +146,7 @@ func (e *Agent) runCompact(
 	store SessionStore,
 	sessionID string,
 	step int,
+	sysPrompt SystemPrompt,
 	records []Record,
 	cState CompactState,
 	keepFrom string,
@@ -154,7 +155,8 @@ func (e *Agent) runCompact(
 	e.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
 	out, cerr := e.compactor.Compact(ctx, cState)
 	if cerr != nil {
-		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error()})
+		kind, retryable := ClassifyError(cerr)
+		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
 		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
 		return records, nil, nil
 	}
@@ -175,10 +177,21 @@ func (e *Agent) runCompact(
 		Meta:      out.Meta,
 	})
 	endStatus := "compacted"
+	var compactInfo *CompactInfo
 	if err != nil {
 		endStatus = "failed"
+	} else {
+		afterTokens := 0
+		if afterMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
+			afterTokens = e.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
+		}
+		compactInfo = &CompactInfo{
+			BeforeTokens: cState.EstimatedTokens,
+			AfterTokens:  afterTokens,
+			KeepFrom:     keepFrom,
+		}
 	}
-	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: endStatus})
+	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: endStatus, Compact: compactInfo})
 	return records, out.Usage, err
 }
 
@@ -345,6 +358,9 @@ func recordsBefore(records []Record, keepFrom string) []Record {
 }
 
 func isContextOverflow(err error) bool {
+	if kind, _ := ClassifyError(err); kind == ErrKindContextOverflow {
+		return true
+	}
 	var ov interface{ IsContextOverflow() bool }
 	return errors.As(err, &ov) && ov.IsContextOverflow()
 }

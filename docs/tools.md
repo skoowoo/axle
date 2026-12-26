@@ -20,9 +20,9 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 ---
 
-## 2. Custom Go Tools (`NewFuncTool`)
+## 2. Custom Go Tools (`NewFuncTool` & `NewTypedTool`)
 
-`tool.NewFuncTool` creates a strongly typed `runtime.Tool` with automatic JSON Schema generation and input unmarshaling:
+`tool.NewFuncTool` creates a strongly typed `runtime.Tool` returning text with automatic JSON Schema generation and input unmarshaling. Use `tool.NewTypedTool` when you need a full `runtime.ToolResult` (multimodal `Blocks`, file `Locations`, or `Meta`) while keeping the same typed schema and option ergonomics:
 
 ```go
 type WeatherIn struct {
@@ -34,18 +34,34 @@ weatherTool := tool.NewFuncTool(
     "get_weather",
     "Get current weather for a city",
     func(ctx context.Context, in WeatherIn) (string, error) {
+        // Read per-run RunID / SessionID / Meta without recreating the tool per turn:
+        info, _ := runtime.RunInfoFromContext(ctx)
+        _ = info
         return fmt.Sprintf("%s: 22C, sunny", in.City), nil
     },
     tool.FuncToolReadOnly(), // Enables concurrency and skips approval in supervised mode (ModeSupervised)
 )
 
+// Rich tool returning multimodal Blocks + file Locations + destructiveHint annotation:
+deleteNote := tool.NewTypedTool(
+    "delete_note",
+    "Delete a note",
+    func(ctx context.Context, in struct{ Path string `json:"path"` }) (runtime.ToolResult, error) {
+        return runtime.ToolResult{
+            Content:   "deleted " + in.Path,
+            Locations: []runtime.Location{{Path: in.Path, Action: "write"}},
+        }, nil
+    },
+    tool.FuncToolDestructive(), // Sets Meta["destructiveHint"]=true (prompts in ModeStandard, denied in sub-agents)
+)
+
 ag, _ := runtime.New(
     runtime.WithProvider(router),
-    runtime.WithTools(weatherTool),
+    runtime.WithTools(weatherTool, deleteNote),
 )
 ```
 
-Implement `runtime.Tool` (`Spec()` + `Execute()`) directly when you need multimodal outputs (such as images) or custom `Meta`.
+Available options: `tool.FuncToolReadOnly()`, `tool.FuncToolDestructive()`, `tool.FuncToolMeta(map[string]any)`. Implement `runtime.Tool` (`Spec()` + `Execute()`) directly only when you need custom raw JSON schemas.
 
 ---
 

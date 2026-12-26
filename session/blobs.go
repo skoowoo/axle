@@ -217,6 +217,121 @@ func activeWindowStartIndex(records []runtime.Record) int {
 	return lastCompact
 }
 
+// BlobGCReport summarizes one mark-and-sweep pass over the content-addressed blobs/ store.
+type BlobGCReport struct {
+	Referenced     int
+	Removed        int
+	ReclaimedBytes int64
+}
+
+// GCBlobs removes unreferenced files from the content-addressed blobs/ directory
+// by scanning all live *.jsonl session logs under the store and index locks.
+// Safe to run after Delete calls in long-lived servers; forked sessions sharing
+// blobs are preserved because mark-and-sweep scans every live session.
+func (s *JSONLStore) GCBlobs() (BlobGCReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var report BlobGCReport
+	var gcErr error
+	s.withIndexLockUnlocked(func() {
+		blobDir := s.blobsDir()
+		blobEntries, err := os.ReadDir(blobDir)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				gcErr = err
+			}
+			return
+		}
+		sessEntries, err := os.ReadDir(s.dir)
+		if err != nil {
+			gcErr = err
+			return
+		}
+
+		referenced := make(map[string]struct{})
+		for _, e := range sessEntries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".jsonl")
+			recs, lerr := s.loadUnlocked(id, false)
+			if lerr != nil {
+				gcErr = fmt.Errorf("gc blobs: load session %q: %w", id, lerr)
+				return
+			}
+			for i := range recs {
+				collectRecordBlobRefs(&recs[i], referenced)
+			}
+		}
+		report.Referenced = len(referenced)
+
+		for _, be := range blobEntries {
+			if be.IsDir() {
+				continue
+			}
+			name := be.Name()
+			if !isValidBlobRef(name) {
+				continue // skip in-flight .blob-* temp files or non-blob entries
+			}
+			if _, ok := referenced[name]; ok {
+				continue
+			}
+			var size int64
+			if info, serr := be.Info(); serr == nil {
+				size = info.Size()
+			}
+			if rerr := os.Remove(filepath.Join(blobDir, name)); rerr != nil && !os.IsNotExist(rerr) {
+				gcErr = rerr
+				return
+			}
+			report.Removed++
+			report.ReclaimedBytes += size
+		}
+	})
+	return report, gcErr
+}
+
+func collectRecordBlobRefs(r *runtime.Record, dst map[string]struct{}) {
+	if r == nil {
+		return
+	}
+	if r.Message != nil {
+		for i := range r.Message.Blocks {
+			collectBlockBlobRefs(&r.Message.Blocks[i], dst)
+		}
+	}
+	if r.Suspend != nil {
+		for i := range r.Suspend.CompletedResults {
+			collectToolResultBlobRefs(&r.Suspend.CompletedResults[i], dst)
+		}
+	}
+}
+
+func collectBlockBlobRefs(b *runtime.ContentBlock, dst map[string]struct{}) {
+	if b == nil {
+		return
+	}
+	if b.BlobRef != "" {
+		dst[b.BlobRef] = struct{}{}
+	}
+	if b.ToolResult != nil {
+		collectToolResultBlobRefs(b.ToolResult, dst)
+	}
+}
+
+func collectToolResultBlobRefs(tr *runtime.ToolResult, dst map[string]struct{}) {
+	if tr == nil {
+		return
+	}
+	if tr.BlobRef != "" {
+		dst[tr.BlobRef] = struct{}{}
+	}
+	for i := range tr.Blocks {
+		collectBlockBlobRefs(&tr.Blocks[i], dst)
+	}
+}
+
 func (s *JSONLStore) hydrateBlock(b *runtime.ContentBlock) {
 	switch b.Type {
 	case runtime.BlockImage:

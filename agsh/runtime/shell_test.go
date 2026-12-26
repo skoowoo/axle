@@ -340,3 +340,45 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 		t.Fatalf("expected permissive default sandbox profile, got %+v", dp)
 	}
 }
+
+func TestEnvIngressScrubbingAndExplicitSetInjection(t *testing.T) {
+	ws := t.TempDir()
+	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+		c.Env = EnvConfig{
+			Base: []string{
+				"PATH=" + os.Getenv("PATH"),
+				"OPENAI_API_KEY=host-leaked-secret",
+				"AWS_SECRET_ACCESS_KEY=aws-secret",
+				"CORP_DENIED=nope",
+			},
+			Set: map[string]string{
+				"WEREAD_API_KEY": "explicit-app-token",
+			},
+			DenySensitive: true,
+			Deny:          []string{"CORP_*"},
+		}
+	})
+
+	// 1. Shell builtins (echo) must NOT see scrubbed inherited host secrets.
+	resBuiltin := sh.Run(context.Background(), `echo "openai=$OPENAI_API_KEY aws=$AWS_SECRET_ACCESS_KEY corp=$CORP_DENIED app=$WEREAD_API_KEY"`)
+	if resBuiltin.ExitCode != 0 {
+		t.Fatalf("echo failed: %+v", resBuiltin)
+	}
+	wantBuiltin := "openai= aws= corp= app=explicit-app-token\n"
+	if resBuiltin.Stdout.Text != wantBuiltin {
+		t.Fatalf("builtin env = %q, want %q", resBuiltin.Stdout.Text, wantBuiltin)
+	}
+
+	// 2. External child processes also see explicitly injected Env.Set without needing Env.Allow,
+	//    while inherited host secrets remain absent.
+	resExt := sh.Run(context.Background(), `printenv`)
+	if resExt.ExitCode != 0 {
+		t.Fatalf("printenv failed: %+v", resExt)
+	}
+	if strings.Contains(resExt.Stdout.Text, "host-leaked-secret") || strings.Contains(resExt.Stdout.Text, "aws-secret") || strings.Contains(resExt.Stdout.Text, "CORP_DENIED") {
+		t.Fatalf("inherited secrets leaked to child process:\n%s", resExt.Stdout.Text)
+	}
+	if !strings.Contains(resExt.Stdout.Text, "WEREAD_API_KEY=explicit-app-token") {
+		t.Fatalf("explicitly injected Env.Set missing in child process:\n%s", resExt.Stdout.Text)
+	}
+}

@@ -677,3 +677,125 @@ func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
 		t.Fatal("expected invalid permission mode to fail")
 	}
 }
+
+func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "del.txt"), []byte("del"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		switch call {
+		case 0: // Turn 1 (unattended Pulse with DenyApprover): rm -rf keep.txt must be blocked
+			in, _ := json.Marshal(map[string]string{"command": "rm -rf keep.txt"})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "bash", Input: in}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		case 1:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "blocked"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		case 2: // Turn 2 (async IM with SuspendApprover): rm -rf del.txt must suspend pre-flight, then execute on Resume
+			in, _ := json.Marshal(map[string]string{"command": "rm -rf del.txt"})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "im1", Name: "bash", Input: in}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		default:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "resumed-done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		}
+	}}
+
+	// Single long-lived Harness opened with an interactive Approver (would allow if called).
+	h, err := Open(context.Background(), Config{
+		Provider: prov,
+		Model:    "mock/test",
+		Cwd:      cwd,
+		Approver: runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
+			return true, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// 1. Unattended Pulse overrides Approver with runtime.DenyApprover() -> keep.txt survives!
+	res1, err := h.Run(context.Background(), runtime.RunInput{
+		SessionID: "pulse-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("cleanup")},
+		Approver:  runtime.DenyApprover(),
+	})
+	if err != nil || res1.StopReason != runtime.StopEndTurn {
+		t.Fatalf("pulse run failed: res=%+v err=%v", res1, err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "keep.txt")); err != nil {
+		t.Fatalf("keep.txt should NOT have been removed under DenyApprover: %v", err)
+	}
+
+	// 2. Async IM turn on the SAME Harness overrides Approver with runtime.SuspendApprover() -> suspends & resumes cleanly!
+	res2, err := h.Run(context.Background(), runtime.RunInput{
+		SessionID: "im-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("remove del.txt")},
+		Approver:  runtime.SuspendApprover(),
+	})
+	if err != nil || res2.StopReason != runtime.StopSuspended || res2.PendingAction == nil {
+		t.Fatalf("expected IM turn to suspend on rm -rf, got res=%+v err=%v", res2, err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "del.txt")); err != nil {
+		t.Fatalf("del.txt must still exist before Resume approval: %v", err)
+	}
+	var resumeEvents []runtime.Event
+	approved := true
+	res3, err := h.Agent.Resume(context.Background(), runtime.ResumeInput{
+		SessionID: "im-1",
+		Token:     res2.PendingAction.Token,
+		Approved:  &approved,
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			resumeEvents = append(resumeEvents, ev)
+		}),
+	})
+	if err != nil || res3.StopReason != runtime.StopEndTurn || res3.Message.Text() != "resumed-done" {
+		t.Fatalf("Resume failed: res=%+v err=%v", res3, err)
+	}
+	if len(resumeEvents) == 0 {
+		t.Fatal("expected per-resume Sink to receive events")
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "del.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected del.txt removed after Resume approval, stat err=%v", err)
+	}
+
+	// 3. Tool-less Harness (DisableWorkspace: true, no tools) must NOT emit Permission mode hint.
+	var capturedSys string
+	toollessProv := &scriptedProvider{next: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
+		capturedSys = req.System.StaticPrefix
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "hello"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+	hBare, err := Open(context.Background(), Config{
+		Provider:         toollessProv,
+		Model:            "mock/test",
+		DisableWorkspace: true,
+		PermissionMode:   permission.ModeStandard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hBare.Close()
+	if _, err := hBare.RunText(context.Background(), "bare", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(capturedSys, "Permission mode:") {
+		t.Fatalf("tool-less Harness must not emit Permission mode hint, got:\n%s", capturedSys)
+	}
+}

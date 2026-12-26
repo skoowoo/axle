@@ -99,11 +99,16 @@ type Config struct {
 }
 
 // buildEnviron constructs the initial environment slice from EnvConfig.
-// Precedence: Set > Base (or os.Environ()) > NonInteractive defaults > AGSH=1.
-func buildEnviron(cfg EnvConfig) []string {
+// Ingress pipeline: scrub inherited Base (or os.Environ()) through baseFilter first
+// so host secrets never enter the shell interpreter, then overlay explicitly injected
+// Env.Set variables, NonInteractive defaults, and AGSH=1.
+func buildEnviron(cfg EnvConfig, baseFilter *sandbox.EnvFilter) []string {
 	base := cfg.Base
 	if base == nil {
 		base = os.Environ()
+	}
+	if baseFilter != nil {
+		base, _ = baseFilter.Filter(base)
 	}
 
 	var defaults map[string]string

@@ -1001,3 +1001,55 @@ func TestProviderNullToolSchemaAndGeminiMonotonicUsage(t *testing.T) {
 		t.Fatalf("Gemini usage double-counted or wrong: %+v (want in=100 out=25 cacheRead=80)", total)
 	}
 }
+
+func TestRouterReloadPreservesPoolAliasesAndClassifiesErrors(t *testing.T) {
+	// 1. All built-in providers expose human-friendly Labels.
+	for _, bp := range provider.BuiltinProviders() {
+		if strings.TrimSpace(bp.Label) == "" {
+			t.Fatalf("builtin provider %q missing Label", bp.ID)
+		}
+	}
+
+	// 2. Router.Reload hot-swaps credentials while preserving shared HTTP client & aliases.
+	var seenAuth []string
+	sharedClient := newMockClient(func(req *http.Request) (*http.Response, error) {
+		seenAuth = append(seenAuth, req.Header.Get("Authorization"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"deepseek-flash"}]}`)),
+		}, nil
+	})
+	r := provider.BuildRouter(provider.RouterConfig{
+		HTTPClient: sharedClient,
+		DeepSeek:   provider.EndpointConfig{APIKey: "k-old", BaseURL: "https://ds.test"},
+	})
+	r.Alias("fast", "deepseek/deepseek-flash")
+
+	if _, errs := r.ListModelsReport(context.Background()); len(errs) != 0 {
+		t.Fatalf("initial ListModelsReport errs: %+v", errs)
+	}
+	r.Reload(provider.RouterConfig{
+		DeepSeek: provider.EndpointConfig{APIKey: "k-new", BaseURL: "https://ds.test"},
+	})
+	if _, errs := r.ListModelsReport(context.Background()); len(errs) != 0 {
+		t.Fatalf("reloaded ListModelsReport errs: %+v", errs)
+	}
+	if _, model, err := r.Resolve("fast"); err != nil || model != "deepseek-flash" {
+		t.Fatalf("alias lost after Reload: model=%q err=%v", model, err)
+	}
+	if len(seenAuth) != 2 || seenAuth[0] != "Bearer k-old" || seenAuth[1] != "Bearer k-new" {
+		t.Fatalf("expected shared HTTP client reused across Reload with updated keys, got %v", seenAuth)
+	}
+
+	// 3. *provider.APIError satisfies runtime.ClassifiedError cleanly.
+	authErr := &provider.APIError{Provider: "openai", StatusCode: 401, Kind: provider.ErrAuth, Message: "bad key"}
+	kind, retryable := runtime.ClassifyError(authErr)
+	if kind != runtime.ErrKindAuth || retryable {
+		t.Fatalf("ClassifyError(auth) = (%q, %v), want (auth, false)", kind, retryable)
+	}
+	rlErr := &provider.APIError{Provider: "openai", StatusCode: 429, Kind: provider.ErrRateLimit, Message: "slow down"}
+	kind, retryable = runtime.ClassifyError(rlErr)
+	if kind != runtime.ErrKindRateLimit || !retryable {
+		t.Fatalf("ClassifyError(rate_limit) = (%q, %v), want (rate_limit, true)", kind, retryable)
+	}
+}

@@ -230,3 +230,89 @@ func TestResolveIDPrefixAndSentinels(t *testing.T) {
 		t.Fatalf("expected ErrSessionNotFound, got %v", err)
 	}
 }
+
+func TestJSONLStoreGCBlobsPreservesForksAndReclaimsOrphans(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	idA, err := store.OpenOrCreate(ctx, "sess-a", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedImg := strings.Repeat("A", 128)
+	if err := store.Append(ctx, idA, runtime.Record{
+		ID:   "r-a1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			ID:     "m-a1",
+			Role:   runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{runtime.ImageBase64Block("image/png", sharedImg)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fork B shares the same content-addressed blob as A.
+	idB, err := store.Fork(ctx, idA, "", "sess-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Session C owns a distinct large blob.
+	idC, err := store.OpenOrCreate(ctx, "sess-c", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigC := strings.Repeat("C", 24*1024)
+	if err := store.Append(ctx, idC, runtime.Record{
+		ID:   "r-c1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			ID:   "m-c1",
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type:       runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "read", Content: bigC},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before deleting anything, GC removes 0 blobs.
+	rep0, err := store.GCBlobs()
+	if err != nil || rep0.Removed != 0 || rep0.Referenced != 2 {
+		t.Fatalf("initial GCBlobs = %+v, err=%v (want referenced=2 removed=0)", rep0, err)
+	}
+
+	// Delete C -> only C's blob is reclaimed; shared A/B blob survives.
+	if err := store.Delete(idC); err != nil {
+		t.Fatal(err)
+	}
+	rep1, err := store.GCBlobs()
+	if err != nil || rep1.Removed != 1 || rep1.Referenced != 1 || rep1.ReclaimedBytes != int64(len(bigC)) {
+		t.Fatalf("after delete C GCBlobs = %+v, err=%v", rep1, err)
+	}
+
+	// Delete A -> B still references sharedImg, so 0 removed.
+	if err := store.Delete(idA); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := store.GCBlobs()
+	if err != nil || rep2.Removed != 0 || rep2.Referenced != 1 {
+		t.Fatalf("after delete A GCBlobs = %+v, err=%v", rep2, err)
+	}
+
+	// Delete B -> sharedImg is now orphaned and reclaimed.
+	if err := store.Delete(idB); err != nil {
+		t.Fatal(err)
+	}
+	rep3, err := store.GCBlobs()
+	if err != nil || rep3.Removed != 1 || rep3.Referenced != 0 {
+		t.Fatalf("after delete B GCBlobs = %+v, err=%v", rep3, err)
+	}
+}

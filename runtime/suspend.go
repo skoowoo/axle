@@ -137,6 +137,8 @@ type ResumeInput struct {
 	Reasoning      ReasoningEffort
 	Reminder       string
 	ResponseFormat *ResponseFormat
+	Sink           EventSink // optional per-resume EventSink (serialized alongside Agent-level sinks)
+	Approver       Approver  // optional per-resume Approver override
 	Meta           map[string]any
 }
 
@@ -271,7 +273,6 @@ func (e *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 // brand-new Agent instance or process—after an external approval or async tool completes.
 func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
-	ctx = withRunContext(ctx, uuid.NewString())
 	if in.SessionID == "" {
 		return nil, ErrNoPendingAction
 	}
@@ -331,6 +332,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	meta := map[string]any{}
 	maps.Copy(meta, cp.Meta)
 	maps.Copy(meta, in.Meta)
+	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
 
 	runSkills := e.collectSkills(ctx)
 	var projectCtx string
@@ -594,14 +596,14 @@ func (e *Agent) persistSuspend(
 		SessionID:     sessionID,
 		Step:          steps,
 		PendingAction: &action,
-		StopReason:    "suspended",
+		StopReason:    StopSuspended,
 	})
 	e.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  sessionID,
 		Step:       steps,
 		Usage:      &totalUsage,
-		StopReason: "suspended",
+		StopReason: StopSuspended,
 		DurationMs: time.Since(started).Milliseconds(),
 	})
 	return &RunResult{
@@ -612,7 +614,7 @@ func (e *Agent) persistSuspend(
 		TotalUsage:      totalUsage,
 		LastInputTokens: lastUsage.PromptTokens(),
 		ContextWindow:   e.ContextWindow(),
-		StopReason:      "suspended",
+		StopReason:      StopSuspended,
 		PendingAction:   &action,
 		Duration:        time.Since(started),
 	}, nil

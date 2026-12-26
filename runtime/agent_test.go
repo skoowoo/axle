@@ -587,3 +587,126 @@ func TestEventEmitDoesNotBlockAcrossConcurrentSessions(t *testing.T) {
 		t.Fatalf("sess-a Run: %v", err)
 	}
 }
+
+type classifiedTestErr struct {
+	kind      runtime.ErrorKind
+	retryable bool
+	msg       string
+}
+
+func (e classifiedTestErr) Error() string                { return e.msg }
+func (e classifiedTestErr) ErrorKind() runtime.ErrorKind { return e.kind }
+func (e classifiedTestErr) Retryable() bool              { return e.retryable }
+
+type failingProvider struct{ err error }
+
+func (p failingProvider) ID() string { return "failing" }
+func (p failingProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p failingProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+	return nil, p.err
+}
+
+func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
+	var seenInfo runtime.RunInfo
+	var seenOK bool
+	inspectTool := tool.NewFuncTool("inspect_ctx", "Inspect RunInfo", func(ctx context.Context, _ struct{}) (string, error) {
+		seenInfo, seenOK = runtime.RunInfoFromContext(ctx)
+		return "ok", nil
+	})
+
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "inspect_ctx", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "interactive-ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c2", Name: "inspect_ctx", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "pulse-denied"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithTools(inspectTool),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
+			return true, nil // default interactive approver allows
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Interactive turn with per-run Sink receives events & RunInfoFromContext sees RunID/SessionID/Meta.
+	var run1Events []runtime.Event
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "s-runinfo",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("run 1")},
+		Meta:      map[string]any{"channel": "desktop"},
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			run1Events = append(run1Events, ev)
+		}),
+	})
+	if err != nil || res1.StopReason != runtime.StopEndTurn {
+		t.Fatalf("run 1 failed: res=%+v err=%v", res1, err)
+	}
+	if !seenOK || seenInfo.RunID != res1.RunID || seenInfo.SessionID != "s-runinfo" || seenInfo.Meta["channel"] != "desktop" {
+		t.Fatalf("unexpected RunInfoFromContext: ok=%v info=%+v", seenOK, seenInfo)
+	}
+	if len(run1Events) == 0 {
+		t.Fatal("expected per-run Sink to receive events")
+	}
+
+	// 2. Unattended turn on the SAME Agent using RunInput.Approver = DenyApprover() denies tool without hitting run1Sink.
+	prevRun1Count := len(run1Events)
+	var run2Events []runtime.Event
+	res2, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "s-runinfo",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("pulse")},
+		Approver:  runtime.DenyApprover(),
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			run2Events = append(run2Events, ev)
+		}),
+	})
+	if err != nil || res2.StopReason != runtime.StopEndTurn {
+		t.Fatalf("run 2 failed: res=%+v err=%v", res2, err)
+	}
+	if len(run1Events) != prevRun1Count {
+		t.Fatalf("run 1 Sink leaked into run 2: before=%d after=%d", prevRun1Count, len(run1Events))
+	}
+	toolDenied := false
+	for _, ev := range run2Events {
+		if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil && ev.ToolResult.IsError {
+			toolDenied = true
+		}
+	}
+	if !toolDenied {
+		t.Fatalf("expected DenyApprover override to block tool in run 2, events=%+v", run2Events)
+	}
+
+	// 3. SetProvider swaps provider hot and EventError emits typed ErrorKind & Retryable.
+	ag.SetProvider(failingProvider{err: classifiedTestErr{kind: runtime.ErrKindAuth, retryable: false, msg: "invalid token"}})
+	var errEv *runtime.Event
+	res3, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "s-err",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("fail")},
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventError {
+				cp := ev
+				errEv = &cp
+			}
+		}),
+	})
+	if err == nil || res3.StopReason != runtime.StopError {
+		t.Fatalf("expected auth error failure, got res=%+v err=%v", res3, err)
+	}
+	if errEv == nil || errEv.ErrorKind != runtime.ErrKindAuth || errEv.Retryable {
+		t.Fatalf("expected typed ErrorKind=auth Retryable=false on EventError, got %+v", errEv)
+	}
+}

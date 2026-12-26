@@ -354,9 +354,10 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		opts = append(opts, runtime.WithProjectContext(workspace.ProjectContextSource()))
 	}
 
+	hasTools := len(tools) > 0 || len(skills) > 0 || len(cfg.MCPServers) > 0
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
-		if cfg.PermissionMode != "" {
+		if cfg.PermissionMode != "" && hasTools {
 			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
 		}
 	} else if delegateShellToAgsh && agExecRef != nil {
@@ -364,7 +365,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 		opts = append(opts, runtime.WithPermissionModeHint(workspace.DescribeAgshMode(agExecRef.PolicyMode(), effectiveShellFC)))
 	} else {
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectiveLevel)))
-		if !cfg.DisableWorkspace || cfg.PermissionMode != "" {
+		if hasTools {
 			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
 		}
 	}
@@ -492,7 +493,7 @@ func buildAgshConfig(
 		}
 	}
 
-	if delegateShellToAgsh && agCfg.Approver == nil && cfg.Approver != nil {
+	if delegateShellToAgsh && agCfg.Approver == nil {
 		agCfg.Approver = workspace.BridgeAgshApprover(cfg.Approver)
 	}
 	return agCfg

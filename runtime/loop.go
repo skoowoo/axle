@@ -17,7 +17,6 @@ import (
 func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
 	runID := uuid.NewString()
-	ctx = withRunContext(ctx, runID)
 	model := e.model
 	if in.Model != "" && in.Model != "default" {
 		model = in.Model
@@ -29,6 +28,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	runReminder := strings.TrimSpace(in.Reminder)
 	meta := map[string]any{}
 	maps.Copy(meta, in.Meta)
+	ctx, rc := withRunContext(ctx, runID, in.SessionID, in.Sink, in.Approver, meta)
 
 	store := e.sessions
 	if in.NoPersist {
@@ -53,6 +53,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	if err != nil {
 		return nil, err
 	}
+	rc.sessionID = sessionID
 	if !in.NoPersist && unlock == nil {
 		var lerr error
 		unlock, lerr = e.lockSession(ctx, sessionID)
@@ -180,7 +181,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 	usageAcc := newUsageAccumulator(e.maxTotalTokens)
 	var lastUsage Usage
 	var lastAssistant Message
-	stopReason := "end_turn"
+	stopReason := StopEndTurn
 	steps := 0
 	consecutiveToolErrors := 0
 	lastFailSig := ""
@@ -188,7 +189,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 
 	for {
 		if err := ctx.Err(); err != nil {
-			stopReason = "cancelled"
+			stopReason = StopCancelled
 			e.emit(ctx, Event{
 				Type:       EventRunEnd,
 				SessionID:  sessionID,
@@ -211,7 +212,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		}
 
 		if subScope.isBudgetExceeded() {
-			stopReason = "token_budget"
+			stopReason = StopTokenBudget
 			break
 		}
 		if stop, reason := e.stopCondition.ShouldStop(ctx, StopState{
@@ -394,7 +395,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 				repeatFailCount = 1
 			}
 			if e.doomLoopLimit > 0 && repeatFailCount >= e.doomLoopLimit {
-				stopReason = "doom_loop"
+				stopReason = StopDoomLoop
 				e.emit(ctx, Event{
 					Type:      EventStatus,
 					SessionID: sessionID,
@@ -555,8 +556,16 @@ func (e *Agent) appendSteerMessage(
 }
 
 func (e *Agent) failRun(ctx context.Context, sessionID string, steps int, totalUsage Usage, lastInput int, started time.Time, err error) (*RunResult, error) {
-	e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: steps, Error: err.Error()})
-	e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: "error", DurationMs: time.Since(started).Milliseconds()})
+	kind, retryable := ClassifyError(err)
+	e.emit(ctx, Event{
+		Type:      EventError,
+		SessionID: sessionID,
+		Step:      steps,
+		Error:     err.Error(),
+		ErrorKind: kind,
+		Retryable: retryable,
+	})
+	e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: StopError, DurationMs: time.Since(started).Milliseconds()})
 	return &RunResult{
 		RunID:           runIDFromContext(ctx),
 		SessionID:       sessionID,
@@ -564,7 +573,7 @@ func (e *Agent) failRun(ctx context.Context, sessionID string, steps int, totalU
 		TotalUsage:      totalUsage,
 		LastInputTokens: lastInput,
 		ContextWindow:   e.ContextWindow(),
-		StopReason:      "error",
+		StopReason:      StopError,
 		Duration:        time.Since(started),
 	}, err
 }
@@ -590,12 +599,15 @@ func resolveProviderID(providerID, modelSpec string) string {
 }
 
 func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (Message, Usage, string, int64, error) {
-	streamFn := StreamFunc(e.provider.Stream)
+	e.mu.RLock()
+	prov := e.provider
+	e.mu.RUnlock()
+	streamFn := StreamFunc(prov.Stream)
 	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
 		streamFn = e.modelInterceptors[i](streamFn)
 	}
 
-	sigProvider := resolveProviderID(e.provider.ID(), req.Model)
+	sigProvider := resolveProviderID(prov.ID(), req.Model)
 
 	for attempt := 0; ; attempt++ {
 		stream, err := streamFn(ctx, req)

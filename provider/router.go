@@ -23,6 +23,7 @@ type EndpointConfig struct {
 // BuiltinProvider describes one built-in LLM provider registered by BuildRouter.
 type BuiltinProvider struct {
 	ID           string
+	Label        string // human-friendly display name (e.g. "Google Gemini")
 	APIKeyEnv    string
 	BaseURLEnv   string // non-empty only for providers that require a user-configured base URL (compat)
 	DefaultModel string // bare model ID without "provider/" prefix
@@ -39,6 +40,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "deepseek",
+			Label:        "DeepSeek",
 			APIKeyEnv:    "DEEPSEEK_API_KEY",
 			DefaultModel: "deepseek-flash",
 		},
@@ -50,6 +52,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "anthropic",
+			Label:        "Anthropic",
 			APIKeyEnv:    "ANTHROPIC_API_KEY",
 			DefaultModel: "claude-sonnet-4-5",
 		},
@@ -61,6 +64,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "openai",
+			Label:        "OpenAI",
 			APIKeyEnv:    "OPENAI_API_KEY",
 			DefaultModel: "gpt-5",
 		},
@@ -72,6 +76,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "google",
+			Label:        "Google Gemini",
 			APIKeyEnv:    "GEMINI_API_KEY",
 			DefaultModel: "gemini-2.5-pro",
 		},
@@ -83,6 +88,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "opencode-go",
+			Label:        "OpenCode Go",
 			APIKeyEnv:    "OPENCODE_API_KEY",
 			DefaultModel: DefaultOpenCodeGoModel,
 		},
@@ -94,6 +100,7 @@ var builtinSpecs = []builtinSpec{
 	{
 		BuiltinProvider: BuiltinProvider{
 			ID:           "compat",
+			Label:        "OpenAI-Compatible",
 			APIKeyEnv:    "AXLE_COMPAT_API_KEY",
 			BaseURLEnv:   "AXLE_COMPAT_BASE_URL",
 			DefaultModel: "default",
@@ -265,38 +272,24 @@ func (c RouterConfig) HasProvider() bool {
 
 // BuildRouter constructs a Router with all providers that have credentials/endpoints set.
 func BuildRouter(cfg RouterConfig) *Router {
-	sharedClient := cfg.HTTPClient
-	if sharedClient == nil {
-		sharedClient = defaultHTTPClient()
+	r := &Router{
+		providers:  make(map[string]runtime.Provider),
+		aliases:    map[string]string{},
+		httpClient: cfg.HTTPClient,
 	}
-
-	var registered []runtime.Provider
-	for _, s := range builtinSpecs {
-		ep := *s.endpoint(&cfg)
-		if s.configured(ep) {
-			registered = append(registered, s.build(ep, sharedClient, cfg.UserAgent))
-		}
-	}
-
-	defaultProv := ""
-	if p, _, ok := strings.Cut(strings.TrimSpace(cfg.DefaultModel), "/"); ok && p != "" {
-		defaultProv = p
-	}
-	if defaultProv == "" && len(registered) > 0 {
-		defaultProv = registered[0].ID()
-	}
-	if defaultProv == "" {
-		defaultProv = "deepseek"
-	}
-	return NewRouter(defaultProv, registered...)
+	r.Reload(cfg)
+	return r
 }
 
 // Router dispatches "provider/model" (and optional aliases) to registered providers.
+// It is safe for concurrent use and supports hot-reloading credentials via Reload
+// while preserving its underlying HTTP connection pool and aliases.
 type Router struct {
 	mu              sync.RWMutex
 	providers       map[string]runtime.Provider
 	aliases         map[string]string
 	defaultProvider string
+	httpClient      *http.Client
 }
 
 func NewRouter(defaultProvider string, providers ...runtime.Provider) *Router {
@@ -311,6 +304,63 @@ func NewRouter(defaultProvider string, providers ...runtime.Provider) *Router {
 		}
 	}
 	return r
+}
+
+// Reload atomically replaces the router's built-in provider instances from cfg
+// (preserving the shared *http.Client connection pool unless cfg.HTTPClient is set,
+// as well as existing aliases and non-builtin custom providers).
+func (r *Router) Reload(cfg RouterConfig) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sharedClient := cfg.HTTPClient
+	if sharedClient == nil {
+		sharedClient = r.httpClient
+	}
+	if sharedClient == nil {
+		sharedClient = defaultHTTPClient()
+	}
+	r.httpClient = sharedClient
+
+	builtinIDs := make(map[string]struct{}, len(builtinSpecs))
+	for _, s := range builtinSpecs {
+		builtinIDs[s.ID] = struct{}{}
+	}
+	next := make(map[string]runtime.Provider, len(builtinSpecs))
+	for id, p := range r.providers {
+		if _, isBuiltin := builtinIDs[id]; !isBuiltin {
+			next[id] = p
+		}
+	}
+
+	var firstRegistered string
+	for _, s := range builtinSpecs {
+		ep := *s.endpoint(&cfg)
+		if s.configured(ep) {
+			p := s.build(ep, sharedClient, cfg.UserAgent)
+			next[p.ID()] = p
+			if firstRegistered == "" {
+				firstRegistered = p.ID()
+			}
+		}
+	}
+
+	defaultProv := ""
+	if p, _, ok := strings.Cut(strings.TrimSpace(cfg.DefaultModel), "/"); ok && p != "" {
+		defaultProv = p
+	}
+	if defaultProv == "" && firstRegistered != "" {
+		defaultProv = firstRegistered
+	}
+	if defaultProv == "" {
+		defaultProv = "deepseek"
+	}
+
+	r.providers = next
+	r.defaultProvider = defaultProv
 }
 
 func (r *Router) Register(p runtime.Provider) {

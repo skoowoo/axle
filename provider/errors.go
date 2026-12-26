@@ -8,18 +8,20 @@ import (
 	"net/http"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/skoowoo/axle/runtime"
 )
 
-type ErrorKind string
+type ErrorKind = runtime.ErrorKind
 
 const (
-	ErrAuth            ErrorKind = "auth"
-	ErrRateLimit       ErrorKind = "rate_limit"
-	ErrContextOverflow ErrorKind = "context_overflow"
-	ErrBadRequest      ErrorKind = "bad_request"
-	ErrServer          ErrorKind = "server"
-	ErrNetwork         ErrorKind = "network"
-	ErrUnknown         ErrorKind = "unknown"
+	ErrAuth            ErrorKind = runtime.ErrKindAuth
+	ErrRateLimit       ErrorKind = runtime.ErrKindRateLimit
+	ErrContextOverflow ErrorKind = runtime.ErrKindContextOverflow
+	ErrBadRequest      ErrorKind = runtime.ErrKindBadRequest
+	ErrServer          ErrorKind = runtime.ErrKindServer
+	ErrNetwork         ErrorKind = runtime.ErrKindNetwork
+	ErrUnknown         ErrorKind = runtime.ErrKindUnknown
 )
 
 // APIError normalizes provider-specific HTTP and stream failures for retry/fallback policies.
@@ -36,6 +38,13 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("%s HTTP %d (%s): %s", e.Provider, e.StatusCode, e.Kind, e.Message)
 	}
 	return fmt.Sprintf("%s (%s): %s", e.Provider, e.Kind, e.Message)
+}
+
+func (e *APIError) ErrorKind() runtime.ErrorKind {
+	if e == nil || e.Kind == "" {
+		return runtime.ErrKindUnknown
+	}
+	return e.Kind
 }
 
 func (e *APIError) Retryable() bool {

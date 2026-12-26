@@ -521,23 +521,22 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 }
 
 func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration) (*agsh.Shell, error) {
-	var env []string
-	switch {
-	case len(a.cfg.BaseEnv) > 0 && len(extraEnv) > 0:
-		env = make([]string, 0, len(a.cfg.BaseEnv)+len(extraEnv))
-		env = append(env, a.cfg.BaseEnv...)
-		env = append(env, extraEnv...)
-	case len(extraEnv) > 0:
-		base := os.Environ()
-		env = make([]string, 0, len(base)+len(extraEnv))
-		env = append(env, base...)
-		env = append(env, extraEnv...)
-	case len(a.cfg.BaseEnv) > 0:
-		env = append([]string(nil), a.cfg.BaseEnv...)
-	}
-
 	envCfg := a.envCfg
-	envCfg.Base = env
+	if len(a.cfg.BaseEnv) > 0 {
+		envCfg.Base = append([]string(nil), a.cfg.BaseEnv...)
+	}
+	if len(extraEnv) > 0 {
+		merged := make(map[string]string, len(envCfg.Set)+len(extraEnv))
+		for k, v := range envCfg.Set {
+			merged[k] = v
+		}
+		for _, kv := range extraEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+				merged[k] = v
+			}
+		}
+		envCfg.Set = merged
+	}
 
 	return agsh.New(agsh.Config{
 		Dir:           dir,
@@ -565,10 +564,21 @@ func (a *AgshExec) policyMode() agsh.Mode {
 }
 
 // BridgeAgshApprover forwards agsh post-expansion and batch pre-flight approval
-// requests to axle's runtime.Approver, attaching structured policy metadata in
+// requests to axle's runtime.Approver (honoring per-run RunInput.Approver overrides
+// and Resume-approved calls via ctx), attaching structured policy metadata in
 // ToolCall.Meta so downstream UIs never have to re-parse display strings.
-func BridgeAgshApprover(app runtime.Approver) agsh.Approver {
+func BridgeAgshApprover(fallback runtime.Approver) agsh.Approver {
 	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
+		if runtime.IsApprovedCall(ctx) {
+			return true, nil
+		}
+		app := fallback
+		if runAp, ok := runtime.RunApproverFromContext(ctx); ok {
+			app = runAp
+		}
+		if app == nil {
+			return false, nil
+		}
 		dangerous := req.Decision.Category == agsh.CategoryDestructive
 		meta := map[string]any{
 			"agsh_structured": true,

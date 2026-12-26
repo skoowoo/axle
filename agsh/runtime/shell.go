@@ -131,9 +131,13 @@ func New(cfg Config) (*Shell, error) {
 	}
 	sbName := sb.Capabilities().Name
 
-	var envFilter *sandbox.EnvFilter
+	var baseFilter *sandbox.EnvFilter
 	if cfg.Env.DenySensitive || len(cfg.Env.Deny) > 0 {
-		envFilter = sandbox.NewEnvFilter(cfg.Env.DenySensitive, cfg.Env.Allow, cfg.Env.Deny)
+		baseFilter = sandbox.NewEnvFilter(cfg.Env.DenySensitive, cfg.Env.Allow, cfg.Env.Deny)
+	}
+	var egressFilter *sandbox.EnvFilter
+	if len(cfg.Env.Deny) > 0 {
+		egressFilter = sandbox.NewEnvFilter(false, cfg.Env.Allow, cfg.Env.Deny)
 	}
 
 	aud := cfg.Audit
@@ -156,7 +160,7 @@ func New(cfg Config) (*Shell, error) {
 		networkMode:    cfg.Sandbox.Network,
 		denyTempWrite:  cfg.Sandbox.DenyTempWrite,
 		denyCacheWrite: cfg.Sandbox.DenyCacheWrite,
-		envFilter:      envFilter,
+		envFilter:      egressFilter,
 		builtins:       cfg.Builtins,
 		audit:          aud,
 		outCfg:         cfg.Output,
@@ -165,7 +169,7 @@ func New(cfg Config) (*Shell, error) {
 		timeout:        cfg.Timeout,
 	}
 
-	envList := buildEnviron(cfg.Env)
+	envList := buildEnviron(cfg.Env, baseFilter)
 	runner, err := interp.New(
 		interp.Dir(absDir),
 		interp.Env(expand.ListEnviron(envList...)),

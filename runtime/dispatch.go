@@ -211,6 +211,9 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 	e.mu.RLock()
 	gk, ap := e.permission, e.approver
 	e.mu.RUnlock()
+	if runAp, ok := RunApproverFromContext(ctx); ok {
+		ap = runAp
+	}
 	decision, err := gk.Evaluate(ctx, call, spec)
 	if err != nil {
 		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
@@ -256,7 +259,7 @@ func (e *Agent) executeToolApproved(ctx context.Context, sessionID string, step 
 	if !ok {
 		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
-	return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+	return e.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, call, usageAcc)
 }
 
 func (e *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {

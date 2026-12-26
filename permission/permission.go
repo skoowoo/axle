@@ -235,6 +235,9 @@ func (p agshPolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec ru
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if call.Name == "bash" {
+		if runAp, ok := runtime.RunApproverFromContext(ctx); ok && runtime.IsSuspendApprover(runAp) && p.eng != nil {
+			return evaluateBashViaEngine(p.eng, p.cwd, call.Input), nil
+		}
 		// Delegated to agsh runtime for post-expansion policy + sandbox enforcement.
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
@@ -358,6 +361,38 @@ func isDestructiveSpec(spec runtime.ToolSpec) bool {
 	}
 	d, _ := spec.Meta["destructiveHint"].(bool)
 	return d
+}
+
+func evaluateBashViaEngine(eng agsh.PolicyEngine, cwd string, raw json.RawMessage) runtime.PermissionDecision {
+	roMode := false
+	if m, ok := eng.(interface{ Mode() agsh.Mode }); ok && m.Mode() == agsh.ModeReadOnly {
+		roMode = true
+	}
+	cmd := strings.TrimSpace(ExtractBashCommand(raw))
+	if cmd == "" {
+		if roMode {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids empty bash command"}
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for bash command"}
+	}
+	exp := agsh.Explain(eng, cmd, cwd)
+	if exp.ParseError != "" {
+		if roMode {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "bash syntax error requires approval: " + exp.ParseError}
+	}
+	switch exp.Overall {
+	case agsh.Allow:
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}
+	case agsh.Deny:
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "policy forbids bash command")}
+	default:
+		if roMode {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids dynamic or mutating bash command")}
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: firstReason(exp, "requires approval for bash command")}
+	}
 }
 
 func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionDecision {

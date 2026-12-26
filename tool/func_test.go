@@ -204,3 +204,49 @@ func TestFuncToolPropagatesSuspendError(t *testing.T) {
 		t.Fatalf("unexpected resumed result: %+v", res2)
 	}
 }
+
+func TestNewTypedToolOptionsAndRichResult(t *testing.T) {
+	type EditNoteIn struct {
+		Path string `json:"path" jsonschema:"Note path"`
+	}
+	tl := tool.NewTypedTool(
+		"delete_note",
+		"Delete a note and return preview image + touched locations",
+		func(_ context.Context, in EditNoteIn) (runtime.ToolResult, error) {
+			return runtime.ToolResult{
+				Content:   "deleted " + in.Path,
+				Blocks:    []runtime.ContentBlock{runtime.TextBlock("deleted"), runtime.ImageBase64Block("image/png", "AQID")},
+				Locations: []runtime.Location{{Path: in.Path, Action: "write"}},
+				Meta:      map[string]any{"count": 1},
+			}, nil
+		},
+		tool.FuncToolDestructive(),
+		tool.FuncToolMeta(map[string]any{"category": "notes"}),
+	)
+
+	sp := tl.Spec()
+	if sp.ReadOnly {
+		t.Fatalf("expected non-readonly spec")
+	}
+	if dest, _ := sp.Meta["destructiveHint"].(bool); !dest {
+		t.Fatalf("expected destructiveHint=true, got %+v", sp.Meta)
+	}
+	if sp.Meta["category"] != "notes" {
+		t.Fatalf("expected custom meta category=notes, got %+v", sp.Meta)
+	}
+
+	res, err := tl.Execute(context.Background(), runtime.ToolCall{
+		ID:    "call-99",
+		Name:  "delete_note",
+		Input: json.RawMessage(`{"path":"notes/a.md"}`),
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("Execute failed: res=%+v err=%v", res, err)
+	}
+	if res.ToolCallID != "call-99" || res.Name != "delete_note" {
+		t.Fatalf("expected ToolCallID/Name populated, got %+v", res)
+	}
+	if !res.HasImages() || len(res.Locations) != 1 || res.Locations[0].Path != "notes/a.md" || res.Meta["count"] != 1 {
+		t.Fatalf("expected rich ToolResult preserved, got %+v", res)
+	}
+}

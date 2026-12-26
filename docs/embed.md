@@ -48,8 +48,15 @@ _, err = h.RunText(ctx, "demo", "Introduce yourself in one sentence.")
 ```
 
 - **Default workspace**: Omitting `Cwd` creates an isolated temporary directory (`h.Cwd()`), automatically deleted on `h.Close()`. Set `DisableWorkspace: true` to disable the workspace and all built-in file/shell tools.
-- **Default permissions**: Uses the built-in 8/10 `agsh` safety baseline (in-workspace autonomy, hard red lines on escapes/secrets/catastrophic commands). See [Permissions & Security](./permissions.md).
+- **Default permissions**: Uses the built-in 8/10 `agsh` safety baseline (`permission.ModeStandard`). See [Permissions & Security](./permissions.md).
 - **Env helper**: Call `RouterConfig.WithEnv()` to backfill empty API keys from process environment variables only.
+- **Linux Landlock sandbox requirement**: Any Go binary embedding `harness` / `agsh` on Linux **must** call `agsh.MaybeRunTrampoline()` as the very first line of `main()` so child processes can apply Landlock LSM rules cleanly via self-exec:
+  ```go
+  func main() {
+      agsh.MaybeRunTrampoline()
+      // ... rest of your server / app startup
+  }
+  ```
 
 ---
 
@@ -89,6 +96,16 @@ Key options at a glance:
 - **Sessions**: `SessionDir` uses local JSONL + `blobs/` + automatic L1/L2/L3 compaction; `SessionStore` plugs in a custom backend; omitting both uses memory.
 - **Images**: Convert local image paths with `workspace.ImageFileBlocks` (supports `Root` confinement and `SkipInvalid: true`).
 
+### 3.1 Long-Lived Server Pattern (Shared Router + Cached Harness + Per-Run Overrides)
+
+In long-lived servers (desktop apps, web backends, multi-channel bots), separate lifecycles into three layers instead of calling `harness.Open`/`Close` on every turn:
+
+1. **Process-wide (`provider.Router` + `SessionStore`)**: Create one `provider.BuildRouter(cfg)` (shares the HTTP connection pool) and pass it via `Config.Provider`. Call `router.Reload(newCfg)` to hot-swap API keys without tearing down active harnesses.
+2. **Long-lived per workspace/bot (`*harness.Harness`)**: Keep `Cwd`, `Instructions`, `Skills`, and `Tools` stable so prompt caching (`StaticPrefix`) stays byte-stable and `h.Agent.Steer()` / `h.Agent.FollowUp()` work across turns.
+3. **Per invocation (`runtime.RunInput` / `runtime.ResumeInput`)**: Pass per-request `Sink` (e.g., an HTTP SSE stream), `Approver` (e.g., interactive UI approver for chat, `runtime.DenyApprover()` for unattended cron/background jobs, or `runtime.SuspendApprover()` for async IM cards), and `Meta`. Inside tools and interceptors, read per-invocation state via `runtime.RunInfoFromContext(ctx)` (`RunID`, `SessionID`, `Meta`).
+
+> For raw, tool-less, instruction-less single-turn LLM completions (such as welcome messages or classifiers), call `runtime.New(runtime.WithProvider(router), runtime.WithModel(model))` or `router.Stream(...)` directly rather than `harness.Open`.
+
 ---
 
 ## 4. Runtime Events
@@ -97,8 +114,8 @@ Every event carries `RunID` (matching `RunResult.RunID`), `SessionID`, and `Step
 
 | Tier | Events | Purpose |
 | :--- | :--- | :--- |
-| **Core** | `EventTextDelta`, `EventToolStart`, `EventToolEnd`, `EventRunEnd` | Minimum set for a working UI: streamed answer, tool progress, and final summary (`StopReason`, `Usage`, `Step`, `DurationMs`) |
-| **Rich UX** | `EventThoughtDelta`, `EventUsage`, `EventCompactStart`/`End`, `EventSubAgent`, `EventSuspended`, `EventError` | Reasoning stream, per-call usage (`TTFTMs`, `DurationMs`), compaction status (`compacted`/`skipped`/`failed`), child sub-agent events, async suspension, and errors |
+| **Core** | `EventTextDelta`, `EventToolStart`, `EventToolEnd`, `EventRunEnd` | Minimum set for a working UI: streamed answer, tool progress (`ToolResult.Locations`, `Blocks`), and final summary (`StopReason` via `runtime.Stop*` constants, `Usage`, `Step`, `DurationMs`) |
+| **Rich UX** | `EventThoughtDelta`, `EventUsage`, `EventCompactStart`/`End`, `EventSubAgent`, `EventSuspended`, `EventError` | Reasoning stream, per-call usage (`TTFTMs`, `DurationMs`), compaction telemetry (`Compact.BeforeTokens`/`AfterTokens`), child sub-agent events, async suspension, and structured errors (`ErrorKind`, `Retryable`) |
 | **Control & Notices** | `EventRunStart`, `EventStepStart`/`End`, `EventSteer`, `EventStatus` | Run/step boundaries (`EventStepEnd` carries `Message`, `Usage`, `TTFTMs`), steering confirmation, and user-facing notices (retries, doom-loop stops, MCP reconnects) |
 
 ---
@@ -130,6 +147,7 @@ Sub-agents are built for **autonomous, zero-approval, low-harm, isolated** deleg
 - **Zero approval & non-interactive**: No prompts, no `ask_user`, no `Suspend`; any `Ask` fails closed.
 - **No nesting**: Structurally prevented from invoking other sub-agents.
 - **Ephemeral workspace**: Fresh temp directory per call, deleted on exit; mount inputs via `ReadOnlyPaths`, `CopyPaths`, or in-memory `Files` (or dynamically via `AddReadOnlyPaths` / `AddCopyPaths` / `AddFile`).
+- **Domain tools**: Pass custom read-only Go tools via `SubAgentConfig.Tools` (nested sub-agents, interactive tools, and `destructiveHint` tools are stripped/denied automatically).
 - **Automatic rollup**: Token usage rolls into parent `TotalUsage` and `MaxTotalTokens`; child events forward as `EventSubAgent`.
 
 ```go
