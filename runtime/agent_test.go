@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
@@ -460,5 +461,129 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	}
 	if len(prov.reqs) != 1 || !strings.Contains(prov.reqs[0].System.StaticPrefix, "always use tabs") {
 		t.Fatalf("expected AGENTS.md in system prompt, got %+v", prov.reqs)
+	}
+}
+
+type flakyRetryProvider struct {
+	attempts int
+}
+
+func (p *flakyRetryProvider) ID() string { return "flaky" }
+func (p *flakyRetryProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *flakyRetryProvider) Stream(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.attempts++
+	if p.attempts == 1 {
+		return nil, errors.New("429 rate limited")
+	}
+	return &sliceStream{evs: []runtime.ModelEvent{
+		{Type: runtime.ModelEventTextDelta, Delta: "recovered"},
+		{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 50, OutputTokens: 10}},
+		{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+	}}, nil
+}
+
+func TestEventRunIDRetryStatusAndNoStreamingNoise(t *testing.T) {
+	var events []runtime.Event
+	ag, err := runtime.New(
+		runtime.WithProvider(&flakyRetryProvider{}),
+		runtime.WithRetryPolicy(runtime.RetryPolicyFunc(func(attempt int, err error) runtime.RetryDecision {
+			return runtime.RetryDecision{Retry: attempt == 0, Delay: time.Millisecond}
+		})),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+			events = append(events, ev)
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+		Meta:   map[string]any{"trace": "t1"},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.RunID == "" {
+		t.Fatal("expected non-empty RunResult.RunID")
+	}
+
+	var sawRetryStatus, sawStepEnd, sawUsage bool
+	for _, ev := range events {
+		if ev.RunID != res.RunID {
+			t.Fatalf("event %s had RunID=%q, want %q", ev.Type, ev.RunID, res.RunID)
+		}
+		if ev.Type == runtime.EventStatus {
+			if ev.Status == "streaming" {
+				t.Fatalf("unexpected noisy EventStatus streaming event: %+v", ev)
+			}
+			if strings.Contains(ev.Status, "retrying") {
+				sawRetryStatus = true
+			}
+		}
+		if ev.Type == runtime.EventStepEnd {
+			sawStepEnd = true
+		}
+		if ev.Type == runtime.EventUsage {
+			sawUsage = true
+		}
+	}
+	if !sawRetryStatus || !sawStepEnd || !sawUsage {
+		t.Fatalf("expected retry status (%v), step end (%v), and usage (%v)", sawRetryStatus, sawStepEnd, sawUsage)
+	}
+}
+
+func TestEventEmitDoesNotBlockAcrossConcurrentSessions(t *testing.T) {
+	startedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	doneB := make(chan struct{})
+
+	ag, err := runtime.New(
+		runtime.WithProvider(&scriptProvider{
+			turns: [][]runtime.ModelEvent{
+				{{Type: runtime.ModelEventTextDelta, Delta: "a"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+				{{Type: runtime.ModelEventTextDelta, Delta: "b"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			},
+		}),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.SessionID == "sess-a" && ev.Type == runtime.EventRunStart {
+				close(startedA)
+				<-releaseA
+			}
+			if ev.SessionID == "sess-b" && ev.Type == runtime.EventRunEnd {
+				close(doneB)
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := ag.Run(context.Background(), runtime.RunInput{
+			SessionID: "sess-a",
+			Blocks:    []runtime.ContentBlock{runtime.TextBlock("slow")},
+		})
+		doneA <- err
+	}()
+	<-startedA
+
+	// Session B must finish completely while Session A's sink is still blocked.
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "sess-b",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("fast")},
+	}); err != nil {
+		t.Fatalf("sess-b Run: %v", err)
+	}
+	select {
+	case <-doneB:
+	case <-time.After(time.Second):
+		t.Fatal("sess-b was blocked by sess-a's EventSink")
+	}
+	close(releaseA)
+	if err := <-doneA; err != nil {
+		t.Fatalf("sess-a Run: %v", err)
 	}
 }

@@ -249,6 +249,14 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 			fmt.Fprintf(s.stderr, "  ✦ compacting context: %s\n", ev.Status)
 		}
 
+	case runtime.EventStatus:
+		if s.level >= 1 && strings.TrimSpace(ev.Status) != "" {
+			s.endThoughtLocked()
+			s.flushROLocked()
+			fmt.Fprintf(s.stderr, "  · %s\n", strings.TrimSpace(ev.Status))
+			s.emittedProgress = true
+		}
+
 	case runtime.EventError:
 		s.endThoughtLocked()
 		s.flushROLocked()

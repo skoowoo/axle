@@ -93,15 +93,13 @@ Key options at a glance:
 
 ## 4. Runtime Events
 
-| Event | When It Fires |
-| :--- | :--- |
-| `EventTextDelta` / `EventThoughtDelta` | Streamed response text and reasoning chunks |
-| `EventToolStart` / `EventToolEnd` | Tool execution start, result, and duration |
-| `EventCompactStart` / `EventCompactEnd` | L2 context compaction progress |
-| `EventSteer` | Mid-run steer or queued follow-up injected |
-| `EventSubAgent` | Forwarded child event from a running sub-agent |
-| `EventSuspended` | Run paused awaiting external approval or async tool result |
-| `EventRunEnd` | Final run summary (`StopReason`, `Usage`, `Step`, `DurationMs`) |
+Every event carries `RunID` (matching `RunResult.RunID`), `SessionID`, and `Step`. Events are serialized per run and do not block across concurrent sessions.
+
+| Tier | Events | Purpose |
+| :--- | :--- | :--- |
+| **Core** | `EventTextDelta`, `EventToolStart`, `EventToolEnd`, `EventRunEnd` | Minimum set for a working UI: streamed answer, tool progress, and final summary (`StopReason`, `Usage`, `Step`, `DurationMs`) |
+| **Rich UX** | `EventThoughtDelta`, `EventUsage`, `EventCompactStart`/`End`, `EventSubAgent`, `EventSuspended`, `EventError` | Reasoning stream, per-call usage (`TTFTMs`, `DurationMs`), compaction status (`compacted`/`skipped`/`failed`), child sub-agent events, async suspension, and errors |
+| **Control & Notices** | `EventRunStart`, `EventStepStart`/`End`, `EventSteer`, `EventStatus` | Run/step boundaries (`EventStepEnd` carries `Message`, `Usage`, `TTFTMs`), steering confirmation, and user-facing notices (retries, doom-loop stops, MCP reconnects) |
 
 ---
 

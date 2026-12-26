@@ -325,6 +325,10 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 	case runtime.EventCompactStart:
 		r.statusText = "Compacting context…"
 		return th.Warning.Render("  ✦ compacting context: " + ev.Status)
+	case runtime.EventStatus:
+		if st := strings.TrimSpace(ev.Status); st != "" {
+			r.statusText = st
+		}
 	}
 	return ""
 }

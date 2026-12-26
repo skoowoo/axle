@@ -271,6 +271,7 @@ func (e *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 // brand-new Agent instance or process—after an external approval or async tool completes.
 func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
+	ctx = withRunContext(ctx, uuid.NewString())
 	if in.SessionID == "" {
 		return nil, ErrNoPendingAction
 	}
@@ -604,6 +605,7 @@ func (e *Agent) persistSuspend(
 		DurationMs: time.Since(started).Milliseconds(),
 	})
 	return &RunResult{
+		RunID:           runIDFromContext(ctx),
 		SessionID:       sessionID,
 		Message:         lastAssistant,
 		Steps:           steps,

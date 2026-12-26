@@ -218,12 +218,16 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 			}
 		case runtime.EventCompactEnd:
 			if s.clientCaps().compaction {
+				status := "completed"
+				if ev.Status == "failed" {
+					status = "failed"
+				}
 				s.notify("session/update", map[string]any{
 					"sessionId": sessionID,
 					"update": map[string]any{
 						"sessionUpdate": "compaction_update",
 						"compactionId":  fmt.Sprintf("compact-%d", ev.Step),
-						"status":        "completed",
+						"status":        status,
 					},
 				})
 			}

@@ -16,6 +16,8 @@ import (
 // Session -> Context/Compact -> Model Stream -> Tool Dispatch (concurrent read-only, sequential write) -> Repeat.
 func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
+	runID := uuid.NewString()
+	ctx = withRunContext(ctx, runID)
 	model := e.model
 	if in.Model != "" && in.Model != "default" {
 		model = in.Model
@@ -187,8 +189,16 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			stopReason = "cancelled"
-			e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, StopReason: stopReason, DurationMs: time.Since(started).Milliseconds()})
+			e.emit(ctx, Event{
+				Type:       EventRunEnd,
+				SessionID:  sessionID,
+				Step:       steps,
+				Usage:      &totalUsage,
+				StopReason: stopReason,
+				DurationMs: time.Since(started).Milliseconds(),
+			})
 			return &RunResult{
+				RunID:           runIDFromContext(ctx),
 				SessionID:       sessionID,
 				Message:         lastAssistant,
 				Steps:           steps,
@@ -252,7 +262,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		}
 
 		stepStarted := time.Now()
-		assistantMsg, stepUsage, sr, err := e.callModel(ctx, sessionID, steps, stepStarted, req)
+		assistantMsg, stepUsage, sr, ttftMs, err := e.callModel(ctx, sessionID, steps, stepStarted, req)
 		if err != nil && isContextOverflow(err) && e.compactor != nil {
 			// Reactive compaction fallback when the provider rejects the prompt as too long.
 			compactedRecs, rcUsage, cerr := e.forceCompact(ctx, store, sessionID, steps, model, sysPrompt, specs, records, lastUsage, meta, userRecID, "context_overflow")
@@ -265,7 +275,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 				if newMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
 					req.Messages = appendEphemeralReminder(newMsgs, reminder)
 					stepStarted = time.Now()
-					assistantMsg, stepUsage, sr, err = e.callModel(ctx, sessionID, steps, stepStarted, req)
+					assistantMsg, stepUsage, sr, ttftMs, err = e.callModel(ctx, sessionID, steps, stepStarted, req)
 				}
 			}
 		}
@@ -290,11 +300,13 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		e.emit(ctx, Event{
-			Type:      EventStepEnd,
-			SessionID: sessionID,
-			Step:      steps,
-			Message:   &assistantMsg,
-			Usage:     &stepUsage,
+			Type:       EventStepEnd,
+			SessionID:  sessionID,
+			Step:       steps,
+			Message:    &assistantMsg,
+			Usage:      &stepUsage,
+			DurationMs: time.Since(stepStarted).Milliseconds(),
+			TTFTMs:     ttftMs,
 		})
 
 		calls := assistantMsg.ToolCalls()
@@ -408,6 +420,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 	})
 
 	return &RunResult{
+		RunID:           runIDFromContext(ctx),
 		SessionID:       sessionID,
 		Message:         lastAssistant,
 		Steps:           steps,
@@ -545,6 +558,7 @@ func (e *Agent) failRun(ctx context.Context, sessionID string, steps int, totalU
 	e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: steps, Error: err.Error()})
 	e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: "error", DurationMs: time.Since(started).Milliseconds()})
 	return &RunResult{
+		RunID:           runIDFromContext(ctx),
 		SessionID:       sessionID,
 		Steps:           steps,
 		TotalUsage:      totalUsage,
@@ -575,7 +589,7 @@ func resolveProviderID(providerID, modelSpec string) string {
 	return ""
 }
 
-func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (Message, Usage, string, error) {
+func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (Message, Usage, string, int64, error) {
 	streamFn := StreamFunc(e.provider.Stream)
 	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
 		streamFn = e.modelInterceptors[i](streamFn)
@@ -586,32 +600,43 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 	for attempt := 0; ; attempt++ {
 		stream, err := streamFn(ctx, req)
 		if err != nil {
-			if !e.waitRetry(ctx, attempt, err) {
-				return Message{}, Usage{}, "", err
+			if !e.waitRetry(ctx, sessionID, step, attempt, err) {
+				return Message{}, Usage{}, "", 0, err
 			}
 			continue
 		}
 
-		msg, usage, stopReason, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, req.Model, sigProvider)
+		msg, usage, stopReason, ttftMs, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, req.Model, sigProvider)
 		_ = stream.Close()
 		if serr == nil {
-			return msg, usage, stopReason, nil
+			return msg, usage, stopReason, ttftMs, nil
 		}
 		// Only retry mid-stream failures if nothing was emitted to the caller yet.
-		if !emittedAny && e.waitRetry(ctx, attempt, serr) {
+		if !emittedAny && e.waitRetry(ctx, sessionID, step, attempt, serr) {
 			continue
 		}
-		return Message{}, usage, "", serr
+		return Message{}, usage, "", ttftMs, serr
 	}
 }
 
-func (e *Agent) waitRetry(ctx context.Context, attempt int, err error) bool {
+func (e *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
 	if e.retry == nil || ctx.Err() != nil {
 		return false
 	}
 	dec := e.retry.Decide(attempt, err)
 	if !dec.Retry {
 		return false
+	}
+	status := fmt.Sprintf("retrying model call (attempt %d, waiting %s): %s",
+		attempt+1, dec.Delay.Round(time.Millisecond), strings.TrimSpace(err.Error()))
+	e.emit(ctx, Event{
+		Type:      EventStatus,
+		SessionID: sessionID,
+		Step:      step,
+		Status:    status,
+	})
+	if dec.Delay <= 0 {
+		return true
 	}
 	timer := time.NewTimer(dec.Delay)
 	defer timer.Stop()
@@ -623,13 +648,14 @@ func (e *Agent) waitRetry(ctx context.Context, attempt int, err error) bool {
 	}
 }
 
-func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, bool, error) {
+func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, int64, bool, error) {
 	var textBuf, thoughtBuf strings.Builder
 	var thoughtSig string
 	var calls []ToolCall
 	var usage Usage
 	var stopReason string
-	firstText := false
+	var ttftMs int64
+	gotFirstToken := false
 	emittedAny := false
 
 	for {
@@ -638,15 +664,15 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 			break
 		}
 		if err != nil {
-			return Message{}, usage, "", emittedAny, err
+			return Message{}, usage, "", ttftMs, emittedAny, err
 		}
 		switch ev.Type {
 		case ModelEventTextDelta:
 			if ev.Delta != "" {
 				emittedAny = true
-				if !firstText {
-					firstText = true
-					e.emit(ctx, Event{Type: EventStatus, SessionID: sessionID, Step: step, Status: "streaming", TTFTMs: time.Since(stepStarted).Milliseconds()})
+				if !gotFirstToken {
+					gotFirstToken = true
+					ttftMs = time.Since(stepStarted).Milliseconds()
 				}
 				textBuf.WriteString(ev.Delta)
 				e.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
@@ -657,6 +683,10 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 		case ModelEventThoughtDelta:
 			if ev.Delta != "" {
 				emittedAny = true
+				if !gotFirstToken {
+					gotFirstToken = true
+					ttftMs = time.Since(stepStarted).Milliseconds()
+				}
 				thoughtBuf.WriteString(ev.Delta)
 				e.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
@@ -690,7 +720,14 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 	}
 
 	if usage.Total() > 0 {
-		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &usage, DurationMs: time.Since(stepStarted).Milliseconds()})
+		e.emit(ctx, Event{
+			Type:       EventUsage,
+			SessionID:  sessionID,
+			Step:       step,
+			Usage:      &usage,
+			DurationMs: time.Since(stepStarted).Milliseconds(),
+			TTFTMs:     ttftMs,
+		})
 	}
 
 	var blocks []ContentBlock
@@ -737,5 +774,5 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 		Usage:     &usage,
 		CreatedAt: time.Now(),
 	}
-	return msg, usage, stopReason, emittedAny, nil
+	return msg, usage, stopReason, ttftMs, emittedAny, nil
 }

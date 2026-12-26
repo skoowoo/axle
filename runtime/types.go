@@ -253,6 +253,7 @@ type SubAgentEvent struct {
 
 type Event struct {
 	Type          EventType      `json:"type"`
+	RunID         string         `json:"runId,omitempty"`
 	SessionID     string         `json:"sessionId,omitempty"`
 	Step          int            `json:"step,omitempty"`
 	Delta         string         `json:"delta,omitempty"`

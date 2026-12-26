@@ -31,6 +31,7 @@ type RunInput struct {
 }
 
 type RunResult struct {
+	RunID           string
 	SessionID       string
 	Message         Message
 	Steps           int
@@ -49,7 +50,6 @@ type sessionLock struct {
 
 type Agent struct {
 	mu                 sync.RWMutex
-	emitMu             sync.Mutex
 	sessionLocksMu     sync.Mutex
 	sessionLocks       map[string]*sessionLock
 	activeMu           sync.Mutex
@@ -376,14 +376,59 @@ func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {
 	return out
 }
 
+type runCtxKey struct{}
+
+type runContextState struct {
+	runID  string
+	emitMu sync.Mutex
+}
+
+func withRunContext(ctx context.Context, runID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, runCtxKey{}, &runContextState{runID: runID})
+}
+
+func runContextFrom(ctx context.Context) *runContextState {
+	if ctx == nil {
+		return nil
+	}
+	st, _ := ctx.Value(runCtxKey{}).(*runContextState)
+	return st
+}
+
+func runIDFromContext(ctx context.Context) string {
+	if st := runContextFrom(ctx); st != nil {
+		return st.runID
+	}
+	return ""
+}
+
 func (e *Agent) emit(ctx context.Context, ev Event) {
-	e.emitMu.Lock()
+	rc := runContextFrom(ctx)
+	if ev.RunID == "" && rc != nil {
+		ev.RunID = rc.runID
+	}
+	if len(ev.Meta) > 0 {
+		cp := make(map[string]any, len(ev.Meta))
+		maps.Copy(cp, ev.Meta)
+		ev.Meta = cp
+	}
+
+	if rc != nil {
+		// Serialize events within the same Run (e.g. concurrent read-only tools)
+		// without blocking other concurrent sessions on the same Agent.
+		rc.emitMu.Lock()
+	}
 	for _, s := range e.sinks {
 		if s != nil {
 			s.Emit(ev)
 		}
 	}
-	e.emitMu.Unlock()
+	if rc != nil {
+		rc.emitMu.Unlock()
+	}
 
 	if scope := subAgentScopeFromContext(ctx); scope != nil && scope.forwardEvent != nil {
 		scope.forwardEvent(ev)
