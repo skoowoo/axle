@@ -61,7 +61,7 @@ func WithPromptComposer(pc PromptComposer) Option {
 	return func(a *Agent) { a.promptComposer = pc }
 }
 
-// WithProjectContext overrides how project context (default: AGENTS.md / CLAUDE.md in cwd)
+// WithProjectContext overrides how project context (default: AGENTS.md in cwd)
 // is loaded. Pass nil to disable automatic disk project-context loading.
 func WithProjectContext(src ProjectContextSource) Option {
 	return func(a *Agent) {

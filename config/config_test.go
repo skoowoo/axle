@@ -97,14 +97,14 @@ func TestDefaultSkillDirsPrecedence(t *testing.T) {
 	explicit := filepath.Join(t.TempDir(), "override-skills")
 
 	dirs := DefaultSkillDirs(cwd, explicit)
-	if len(dirs) < 3 {
+	if len(dirs) != 3 {
 		t.Fatalf("unexpected dirs: %v", dirs)
 	}
 	if dirs[0] != explicit {
 		t.Fatalf("explicit --skills-dir must have highest precedence, got order: %v", dirs)
 	}
-	if dirs[1] != filepath.Join(cwd, ".agents", "skills") || dirs[2] != filepath.Join(cwd, ".claude", "skills") {
-		t.Fatalf("unexpected project dirs order: %v", dirs)
+	if dirs[1] != filepath.Join(cwd, ".agents", "skills") || dirs[2] != filepath.Join(home, ".agents", "skills") {
+		t.Fatalf("unexpected skill dirs order: %v", dirs)
 	}
 
 	// Empty cwd (e.g. temp workspace) must not emit relative .agents/skills entries.

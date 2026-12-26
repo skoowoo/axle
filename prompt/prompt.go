@@ -28,7 +28,7 @@ type Sections struct {
 	Instructions string // static identity & business instructions
 	Discipline   string // built-in workspace tool discipline (auto-derived from Tools)
 	Environment  string // workspace directory & permission mode hint declaration
-	Project      string // project context (e.g. AGENTS.md / CLAUDE.md or custom source)
+	Project      string // project context (e.g. AGENTS.md or custom source)
 	Skills       string // <available_skills> lazy-load index
 }
 

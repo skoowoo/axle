@@ -93,7 +93,7 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	skillDir := filepath.Join(home, ".claude", "skills", "home-skill")
+	skillDir := filepath.Join(home, ".agents", "skills", "home-skill")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

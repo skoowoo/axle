@@ -247,21 +247,15 @@ func mutateConfigTOML(path string, fn func(doc map[string]any)) error {
 
 // DefaultSkillDirs returns the skill search directories used by the CLI reference host
 // in precedence order: explicit --skills-dir overrides first, then project-local
-// (.agents/skills, .claude/skills), then user-level (~/.agents/skills, ~/.claude/skills).
+// (.agents/skills), then user-level (~/.agents/skills).
 func DefaultSkillDirs(cwd string, extra ...string) []string {
-	raw := make([]string, 0, len(extra)+4)
+	raw := make([]string, 0, len(extra)+2)
 	raw = append(raw, extra...)
 	if cwd = strings.TrimSpace(cwd); cwd != "" {
-		raw = append(raw,
-			filepath.Join(cwd, ".agents", "skills"),
-			filepath.Join(cwd, ".claude", "skills"),
-		)
+		raw = append(raw, filepath.Join(cwd, ".agents", "skills"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		raw = append(raw,
-			filepath.Join(home, ".agents", "skills"),
-			filepath.Join(home, ".claude", "skills"),
-		)
+		raw = append(raw, filepath.Join(home, ".agents", "skills"))
 	}
 	seen := make(map[string]struct{}, len(raw))
 	dirs := make([]string, 0, len(raw))

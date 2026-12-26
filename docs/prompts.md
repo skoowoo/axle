@@ -29,7 +29,7 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
 | 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`) |
 | 2 | `Discipline` | Registered workspace tools | `<workspace_discipline>` tailored to registered `read`/`glob`/`grep`/`edit`/`write`/`bash`/`ask_user` tools |
 | 3 | `Environment` | `WithCwd`, `WithExtraWritableDirs`, mode hint | `<environment>` declaring working directory, extra allowed dirs, and permission mode |
-| 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` / `CLAUDE.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
+| 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
 | 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |
 
 ---
@@ -69,7 +69,7 @@ _, err := ag.Run(ctx, runtime.RunInput{
 ### Pattern C: Disable or Override Project Context
 
 ```go
-// Disable automatic AGENTS.md / CLAUDE.md loading
+// Disable automatic AGENTS.md loading
 runtime.WithProjectContext(nil)
 
 // Supply project rules from a database or memory

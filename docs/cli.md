@@ -99,7 +99,7 @@ axle sessions delete <id>            # Delete a session (prefix match)
 
 ### `axle skills` *(alias: `skill`)*
 
-Inspect Agent Skills for the current workspace. Discovery order (first match wins on duplicate names): `--skills-dir` > `<cwd>/.agents/skills` > `<cwd>/.claude/skills` > `~/.agents/skills` > `~/.claude/skills`.
+Inspect Agent Skills for the current workspace. Discovery order (first match wins on duplicate names): `--skills-dir` > `<cwd>/.agents/skills` > `~/.agents/skills`.
 
 ```sh
 axle skills list                   # Group skills by source (-v, --cwd, --skills-dir, --json)
