@@ -212,7 +212,7 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 	}
 }
 
-func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
+func TestConcurrentReadOnlyBatch(t *testing.T) {
 	memFS := workspace.NewMemFS(map[string]string{
 		"/provider/presets.go": "func NewDeepSeek() {}\n",
 		"/provider/router.go":  "type Router struct{}\n",
@@ -221,14 +221,14 @@ func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
 		turns: [][]runtime.ModelEvent{
 			{
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
-					ID:    "tc-g1",
-					Name:  "glob",
-					Input: json.RawMessage(`{"pattern":"*.go"}`),
+					ID:    "tc-r1",
+					Name:  "read",
+					Input: json.RawMessage(`{"path":"/provider/presets.go"}`),
 				}},
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
-					ID:    "tc-g2",
-					Name:  "grep",
-					Input: json.RawMessage(`{"pattern":"NewDeepSeek"}`),
+					ID:    "tc-r2",
+					Name:  "read",
+					Input: json.RawMessage(`{"path":"/provider/router.go"}`),
 				}},
 				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},

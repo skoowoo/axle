@@ -99,8 +99,6 @@ func TestPermissionInspectHelpers(t *testing.T) {
 		want bool
 	}{
 		{"read", "", true},
-		{"glob", "", true},
-		{"grep", "", true},
 		{"edit", "", false},
 		{"bash", `cd /Users/demo/repo && sed -n 1,40p main.go`, true},
 		{"bash", `grep -rn "EnvConfig" agsh/*.go agsh/runtime/*.go | head -20`, true},

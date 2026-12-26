@@ -10,8 +10,6 @@ import (
 
 var knownReadOnlyTools = map[string]bool{
 	"read":               true,
-	"glob":               true,
-	"grep":               true,
 	"ask_user":           true,
 	"load_skill":         true,
 	"recall_history":     true,

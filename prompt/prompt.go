@@ -11,6 +11,8 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
+const maxSkillDescriptionRunes = 220
+
 // DefaultBaseInstructions is the concise default identity and behavioral prompt
 // placed at the head of StaticPrefix by harness.Open when no custom Instructions are set.
 const DefaultBaseInstructions = `You are a concise, capable autonomous agent.
@@ -89,7 +91,7 @@ func DefaultSections(s runtime.PromptState) Sections {
 		for _, sk := range s.Skills {
 			sb.WriteString("<skill>\n")
 			fmt.Fprintf(&sb, "<name>%s</name>\n", escapeXMLInline(sk.Name))
-			fmt.Fprintf(&sb, "<description>%s</description>\n", escapeXMLInline(sk.Description))
+			fmt.Fprintf(&sb, "<description>%s</description>\n", escapeXMLInline(truncateRunes(sk.Description, maxSkillDescriptionRunes)))
 			if sk.Compatibility != "" {
 				fmt.Fprintf(&sb, "<compatibility>%s</compatibility>\n", escapeXMLInline(sk.Compatibility))
 			}
@@ -120,15 +122,11 @@ func NewComposer() runtime.PromptComposer {
 }
 
 func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
-	var hasRead, hasGlob, hasGrep, hasEdit, hasWrite, hasBash, hasAskUser bool
+	var hasRead, hasEdit, hasWrite, hasBash, hasAskUser bool
 	for _, t := range tools {
 		switch t.Name {
 		case "read":
 			hasRead = true
-		case "glob":
-			hasGlob = true
-		case "grep":
-			hasGrep = true
 		case "edit":
 			hasEdit = true
 		case "write":
@@ -140,22 +138,12 @@ func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
 		}
 	}
 	var rules []string
-	var exploreTools []string
-	if hasGlob {
-		exploreTools = append(exploreTools, "glob")
-	}
-	if hasGrep {
-		exploreTools = append(exploreTools, "grep")
-	}
 	if hasRead {
-		exploreTools = append(exploreTools, "read")
-	}
-	if len(exploreTools) > 0 {
-		line := "- Explore files with " + strings.Join(exploreTools, ", ")
+		line := "- Read files with read"
 		if hasBash {
-			line += " rather than shelling out to ls, find, cat, head, tail, sed, or grep"
+			line += " (not bash cat/head/tail/sed)"
 		}
-		line += "; batch independent read-only calls in parallel."
+		line += "; batch up to 6-8 independent read calls in parallel instead of 1-2 at a time."
 		rules = append(rules, line)
 	}
 	if hasEdit && hasWrite {
@@ -164,7 +152,7 @@ func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
 		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
 	}
 	if hasBash {
-		rules = append(rules, "- Use bash only for commands with no dedicated tool (scripts, builds, tests, git, or system utilities); run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes.")
+		rules = append(rules, "- Use bash for listing/searching files (ls, find, rg, grep), git, builds, tests, and scripts; run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes.")
 	}
 	if hasAskUser {
 		rules = append(rules, "- Use ask_user to present structured choices when clarification or confirmation is needed.")
@@ -173,6 +161,19 @@ func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
 		return ""
 	}
 	return "<workspace_discipline>\n" + strings.Join(rules, "\n") + "\n</workspace_discipline>"
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes <= 1 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	cut := strings.TrimRight(string(runes[:maxRunes-1]), " ,;:-")
+	return cut + "…"
 }
 
 func hasToolNamed(tools []runtime.ToolSpec, name string) bool {

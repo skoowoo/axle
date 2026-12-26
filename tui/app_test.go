@@ -174,8 +174,8 @@ func TestFormatToolSummary(t *testing.T) {
 	if got := FormatToolSummary("read", []byte(`{"path":"/repo/provider/presets.go","offset":10,"limit":20}`), "/repo"); got != "provider/presets.go:10-29" {
 		t.Fatalf("read summary = %q", got)
 	}
-	if got := FormatToolSummary("grep", []byte(`{"pattern":"NewDeepSeek","path":"/repo/provider"}`), "/repo"); got != `"NewDeepSeek" in provider` {
-		t.Fatalf("grep summary = %q", got)
+	if got := FormatToolSummary("edit", []byte(`{"path":"/repo/provider/router.go"}`), "/repo"); got != "provider/router.go" {
+		t.Fatalf("edit summary = %q", got)
 	}
 }
 

@@ -123,7 +123,6 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		Files: map[string][]byte{
 			"notes/checklist.md": []byte("SEEDED_CHECKLIST"),
 		},
-		DisableBash: true, // test file-tool path with compiled agsh PolicyEngine (no bash)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -354,10 +353,9 @@ func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 	}
 
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:        "worker",
-		Provider:    subProv,
-		Model:       "mock/sub",
-		DisableBash: true,
+		Name:     "worker",
+		Provider: subProv,
+		Model:    "mock/sub",
 	})
 	if err != nil {
 		t.Fatal(err)

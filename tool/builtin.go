@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -29,8 +27,6 @@ const (
 func DefaultBuiltins(fs workspace.FS, exec workspace.Exec) []runtime.Tool {
 	tools := []runtime.Tool{
 		&ReadTool{FS: fs},
-		&GlobTool{FS: fs},
-		&GrepTool{FS: fs},
 		&EditTool{FS: fs},
 		&WriteTool{FS: fs},
 	}
@@ -85,7 +81,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
-			Content:    fmt.Sprintf("path %q is a directory; use glob to list its contents", in.Path),
+			Content:    fmt.Sprintf("path %q is a directory; list it with bash (e.g. ls)", in.Path),
 			IsError:    true,
 		}, nil
 	}
@@ -191,179 +187,6 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		Content:    sb.String(),
 		Locations:  []runtime.Location{{Path: resolved, Action: "read", Line: start + 1}},
 	}, nil
-}
-
-type GlobTool struct {
-	FS workspace.FS
-}
-
-func (t *GlobTool) Spec() runtime.ToolSpec {
-	return runtime.ToolSpec{
-		Name:        "glob",
-		Description: "List or find workspace files by optional glob pattern (e.g. '*.go', 'provider/*.go'). Always use this instead of bash ls or find.",
-		ReadOnly:    true,
-		InputSchema: json.RawMessage(`{
-			"type": "object",
-			"properties": {
-				"path": {"type": "string", "description": "Directory to search (defaults to workspace root)"},
-				"pattern": {"type": "string", "description": "Optional filename or relative path glob pattern (e.g. '*.go')"},
-				"limit": {"type": "integer", "description": "Maximum number of results (default 200)"}
-			}
-		}`),
-	}
-}
-
-func (t *GlobTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
-	var in struct {
-		Path    string `json:"path"`
-		Pattern string `json:"pattern"`
-		Limit   int    `json:"limit"`
-	}
-	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
-	}
-	root := in.Path
-	if root == "" {
-		root = "."
-	}
-	base, err := t.FS.Resolve(root)
-	if err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
-	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = 200
-	}
-	pat := strings.TrimSpace(in.Pattern)
-
-	var matches []string
-	err = t.FS.Walk(root, func(p string, isDir bool) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if isDir {
-			return nil
-		}
-		rel, rerr := filepath.Rel(base, p)
-		if rerr != nil {
-			rel = p
-		}
-		rel = filepath.ToSlash(rel)
-		if pat != "" && !matchGlob(pat, rel) {
-			return nil
-		}
-		matches = append(matches, rel)
-		return nil
-	})
-	if err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: err.Error(), IsError: true}, nil
-	}
-	sort.Strings(matches)
-	truncated := 0
-	if len(matches) > limit {
-		truncated = len(matches) - limit
-		matches = matches[:limit]
-	}
-	if len(matches) == 0 {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: "(no matching files)"}, nil
-	}
-	out := strings.Join(matches, "\n")
-	total := len(matches) + truncated
-	if truncated > 0 {
-		out += fmt.Sprintf("\n... (%d more files)", truncated)
-	}
-	out += fmt.Sprintf("\n(%d files)", total)
-	return runtime.ToolResult{ToolCallID: call.ID, Name: "glob", Content: out}, nil
-}
-
-func matchGlob(pattern, rel string) bool {
-	pattern = filepath.ToSlash(pattern)
-	if strings.Contains(pattern, "/") {
-		ok, _ := filepath.Match(pattern, rel)
-		if ok {
-			return true
-		}
-		if strings.HasPrefix(pattern, "**/") {
-			sub := strings.TrimPrefix(pattern, "**/")
-			if ok2, _ := filepath.Match(sub, filepath.Base(rel)); ok2 {
-				return true
-			}
-			if ok3, _ := filepath.Match(sub, rel); ok3 {
-				return true
-			}
-		}
-		return false
-	}
-	ok, _ := filepath.Match(pattern, filepath.Base(rel))
-	return ok
-}
-
-type GrepTool struct {
-	FS workspace.FS
-}
-
-func (t *GrepTool) Spec() runtime.ToolSpec {
-	return runtime.ToolSpec{
-		Name:        "grep",
-		Description: "Search text or regex across workspace files (supports optional surrounding context lines). Always use this instead of bash grep or rg.",
-		ReadOnly:    true,
-		InputSchema: json.RawMessage(`{
-			"type": "object",
-			"properties": {
-				"pattern": {"type": "string", "description": "Regular expression or text to search for"},
-				"path": {"type": "string", "description": "Directory or file to search (defaults to workspace root)"},
-				"glob": {"type": "string", "description": "Optional filename filter (e.g. '*.go')"},
-				"context": {"type": "integer", "description": "Optional number of context lines before and after each match (0-20)"},
-				"limit": {"type": "integer", "description": "Maximum number of returned lines (default 100)"}
-			},
-			"required": ["pattern"]
-		}`),
-	}
-}
-
-func (t *GrepTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
-	var in struct {
-		Pattern string `json:"pattern"`
-		Path    string `json:"path"`
-		Glob    string `json:"glob"`
-		Context int    `json:"context"`
-		Limit   int    `json:"limit"`
-	}
-	if err := json.Unmarshal(call.Input, &in); err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid arguments: " + err.Error(), IsError: true}, nil
-	}
-	if strings.TrimSpace(in.Pattern) == "" {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "pattern is required", IsError: true}, nil
-	}
-	m, err := compileMatcher(in.Pattern)
-	if err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "invalid regex: " + err.Error(), IsError: true}, nil
-	}
-	root := in.Path
-	if root == "" {
-		root = "."
-	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	hits, truncated, err := grepFiles(ctx, t.FS, root, in.Glob, m, limit, in.Context)
-	if err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: err.Error(), IsError: true}, nil
-	}
-	if len(hits) == 0 {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: "(no matches)"}, nil
-	}
-	lines := make([]string, len(hits))
-	for i, h := range hits {
-		lines[i] = h.text
-	}
-	out := strings.Join(lines, "\n")
-	if truncated {
-		out += "\n... (limit reached)"
-	}
-	out += fmt.Sprintf("\n(%d matches)", len(hits))
-	return runtime.ToolResult{ToolCallID: call.ID, Name: "grep", Content: out}, nil
 }
 
 func isBinary(data []byte) bool {
@@ -534,7 +357,7 @@ type BashTool struct {
 func (t *BashTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "bash",
-		Description: "Run build, test, git, or system commands in the workspace. Do NOT use for listing, finding, reading line ranges, or searching files (use glob, read with offset/limit, and grep with context instead).",
+		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Use read for reading files and edit/write for modifying files.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {

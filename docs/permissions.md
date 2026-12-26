@@ -9,7 +9,7 @@ Axle's permission model has just **two stages**:
 PermissionPolicy > Workspace.Shell > PermissionMode > Default baseline
 ```
 
-- **Local files & shell (`read`/`glob`/`grep`/`edit`/`write`/`bash`)**: Governed by `agsh` as the single source of truth (PathGuard + shell AST + env scrubbing + OS sandbox).
+- **Local files & shell (`read`/`edit`/`write`/`bash`)**: Governed by `agsh` as the single source of truth (PathGuard + shell AST + env scrubbing + OS sandbox).
 - **Custom Go & MCP tools**: Governed by `PermissionMode` or `PermissionPolicyFunc`.
 - **Approval UX**: Governed by `Approver` (blocking prompt, cross-process suspend, or unattended deny).
 

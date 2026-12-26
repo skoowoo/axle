@@ -29,7 +29,6 @@ import (
 type WorkspaceConfig struct {
 	ExtraWritableDirs     []string
 	ReadOnlyDirs          []string
-	DisableBash           bool
 	FS                    workspace.FS
 	WrapFS                func(workspace.FS) workspace.FS
 	Exec                  workspace.Exec
@@ -248,7 +247,7 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 	// Delegate shell policy and post-expansion approval directly to agsh whenever
 	// we own the built-in agsh executor and are not running under asynchronous
 	// SuspendApprover or a custom PermissionPolicy.
-	delegateShellToAgsh := !cfg.DisableWorkspace && !ws.DisableBash &&
+	delegateShellToAgsh := !cfg.DisableWorkspace &&
 		ws.Exec == nil && cfg.PermissionPolicy == nil &&
 		!runtime.IsSuspendApprover(cfg.Approver)
 
@@ -275,20 +274,17 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			roDirs = append(roDirs, skillDirsFromSource(ctx, src)...)
 		}
 
-		var bashExec workspace.Exec
-		if !ws.DisableBash {
-			bashExec = ws.Exec
-			if bashExec == nil {
-				agCfg := buildAgshConfig(cfg, ws, effectiveShellFC, cwd, rwDirs, delegateShellToAgsh)
-				agExec, err := workspace.NewAgshExec(agCfg)
-				if err != nil {
-					cleanupOnErr(nil, nil)
-					return nil, fmt.Errorf("axle agsh: %w", err)
-				}
-				closeShell = agExec.Close
-				agExecRef = agExec
-				bashExec = agExec
+		bashExec := ws.Exec
+		if bashExec == nil {
+			agCfg := buildAgshConfig(cfg, ws, effectiveShellFC, cwd, rwDirs, delegateShellToAgsh)
+			agExec, err := workspace.NewAgshExec(agCfg)
+			if err != nil {
+				cleanupOnErr(nil, nil)
+				return nil, fmt.Errorf("axle agsh: %w", err)
 			}
+			closeShell = agExec.Close
+			agExecRef = agExec
+			bashExec = agExec
 		}
 
 		var fs workspace.FS = ws.FS

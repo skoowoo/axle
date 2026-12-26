@@ -26,9 +26,9 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 
 	secDiscOnly := prompt.DefaultSections(runtime.PromptState{
 		Instructions: "You are a Go reviewer.",
-		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "grep"}},
+		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
 	})
-	if secDiscOnly.Environment != "" || !strings.Contains(secDiscOnly.Discipline, "grep, read") {
+	if secDiscOnly.Environment != "" || !strings.Contains(secDiscOnly.Discipline, "Read files with read") || !strings.Contains(secDiscOnly.Discipline, "Use bash") {
 		t.Fatalf("expected Discipline without Environment when workspace tools set and no Cwd: %+v", secDiscOnly)
 	}
 
@@ -49,5 +49,14 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 	})
 	if !strings.Contains(secPermOnly.Environment, "Permission mode: readonly") {
 		t.Fatalf("expected PermissionModeHint emitted even when Cwd is empty: %+v", secPermOnly)
+	}
+
+	// Long skill descriptions are truncated cleanly to keep StaticPrefix compact.
+	longDesc := strings.Repeat("详细描述说明", 80)
+	secSkill := prompt.DefaultSections(runtime.PromptState{
+		Skills: []runtime.SkillMeta{{Name: "verbose-skill", Description: longDesc}},
+	})
+	if !strings.Contains(secSkill.Skills, "…") || len([]rune(secSkill.Skills)) >= len([]rune(longDesc)) {
+		t.Fatalf("expected long skill description truncated cleanly: %q", secSkill.Skills)
 	}
 }

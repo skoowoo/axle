@@ -34,7 +34,7 @@ func NewModePolicy(mode Mode) runtime.PermissionPolicy {
 }
 
 // NewAgshPolicy builds a unified PermissionPolicy backed directly by an agsh.PolicyEngine
-// so built-in file tools (read/glob/grep/edit/write) and bash share the exact same
+// so built-in file tools (read/edit/write) and bash share the exact same
 // PathGuard and policy boundaries defined by agsh.
 func NewAgshPolicy(eng agsh.PolicyEngine, cwd string) runtime.PermissionPolicy {
 	absCwd := strings.TrimSpace(cwd)
@@ -94,7 +94,7 @@ func (p agshPolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec ru
 	}
 
 	switch call.Name {
-	case "read", "glob", "grep":
+	case "read":
 		target := extractPathArg(call.Input)
 		if target == "" {
 			target = "."

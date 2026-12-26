@@ -153,8 +153,8 @@ func emitSampleHeadlessRun(sink runtime.EventSink) {
 	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Checking modified files first."})
 	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t1", Name: "read", Input: []byte(`{"path":"/repo/README.md"}`)}})
 	sink.Emit(runtime.Event{Type: runtime.EventToolEnd, ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "read", Content: "readme body"}, DurationMs: 2})
-	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t2", Name: "grep", Input: []byte(`{"pattern":"TODO","path":"/repo/cli"}`)}})
-	sink.Emit(runtime.Event{Type: runtime.EventToolEnd, ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "grep", Content: "cli/root.go:1: TODO"}, DurationMs: 5})
+	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t2", Name: "bash", Input: []byte(`{"command":"rg TODO cli"}`)}})
+	sink.Emit(runtime.Event{Type: runtime.EventToolEnd, ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "bash", Content: "cli/root.go:1: TODO"}, DurationMs: 5})
 	sink.Emit(runtime.Event{Type: runtime.EventStepStart, Step: 2})
 	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Final clean answer."})
 	sink.Emit(runtime.Event{
@@ -218,7 +218,7 @@ func TestHeadlessTextSinkLevel2DetailedTools(t *testing.T) {
 	for _, want := range []string{
 		"▸ Checking modified files first.",
 		"✓ read  README.md  (2ms, 11 bytes)",
-		`✓ grep  "TODO" in cli  (5ms, 19 bytes)`,
+		"✓ bash  rg TODO cli  (5ms, 19 bytes)",
 		"· thinking (step 1 ·",
 	} {
 		if !strings.Contains(got, want) {

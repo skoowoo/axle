@@ -44,7 +44,7 @@ Embed it directly as a **Go SDK**, or use the included **CLI / TUI / ACP** refer
 - `runtime/` is a pure orchestration kernel with zero UI, CLI, or OS dependencies.
 - `harness/` assembles `runtime/` with sensible defaults into an embeddable Go SDK.
 - `cli/`, `tui/`, and `acp/` are reference hosts isolating local config files and directory scanning.
-- File tools (`read`/`glob`/`grep`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `agsh/`, sharing one `agsh.PathGuard` + `permission/` boundary.
+- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `agsh/`, sharing one `agsh.PathGuard` + `permission/` boundary.
 
 ## Go SDK Quickstart
 

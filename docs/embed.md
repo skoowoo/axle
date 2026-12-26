@@ -83,7 +83,7 @@ defer h.Close()
 ```
 
 Key options at a glance:
-- **Workspace**: Set `Workspace.DisableBash: true` to keep file tools without `bash`; use `Workspace.WrapFS` with `workspace.DenyDirs(fs, dirs...)` to hide specific subtrees.
+- **Workspace**: Use `Workspace.WrapFS` with `workspace.DenyDirs(fs, dirs...)` to hide specific subtrees, or `DisableWorkspace: true` to disable workspace and all built-in tools.
 - **Skills**: Load from disk (`NewDirSource`), `embed.FS` (`NewFSSource`), memory (`NewStaticSource`), or pre-selected paths (`NewPathSource`). Disk skill dirs are automatically mounted read-only.
 - **MCP**: `BestEffort: true` keeps starting even if one server is offline (check `h.MCP.Statuses()`). Server Resources and Prompts are auto-exposed as read-only helper tools unless disabled in `MCPOptions`.
 - **Sessions**: `SessionDir` uses local JSONL + `blobs/` + automatic L1/L2/L3 compaction; `SessionStore` plugs in a custom backend; omitting both uses memory.
@@ -196,7 +196,7 @@ Call `hB.Agent.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspe
 | Group | Fields | Notes |
 | :--- | :--- | :--- |
 | **Model** | `Provider`, `Router`, `Model`, `Reasoning` | Set either `Provider` (custom/mock) or `Router` (API keys). Empty `Model` is inferred from `Router` |
-| **Workspace** | `Cwd`, `DisableWorkspace`, `Workspace` | Empty `Cwd` creates an ephemeral temp workspace. `Workspace` configures `ExtraWritableDirs`, `ReadOnlyDirs`, `DisableBash`, `FS`, `WrapFS`, `Exec`, `Shell`, `ProjectContext` |
+| **Workspace** | `Cwd`, `DisableWorkspace`, `Workspace` | Empty `Cwd` creates an ephemeral temp workspace. `Workspace` configures `ExtraWritableDirs`, `ReadOnlyDirs`, `FS`, `WrapFS`, `Exec`, `Shell`, `ProjectContext` |
 | **Capabilities** | `Instructions`, `Skills`, `Tools`, `MCPServers`, `MCPOptions` | `Instructions` enters the cacheable prefix; `Tools` override built-ins by name |
 | **Safety** | `PermissionMode`, `PermissionPolicy`, `Approver`, `QuestionPrompter` | See [Permissions & Security](./permissions.md) |
 | **State & Hooks** | `SessionDir`, `SessionStore`, `Sink`, `AgentOptions` | `AgentOptions` passes through any `runtime.Option` (`WithContextSources`, `WithCompactor`, `WithToolInterceptors`, etc.) |

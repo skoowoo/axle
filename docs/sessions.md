@@ -71,7 +71,7 @@ Estimated projected tokens
 
 ### 3.1 L1: Zero-Cost Tool Output Pruning
 
-- **Trigger**: Estimated context usage reaches **60%** of the window (`runtime.DefaultPruneSoftRatio`).
+- **Trigger**: Estimated context usage reaches **60%** of the window (`runtime.DefaultPruneSoftRatio`), capped at **128k tokens** (`runtime.DefaultPruneMaxTokens`) so ultra-large windows (e.g. 1M) still prune stale outputs.
 - **Protected tail**: Keeps the **2** most recent `RoleTool` results and the current turn (`keepFrom`) untouched; scans only older `RoleTool` records.
 - **Mechanism**: Appends `RecordPrune{PruneUpTo: cutoffID}` with no LLM call. During `projectRecords`, any `tool_result` at or before the watermark with `>= 480` characters (`runtime.DefaultPruneMinChars`) or images is folded into a placeholder:
   ```text

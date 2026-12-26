@@ -371,22 +371,6 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Path) != "" {
 			title = "Read: " + strings.TrimSpace(in.Path)
 		}
-	case "glob":
-		kind = "read"
-		var in struct {
-			Pattern string `json:"pattern"`
-		}
-		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Pattern) != "" {
-			title = "Glob: " + strings.TrimSpace(in.Pattern)
-		}
-	case "grep":
-		kind = "read"
-		var in struct {
-			Pattern string `json:"pattern"`
-		}
-		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Pattern) != "" {
-			title = fmt.Sprintf("Grep: %q", strings.TrimSpace(in.Pattern))
-		}
 	case "edit", "write":
 		kind = "edit"
 		var in struct {

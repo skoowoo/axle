@@ -10,6 +10,9 @@ const (
 	DefaultPruneMinChars = 480
 	// DefaultPruneSoftRatio triggers L1 zero-cost tool output pruning before L2 LLM compaction.
 	DefaultPruneSoftRatio = 0.60
+	// DefaultPruneMaxTokens caps the L1 pruning threshold so ultra-large context windows
+	// (e.g. 1M tokens) still prune stale large tool outputs instead of accumulating hundreds of thousands of tokens.
+	DefaultPruneMaxTokens = 128_000
 )
 
 // ResolveRecordID matches an exact record ID or unique ID prefix against records.

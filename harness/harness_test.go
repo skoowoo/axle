@@ -273,7 +273,6 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		PermissionMode: permission.ModeBypass,
 		Workspace: &WorkspaceConfig{
 			DisableProjectContext: true,
-			DisableBash:           true,
 		},
 		AgentOptions: []runtime.Option{runtime.WithMaxSteps(5)},
 	})
@@ -290,11 +289,6 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}
 	if strings.Contains(prov.last.System.StaticPrefix, "secret repo rule") {
 		t.Fatalf("DisableProjectContext did not suppress AGENTS.md:\n%s", prov.last.System.StaticPrefix)
-	}
-	for _, tl := range prov.last.Tools {
-		if tl.Name == "bash" {
-			t.Fatal("DisableBash did not remove bash tool")
-		}
 	}
 	got, _ := os.ReadFile(skillPath)
 	if string(got) != "original-skill" {

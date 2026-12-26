@@ -145,24 +145,6 @@ func FormatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 		return p
 	case "edit", "write":
 		return relPath(str("path"))
-	case "glob":
-		pat, p := str("pattern"), relPath(str("path"))
-		switch {
-		case pat != "" && p != "" && p != ".":
-			return fmt.Sprintf("%s in %s", pat, p)
-		case pat != "":
-			return pat
-		case p != "":
-			return p
-		default:
-			return "*"
-		}
-	case "grep":
-		pat, p := str("pattern"), relPath(str("path"))
-		if p != "" && p != "." {
-			return fmt.Sprintf("%q in %s", pat, p)
-		}
-		return fmt.Sprintf("%q", pat)
 	case "load_skill":
 		n, p := str("name"), str("path")
 		if p != "" && p != "SKILL.md" {

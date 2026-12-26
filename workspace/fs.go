@@ -48,7 +48,7 @@ const defaultExecOutputLimit = 1 << 20
 // LocalFS restricts file access to cwd and optional extra allowed roots.
 // When bound to an agsh.PathGuard via WithPathGuard, it also enforces all
 // allow_read / allow_write / deny_read / deny_write / sensitive-path rules
-// uniformly across read, glob, grep, edit, and write.
+// uniformly across read, edit, and write.
 type LocalFS struct {
 	cwd          string
 	allowDirs    []string

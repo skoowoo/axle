@@ -64,12 +64,10 @@ type SubAgentConfig struct {
 
 	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
 	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
-	//   - DisableBash: true keeps file tools (read/glob/grep/write/edit) but disables bash.
 	//   - ReadOnlyPaths: host directories or files mounted read-only (zero copy, cannot be modified).
 	//   - CopyPaths: host directories or files copied into each invocation's temp workspace.
 	//   - Files: in-memory files (relative path -> content) seeded into each invocation's temp workspace.
 	DisableWorkspace bool
-	DisableBash      bool
 	ReadOnlyPaths    []string
 	CopyPaths        []string
 	Files            map[string][]byte
@@ -358,30 +356,17 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 			subFC.Sandbox.Network = t.network
 		}
 
-		var bashExec workspace.Exec
-		var polEng agsh.PolicyEngine
-		var pathGuard *agsh.PathGuard
-
-		if !t.cfg.DisableBash {
-			agExec, err := workspace.NewAgshExec(workspace.AgshConfig{
-				FileConfig: &subFC,
-				DefaultCwd: tmpDir,
-			})
-			if err != nil {
-				return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent shell: " + err.Error(), IsError: true}, nil
-			}
-			closeShell = agExec.Close
-			bashExec = agExec
-			polEng = agExec.Policy()
-			pathGuard = agExec.PathGuard()
-		} else {
-			_, eng, err := subFC.BuildConfig(tmpDir, "")
-			if err != nil {
-				return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent policy: " + err.Error(), IsError: true}, nil
-			}
-			polEng = eng
-			pathGuard = eng.PathGuard()
+		agExec, err := workspace.NewAgshExec(workspace.AgshConfig{
+			FileConfig: &subFC,
+			DefaultCwd: tmpDir,
+		})
+		if err != nil {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent shell: " + err.Error(), IsError: true}, nil
 		}
+		closeShell = agExec.Close
+		bashExec := agExec
+		polEng := agExec.Policy()
+		pathGuard := agExec.PathGuard()
 
 		localFS := workspace.NewLocalFS(tmpDir)
 		if len(effectiveRO) > 0 {

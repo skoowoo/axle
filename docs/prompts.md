@@ -27,7 +27,7 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
 | Order | `prompt.Sections` Field | Driven By | Content |
 | :--- | :--- | :--- | :--- |
 | 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`) |
-| 2 | `Discipline` | Registered workspace tools | `<workspace_discipline>` tailored to registered `read`/`glob`/`grep`/`edit`/`write`/`bash`/`ask_user` tools |
+| 2 | `Discipline` | Registered workspace tools | `<workspace_discipline>` tailored to registered `read`/`edit`/`write`/`bash`/`ask_user` tools |
 | 3 | `Environment` | `WithCwd`, `WithExtraWritableDirs`, mode hint | `<environment>` declaring working directory, extra allowed dirs, and permission mode |
 | 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
 | 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |

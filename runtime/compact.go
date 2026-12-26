@@ -38,7 +38,11 @@ func (e *Agent) maybeCompact(
 			if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
 				est += estimateToolsTokens(tools)
 			}
-			if est >= int(float64(cw)*DefaultPruneSoftRatio) {
+			pruneThreshold := int(float64(cw) * DefaultPruneSoftRatio)
+			if DefaultPruneMaxTokens > 0 && pruneThreshold > DefaultPruneMaxTokens {
+				pruneThreshold = DefaultPruneMaxTokens
+			}
+			if pruneThreshold > 0 && est >= pruneThreshold {
 				if cutoff := selectPruneCutoff(records, keepFrom); cutoff != "" {
 					if pruned, aerr := appendRecord(ctx, store, sessionID, records, Record{
 						ID:        uuid.NewString(),

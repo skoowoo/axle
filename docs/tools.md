@@ -6,16 +6,14 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 ## 1. Built-In Workspace Tools
 
-`harness.Open` registers 6 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
+`harness.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
 
 | Tool | Execution | Purpose |
 | :--- | :--- | :--- |
 | `read` | Read-only (concurrent) | Read text files by line range or load images |
-| `glob` | Read-only (concurrent) | Find files by glob pattern (replaces `ls` / `find`) |
-| `grep` | Read-only (concurrent) | Regex search with `context` lines (replaces `grep` / `rg`) |
 | `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Write (serial) | Create or overwrite a file |
-| `bash` | Execute (serial) | Run shell commands (disable by passing `nil` exec or setting `WorkspaceConfig.DisableBash: true`) |
+| `bash` | Execute (serial) | Run shell commands inside `agsh` (listing/searching files, git, builds, tests, scripts) |
 | `ask_user` | Read-only (interactive) | Auto-registered when `harness.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
 
 > **Concurrency**: When every tool call in a turn has `ReadOnly: true`, Axle executes the batch concurrently (default limit: 8) and returns results in call order. If any call is non-read-only, the entire batch runs serially in order.
