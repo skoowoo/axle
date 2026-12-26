@@ -1,76 +1,82 @@
-# ACP 协议集成
+# ACP Protocol Integration
 
-`axle acp` 以 **ACP v1**（JSON-RPC 2.0，newline-delimited JSON）对外提供 Agent 能力。非 Go 业务层通过拉起该进程即可驱动会话，无需嵌入 Go SDK。
+`axle acp` exposes Axle over **ACP v1** (JSON-RPC 2.0, newline-delimited JSON on `stdin`/`stdout`; diagnostics on `stderr`). Standard ACP clients (such as IDEs) work out of the box; Axle-specific controls are exposed via `_meta` fields and `_local.axle/*` methods advertised in `agentCapabilities._meta`.
 
-标准 ACP 客户端（如 IDE）可以使用基础对话能力。Axle 特有控制面通过官方扩展机制暴露：`_meta` 字段，以及 `_local.axle/...` 方法。扩展能力会在 `initialize` 的 `agentCapabilities._meta` 中声明。
-
-## 启动
-
-```sh
-axle acp
+```text
+Host  ──▶  initialize  ──▶  session/new|load|resume  ──▶  session/prompt
+Host  ◀──  session/update (text, thinking, tools, usage)
+Host  ◀──  _local.axle/session/event (full runtime events)
+Host  ◀──  session/request_permission  ──▶  approve / deny
+      └─ or suspended checkpoint       ──▶  _local.axle/session/resume
 ```
 
-进程从 stdin 读请求，向 stdout 写协议消息。诊断信息只应出现在 stderr。
+---
 
-## 标准方法
+## 1. Standard Methods
 
-| 方法 | 说明 |
+| Method | Behavior |
 | :--- | :--- |
-| `initialize` | 协商协议版本与能力。当前返回 `protocolVersion: 1` |
-| `session/new` | 创建会话。支持 `cwd`、`mcpServers`、`additionalDirectories`、`systemPrompt`、`configOptions` |
-| `session/load` | 加载已有会话并回放历史。`_meta.replay: false` 可关闭回放 |
-| `session/resume` | 恢复会话但不回放历史 |
-| `session/list` / `session/close` / `session/delete` | 列出、关闭、删除会话 |
-| `session/options` | 查询会话可配置项 |
-| `session/prompt` | 发送本轮输入。支持 `text`、`image`、`resource`、`resource_link` |
-| `session/cancel` | 取消当前轮 |
-| `session/set_mode` | 切换 `safe` / `readonly` / `bypass` |
-| `session/set_config_option` | 切换 `model`、`reasoning`、`mode` |
-| `session/set_model` | 兼容旧客户端的模型切换 |
+| `initialize` | Negotiates capabilities; returns `protocolVersion: 1` and `agentCapabilities._meta` |
+| `session/new` | Creates a session (`cwd`, `mcpServers`, `additionalDirectories`, `systemPrompt`, `configOptions`); defaults to mode `ask` |
+| `session/load` | Loads a session and replays history (set `_meta.replay: false` to skip replay) |
+| `session/resume` | Resumes an existing session without replaying history |
+| `session/list` / `session/close` / `session/delete` | Lists, closes, or deletes sessions |
+| `session/options` | Returns configurable options for a session |
+| `session/prompt` | Runs a turn; accepts `text`, `image`, `resource`, and `resource_link` blocks |
+| `session/cancel` | Cancels the active turn |
+| `session/set_mode` | Switches permission mode between `ask`, `readonly`, and `bypass` |
+| `session/set_config_option` | Switches `model`, `reasoning`, or `mode` |
+| `session/set_model` | Legacy model-switching method for older clients |
 
-`session/new` 默认权限模式为 `safe`。需要同步审批时，Agent 会回调 `session/request_permission`。
+- **Approvals**: `session/new` defaults to permission mode `ask`. In default `callback` mode, approvals block via `session/request_permission`.
+- **Custom tools**: Inject application tools through `session/new.mcpServers`. HTTP MCP `headers` accept either ACP's `[{name, value}]` array or a JSON object map.
 
-### 会话参数
+---
 
-标准字段优先。下列 Axle 字段放在 `_meta` 中，标准客户端可以忽略：
+## 2. `_meta` Parameters
 
-- `sessionId`：宿主预分配会话 ID
-- `model` / `reasoning` / `permissionMode`
-- `instructions`：静态指令
-- `skillsDirs` / `extraAllowedDirs`
-- `approvalMode`：`callback`（默认，阻塞审批）或 `suspend`（挂起后由宿主稍后恢复）
-- `replay`：仅 `session/load` 使用
+Standard ACP fields always take precedence over `_meta` fields.
 
-`session/prompt` 的 `_meta` 还可携带：
-
-- `instructions`：本轮临时要求
-- `model` / `reasoning`
-- `noPersist`
-- `responseFormat`：JSON Schema，或 `{ "name", "schema", "strict" }`
-
-### 事件
-
-`session/update` 会发送文本、思考、工具调用（含 `kind` 与可读 `title`，如 `load_skill` 显示为 `Load skill: <name>`，MCP 工具显示为 `server / tool` 或其 `Title` 注解）。若会话存在可用 Agent Skills 或 MCP Servers，`session/new` / `session/load` / `session/resume` 会在结果 `_meta` 中返回 `skills` / `mcp` 状态清单，并为 skills 推送标准 `available_commands_update`。客户端声明 `session.compaction` 或 `session.notices` 后，还会收到压缩与通知更新。用量通过 `usage_update` 发送。
-
-完整生命周期事件同时以 `_local.axle/session/event` 通知发出，便于业务宿主消费 `step_*`、`steer`、`suspended` 等 Axle 事件。
-
-## Axle 扩展方法
-
-| 方法 | 说明 |
+| Request | `_meta` Keys |
 | :--- | :--- |
-| `_local.axle/session/steer` | 运行中改道。参数：`sessionId`，以及 `prompt` 或 `message` |
-| `_local.axle/session/follow_up` | 当前轮结束后继续追问 |
-| `_local.axle/session/pending` | 查询挂起中的审批或异步工具 |
-| `_local.axle/session/resume` | 恢复挂起会话。审批传 `token` + `approved`；异步工具传 `token` + `toolResult` |
-| `_local.axle/session/cancel_pending` | 取消挂起动作 |
-| `_local.axle/session/compact` | 手动压缩当前会话（保留近期完整尾窗，机制详见 [会话架构与长程压缩](./sessions.md)） |
-| `_local.axle/session/fork` | 从当前会话（或指定 `atRecordId`）分叉出独立新会话 |
-| `_local.axle/session/skills` | 查询当前会话发现的 Agent Skills 清单 |
-| `_local.axle/session/mcp` | 查询当前会话的 MCP Server 连接状态与工具清单 |
+| `session/new`, `load`, `resume` | `sessionId`, `model`, `reasoning`, `permissionMode` (`ask`/`readonly`/`bypass`), `instructions` (static), `skillsDirs`, `extraAllowedDirs`, `approvalMode` (`callback` default or `suspend`), `replay` (`session/load` only) |
+| `session/prompt` | `instructions` (ephemeral per-turn reminder), `model`, `reasoning`, `noPersist`, `responseFormat` (JSON Schema or `{"name", "schema", "strict"}`) |
 
-挂起时，`session/prompt` 仍返回标准 `stopReason: "end_turn"`，并在 `_meta` 中提供：
+---
 
-- `local.axle/stopReason`: `suspended`
-- `local.axle/suspended`: `{ token, kind, toolCall, reason, payload }`
+## 3. Events & Notifications
 
-业务自定义工具通过 `session/new.mcpServers` 注入。HTTP MCP 的 `headers` 同时接受 ACP 的 `[{name,value}]` 和对象写法。
+- **`session/update`**: Streams text, thinking traces, tool calls (with `kind` and human-readable `title`, e.g. `Load skill: <name>` or `server / tool` / `Title` annotation), and `usage_update`.
+- **Skills & MCP discovery**: `session/new`, `session/load`, and `session/resume` return `skills` and `mcp` inventories in result `_meta` and emit `available_commands_update` for discovered skills.
+- **Optional client capabilities**: Clients advertising `session.compaction` or `session.notices` receive compaction and notice updates.
+- **`_local.axle/session/event`**: Streams full Axle lifecycle events (`step_*`, `steer`, `suspended`, etc.).
+
+---
+
+## 4. Axle Extension Methods (`_local.axle/*`)
+
+| Method | Description |
+| :--- | :--- |
+| `_local.axle/session/steer` | Redirect an in-flight run (`sessionId` + `prompt` or `message`) |
+| `_local.axle/session/follow_up` | Queue a follow-up prompt after the active turn finishes |
+| `_local.axle/session/pending` | Query pending approvals or suspended async tools |
+| `_local.axle/session/resume` | Resume a suspended session (`token` + `approved` for approvals, or `token` + `toolResult` for async tools) |
+| `_local.axle/session/cancel_pending` | Cancel a pending approval or async tool |
+| `_local.axle/session/compact` | Manually compact the session while preserving the recent tail window (see [Sessions](./sessions.md)) |
+| `_local.axle/session/fork` | Fork a new session from the current one (optional `atRecordId`) |
+| `_local.axle/session/skills` | List Agent Skills discovered in the session |
+| `_local.axle/session/mcp` | Query live MCP connection status and tool inventory |
+
+### Suspend Response Format
+
+When a turn suspends (`approvalMode: "suspend"` or an async tool), `session/prompt` returns standard `stopReason: "end_turn"` plus:
+
+```json
+{
+  "stopReason": "end_turn",
+  "_meta": {
+    "local.axle/stopReason": "suspended",
+    "local.axle/suspended": { "token": "...", "kind": "...", "toolCall": {}, "reason": "...", "payload": {} }
+  }
+}
+```
