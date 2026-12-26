@@ -1,5 +1,5 @@
 {
-  "mode": "safe",
+  "mode": "ask",
   "timeout": "2m",
   "command": {
     "allow": [

@@ -227,6 +227,20 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 					},
 				})
 			}
+		case runtime.EventSubAgent:
+			if ev.SubAgent != nil && ev.SubAgent.ToolCallID != "" &&
+				ev.SubAgent.Event.Type == runtime.EventToolStart && ev.SubAgent.Event.ToolCall != nil {
+				subTitle, _ := acpToolTitleAndKind(ev.SubAgent.Event.ToolCall)
+				s.notify("session/update", map[string]any{
+					"sessionId": sessionID,
+					"update": map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    ev.SubAgent.ToolCallID,
+						"title":         fmt.Sprintf("%s: %s", ev.SubAgent.Name, subTitle),
+						"status":        "in_progress",
+					},
+				})
+			}
 		case runtime.EventError:
 			s.emitNotice(sessionID, "error", "Agent error", ev.Error)
 		case runtime.EventStatus:

@@ -36,7 +36,7 @@ func WithExtraWritableDirs(dirs ...string) Option {
 }
 
 // WithPermissionModeHint annotates the prompt's <environment> section with a human-readable
-// permission mode hint (e.g. "readonly", "safe", "agsh", "bypass") so the model respects
+// permission mode hint (e.g. "readonly", "ask", "agsh", "bypass") so the model respects
 // execution boundaries up front. It does NOT enforce permissions; configure enforcement via
 // WithPermissionPolicy.
 func WithPermissionModeHint(mode string) Option {
@@ -178,8 +178,16 @@ func WithMaxSteps(n int) Option {
 }
 
 // WithMaxTotalTokens appends a cumulative token budget StopCondition.
+// The limit is also enforced live across any sub-agents invoked during a run.
 func WithMaxTotalTokens(limit int) Option {
-	return WithStopConditions(MaxTotalTokens(limit))
+	return func(a *Agent) {
+		if limit > 0 {
+			if a.maxTotalTokens == 0 || limit < a.maxTotalTokens {
+				a.maxTotalTokens = limit
+			}
+			a.stopConditions = append(a.stopConditions, MaxTotalTokens(limit))
+		}
+	}
 }
 
 // WithToolTimeout sets a per-tool execution timeout safety net (default 5m; <= 0 disables).

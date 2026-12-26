@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestPickerUpDownWrapAndSelect(t *testing.T) {
 }
 
 func TestSlashMenuNavigationAndExecute(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
 	app.cachedModels = []runtime.ModelInfo{
 		{ID: "deepseek/deepseek-flash", Label: "DeepSeek Flash"},
 	}
@@ -75,7 +76,7 @@ func TestSlashMenuNavigationAndExecute(t *testing.T) {
 }
 
 func TestAppApprovalHandshake(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
 	replyCh := make(chan approvalDecision, 1)
 
 	m, _ := app.Update(approvalReqMsg{
@@ -210,7 +211,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 }
 
 func TestHardwareCursorForIME(t *testing.T) {
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
 	v1 := app.View()
 	if v1.Cursor == nil {
 		t.Fatalf("expected hardware cursor to be set for IME anchoring")
@@ -248,7 +249,7 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 		t.Fatalf("load_skill path summary = %q", got)
 	}
 
-	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "deepseek/deepseek-flash", PermissionMode: "ask"})
 	// Verify PickerSkill selection prefills composer cleanly.
 	cmd := app.applyPickerChoice(PickerSkill, PickerItem{
 		ID:      "deploy-app",
@@ -285,7 +286,7 @@ func TestMCPToolSummaryAndSlashMCPCommand(t *testing.T) {
 }
 
 func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 
 	// 1. Dangerous command: shows DANGEROUS badge, hides session/always allow, wraps long command, supports [r] reject+reason.
 	replyCh := make(chan approvalDecision, 1)
@@ -386,7 +387,7 @@ func TestBridgePolicyHooksAndSessionScopes(t *testing.T) {
 }
 
 func TestAskUserInteractiveCard(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 	replyCh := make(chan tool.QuestionAnswer, 1)
 	m, _ := app.Update(questionReqMsg{
 		Req: tool.QuestionRequest{
@@ -455,7 +456,7 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 }
 
 func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 	app.run.Start(nil)
 	app.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
 
@@ -477,7 +478,7 @@ func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
 }
 
 func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
-	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "safe"})
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
 
 	q1Ch := make(chan tool.QuestionAnswer, 1)
 	q2Ch := make(chan tool.QuestionAnswer, 1)
@@ -584,5 +585,35 @@ func TestCancelledAskUserDoesNotDuplicateErrorLine(t *testing.T) {
 	}, "/repo", nil, th, 80)
 	if out != "" {
 		t.Fatalf("expected cancelled ask_user tool end to suppress duplicate error line, got %q", out)
+	}
+}
+
+type noopProvider struct{}
+
+func (noopProvider) ID() string { return "noop" }
+func (noopProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+	return nil, nil
+}
+func (noopProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
+
+func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
+	ag, err := runtime.New(
+		runtime.WithProvider(noopProvider{}),
+		runtime.WithContextWindow(200_000),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(Config{
+		Agent: ag,
+		Model: "compat/deepseek-flash",
+	})
+	app.Update(modelsLoadedMsg{
+		Models: []runtime.ModelInfo{
+			{ID: "compat/deepseek-flash", ContextWindow: 1_000_000},
+		},
+	})
+	if got := ag.ContextWindow(); got != 1_000_000 {
+		t.Fatalf("Agent.ContextWindow() = %d, want 1000000 after modelsLoadedMsg", got)
 	}
 }

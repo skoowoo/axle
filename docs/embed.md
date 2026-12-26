@@ -42,13 +42,13 @@ CLI / TUI / ACP 是参考宿主：它们会读取 `~/.config/axle`，并扫描�
 
 具体步骤：
 
-1. **选模型。** 生产环境填 `provider.RouterConfig`；测试或自定义协议注入 `Provider`。
-2. **定工作区。** 设置 `Cwd`。需要额外可写或只读目录时，再填 `ExtraWritableDirs` / `ReadOnlyDirs`。
-3. **挂能力。** 按需加入业务工具 `ExtraTools`、技能 `SkillSource`、MCP `MCPServers`。
-4. **定权限和会话。** 选择 `PermissionMode`，需要落盘时设置 `SessionDir` 或 `SessionStore`。
+1. **选模型。** 生产环境填 `Router`（`provider.RouterConfig`），`Model` 留空会自动推导；测试或自定义协议注入 `Provider`。
+2. **定工作区。** 填 `Cwd` 挂载指定目录；留空会自动创建一个隔离的临时工作区并在 `Close()` 时清理；设 `DisableWorkspace: true` 关闭全部内置工作区工具。
+3. **挂能力。** 按需加入业务工具 `Tools`、技能 `Skills`、MCP `MCPServers`。
+4. **定权限和会话。** 默认采用 `agsh` 沙箱 8/10 安全基线（工作区内读写自治，越界、敏感凭证与高危破坏命令拦截或审批）；也可显式指定 `PermissionMode` 或 `PermissionPolicy`。需要落盘时设置 `SessionDir` 或 `SessionStore`。
 5. **打开运行时。** `harness.Open` 返回 `*Harness`。
-6. **跑一轮对话。** `rt.Agent.Run` 传入 `SessionID` 和用户内容块。
-7. **收尾。** `defer rt.Close()`。
+6. **跑一轮对话。** 调用 `h.RunText` 或 `h.Run` 传入 `SessionID` 与内容。
+7. **收尾。** `defer h.Close()`（释放 MCP、shell 及自动创建的临时工作区）。
 
 同一 `SessionID` 的后续 `Run` 会接着历史继续。会话若处于挂起状态，先 `Resume` 或 `CancelPending`，再开新一轮。
 
@@ -67,20 +67,16 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle/harness"
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 )
 
 func main() {
 	ctx := context.Background()
-	rt, err := harness.Open(ctx, harness.Config{
-		RouterConfig: provider.RouterConfig{
-			DefaultModel: "deepseek/deepseek-flash",
-			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+	h, err := harness.Open(ctx, harness.Config{
+		Router: provider.RouterConfig{
+			DeepSeek: provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
-		Cwd:            ".",
-		PermissionMode: permission.ModeBypass,
 		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
@@ -90,19 +86,16 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	defer rt.Close()
+	defer h.Close()
 
-	_, err = rt.Agent.Run(ctx, runtime.RunInput{
-		SessionID: "demo",
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("用一句话介绍你自己")},
-	})
+	_, err = h.RunText(ctx, "demo", "用一句话介绍你自己")
 	if err != nil {
 		panic(err)
 	}
 }
 ```
 
-未设置 `PermissionMode` 时，默认策略会放行只读工具，并对其余工具发起审批。未设置 `Approver` 时，审批默认拒绝。示例里使用 `bypass`，便于本地直接跑通。
+未设置 `Cwd` 时，`Open` 会自动创建一个隔离的临时工作区（`h.Cwd()` 可获取路径，`h.Close()` 自动清理），并启用默认 `agsh` 沙箱基线（工作区内读写自治，越界写、敏感凭证和破坏性命令受控）。需要显式控制全部写操作审批时，可设置 `PermissionMode: permission.ModeAsk`。
 
 需要用标准环境变量补齐空字段时，调用 `RouterConfig.WithEnv()`。它只读取进程环境变量。
 
@@ -115,20 +108,20 @@ func main() {
 业务宿主通常会同时接入自定义工具、内嵌技能、MCP 和本地会话：
 
 ```go
-rt, err := harness.Open(ctx, harness.Config{
-	RouterConfig: provider.RouterConfig{
+h, err := harness.Open(ctx, harness.Config{
+	Router: provider.RouterConfig{
 		DefaultModel: "deepseek/deepseek-flash",
 		DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 	},
-	Cwd:          cwd,
-	SkillSource:    skill.NewFSSource(embeddedSkills, "skills"),
-	ExtraTools:   hostTools,
-	MCPServers:   mcpServers,
-	MCPOptions:   mcpclient.ConnectOptions{BestEffort: true},
-	SessionDir:   sessionDir,
-	PermissionMode: permission.ModeSafe,
-	Approver:     hostApprover,
-	Instructions: instructions,
+	Cwd:            cwd,
+	Skills:         []runtime.SkillSource{skill.NewFSSource(embeddedSkills, "skills")},
+	Tools:          hostTools,
+	MCPServers:     mcpServers,
+	MCPOptions:     mcpclient.ConnectOptions{BestEffort: true},
+	SessionDir:     sessionDir,
+	PermissionMode: permission.ModeAsk,
+	Approver:       hostApprover,
+	Instructions:   instructions,
 	Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 		// 转发给前端、IM 或日志
 	}),
@@ -140,20 +133,17 @@ rt, err := harness.Open(ctx, harness.Config{
 if err != nil {
 	return err
 }
-defer rt.Close()
+defer h.Close()
 
-_, err = rt.Agent.Run(ctx, runtime.RunInput{
-	SessionID: sessionID,
-	Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
-})
+_, err = h.RunText(ctx, sessionID, prompt)
 ```
 
 说明：
 
-- `DisableBuiltins: true` 可关闭 6 个内置工作区工具；`DisableBash: true` 只关闭 `bash`。
+- `DisableWorkspace: true` 可关闭工作区与 6 个内置工具；`Workspace: &harness.WorkspaceConfig{DisableBash: true}` 只关闭 `bash`。
 - 技能来源可以是磁盘目录 `skill.NewDirSource`、嵌入文件系统 `skill.NewFSSource`、内存 `skill.NewStaticSource`，或宿主已筛选好的 `skill.NewPathSource`。
-- `BestEffort: true` 时，单个 MCP 服务连不上仍会继续启动。之后可用 `rt.MCP.Statuses()` 查看状态。
-- 需要让模型浏览 MCP 资源或提示词时，把 `rt.MCP.ResourceTools()` / `rt.MCP.PromptTools()` 放进 `ExtraTools`。
+- `BestEffort: true` 时，单个 MCP 服务连不上仍会继续启动。之后可用 `h.MCP.Statuses()` 查看状态。
+- 需要让模型浏览 MCP 资源或提示词时，把 `h.MCP.ResourceTools()` / `h.MCP.PromptTools()` 放进 `Tools`。
 - `SessionDir` 使用本地 JSONL；`SessionStore` 可换成自定义存储。未设置这两项时，会话保存在内存中。
 
 本地图片可用 `workspace.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
@@ -171,34 +161,15 @@ _, err = rt.Agent.Run(ctx, runtime.RunInput{
 | `EventSuspended` | 审批或异步工具已挂起 |
 | `EventRunEnd` | 本轮结束，含 `StopReason` 与用量 |
 
-### 4.3 权限
+### 4.3 权限与审批
 
-| 模式 | 行为 |
-| :--- | :--- |
-| `permission.ModeSafe` | 只读工具与经 Shell AST 判定为纯只读的 `bash` 命令（如 `git log`/`git status`）直接放行，写入和有副作用的命令需要审批 |
-| `permission.ModeReadOnly` | 只放行只读工具与纯只读 `bash` 命令，拒绝写入和有副作用的命令 |
-| `permission.ModeBypass` | 全部放行 |
+Axle 将权限拆成两步：**策略判定（`Allow` / `Deny` / `Ask`）**与**审批执行（`Approver`，仅 `Ask` 时触发，未配置则自动拒绝）**。
 
-需要按工具名、命令、路径或 MCP 注解做细粒度控制时，使用 `permission.NewRulePolicy`。规则按顺序匹配，未命中时回退到传入的默认策略：
+- 默认（`PermissionMode` 留空）：启用 8/10 `agsh` 自治安全基线（工作区内读写与常规命令放行，越界写与敏感凭证硬拒，破坏性与发布命令需审批）。
+- 粗粒度模式：可显式设 `PermissionMode` 为 `permission.ModeReadOnly` / `permission.ModeAsk` / `permission.ModeBypass`（支持运行中 `h.SetPermissionMode(...)` 切换）。
+- 自定义工具规则与审批：`Config.PermissionPolicy`（`runtime.PermissionPolicyFunc`）、`Config.Approver`（同步 `ApproverFunc` 或跨进程 `runtime.SuspendApprover()`）、`Config.Workspace.Shell`（`agsh.FileConfig`）。
 
-```go
-pol, err := permission.NewRulePolicy(permission.NewModePolicy(permission.ModeSafe), cwd,
-	permission.Rule{
-		Action:       runtime.PermissionDeny,
-		Reason:       "禁止强推",
-		Tools:        []string{"bash"},
-		CommandRegex: `git\s+push\s+.*(--force|-f)`,
-	},
-	permission.Rule{
-		Action:          runtime.PermissionAllow,
-		Tools:           []string{"bash"},
-		CommandPrefixes: []string{"git status", "go test"},
-	},
-	permission.AllowTools("github__list_*"),
-)
-```
-
-把 `pol` 赋给 `harness.Config.PermissionPolicy`。`CommandPrefixes` 基于 Shell AST 匹配：对 `Allow` 规则要求命令中每一段都命中允许前缀（或本身只读）且无写重定向、命令替换；对 `Deny`/`Ask` 规则只要 AST 中任意命令（含嵌套替换）命中即触发。同步审批实现 `Approver`；需要进程退出后稍后再批时，改用 `runtime.SuspendApprover()`。
+完整用法、五种接入模式与速查表见 [权限、审批与安全边界](./permissions.md)。
 
 ---
 
@@ -225,24 +196,33 @@ out, err := runtime.RunTyped[Decision](ctx, rt.Agent, runtime.RunInput{
 
 ### 5.2 子代理
 
-`tool.NewSubAgentTool` 把一个独立 `*runtime.Agent` 包装成普通工具。每次调用都在隔离的临时会话中执行，主对话只收到最终结论。
+子代理定位为**全自动、无审批、低害、隔离**的委派任务执行器，具备以下机制保障：
+- **零审批 & 禁止交互**：不弹出审批、不暴露 `ask_user`、不触发 `Suspend`，`Ask` 策略一律 fail-closed 拒绝。
+- **结构性禁止嵌套**：子代理永远无法再启动子代理（工具解析与执行双重限制）。
+- **独立临时工作区**：每次调用自动创建独立临时目录并在结束后清理，可通过 `ReadOnlyPaths` 挂载只读目录/文件、通过 `CopyPaths` 复制目录/文件、通过 `Files` 注入内存文件（也可在运行期通过 `AddReadOnlyPaths` / `AddCopyPaths` / `AddFile` 追加）。
+- **自动用量汇总与事件透传**：子代理 Token 用量自动计入父 Agent 的 `TotalUsage` 和 `MaxTotalTokens` 预算；子事件以 `runtime.EventSubAgent` 透传到父 Agent 的 `EventSink`。
+
+推荐使用 `harness.NewSubAgentTool` 开箱构建：
 
 ```go
-sub, err := runtime.New(
-	runtime.WithProvider(cheapProvider),
-	runtime.WithTools(readOnlyTools...),
-	runtime.WithMaxSteps(12),
-	runtime.WithInstructions("仅返回简洁要点。"),
-)
-researcher, err := tool.NewSubAgentTool(
-	"researcher",
-	"在独立子上下文中调研并仅返回精炼结论",
-	sub,
-	true, // readOnly：允许与其他只读工具并发
-)
+researcher, err := harness.NewSubAgentTool(harness.SubAgentConfig{
+	Name:          "researcher",
+	Description:   "在隔离临时工作区中调研代码与文档，仅返回精炼结论",
+	Provider:      prov,
+	Model:         "deepseek/deepseek-flash",
+	ReadOnlyPaths: []string{"./docs", "./README.md"}, // 挂载只读目录或文件
+	CopyPaths:     []string{"./testdata/sample.json"}, // 复制到临时工作区
+	Files: map[string][]byte{
+		"checklist.md": []byte("- 检查错误处理与边界条件\n"),
+	},
+	MaxSteps: 12,
+})
+// 也可动态追加目录或文件：
+_ = researcher.AddReadOnlyPaths("./pkg/api")
+_ = researcher.AddFile("notes.txt", []byte("仅关注公开接口"))
 ```
 
-把 `researcher` 放进主 Agent 的 `ExtraTools` 即可。
+把 `researcher` 放进主 Agent 的 `harness.Config.Tools` 即可。如果需要手动组装底层 `*runtime.Agent`，也可以直接使用 `tool.NewSubAgentTool`（同样享受用量汇总、事件透传、禁止嵌套和零审批的内核级约束）。
 
 ### 5.3 运行中干预
 
@@ -264,28 +244,40 @@ rt.Agent.FollowUp(sessionID, runtime.TextBlock("顺便整理一份 Markdown 摘�
 
 ### 5.4 跨进程挂起与恢复
 
-审批卡片、Webhook、Serverless 场景可以把一轮运行挂起，进程随后退出。恢复时带上原来的 `token`。
+在 Web 后台、IM 审批卡片（飞书/企微/Slack）、Serverless 或 Webhook 回调场景中，不能像 TUI 那样把 goroutine 原地阻塞等待数小时。Suspend/Resume 把当前工具批次的执行现场序列化写入持久化 `SessionStore`（如 `SessionDir` 或数据库）并立刻返回，进程随后可以退出或重启；之后任意新进程带上一次性 `Token` 调用 `Resume` 即可继续。
 
 挂起有两种来源：
 
-1. 人工审批：`Approver: runtime.SuspendApprover()`
-2. 异步工具：在 `Tool.Execute` 中返回 `runtime.Suspend("waiting webhook", map[string]any{"jobId": id})`
+1. **异步人工审批（`SuspendKindApproval`）**：把 `Approver` 设为 `runtime.SuspendApprover()`，遇到 `PermissionAsk` 时立即挂起，用户点审批卡片后传 `Approved` 恢复；
+2. **异步外部工具（`SuspendKindTool`）**：在 `Tool.Execute` 中返回 `runtime.Suspend("waiting webhook", map[string]any{"job_id": id})`，外部任务回调后传 `ToolResult` 恢复。
 
 ```go
-res, err := rt.Agent.Run(ctx, runtime.RunInput{SessionID: sid, Blocks: blocks})
+// 进程 A：发起任务，遇到审批或异步工具时立刻挂起返回
+hA, _ := harness.Open(ctx, harness.Config{
+	SessionDir:     "/data/sessions",          // 必须使用持久化 SessionStore
+	PermissionMode: permission.ModeAsk,
+	Approver:       runtime.SuspendApprover(), // 审批场景：挂起而非阻塞
+	Tools:          myTools,
+})
+res, err := hA.RunText(ctx, sid, "发布 v1.4.0 到生产环境")
+_ = hA.Close() // 进程 A 可立即退出
+
 if res != nil && res.StopReason == "suspended" && res.PendingAction != nil {
-	token := res.PendingAction.Token // 发给审批卡片或回调方
+	token := res.PendingAction.Token // 发给审批卡片或存入 Webhook 关联表
 }
 
+// 进程 B（新实例/回调处理器）：用同一份 SessionDir 恢复执行
 approved := true
-res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
+res, err = hB.Agent.Resume(ctx, runtime.ResumeInput{
 	SessionID: sid,
 	Token:     token,
-	Approved:  &approved, // 异步工具挂起时改填 ToolResult
+	Approved:  &approved, // 若是 SuspendKindTool 异步工具挂起，则改填 ToolResult
 })
 ```
 
-`Resume` 会校验 token，并从断点继续执行剩余步骤。挂起状态写在会话存储里，因此恢复方需要能读到同一份会话数据。
+若外部审批超时或用户放弃，可调用 `hB.Agent.CancelPending(ctx, sid, "approval timed out")` 写入取消结果并解锁会话。
+
+完整可离线运行的双场景示例见 [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go)（直接运行 `go run ./examples/suspend_resume`）。
 
 ---
 
@@ -295,23 +287,21 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 
 | 字段 | 说明 |
 | :--- | :--- |
-| `Provider` / `RouterConfig` | 二选一。前者用于测试或自定义协议，后者用于配置各家 API Key |
-| `Model` / `Reasoning` | 默认模型 ID，以及思考强度 |
-| `Cwd` | 工作区根目录。启用内置工具且留空时，使用进程当前目录 |
-| `ExtraWritableDirs` / `ReadOnlyDirs` | 额外可写目录、只读目录 |
-| `FS` / `WrapFS` / `Exec` / `Env` | 自定义文件系统、包装层、命令执行器和子进程环境 |
-| `DisableBuiltins` / `DisableBash` | 关闭全部内置工具，或只关闭 `bash` |
+| `Provider` / `Router` | 二选一。前者用于测试或自定义协议，后者用于配置各家 API Key |
+| `Model` / `Reasoning` | 默认模型 ID（留空时从 `Router` 自动推导），以及思考强度 |
+| `Cwd` | 工作区根目录。留空且未禁用工作区时，自动创建隔离的临时工作区并在 `Close()` 清理 |
+| `DisableWorkspace` | 关闭工作区目录、6 个内置工作区工具与 `agsh` 沙箱 |
+| `Workspace` | 可选高级工作区配置（`ExtraWritableDirs` / `ReadOnlyDirs` / `DisableBash` / `FS` / `WrapFS` / `Exec` / `Shell` / `ProjectContext` / `DisableProjectContext`） |
 
-隐藏某个目录树时，用 `workspace.DenyDirs(fs, dirs...)` 包一层文件系统。
+隐藏某个目录树时，在 `Workspace.WrapFS` 里用 `workspace.DenyDirs(fs, dirs...)` 包一层文件系统。
 
 ### 指令、技能与工具
 
 | 字段 | 说明 |
 | :--- | :--- |
 | `Instructions` | 静态角色与业务指令，进入 System Prompt 前缀。详见 [Prompt 管理](./prompts.md) |
-| `ProjectContext` / `DisableProjectContext` | 默认加载 `Cwd` 下的 `AGENTS.md` 或 `CLAUDE.md`；可关闭或改成从数据库、内存加载 |
-| `SkillSource` | 按需加载的 Agent Skills。磁盘技能目录会自动设为只读 |
-| `ExtraTools` | 自定义 Go 工具。推荐 `tool.NewFuncTool`，详见 [工具扩展](./tools.md) |
+| `Skills` | 按需加载的 Agent Skills（支持多个源）。磁盘技能目录会自动设为只读 |
+| `Tools` | 自定义 Go 工具（同名覆盖内置工具）。推荐 `tool.NewFuncTool`，详见 [工具扩展](./tools.md) |
 | `MCPServers` / `MCPOptions` | 通过代码接入 HTTP / SSE / Stdio / OAuth2 MCP |
 
 ### 会话、权限与扩展
@@ -319,7 +309,7 @@ res, err = rt.Agent.Resume(ctx, runtime.ResumeInput{
 | 字段 | 说明 |
 | :--- | :--- |
 | `SessionDir` / `SessionStore` | 本地 JSONL 目录，或自定义存储 |
-| `PermissionMode` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调 |
+| `PermissionMode` / `PermissionPolicy` / `Approver` | 权限模式、自定义策略、审批回调。详见 [权限、审批与安全边界](./permissions.md) |
 | `Sink` | 流式事件出口 |
 | `AgentOptions` | 透传底层 `runtime.Option`，例如 `WithContextSources`、`WithMaxSteps`、`WithCompactor`、`WithToolInterceptors` |
 

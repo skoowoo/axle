@@ -413,7 +413,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
@@ -424,7 +424,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 	var first bytes.Buffer
 	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-suspend","approvalMode":"suspend","permissionMode":"safe"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-suspend","approvalMode":"suspend","permissionMode":"ask"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-suspend","prompt":[{"type":"text","text":"deploy"}]}}`,
 	}, "\n")+"\n"), &first)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -454,7 +454,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 	var second bytes.Buffer
 	srv = acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-suspend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"safe"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-suspend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"ask"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"_local.axle/session/resume","params":{"sessionId":"sess-suspend","token":"` + token + `","approved":true}}`,
 	}, "\n")+"\n"), &second)
 	if err := srv.Serve(context.Background()); err != nil {

@@ -185,7 +185,7 @@ func (fc FileConfig) BuildPolicy(dir, modeOverride string) (*DefaultEngine, erro
 		modeStr = modeOverride
 	}
 	if modeStr == "" {
-		modeStr = "safe"
+		modeStr = "ask"
 	}
 	mode, ok := policy.ParseMode(modeStr)
 	if !ok {

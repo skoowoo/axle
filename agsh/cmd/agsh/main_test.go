@@ -43,7 +43,7 @@ func TestCLIConfigFileAndOverrides(t *testing.T) {
 	cfgPath := filepath.Join(ws, "agsh.json")
 
 	cfgJSON := `{
-		"mode": "safe",
+		"mode": "ask",
 		"command": {
 			"allow": ["touch"],
 			"deny_categories": ["destructive"],
@@ -142,7 +142,7 @@ func TestCLIDefaultHomeConfig(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	homeCfg := `{"mode": "safe", "command": {"allow": ["touch"]}, "sandbox": {"backend": "off"}}`
+	homeCfg := `{"mode": "ask", "command": {"allow": ["touch"]}, "sandbox": {"backend": "off"}}`
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(homeCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}

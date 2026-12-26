@@ -96,6 +96,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	}
 	if compactUsage != nil {
 		totalUsage.Add(*compactUsage)
+		subAgentScopeFromContext(ctx).addUsage(*compactUsage)
 	}
 
 	userMsg := Message{
@@ -116,7 +117,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 		return nil, err
 	}
 
-	e.emit(Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
+	e.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
 	sq := e.registerActiveRun(sessionID)
 	defer e.unregisterActiveRun(sessionID, sq)
 
@@ -173,6 +174,8 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 	totalUsage := st.totalUsage
 	sq := st.sq
 
+	subScope := subAgentScopeFromContext(ctx)
+	usageAcc := newUsageAccumulator(e.maxTotalTokens)
 	var lastUsage Usage
 	var lastAssistant Message
 	stopReason := "end_turn"
@@ -184,7 +187,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			stopReason = "cancelled"
-			e.emit(Event{Type: EventRunEnd, SessionID: sessionID, StopReason: stopReason, DurationMs: time.Since(started).Milliseconds()})
+			e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, StopReason: stopReason, DurationMs: time.Since(started).Milliseconds()})
 			return &RunResult{
 				SessionID:       sessionID,
 				Message:         lastAssistant,
@@ -197,6 +200,10 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			}, err
 		}
 
+		if subScope.isBudgetExceeded() {
+			stopReason = "token_budget"
+			break
+		}
 		if stop, reason := e.stopCondition.ShouldStop(ctx, StopState{
 			Step:                  steps,
 			TotalUsage:            totalUsage,
@@ -208,11 +215,11 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			break
 		}
 		steps++
-		e.emit(Event{Type: EventStepStart, SessionID: sessionID, Step: steps, Status: "thinking"})
+		e.emit(ctx, Event{Type: EventStepStart, SessionID: sessionID, Step: steps, Status: "thinking"})
 
 		tools, err := e.resolveTools(ctx, steps, sessionID, len(runSkills) > 0, HasCompactedOrPrunedHistory(records), meta)
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		specs := make([]ToolSpec, 0, len(tools))
 		toolMap := make(map[string]Tool, len(tools))
@@ -224,11 +231,12 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 
 		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, specs, meta, userRecID)
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		records = updatedRecs
 		if cUsage != nil {
 			totalUsage.Add(*cUsage)
+			subScope.addUsage(*cUsage)
 		}
 
 		req := ModelRequest{
@@ -252,6 +260,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 				records = compactedRecs
 				if rcUsage != nil {
 					totalUsage.Add(*rcUsage)
+					subScope.addUsage(*rcUsage)
 				}
 				if newMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
 					req.Messages = appendEphemeralReminder(newMsgs, reminder)
@@ -261,10 +270,11 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			}
 		}
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 		lastUsage = stepUsage
 		totalUsage.Add(stepUsage)
+		subScope.addUsage(stepUsage)
 		lastAssistant = assistantMsg
 		if sr != "" {
 			stopReason = sr
@@ -277,9 +287,9 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			CreatedAt: time.Now(),
 		})
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
-		e.emit(Event{
+		e.emit(ctx, Event{
 			Type:      EventStepEnd,
 			SessionID: sessionID,
 			Step:      steps,
@@ -296,7 +306,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			for _, sm := range steered {
 				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
 				if err != nil {
-					return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+					return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 				}
 				currentInput = sm.Blocks
 			}
@@ -306,7 +316,9 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			continue
 		}
 
-		resultBlocks, suspSig, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls, sq)
+		usageAcc.setParentUsage(totalUsage)
+		resultBlocks, suspSig, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls, sq, usageAcc)
+		totalUsage.Add(usageAcc.drainSubUsage())
 		if suspSig != nil {
 			return e.persistSuspend(ctx, store, sessionID, steps, started, lastAssistant, totalUsage, lastUsage, records, suspendPersistInput{
 				Kind:           suspSig.Kind,
@@ -338,11 +350,11 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			CreatedAt: time.Now(),
 		})
 		if appendErr != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, appendErr)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, appendErr)
 		}
 		records = updated
 		if err != nil {
-			return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
 
 		// Inject any mid-run interrupt steering messages at the tool boundary so the
@@ -351,7 +363,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			for _, sm := range steered {
 				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
 				if err != nil {
-					return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+					return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 				}
 				currentInput = sm.Blocks
 			}
@@ -371,7 +383,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			}
 			if e.doomLoopLimit > 0 && repeatFailCount >= e.doomLoopLimit {
 				stopReason = "doom_loop"
-				e.emit(Event{
+				e.emit(ctx, Event{
 					Type:      EventStatus,
 					SessionID: sessionID,
 					Step:      steps,
@@ -386,7 +398,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		}
 	}
 
-	e.emit(Event{
+	e.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  sessionID,
 		Step:       steps,
@@ -519,7 +531,7 @@ func (e *Agent) appendSteerMessage(
 	if err != nil {
 		return records, "", err
 	}
-	e.emit(Event{
+	e.emit(ctx, Event{
 		Type:      EventSteer,
 		SessionID: sessionID,
 		Step:      step,
@@ -529,9 +541,9 @@ func (e *Agent) appendSteerMessage(
 	return updated, recID, nil
 }
 
-func (e *Agent) failRun(sessionID string, steps int, totalUsage Usage, lastInput int, started time.Time, err error) (*RunResult, error) {
-	e.emit(Event{Type: EventError, SessionID: sessionID, Step: steps, Error: err.Error()})
-	e.emit(Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: "error", DurationMs: time.Since(started).Milliseconds()})
+func (e *Agent) failRun(ctx context.Context, sessionID string, steps int, totalUsage Usage, lastInput int, started time.Time, err error) (*RunResult, error) {
+	e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: steps, Error: err.Error()})
+	e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: "error", DurationMs: time.Since(started).Milliseconds()})
 	return &RunResult{
 		SessionID:       sessionID,
 		Steps:           steps,
@@ -580,7 +592,7 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			continue
 		}
 
-		msg, usage, stopReason, emittedAny, serr := e.consumeStream(stream, sessionID, step, stepStarted, req.Model, sigProvider)
+		msg, usage, stopReason, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, req.Model, sigProvider)
 		_ = stream.Close()
 		if serr == nil {
 			return msg, usage, stopReason, nil
@@ -611,7 +623,7 @@ func (e *Agent) waitRetry(ctx context.Context, attempt int, err error) bool {
 	}
 }
 
-func (e *Agent) consumeStream(stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, bool, error) {
+func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, bool, error) {
 	var textBuf, thoughtBuf strings.Builder
 	var thoughtSig string
 	var calls []ToolCall
@@ -634,10 +646,10 @@ func (e *Agent) consumeStream(stream ModelStream, sessionID string, step int, st
 				emittedAny = true
 				if !firstText {
 					firstText = true
-					e.emit(Event{Type: EventStatus, SessionID: sessionID, Step: step, Status: "streaming", TTFTMs: time.Since(stepStarted).Milliseconds()})
+					e.emit(ctx, Event{Type: EventStatus, SessionID: sessionID, Step: step, Status: "streaming", TTFTMs: time.Since(stepStarted).Milliseconds()})
 				}
 				textBuf.WriteString(ev.Delta)
-				e.emit(Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				e.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -646,7 +658,7 @@ func (e *Agent) consumeStream(stream ModelStream, sessionID string, step int, st
 			if ev.Delta != "" {
 				emittedAny = true
 				thoughtBuf.WriteString(ev.Delta)
-				e.emit(Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				e.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -678,7 +690,7 @@ func (e *Agent) consumeStream(stream ModelStream, sessionID string, step int, st
 	}
 
 	if usage.Total() > 0 {
-		e.emit(Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &usage, DurationMs: time.Since(stepStarted).Milliseconds()})
+		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &usage, DurationMs: time.Since(stepStarted).Milliseconds()})
 	}
 
 	var blocks []ContentBlock

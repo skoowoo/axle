@@ -93,7 +93,7 @@ func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f
 type PromptState struct {
 	Cwd                string
 	ExtraWritableDirs  []string
-	PermissionModeHint string // optional prompt hint: "readonly", "safe", "agsh", "bypass"
+	PermissionModeHint string // optional prompt hint: "readonly", "ask", "agsh", "bypass"
 	Instructions       string // static identity/business instructions
 	ProjectContext     string
 	Skills             []SkillMeta
@@ -181,12 +181,37 @@ type Tool interface {
 	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
 }
 
-// Reserved runtime metadata keys injected into step metadata passed to ToolSource.Tools.
+// Reserved runtime metadata keys injected into step metadata passed to ToolSource.Tools
+// or attached to ToolSpec.Meta for runtime capability classification.
 const (
 	MetaKeySessionID           = "axle.session_id"
 	MetaKeyHasSkills           = "axle.has_skills"
 	MetaKeyHasCompactedHistory = "axle.has_compacted_history"
+	MetaKeySubAgent            = "subagent"
+	MetaKeyInteractive         = "interactive"
 )
+
+// IsSubAgentTool reports whether spec declares a sub-agent delegation tool.
+func IsSubAgentTool(spec ToolSpec) bool {
+	if spec.Meta == nil {
+		return false
+	}
+	v, _ := spec.Meta[MetaKeySubAgent].(bool)
+	return v
+}
+
+// IsInteractiveTool reports whether spec declares a tool requiring interactive user input
+// (such as ask_user) that must not be exposed inside autonomous sub-agents.
+func IsInteractiveTool(spec ToolSpec) bool {
+	if spec.Name == "ask_user" {
+		return true
+	}
+	if spec.Meta == nil {
+		return false
+	}
+	v, _ := spec.Meta[MetaKeyInteractive].(bool)
+	return v
+}
 
 type ToolSource interface {
 	Tools(ctx context.Context, step int, meta map[string]any) ([]Tool, error)

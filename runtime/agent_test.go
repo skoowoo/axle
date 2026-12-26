@@ -242,7 +242,7 @@ func TestGlobGrepConcurrentReadOnlyBatch(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				toolResults = append(toolResults, *ev.ToolResult)
@@ -387,7 +387,7 @@ func TestApproverErrorFailsRun(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			return false, errors.New("approval required for write; re-run with --permission-mode bypass")
 		})),

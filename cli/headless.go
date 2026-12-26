@@ -225,6 +225,23 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		}
 		s.emittedProgress = true
 
+	case runtime.EventSubAgent:
+		if ev.SubAgent == nil || s.level < 2 {
+			return
+		}
+		sub := ev.SubAgent
+		if sub.Event.Type == runtime.EventToolStart && sub.Event.ToolCall != nil {
+			s.endThoughtLocked()
+			s.flushROLocked()
+			sum := formatHeadlessToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, "")
+			if sum != "" {
+				fmt.Fprintf(s.stderr, "  ↳ [%s] %s %s\n", sub.Name, sub.Event.ToolCall.Name, truncateInline(sum, 96))
+			} else {
+				fmt.Fprintf(s.stderr, "  ↳ [%s] %s\n", sub.Name, sub.Event.ToolCall.Name)
+			}
+			s.emittedProgress = true
+		}
+
 	case runtime.EventCompactStart:
 		if s.level >= 1 {
 			s.endThoughtLocked()

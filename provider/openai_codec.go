@@ -150,7 +150,14 @@ func (c OpenAICodec) EncodeListModels() EncodedRequest {
 func (c OpenAICodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) {
 	var doc struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			ContextLength int    `json:"context_length"`
+			ContextWindow int    `json:"context_window"`
+			MaxModelLen   int    `json:"max_model_len"`
+			Limit         struct {
+				Context int `json:"context"`
+			} `json:"limit"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -162,7 +169,25 @@ func (c OpenAICodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) 
 		if id == "" {
 			continue
 		}
-		out = append(out, runtime.ModelInfo{ID: id, Label: id})
+		label := strings.TrimSpace(item.Name)
+		if label == "" {
+			label = id
+		}
+		cw := item.ContextWindow
+		if cw <= 0 {
+			cw = item.ContextLength
+		}
+		if cw <= 0 {
+			cw = item.Limit.Context
+		}
+		if cw <= 0 {
+			cw = item.MaxModelLen
+		}
+		out = append(out, runtime.ModelInfo{
+			ID:            id,
+			Label:         label,
+			ContextWindow: cw,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil

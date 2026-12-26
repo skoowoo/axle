@@ -60,7 +60,7 @@ func NewOpenCodeGo(cfg OpenCodeGoConfig) *HTTPProvider {
 			{ID: "kimi-k3.2-flash", Provider: "opencode-go", Label: "Kimi K3.2 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "glm-5.3", Provider: "opencode-go", Label: "GLM 5.3", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "glm-5.4", Provider: "opencode-go", Label: "GLM 5.4", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "minimax-m3", Provider: "opencode-go", Label: "MiniMax M3", ContextWindow: 200_000, Reasoning: true},
+			{ID: "minimax-m3", Provider: "opencode-go", Label: "MiniMax M3", ContextWindow: 1_000_000, Reasoning: true},
 			{ID: "qwen3.8-max", Provider: "opencode-go", Label: "Qwen 3.8 Max", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 			{ID: "qwen3.8-flash", Provider: "opencode-go", Label: "Qwen 3.8 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 		},
@@ -111,11 +111,11 @@ func (c OpenCodeGoCodec) EncodeListModels() EncodedRequest {
 func (c OpenCodeGoCodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) {
 	var doc struct {
 		Data []struct {
-			ID         string `json:"id"`
-			Name       string `json:"name"`
-			Type       string `json:"type"`
-			Reasoning  bool   `json:"reasoning"`
-			Limit      struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Type      string `json:"type"`
+			Reasoning bool   `json:"reasoning"`
+			Limit     struct {
 				Context int `json:"context"`
 			} `json:"limit"`
 			Modalities struct {

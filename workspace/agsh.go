@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/runtime"
 )
 
 // AgshConfig configures the agsh shell execution engine inside axle.
@@ -19,7 +21,7 @@ type AgshConfig struct {
 	FileConfig        *agsh.FileConfig
 	DefaultCwd        string
 	ExtraWritableDirs []string
-	Mode              agsh.Mode       // defaults to ModeSafe when ModeSet is false and ReadOnly is false
+	Mode              agsh.Mode       // defaults to ModeAsk when ModeSet is false and ReadOnly is false
 	ModeSet           bool            // true when Mode was explicitly configured
 	ReadOnly          bool            // convenience shorthand for ModeReadOnly
 	Rules             []agsh.Rule     // optional explicit command prefix rules
@@ -81,6 +83,32 @@ func DefaultAgshFileConfig() agsh.FileConfig {
 	}
 }
 
+// SubAgentAgshFileConfig returns the autonomous, zero-approval agsh policy for
+// isolated sub-agents:
+//   - Upgrades all Ask rules and AskCategories (destructive commands, git push,
+//     package publishing) into hard Deny so sub-agents never prompt for approval.
+//   - Confines writes strictly to the sub-agent's ephemeral temporary workspace.
+//   - Confines reads (RestrictReads: true) to the temporary workspace plus any
+//     explicitly attached read-only host paths, while continuing to deny sensitive paths.
+//   - Disables outbound network access by default ("none"); callers may override
+//     Sandbox.Network when a sub-agent explicitly needs network access.
+func SubAgentAgshFileConfig(allowReadPaths ...string) agsh.FileConfig {
+	fc := DefaultAgshFileConfig()
+	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
+	fc.Command.AskCategories = nil
+	fc.Command.Deny = append(fc.Command.Deny, fc.Command.Ask...)
+	fc.Command.Ask = nil
+	fc.Path.RestrictReads = true
+	if len(allowReadPaths) > 0 {
+		fc.Path.AllowRead = append([]string(nil), allowReadPaths...)
+	}
+	fc.Path.DenyWrite = append(fc.Path.DenyWrite, fc.Path.AskWrite...)
+	fc.Path.AskWrite = nil
+	fc.Sandbox.Network = "none"
+	fc.Sandbox.DenyTempWrite = true
+	return fc
+}
+
 // DescribeAgshMode returns the user-facing policy label for a compiled agsh mode
 // and optional FileConfig. Guarded bypass configs (with explicit deny/ask/path
 // guardrails) display as "agsh" so users distinguish guarded autonomy from raw "bypass".
@@ -93,7 +121,7 @@ func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
 
 // DescribeAgshFileConfig returns the user-facing policy label for a declarative FileConfig.
 func DescribeAgshFileConfig(fc agsh.FileConfig) string {
-	mode := agsh.ModeSafe
+	mode := agsh.ModeAsk
 	if raw := strings.TrimSpace(fc.Mode); raw != "" {
 		if parsed, ok := agsh.ParseMode(raw); ok {
 			mode = parsed
@@ -168,7 +196,7 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 		return nil, fmt.Errorf("agsh exec: %w", err)
 	}
 
-	mode := agsh.ModeSafe
+	mode := agsh.ModeAsk
 	if cfg.ReadOnly {
 		mode = agsh.ModeReadOnly
 	} else if cfg.ModeSet {
@@ -345,7 +373,7 @@ func (a *AgshExec) Policy() agsh.PolicyEngine {
 // PolicyMode returns the baseline mode of the underlying agsh PolicyEngine.
 func (a *AgshExec) PolicyMode() agsh.Mode {
 	if a == nil {
-		return agsh.ModeSafe
+		return agsh.ModeAsk
 	}
 	return a.policyMode()
 }
@@ -501,4 +529,80 @@ func (a *AgshExec) policyMode() agsh.Mode {
 		return m.Mode()
 	}
 	return a.mode
+}
+
+// BridgeAgshApprover forwards agsh post-expansion and batch pre-flight approval
+// requests to axle's runtime.Approver, attaching structured policy metadata in
+// ToolCall.Meta so downstream UIs never have to re-parse display strings.
+func BridgeAgshApprover(app runtime.Approver) agsh.Approver {
+	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
+		dangerous := req.Decision.Category == agsh.CategoryDestructive
+		meta := map[string]any{
+			"agsh_structured": true,
+			"dangerous":       dangerous,
+		}
+		var display string
+		switch req.Kind {
+		case "batch":
+			display = req.Script
+			if len(req.SubItems) > 0 {
+				meta["batch_items"] = req.SubItems
+			}
+			if !dangerous && len(req.Scopes) > 0 {
+				keys := make([]string, len(req.Scopes))
+				for i, s := range req.Scopes {
+					keys[i] = "bash:" + s
+				}
+				meta["scope_keys"] = keys
+				if len(req.Scopes) == 1 {
+					meta["scope_key"] = keys[0]
+					meta["scope_label"] = req.Scopes[0]
+				}
+			}
+		case "file":
+			display = fmt.Sprintf("> %s", req.Path)
+		default:
+			display = formatArgvForDisplay(req.Argv)
+			if !dangerous && req.Decision.Scope != "" {
+				key := "bash:" + req.Decision.Scope
+				meta["scope_key"] = key
+				meta["scope_label"] = req.Decision.Scope
+				meta["scope_keys"] = []string{key}
+			}
+		}
+		payload, _ := json.Marshal(struct {
+			Command string `json:"command"`
+		}{Command: display})
+		reason := req.Decision.Reason
+		if reason == "" {
+			reason = "shell operation requires approval"
+		}
+		ok, err := app.Approve(ctx, runtime.ToolCall{
+			Name:  "bash",
+			Input: payload,
+			Meta:  meta,
+		}, reason)
+		if err != nil {
+			if rej, isRej := runtime.AsUserRejectionError(err); isRej {
+				return false, &agsh.RejectionError{Reason: rej.Reason}
+			}
+			return false, err
+		}
+		return ok, nil
+	})
+}
+
+func formatArgvForDisplay(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		if a == "" || strings.ContainsAny(a, " \t\n\"'$`|&;<>()\\") {
+			parts[i] = fmt.Sprintf("%q", a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
 }

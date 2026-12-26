@@ -39,11 +39,11 @@ type Event struct {
 	Category   string    `json:"category,omitempty"`
 	Rule       string    `json:"rule,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
-	ExitCode    *int   `json:"exit_code,omitempty"`
-	DurationMs  int64  `json:"duration_ms,omitempty"`
-	Truncated   bool   `json:"truncated,omitempty"`
-	Artifact   string `json:"artifact,omitempty"`
-	Sandbox    string `json:"sandbox,omitempty"`
+	ExitCode   *int      `json:"exit_code,omitempty"`
+	DurationMs int64     `json:"duration_ms,omitempty"`
+	Truncated  bool      `json:"truncated,omitempty"`
+	Artifact   string    `json:"artifact,omitempty"`
+	Sandbox    string    `json:"sandbox,omitempty"`
 }
 
 // Sink receives structured audit events. Implementations must be safe for
@@ -56,7 +56,7 @@ type Sink interface {
 // NopSink discards all events with zero allocations.
 type NopSink struct{}
 
-func (NopSink) Log(Event)  {}
+func (NopSink) Log(Event)    {}
 func (NopSink) Close() error { return nil }
 
 // FuncSink wraps a callback as a Sink (useful in tests and embedded hosts).

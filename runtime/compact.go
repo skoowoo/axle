@@ -150,19 +150,19 @@ func (e *Agent) runCompact(
 	keepFrom string,
 	reason string,
 ) ([]Record, *Usage, error) {
-	e.emit(Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
+	e.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
 	out, cerr := e.compactor.Compact(ctx, cState)
 	if cerr != nil {
-		e.emit(Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error()})
-		e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
+		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error()})
+		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
 		return records, nil, nil
 	}
 	if out.Usage != nil && out.Usage.Total() > 0 {
 		u := *out.Usage
-		e.emit(Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
+		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
 	}
 	if strings.TrimSpace(out.Summary) == "" {
-		e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
+		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
 		return records, out.Usage, nil
 	}
 	records, err := appendRecord(ctx, store, sessionID, records, Record{
@@ -173,7 +173,7 @@ func (e *Agent) runCompact(
 		CreatedAt: time.Now(),
 		Meta:      out.Meta,
 	})
-	e.emit(Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
+	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step})
 	return records, out.Usage, err
 }
 

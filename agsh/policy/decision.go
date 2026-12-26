@@ -58,9 +58,9 @@ const (
 	// ModeReadOnly allows only strictly read-only commands and read-only file opens;
 	// every mutation, write redirection, or unknown command is denied.
 	ModeReadOnly Mode = iota
-	// ModeSafe allows read-only commands and read-only file opens automatically,
+	// ModeAsk allows read-only commands and read-only file opens automatically,
 	// and requires approval (Ask) for mutating or unclassified operations.
-	ModeSafe
+	ModeAsk
 	// ModeAllowlist denies everything unless explicitly matched by an Allow rule.
 	ModeAllowlist
 	// ModeBypass allows all operations unless matched by an explicit Deny rule.
@@ -71,8 +71,8 @@ func (m Mode) String() string {
 	switch m {
 	case ModeReadOnly:
 		return "readonly"
-	case ModeSafe:
-		return "safe"
+	case ModeAsk:
+		return "ask"
 	case ModeAllowlist:
 		return "allowlist"
 	case ModeBypass:
@@ -87,8 +87,8 @@ func ParseMode(s string) (Mode, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "readonly", "read-only", "ro":
 		return ModeReadOnly, true
-	case "safe", "default":
-		return ModeSafe, true
+	case "ask", "safe", "default":
+		return ModeAsk, true
 	case "allowlist", "allow-list", "strict":
 		return ModeAllowlist, true
 	case "bypass", "yolo", "unrestricted":

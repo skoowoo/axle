@@ -153,10 +153,10 @@ if err != nil {
 }
 
 rt, err := harness.Open(ctx, harness.Config{
-	RouterConfig: routerCfg,
+	Router:         routerCfg,
 	Cwd:          cwd,
 	SessionStore: store, // 或直接填 SessionDir: "/path/to/sessions"
-	PermissionMode: permission.ModeSafe,
+	PermissionMode: permission.ModeAsk,
 })
 if err != nil {
 	return err
@@ -209,7 +209,7 @@ compactor := &session.SummaryCompactor{
 }
 
 rt, err := harness.Open(ctx, harness.Config{
-	RouterConfig: routerCfg,
+	Router:         routerCfg,
 	SessionDir:   sessionDir,
 	AgentOptions: []runtime.Option{
 		runtime.WithCompactTrigger(session.ThresholdTrigger(0.75)),

@@ -91,7 +91,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		ApprovalMode:      p.Meta.ApprovalMode,
 	}
 	if cfg.PermissionMode == "" {
-		cfg.PermissionMode = permission.ModeSafe
+		cfg.PermissionMode = permission.ModeAsk
 	}
 	cfg.ExtraWritableDirs = append(cfg.ExtraWritableDirs, p.Meta.ExtraAllowedDirs...)
 	if text := systemPromptText(p.SystemPrompt); text != "" {
@@ -260,7 +260,7 @@ func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
 }
 
 func (s *Server) handleSessionOptions(ctx context.Context, msg rpcMessage) {
-	cfg := SessionConfig{PermissionMode: permission.ModeSafe}
+	cfg := SessionConfig{PermissionMode: permission.ModeAsk}
 	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
 }
 
@@ -354,7 +354,7 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
 	mode := permission.Mode(modeID)
 	switch mode {
-	case permission.ModeBypass, permission.ModeSafe, permission.ModeReadOnly:
+	case permission.ModeBypass, permission.ModeAsk, permission.ModeReadOnly:
 	default:
 		return &rpcError{Code: -32602, Message: "unknown mode: " + modeID}
 	}
@@ -389,12 +389,12 @@ func (s *Server) sessionStateResult(ctx context.Context, cfg SessionConfig) map[
 
 func modeState(mode permission.Mode) map[string]any {
 	if mode == "" {
-		mode = permission.ModeSafe
+		mode = permission.ModeAsk
 	}
 	return map[string]any{
 		"currentModeId": string(mode),
 		"availableModes": []map[string]string{
-			{"id": string(permission.ModeSafe), "name": "Safe", "description": "Allow read-only tools and read-only shell commands; ask before writes or mutating commands"},
+			{"id": string(permission.ModeAsk), "name": "Ask", "description": "Allow read-only tools and read-only shell commands; ask before writes or mutating commands"},
 			{"id": string(permission.ModeReadOnly), "name": "Read-only", "description": "Allow read-only tools and read-only shell commands; deny writes or mutating commands"},
 			{"id": string(permission.ModeBypass), "name": "Bypass", "description": "Allow all tools without asking"},
 		},

@@ -188,7 +188,11 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	seen := make(map[string]bool, len(live)+len(fallback))
 	for i := range live {
 		live[i].Provider = p.cfg.ID
-		if k, ok := known[live[i].ID]; ok {
+		k, ok := known[live[i].ID]
+		if !ok {
+			k, ok = lookupKnownPresetModel(live[i].ID)
+		}
+		if ok {
 			if live[i].Label == "" || live[i].Label == live[i].ID {
 				live[i].Label = k.Label
 			}

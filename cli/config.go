@@ -102,24 +102,29 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*harness.Harness, error
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
 	}
 	skillDirs := axlecfg.DefaultSkillDirs(p.Cwd, p.SkillsDirs...)
+	routerCfg := p.Config.RouterConfig(nil)
+	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
+		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
+	}
 	return harness.Open(ctx, harness.Config{
-		Version:           p.Version,
-		RouterConfig:      p.Config.RouterConfig(nil),
-		Cwd:               p.Cwd,
-		ExtraWritableDirs: p.ExtraDirs,
-		ReadOnlyDirs:      skillDirs,
-		SkillSource:       skill.NewDirSource(skillDirs...),
-		Model:             p.Model,
-		Reasoning:         p.Reasoning,
-		PermissionMode:    p.PermissionMode,
-		Shell:             p.Shell,
-		Instructions:      p.Instructions,
-		MCPServers:        axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers),
-		MCPOptions:        mcpclient.ConnectOptions{BestEffort: true},
-		Approver:          p.Approver,
-		QuestionPrompter:  p.QuestionPrompter,
-		Sink:              p.Sink,
-		SessionDir:        sessionDir,
+		Router:    routerCfg,
+		Model:     p.Model,
+		Reasoning: p.Reasoning,
+		Cwd:       p.Cwd,
+		Workspace: &harness.WorkspaceConfig{
+			ExtraWritableDirs: p.ExtraDirs,
+			ReadOnlyDirs:      skillDirs,
+			Shell:             p.Shell,
+		},
+		Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
+		PermissionMode:   p.PermissionMode,
+		Instructions:     p.Instructions,
+		MCPServers:       axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers),
+		MCPOptions:       mcpclient.ConnectOptions{BestEffort: true, ClientVersion: p.Version},
+		Approver:         p.Approver,
+		QuestionPrompter: p.QuestionPrompter,
+		Sink:             p.Sink,
+		SessionDir:       sessionDir,
 	})
 }
 
@@ -128,5 +133,6 @@ func BuildAgent(ctx context.Context, p HarnessParams) (*runtime.Agent, *provider
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	return h.Agent, h.Router, h.JSONLStore(), h.Close, nil
+	jsonl, _ := h.Store.(*session.JSONLStore)
+	return h.Agent, h.Router, jsonl, func() { _ = h.Close() }, nil
 }

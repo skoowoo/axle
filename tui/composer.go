@@ -69,7 +69,7 @@ func (c *composer) SetWidth(w int)          { c.ta.SetWidth(max(w-6, 24)) }
 func (c *composer) SetPlaceholder(s string) { c.ta.Placeholder = s }
 func (c *composer) Focus()                  { c.ta.Focus() }
 func (c *composer) Blur()                   { c.ta.Blur() }
-func (c *composer) Value() string { return c.ta.Value() }
+func (c *composer) Value() string           { return c.ta.Value() }
 func (c *composer) SetValue(s string) {
 	c.ta.SetValue(s)
 	c.ta.CursorEnd()

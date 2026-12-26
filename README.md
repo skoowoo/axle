@@ -55,19 +55,15 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle/harness"
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 )
 
 func main() {
 	h, err := harness.Open(context.Background(), harness.Config{
-		RouterConfig: provider.RouterConfig{
-			DefaultModel: "deepseek/deepseek-flash",
-			DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+		Router: provider.RouterConfig{
+			DeepSeek: provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
 		},
-		Cwd:            ".",
-		PermissionMode: permission.ModeBypass,
 		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
@@ -79,9 +75,7 @@ func main() {
 	}
 	defer h.Close()
 
-	_, err = h.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks: []runtime.ContentBlock{runtime.TextBlock("你好，用一句话介绍你自己")},
-	})
+	_, err = h.RunText(context.Background(), "demo", "你好，用一句话介绍你自己")
 	if err != nil {
 		panic(err)
 	}
@@ -117,6 +111,7 @@ CLI 会读取 `~/.config/axle/config.toml`（环境变量优先级更高）并�
 ## 文档目录
 
 - [嵌入说明](./docs/embed.md) — 嵌入概念、集成流程、最小示例、常见装配与进阶用法
+- [权限、审批与安全边界](./docs/permissions.md) — 权限模式、自定义策略、同步/异步审批、`agsh` 沙箱与子代理安全模型
 - [CLI 使用指南](./docs/cli.md) — 交互式 TUI、单次执行 `-p`、子命令与配置文件说明
 - [Prompt 管理与定制](./docs/prompts.md) — 静态系统提示词分段、动态上下文注入、Prompt Cache 机制与自定义组装
 - [工具注入与扩展](./docs/tools.md) — 内置工作区工具、自定义 Go 工具、同名覆盖、动态工具与 MCP 接入

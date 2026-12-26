@@ -329,7 +329,7 @@ func TestACPPendingAndCancelPending(t *testing.T) {
 	factory := suspendFactory(store)
 	first := serveACP(t, factory,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-pend","approvalMode":"suspend","permissionMode":"safe"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-pend","approvalMode":"suspend","permissionMode":"ask"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-pend","prompt":[{"type":"text","text":"deploy"}]}}`,
 	)
 	if !strings.Contains(first, `"local.axle/stopReason":"suspended"`) {
@@ -337,7 +337,7 @@ func TestACPPendingAndCancelPending(t *testing.T) {
 	}
 	second := serveACP(t, factory,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-pend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"safe"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-pend","cwd":"/tmp","mcpServers":[],"_meta":{"approvalMode":"suspend","permissionMode":"ask"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"_local.axle/session/pending","params":{"sessionId":"sess-pend"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"_local.axle/session/cancel_pending","params":{"sessionId":"sess-pend","reason":"stop"}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"_local.axle/session/pending","params":{"sessionId":"sess-pend"}}`,
@@ -566,7 +566,7 @@ func suspendFactory(store *session.JSONLStore) acp.SessionFactory {
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
@@ -590,7 +590,7 @@ func runPermissionPrompt(t *testing.T, memFS *workspace.MemFS, optionID string) 
 	client := startACP(t, factory, nil)
 	defer client.close()
 	client.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
-	client.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-perm","permissionMode":"safe"}}}`)
+	client.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-perm","permissionMode":"ask"}}}`)
 	client.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-perm","prompt":[{"type":"text","text":"write"}]}}`)
 	line := client.waitContains(`"method":"session/request_permission"`)
 	var req map[string]any

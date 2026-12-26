@@ -114,7 +114,7 @@ func New(cfg Config) (*Shell, error) {
 	if pol == nil {
 		pg = policy.NewPathGuard(policy.PathGuardConfig{Root: absDir})
 		pol = policy.NewEngine(policy.Config{
-			Mode:      policy.ModeSafe,
+			Mode:      policy.ModeAsk,
 			PathGuard: pg,
 		})
 	} else if eng, ok := pol.(*policy.DefaultEngine); ok {

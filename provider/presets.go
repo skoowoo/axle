@@ -2,6 +2,7 @@ package provider
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/skoowoo/axle/runtime"
 )
@@ -57,8 +58,8 @@ func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 		Codec:        OpenAICodec{Dialect: DialectOpenAI},
 		HTTPClient:   cfg.Client,
 		Models: []runtime.ModelInfo{
-			{ID: "gpt-5", Provider: "openai", Label: "GPT-5", ContextWindow: 200_000, Vision: true, Reasoning: true},
-			{ID: "gpt-5-mini", Provider: "openai", Label: "GPT-5 Mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
+			{ID: "gpt-5", Provider: "openai", Label: "GPT-5", ContextWindow: 400_000, Vision: true, Reasoning: true},
+			{ID: "gpt-5-mini", Provider: "openai", Label: "GPT-5 Mini", ContextWindow: 400_000, Vision: true, Reasoning: true},
 			{ID: "o4-mini", Provider: "openai", Label: "o4-mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
 		},
 	})
@@ -95,4 +96,38 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *HTTPProvider {
 		HTTPClient:   cfg.Client,
 		Models:       cfg.Models,
 	})
+}
+
+// lookupKnownPresetModel looks up static metadata by bare model ID across all built-in
+// official presets (used as a zero-network fallback for compat/gateway endpoints).
+func lookupKnownPresetModel(modelID string) (runtime.ModelInfo, bool) {
+	bare := strings.TrimSpace(modelID)
+	if bare == "" {
+		return runtime.ModelInfo{}, false
+	}
+	// Strip any leading "provider/" prefix (e.g. "deepseek/deepseek-flash" -> "deepseek-flash").
+	if _, after, ok := strings.Cut(bare, "/"); ok && after != "" {
+		bare = after
+	}
+	lower := strings.ToLower(bare)
+	for _, m := range allBuiltinPresetModels() {
+		if strings.ToLower(m.ID) == lower {
+			return m, true
+		}
+	}
+	return runtime.ModelInfo{}, false
+}
+
+func allBuiltinPresetModels() []runtime.ModelInfo {
+	var out []runtime.ModelInfo
+	for _, p := range []*HTTPProvider{
+		NewDeepSeek(DeepSeekConfig{}),
+		NewAnthropic(AnthropicConfig{}),
+		NewOpenAI(OpenAIConfig{}),
+		NewGemini(GeminiConfig{}),
+		NewOpenCodeGo(OpenCodeGoConfig{}),
+	} {
+		out = append(out, p.PresetModels()...)
+	}
+	return out
 }

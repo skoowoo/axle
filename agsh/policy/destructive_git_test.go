@@ -95,7 +95,7 @@ func TestDestructiveGitClassificationAndScope(t *testing.T) {
 }
 
 func TestExplainRedirectDecisionJSONAndFormat(t *testing.T) {
-	eng := NewEngine(Config{Mode: ModeSafe})
+	eng := NewEngine(Config{Mode: ModeAsk})
 
 	readExp := Explain(eng, "cat < input.txt", "/repo")
 	b, err := json.Marshal(readExp)

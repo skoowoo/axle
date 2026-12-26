@@ -56,7 +56,7 @@ func joinFileKey(absPath string, op policy.FileOp) string {
 }
 
 // preflightBatchApproval analyzes a static multi-operation script before execution
-// in any non-readonly mode (ModeSafe, ModeAllowlist, or ModeBypass with explicit Ask rules)
+// in any non-readonly mode (ModeAsk, ModeAllowlist, or ModeBypass with explicit Ask rules)
 // so all Ask operations are presented in a single approval prompt up front
 // (preventing partial side effects if a later sub-command is rejected).
 // Dynamic scripts or scripts containing directory changes (cd/pushd/popd) fall back

@@ -81,6 +81,7 @@ type Agent struct {
 	stopCondition      StopCondition
 	stopConditions     []StopCondition
 	maxSteps           int
+	maxTotalTokens     int
 	toolTimeout        time.Duration
 	toolTimeoutSet     bool
 	maxToolConcurrency int
@@ -344,13 +345,18 @@ func (e *Agent) resolveTools(ctx context.Context, step int, sessionID string, ha
 		}
 		raw = append(raw, tools...)
 	}
+	inSubAgent := InSubAgent(ctx)
 	index := make(map[string]int, len(raw))
 	out := make([]Tool, 0, len(raw))
 	for _, t := range raw {
 		if t == nil {
 			continue
 		}
-		name := t.Spec().Name
+		spec := t.Spec()
+		if inSubAgent && (IsSubAgentTool(spec) || IsInteractiveTool(spec)) {
+			continue
+		}
+		name := spec.Name
 		if idx, exists := index[name]; exists {
 			out[idx] = t
 			continue
@@ -408,12 +414,16 @@ func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {
 	return out
 }
 
-func (e *Agent) emit(ev Event) {
+func (e *Agent) emit(ctx context.Context, ev Event) {
 	e.emitMu.Lock()
-	defer e.emitMu.Unlock()
 	for _, s := range e.sinks {
 		if s != nil {
 			s.Emit(ev)
 		}
+	}
+	e.emitMu.Unlock()
+
+	if scope := subAgentScopeFromContext(ctx); scope != nil && scope.forwardEvent != nil {
+		scope.forwardEvent(ev)
 	}
 }

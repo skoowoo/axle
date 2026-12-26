@@ -81,7 +81,7 @@ func TestApprovalScope(t *testing.T) {
 
 func TestDefaultEnginePrecedence(t *testing.T) {
 	eng := NewEngine(Config{
-		Mode: ModeSafe,
+		Mode: ModeAsk,
 		Rules: []Rule{
 			{Action: Allow, Prefix: "go test"},
 			{Action: Deny, Prefix: "go test -exec"},
@@ -206,7 +206,7 @@ func TestExplainFastPathEquivalence(t *testing.T) {
 	}
 	// Flag-sensitive read-only command with dynamic arguments must NOT be
 	// statically pre-allowed; it degrades to Ask for runtime verification.
-	expDynFlags := Explain(NewEngine(Config{Mode: ModeSafe}), "find . $FLAGS", "/tmp")
+	expDynFlags := Explain(NewEngine(Config{Mode: ModeAsk}), "find . $FLAGS", "/tmp")
 	if expDynFlags.Overall != Ask {
 		t.Fatalf("expected find with dynamic flags to degrade to Ask, got %s", expDynFlags.Overall)
 	}
@@ -274,7 +274,7 @@ func TestClassifierCustomAndClone(t *testing.T) {
 
 func TestRuleCategoryAndMatch(t *testing.T) {
 	eng := NewEngine(Config{
-		Mode: ModeSafe,
+		Mode: ModeAsk,
 		Rules: []Rule{
 			{
 				Name:     "no-destructive",
@@ -305,7 +305,7 @@ func TestRuleCategoryAndMatch(t *testing.T) {
 }
 
 func TestDynamicEngineMutationsAndConcurrency(t *testing.T) {
-	eng := NewEngine(Config{Mode: ModeSafe})
+	eng := NewEngine(Config{Mode: ModeAsk})
 
 	if d := eng.EvalCommand(CommandRequest{Argv: []string{"go", "test", "./..."}}); d.Action != Ask {
 		t.Fatalf("before Allow, go test should be Ask, got %+v", d)
@@ -357,7 +357,7 @@ func TestDynamicEngineMutationsAndConcurrency(t *testing.T) {
 		for j := 0; j < 50; j++ {
 			eng.Allow("go test")
 			eng.RemoveRule("allow:go test")
-			eng.SetMode(ModeSafe)
+			eng.SetMode(ModeAsk)
 			eng.SetMode(ModeReadOnly)
 		}
 	}()
@@ -370,7 +370,7 @@ func TestPathGuardUnifiedRulesAndDynamicUpdates(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	eng := NewEngine(Config{
-		Mode: ModeSafe,
+		Mode: ModeAsk,
 		PathGuard: NewPathGuard(PathGuardConfig{
 			Root:          ws,
 			RestrictReads: true,

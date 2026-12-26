@@ -3,7 +3,6 @@ package permission_test
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
@@ -12,126 +11,46 @@ import (
 	"github.com/skoowoo/axle/workspace"
 )
 
-func TestRulePolicyMatchingAndPrecedence(t *testing.T) {
-	cwd := t.TempDir()
-	pol, err := permission.NewRulePolicy(permission.NewModePolicy(permission.ModeSafe), cwd,
-		permission.Rule{
-			Action:       runtime.PermissionDeny,
-			Reason:       "no force push",
-			Tools:        []string{"bash"},
-			CommandRegex: `git\s+push\s+.*(--force|-f)`,
-		},
-		permission.Rule{
-			Action:          runtime.PermissionAllow,
-			Tools:           []string{"bash"},
-			CommandPrefixes: []string{"git status", "go test"},
-		},
-		permission.Rule{
-			Action:       runtime.PermissionDeny,
-			Reason:       "protected secrets",
-			PathPrefixes: []string{filepath.Join(cwd, "secrets")},
-		},
-		permission.Rule{
-			Action:       runtime.PermissionAllow,
-			PathPrefixes: []string{"notes"},
-		},
-		permission.Rule{
-			Action:      runtime.PermissionDeny,
-			Reason:      "no destructive github actions",
-			MCPServers:  []string{"github"},
-			Destructive: new(true),
-		},
-		permission.AllowTools("github__*"),
-	)
-	if err != nil {
-		t.Fatalf("NewRulePolicy: %v", err)
-	}
-
+func TestModePolicyAndDenyOnAsk(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Force push denied by regex rule.
-	v, _ := pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "bash",
-		Input: json.RawMessage(`{"command":"git push origin main --force"}`),
-	}, runtime.ToolSpec{Name: "bash"})
-	if v.Action != runtime.PermissionDeny || v.Reason != "no force push" {
-		t.Fatalf("expected force push deny, got %+v", v)
+	safe := permission.NewModePolicy(permission.ModeAsk)
+	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("safe mode should allow read-only tool, got %+v", v)
+	}
+	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"git status"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("safe mode should allow read-only bash, got %+v", v)
+	}
+	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("safe mode should ask on mutating bash, got %+v", v)
+	}
+	if v, _ := safe.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("safe mode should ask on write, got %+v", v)
 	}
 
-	// 2. Allowed command prefix passes without ask.
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "bash",
-		Input: json.RawMessage(`{"command":"go test ./..."}`),
-	}, runtime.ToolSpec{Name: "bash"})
-	if v.Action != runtime.PermissionAllow {
-		t.Fatalf("expected go test allow, got %+v", v)
+	ro := permission.NewModePolicy(permission.ModeReadOnly)
+	if v, _ := ro.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionDeny {
+		t.Fatalf("readonly mode should deny write, got %+v", v)
+	}
+	if v, _ := ro.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"touch a"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionDeny {
+		t.Fatalf("readonly mode should deny mutating bash, got %+v", v)
 	}
 
-	// 3. Unmatched command falls back to ModeSafe (Ask).
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "bash",
-		Input: json.RawMessage(`{"command":"rm -rf build"}`),
-	}, runtime.ToolSpec{Name: "bash"})
-	if v.Action != runtime.PermissionAsk {
-		t.Fatalf("expected fallback ask, got %+v", v)
+	bypass := permission.NewModePolicy(permission.ModeBypass)
+	if v, _ := bypass.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("bypass mode should allow write, got %+v", v)
 	}
 
-	// 4. Protected path denied, allowed path allowed.
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "write",
-		Input: json.RawMessage(`{"path":"secrets/prod.env"}`),
-	}, runtime.ToolSpec{Name: "write"})
-	if v.Action != runtime.PermissionDeny {
-		t.Fatalf("expected secrets path deny, got %+v", v)
+	noAsk := permission.DenyOnAsk(safe)
+	if v, _ := noAsk.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionDeny {
+		t.Fatalf("DenyOnAsk should convert Ask to Deny, got %+v", v)
 	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "write",
-		Input: json.RawMessage(`{"path":"notes/daily.md"}`),
-	}, runtime.ToolSpec{Name: "write"})
-	if v.Action != runtime.PermissionAllow {
-		t.Fatalf("expected notes path allow, got %+v", v)
-	}
-
-	// 5. Destructive MCP tool denied; non-destructive allowed by glob rule.
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__delete_repo"}, runtime.ToolSpec{
-		Name: "github__delete_repo",
-		Meta: map[string]any{"mcp_server": "github", "destructiveHint": true},
-	})
-	if v.Action != runtime.PermissionDeny {
-		t.Fatalf("expected destructive github tool deny, got %+v", v)
-	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__create_issue"}, runtime.ToolSpec{
-		Name: "github__create_issue",
-		Meta: map[string]any{"mcp_server": "github", "destructiveHint": false},
-	})
-	if v.Action != runtime.PermissionAllow {
-		t.Fatalf("expected non-destructive github tool allow, got %+v", v)
+	if v, _ := noAsk.Evaluate(ctx, runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("DenyOnAsk should preserve Allow, got %+v", v)
 	}
 }
 
-func TestRulePolicyAllowPrefixDoesNotSwallowUnrelatedReadOnly(t *testing.T) {
-	ctx := context.Background()
-	cwd := t.TempDir()
-	pol, err := permission.NewRulePolicy(
-		permission.NewModePolicy(permission.ModeSafe),
-		cwd,
-		permission.Rule{Action: runtime.PermissionAllow, Tools: []string{"bash"}, CommandPrefixes: []string{"go test"}},
-		permission.Rule{Action: runtime.PermissionDeny, Tools: []string{"bash"}, CommandPrefixes: []string{"git status"}},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	v, _ := pol.Evaluate(ctx, runtime.ToolCall{
-		Name:  "bash",
-		Input: json.RawMessage(`{"command":"git status"}`),
-	}, runtime.ToolSpec{Name: "bash"})
-	if v.Action != runtime.PermissionDeny {
-		t.Fatalf("allow prefix 'go test' must not swallow unrelated 'git status', got %+v", v)
-	}
-}
-
-func TestPermissionHelperFunctions(t *testing.T) {
+func TestPermissionInspectHelpers(t *testing.T) {
 	// BashApprovalScopesFromInput
 	scopeCases := []struct {
 		cmd      string
@@ -213,13 +132,13 @@ func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
 	pol := permission.NewAgshPolicy(eng, cwd)
 	ctx := context.Background()
 
-	// Normal workspace edit/write is allowed autonomously.
+	// Normal workspace edit/write is allowed autonomously under default agsh baseline.
 	v, _ := pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "edit"})
 	if v.Action != runtime.PermissionAllow {
 		t.Fatalf("expected workspace edit allowed, got %+v", v)
 	}
 
-	// .git/config and .git/hooks writes are hard-denied for edit/write tools too!
+	// .git/config and .git/hooks writes are hard-denied for edit/write tools too.
 	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":".git/config"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionDeny {
 		t.Fatalf("expected .git/config write denied, got %+v", v)
@@ -235,6 +154,17 @@ func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
 		t.Fatalf("expected outside write denied, got %+v", v)
 	}
 
+	// Switching the live engine to ModeAsk asks on normal workspace writes while keeping .git/hooks denied.
+	eng.SetMode(agsh.ModeAsk)
+	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
+	if v.Action != runtime.PermissionAsk {
+		t.Fatalf("expected safe agsh policy to ask on workspace write, got %+v", v)
+	}
+	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
+	if v.Action != runtime.PermissionDeny {
+		t.Fatalf("expected .git/hooks edit to remain denied in safe mode, got %+v", v)
+	}
+
 	// Readonly FileConfig denies writes uniformly for edit/write.
 	roEng, err := (agsh.FileConfig{Mode: "readonly", Path: agsh.PathFileConfig{Root: "."}}).BuildPolicy(cwd, "")
 	if err != nil {
@@ -248,7 +178,7 @@ func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
 
 	// IsReadOnlyToolCallWithEngine honors custom command.classify entries on the live agsh engine.
 	customCls := agsh.DefaultClassifier().Set("myinspect", agsh.CategoryReadOnly)
-	customEng := agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeSafe, Classifier: customCls})
+	customEng := agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeAsk, Classifier: customCls})
 	if permission.IsReadOnlyToolCall("bash", json.RawMessage(`{"command":"myinspect --json"}`)) {
 		t.Fatalf("default engine should not treat unknown myinspect as read-only")
 	}

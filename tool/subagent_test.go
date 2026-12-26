@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/skoowoo/axle/permission"
@@ -54,7 +56,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 		runtime.WithProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(researchTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSafe)),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -79,5 +81,471 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	}
 	if !foundSub {
 		t.Fatalf("parent did not receive subagent distilled result: %+v", parentProv.reqs[1].Messages)
+	}
+}
+
+type funcToolSource func(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error)
+
+func (f funcToolSource) Tools(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error) {
+	return f(ctx, step, meta)
+}
+
+type simpleTool struct {
+	spec runtime.ToolSpec
+	fn   func(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error)
+}
+
+func (s simpleTool) Spec() runtime.ToolSpec { return s.spec }
+func (s simpleTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+	return s.fn(ctx, call)
+}
+
+type concurrentScriptProvider struct {
+	mu   sync.Mutex
+	fn   func(call int, req runtime.ModelRequest) []runtime.ModelEvent
+	reqs []runtime.ModelRequest
+	idx  int
+}
+
+func (p *concurrentScriptProvider) ID() string { return "concurrent-script" }
+func (p *concurrentScriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *concurrentScriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.mu.Lock()
+	call := p.idx
+	p.idx++
+	p.reqs = append(p.reqs, req)
+	p.mu.Unlock()
+	return &sliceStream{evs: p.fn(call, req)}, nil
+}
+
+func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
+	subProv := &concurrentScriptProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "sub done"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 120, OutputTokens: 30}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+	subAgent, err := runtime.New(
+		runtime.WithProvider(subProv),
+		runtime.WithProjectContext(nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTool, err := tool.NewSubAgentTool("researcher", "research", subAgent, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &concurrentScriptProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "researcher", Input: json.RawMessage(`{"task":"a"}`)}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c2", Name: "researcher", Input: json.RawMessage(`{"task":"b"}`)}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 200, OutputTokens: 50}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "final"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 300, OutputTokens: 40}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+	parent, err := runtime.New(
+		runtime.WithProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(subTool),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := parent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("run two subagents")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parent: (200+50) + (300+40) = 590; two subagents: 2*(120+30) = 300 -> total 890.
+	if got := res.TotalUsage.Total(); got != 890 {
+		t.Fatalf("expected rolled-up TotalUsage=890, got %d (%+v)", got, res.TotalUsage)
+	}
+	// Parent LastInputTokens must stay parent's own last step (300), not subagent's.
+	if res.LastInputTokens != 300 {
+		t.Fatalf("expected parent LastInputTokens=300, got %d", res.LastInputTokens)
+	}
+
+	// Verify parent WithMaxTotalTokens enforces budget across subagent steps live.
+	var subCalls atomic.Int32
+	loopSubProv := &concurrentScriptProvider{
+		fn: func(_ int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			n := subCalls.Add(1)
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "t" + string(rune('0'+n)), Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 250, OutputTokens: 50}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		},
+	}
+	ping := simpleTool{
+		spec: runtime.ToolSpec{Name: "ping", ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "ping", Content: "pong"}, nil
+		},
+	}
+	budgetSub, err := runtime.New(
+		runtime.WithProvider(loopSubProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(ping),
+		runtime.WithMaxSteps(10),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgetSubTool, err := tool.NewSubAgentTool("worker", "work", budgetSub, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgetParentProv := &concurrentScriptProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w1", Name: "worker", Input: json.RawMessage(`{"task":"loop"}`)}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, OutputTokens: 0}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			t.Errorf("parent should have stopped on token_budget before step 2")
+			return []runtime.ModelEvent{{Type: runtime.ModelEventDone, StopReason: "end_turn"}}
+		},
+	}
+	budgetParent, err := runtime.New(
+		runtime.WithProvider(budgetParentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(budgetSubTool),
+		runtime.WithMaxTotalTokens(600), // parent=100 + 2 sub steps (300+300)=700 >= 600
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgetRes, err := budgetParent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("go")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budgetRes.StopReason != "token_budget" {
+		t.Fatalf("expected parent stop_reason=token_budget, got %q", budgetRes.StopReason)
+	}
+	if subCalls.Load() != 2 {
+		t.Fatalf("expected subagent to stop mid-run after 2 steps when parent budget exceeded, got %d calls", subCalls.Load())
+	}
+	if budgetRes.TotalUsage.Total() != 700 {
+		t.Fatalf("expected combined usage 700, got %d", budgetRes.TotalUsage.Total())
+	}
+}
+
+func TestSubAgentForwardsEventsAsEventSubAgent(t *testing.T) {
+	ping := simpleTool{
+		spec: runtime.ToolSpec{Name: "ping", ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "ping", Content: "pong"}, nil
+		},
+	}
+	subProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "child-secret-delta"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	subAgent, err := runtime.New(
+		runtime.WithProvider(subProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(ping),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTool, err := tool.NewSubAgentTool("inspector", "inspect", subAgent, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "call-sub-1", Name: "inspector", Input: json.RawMessage(`{"task":"check"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "parent-final"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var events []runtime.Event
+	parent, err := runtime.New(
+		runtime.WithProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(subTool),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := parent.Run(context.Background(), runtime.RunInput{
+		SessionID: "parent-sess",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("run")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawSubToolStart, sawSubTextDelta, sawSubRunEnd bool
+	for _, ev := range events {
+		if ev.Type == runtime.EventTextDelta && ev.Delta == "child-secret-delta" {
+			t.Fatalf("child EventTextDelta leaked raw onto parent event stream")
+		}
+		if ev.Type != runtime.EventSubAgent || ev.SubAgent == nil {
+			continue
+		}
+		if ev.SessionID != "parent-sess" || ev.Step != 1 {
+			t.Fatalf("unexpected parent correlation on EventSubAgent: session=%q step=%d", ev.SessionID, ev.Step)
+		}
+		if ev.SubAgent.Name != "inspector" || ev.SubAgent.ToolCallID != "call-sub-1" {
+			t.Fatalf("unexpected SubAgentEvent identity: %+v", ev.SubAgent)
+		}
+		switch ev.SubAgent.Event.Type {
+		case runtime.EventToolStart:
+			if ev.SubAgent.Event.ToolCall != nil && ev.SubAgent.Event.ToolCall.Name == "ping" {
+				sawSubToolStart = true
+			}
+		case runtime.EventTextDelta:
+			if ev.SubAgent.Event.Delta == "child-secret-delta" {
+				sawSubTextDelta = true
+			}
+		case runtime.EventRunEnd:
+			sawSubRunEnd = true
+		}
+	}
+	if !sawSubToolStart || !sawSubTextDelta || !sawSubRunEnd {
+		t.Fatalf("missing forwarded subagent events: toolStart=%v textDelta=%v runEnd=%v", sawSubToolStart, sawSubTextDelta, sawSubRunEnd)
+	}
+}
+
+func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
+	grandChildProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "should never run"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	grandChild, err := runtime.New(runtime.WithProvider(grandChildProv), runtime.WithProjectContext(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedStatic, err := tool.NewSubAgentTool("nested_static", "nested", grandChild, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedDynamic, err := tool.NewSubAgentTool("nested_dynamic", "nested", grandChild, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	childProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				// Even if child hallucinates calling the nested subagent tool, it must fail.
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "n1", Name: "nested_static", Input: json.RawMessage(`{"task":"boom"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "handled"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	child, err := runtime.New(
+		runtime.WithProvider(childProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(nestedStatic),
+		runtime.WithToolSources(funcToolSource(func(context.Context, int, map[string]any) ([]runtime.Tool, error) {
+			return []runtime.Tool{nestedDynamic}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childTool, err := tool.NewSubAgentTool("child", "child", child, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "child", Input: json.RawMessage(`{"task":"try nesting"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	parent, err := runtime.New(
+		runtime.WithProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(childTool),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := parent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("delegate")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Child model must NEVER see either static or dynamic nested subagent tools in its schema.
+	for _, sp := range childProv.reqs[0].Tools {
+		if sp.Name == "nested_static" || sp.Name == "nested_dynamic" {
+			t.Fatalf("nested subagent tool %q was exposed to child model", sp.Name)
+		}
+	}
+	// Grandchild provider must never have been invoked.
+	if len(grandChildProv.reqs) != 0 {
+		t.Fatalf("grandchild was invoked %d times", len(grandChildProv.reqs))
+	}
+
+	// Direct execution inside a sub-agent context must also be refused.
+	subCtx := runtime.WithSubAgentContext(context.Background(), "child", "c1")
+	directRes, err := nestedStatic.Execute(subCtx, runtime.ToolCall{
+		ID:    "direct-1",
+		Name:  "nested_static",
+		Input: json.RawMessage(`{"task":"sneak"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !directRes.IsError || !strings.Contains(directRes.Content, "nested sub-agents are not allowed") {
+		t.Fatalf("expected nested refusal, got %+v", directRes)
+	}
+}
+
+func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
+	var approverCalls atomic.Int32
+	mutTool := simpleTool{
+		spec: runtime.ToolSpec{Name: "mutate", ReadOnly: false, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "mutate", Content: "mutated"}, nil
+		},
+	}
+	suspTool := simpleTool{
+		spec: runtime.ToolSpec{Name: "async_wait", ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		fn: func(_ context.Context, _ runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{}, &runtime.SuspendError{Reason: "waiting for webhook"}
+		},
+	}
+	askTool := tool.NewAskUserTool(tool.QuestionPrompterFunc(func(context.Context, tool.QuestionRequest) (tool.QuestionAnswer, error) {
+		t.Errorf("ask_user must never execute inside subagent")
+		return tool.QuestionAnswer{Freeform: "yes"}, nil
+	}))
+
+	childProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "m1", Name: "mutate", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "s1", Name: "async_wait", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "recovered"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	child, err := runtime.New(
+		runtime.WithProvider(childProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(mutTool, suspTool, askTool),
+		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeAsk)),
+		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
+			approverCalls.Add(1)
+			return true, nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTool, err := tool.NewSubAgentTool("auto", "auto", child, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a1", Name: "auto", Input: json.RawMessage(`{"task":"run"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	parent, err := runtime.New(
+		runtime.WithProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(subTool),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := parent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("run")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("expected parent end_turn (never suspended), got %q", res.StopReason)
+	}
+	if approverCalls.Load() != 0 {
+		t.Fatalf("approver must never be invoked inside subagent, got %d calls", approverCalls.Load())
+	}
+	for _, sp := range childProv.reqs[0].Tools {
+		if sp.Name == "ask_user" {
+			t.Fatalf("ask_user must be structurally stripped from subagent tools")
+		}
+	}
+	// Verify child received clear non-interactive errors for both PermissionAsk and SuspendError.
+	var sawAskDenied, sawSuspendDenied bool
+	for _, m := range childProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult == nil || !b.ToolResult.IsError {
+				continue
+			}
+			if b.ToolResult.Name == "mutate" && strings.Contains(b.ToolResult.Content, "without approval") {
+				sawAskDenied = true
+			}
+			if b.ToolResult.Name == "async_wait" && strings.Contains(b.ToolResult.Content, "cannot suspend") {
+				sawSuspendDenied = true
+			}
+		}
+	}
+	if !sawAskDenied || !sawSuspendDenied {
+		t.Fatalf("expected autonomous denial for ask (%v) and suspend (%v)", sawAskDenied, sawSuspendDenied)
 	}
 }

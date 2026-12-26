@@ -15,7 +15,7 @@
 | `grep` | 只读（可并发） | 正则搜索文件内容，支持 `context` 上下文行数（替代 `grep` / `rg`） |
 | `edit` | 写入（串行） | 精确片段替换，支持单次调用对同一文件做多处修改 |
 | `write` | 写入（串行） | 新建文件或整文件覆写 |
-| `bash` | 执行（串行） | 运行构建、测试、git 等命令（传 `nil` 或设 `DisableBash: true` 可禁用） |
+| `bash` | 执行（串行） | 运行构建、测试、git 等命令（传 `nil` 或在 `WorkspaceConfig` 中设 `DisableBash: true` 可禁用） |
 | `ask_user` | 只读（交互） | 当 `harness.Config.Prompter` 非空时自动注册（交互式 TUI 默认启用），用于澄清歧义或确认高风险方案 |
 
 > 同一轮内如果模型发起的所有工具调用都是 `ReadOnly: true`，Axle 会自动**并发执行**（默认上限 8 并发）并按原顺序返回结果；只要包含任意非只读工具，则按顺序串行执行。
@@ -110,5 +110,5 @@ ag, _ := runtime.New(
 ## 5. 拦截器、权限与输出截断
 
 - **工具拦截器**：`runtime.WithToolInterceptors(mw)` 像 HTTP 中间件一样包裹工具执行，适合做审计日志、耗时统计、参数改写或错误包装。
-- **权限与审批**：`runtime.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `runtime.WithApprover(...)` 处理。默认策略 `runtime.DefaultPermissionPolicy` 会自动放行只读工具、对非只读工具要求审批；可通过 `permission.NewModePolicy(...)` 或声明式 `permission.NewRulePolicy(...)` 按需配置。
+- **权限与审批**：`runtime.WithPermissionPolicy(...)` 决定每次调用是放行（`Allow`）、拒绝（`Deny`）还是需要审批（`Ask`）；返回 `Ask` 时交由 `runtime.WithApprover(...)` 处理。完整配置方式与 `harness.Open` 用法见 [权限、审批与安全边界](./permissions.md)。
 - **输出截断**：`runtime.WithOutputTruncator(...)` 限制超长工具输出，防止撑爆上下文；默认 `runtime.DefaultOutputTruncator` 按 32KB 保留首尾截断。

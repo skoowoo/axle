@@ -166,7 +166,7 @@ func SaveAgshAllow(path, scopeKey string) error {
 	}
 	return agsh.MutateConfigFile(path, func(fc *agsh.FileConfig) {
 		if fc.Mode == "" {
-			fc.Mode = "safe"
+			fc.Mode = "ask"
 		}
 		if fc.Path.Root == "" {
 			fc.Path.Root = "."

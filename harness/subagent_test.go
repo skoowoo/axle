@@ -1,0 +1,456 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
+)
+
+type concurrentMockProvider struct {
+	mu   sync.Mutex
+	fn   func(call int, req runtime.ModelRequest) []runtime.ModelEvent
+	reqs []runtime.ModelRequest
+	n    int
+}
+
+func (p *concurrentMockProvider) ID() string { return "mock" }
+func (p *concurrentMockProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *concurrentMockProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.mu.Lock()
+	call := p.n
+	p.n++
+	p.reqs = append(p.reqs, req)
+	p.mu.Unlock()
+	return &scriptedStream{events: p.fn(call, req)}, nil
+}
+
+func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
+	hostRoot := t.TempDir()
+
+	// 1. Read-only directory and single read-only file.
+	roDir := filepath.Join(hostRoot, "docs")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	roDirFile := filepath.Join(roDir, "guide.md")
+	if err := os.WriteFile(roDirFile, []byte("READONLY_GUIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	roSingleFile := filepath.Join(hostRoot, "spec.md")
+	if err := os.WriteFile(roSingleFile, []byte("READONLY_SPEC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Copied directory (including .git which must be skipped) and copied single file.
+	copyDir := filepath.Join(hostRoot, "fixtures")
+	if err := os.MkdirAll(filepath.Join(copyDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copyDir, "data.txt"), []byte("ORIGINAL_DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copyDir, ".git", "config"), []byte("SECRET_GIT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	copyFile := filepath.Join(hostRoot, "input.json")
+	if err := os.WriteFile(copyFile, []byte(`{"v":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Unmounted host file (must NOT be readable by subagent).
+	secretHostFile := filepath.Join(hostRoot, "unmounted.txt")
+	if err := os.WriteFile(secretHostFile, []byte("TOP_SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedTmpDir string
+	subProv := &concurrentMockProvider{
+		fn: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+			switch call {
+			case 0:
+				// Extract the ephemeral workspace path from <subagent-workspace>.
+				for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
+					if idx := strings.Index(line, "Temporary scratch workspace"); idx >= 0 {
+						if colon := strings.LastIndex(line, ": "); colon >= 0 {
+							capturedTmpDir = strings.TrimSpace(line[colon+2:])
+						}
+					}
+				}
+				return []runtime.ModelEvent{
+					// Read attached read-only directory file and single file.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r1", Name: "read", Input: mustJSON(t, map[string]any{"path": roDirFile})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r2", Name: "read", Input: mustJSON(t, map[string]any{"path": roSingleFile})}},
+					// Read copied directory file, copied single file, and seeded in-memory file.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r3", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/data.txt"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r4", Name: "read", Input: mustJSON(t, map[string]any{"path": "input.json"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r5", Name: "read", Input: mustJSON(t, map[string]any{"path": "notes/checklist.md"})}},
+					// Attempt to read .git inside copied dir (must not exist) and unmounted host file (must be denied).
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r6", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/.git/config"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r7", Name: "read", Input: mustJSON(t, map[string]any{"path": secretHostFile})}},
+					// Attempt to write to read-only host path (must be denied) and write to scratch + copied file (must succeed).
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w1", Name: "write", Input: mustJSON(t, map[string]any{"path": roDirFile, "content": "HACKED"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w2", Name: "write", Input: mustJSON(t, map[string]any{"path": "fixtures/data.txt", "content": "MODIFIED_COPY"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w3", Name: "write", Input: mustJSON(t, map[string]any{"path": "scratch.txt", "content": "TEMP_OK"})}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, OutputTokens: 20}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			default:
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventTextDelta, Delta: "analysis complete"},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 150, OutputTokens: 25}},
+					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+				}
+			}
+		},
+	}
+
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:          "analyzer",
+		Description:   "Analyze attached docs and fixtures",
+		Provider:      subProv,
+		Model:         "mock/sub",
+		ReadOnlyPaths: []string{roDir},
+		CopyPaths:     []string{copyDir},
+		Files: map[string][]byte{
+			"notes/checklist.md": []byte("SEEDED_CHECKLIST"),
+		},
+		DisableBash: true, // test file-tool path with compiled agsh PolicyEngine (no bash)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.AddReadOnlyPaths(roSingleFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.AddCopyPaths(copyFile); err != nil {
+		t.Fatal(err)
+	}
+
+	if !sub.Spec().ReadOnly {
+		t.Fatalf("isolated subagent without mutating custom tools should be ReadOnly=true")
+	}
+
+	parentProv := &concurrentMockProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "sub-1", Name: "analyzer", Input: json.RawMessage(`{"task":"inspect everything"}`)}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 80, OutputTokens: 10}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "parent done"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 90, OutputTokens: 10}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	var mu sync.Mutex
+	var subEvents int
+	h, err := Open(context.Background(), Config{
+		Provider:         parentProv,
+		Model:            "mock/parent",
+		DisableWorkspace: true,
+		Tools:            []runtime.Tool{sub},
+		PermissionMode:   permission.ModeAsk, // parent must auto-allow isolated read-only subagent without prompting
+		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventSubAgent {
+				mu.Lock()
+				subEvents++
+				mu.Unlock()
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	res, err := h.RunText(context.Background(), "", "delegate analysis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Message.Text() != "parent done" {
+		t.Fatalf("unexpected parent output: %q", res.Message.Text())
+	}
+	// Parent: 90 + 100 = 190; Sub: 120 + 175 = 295 -> total 485.
+	if res.TotalUsage.Total() != 485 {
+		t.Fatalf("expected rolled-up usage 485, got %d", res.TotalUsage.Total())
+	}
+	if subEvents == 0 {
+		t.Fatalf("expected EventSubAgent events forwarded to parent sink")
+	}
+
+	// Verify tool results observed by the subagent on step 2.
+	toolResults := map[string]runtime.ToolResult{}
+	for _, m := range subProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				toolResults[b.ToolResult.ToolCallID] = *b.ToolResult
+			}
+		}
+	}
+	if r := toolResults["r1"]; r.IsError || !strings.Contains(r.Content, "READONLY_GUIDE") {
+		t.Fatalf("expected r1 to read roDir file, got %+v", r)
+	}
+	if r := toolResults["r2"]; r.IsError || !strings.Contains(r.Content, "READONLY_SPEC") {
+		t.Fatalf("expected r2 to read roSingleFile, got %+v", r)
+	}
+	if r := toolResults["r3"]; r.IsError || !strings.Contains(r.Content, "ORIGINAL_DATA") {
+		t.Fatalf("expected r3 to read copied dir file, got %+v", r)
+	}
+	if r := toolResults["r4"]; r.IsError || !strings.Contains(r.Content, `{"v":1}`) {
+		t.Fatalf("expected r4 to read copied single file, got %+v", r)
+	}
+	if r := toolResults["r5"]; r.IsError || !strings.Contains(r.Content, "SEEDED_CHECKLIST") {
+		t.Fatalf("expected r5 to read seeded file, got %+v", r)
+	}
+	if r := toolResults["r6"]; !r.IsError {
+		t.Fatalf("expected r6 (.git/config) to fail because .git is skipped on copy, got %+v", r)
+	}
+	if r := toolResults["r7"]; !r.IsError {
+		t.Fatalf("expected r7 (unmounted host file) to be denied, got %+v", r)
+	}
+	if r := toolResults["w1"]; !r.IsError {
+		t.Fatalf("expected w1 (write to read-only host path) to be denied, got %+v", r)
+	}
+	if r := toolResults["w2"]; r.IsError {
+		t.Fatalf("expected w2 (write to copied file in temp ws) to succeed, got %+v", r)
+	}
+	if r := toolResults["w3"]; r.IsError {
+		t.Fatalf("expected w3 (write scratch file in temp ws) to succeed, got %+v", r)
+	}
+
+	// Verify host originals are 100% untouched.
+	if b, err := os.ReadFile(roDirFile); err != nil || string(b) != "READONLY_GUIDE" {
+		t.Fatalf("roDirFile was modified: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(copyDir, "data.txt")); err != nil || string(b) != "ORIGINAL_DATA" {
+		t.Fatalf("original copyDir file was modified: %q err=%v", string(b), err)
+	}
+
+	// Verify the temporary workspace was automatically cleaned up after Execute returned.
+	if capturedTmpDir == "" {
+		t.Fatalf("failed to capture subagent temp workspace path from prompt")
+	}
+	if _, err := os.Stat(capturedTmpDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral subagent workspace %q to be removed after run, stat err=%v", capturedTmpDir, err)
+	}
+}
+
+func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
+	hostDir := t.TempDir()
+	unmounted := filepath.Join(hostDir, "private.txt")
+	if err := os.WriteFile(unmounted, []byte("PRIVATE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	subProv := &concurrentMockProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					// Safe command inside temp workspace -> must succeed autonomously without approval.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"echo scratch > out.txt && cat out.txt"}`)}},
+					// Destructive command (was Ask in DefaultAgshFileConfig) -> must be hard-denied, zero prompt.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b2", Name: "bash", Input: json.RawMessage(`{"command":"rm -rf ."}`)}},
+					// External publish (was Ask) -> must be hard-denied.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b3", Name: "bash", Input: json.RawMessage(`{"command":"git push origin main"}`)}},
+					// Shell input redirection reading unmounted host file -> denied by agsh PathGuard RestrictReads.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b4", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat < " + unmounted})}},
+					// Shell output redirection writing outside temp workspace -> denied by agsh PathGuard.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b5", Name: "bash", Input: mustJSON(t, map[string]any{"command": "echo hacked > " + unmounted})}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "checked"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:     "shell_worker",
+		Provider: subProv,
+		Model:    "mock/sub",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := sub.Execute(context.Background(), runtime.ToolCall{
+		ID:    "call-1",
+		Name:  "shell_worker",
+		Input: json.RawMessage(`{"task":"run checks"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected subagent error: %+v", res)
+	}
+
+	toolResults := map[string]runtime.ToolResult{}
+	for _, m := range subProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				toolResults[b.ToolResult.ToolCallID] = *b.ToolResult
+			}
+		}
+	}
+	if r := toolResults["b1"]; r.IsError || !strings.Contains(r.Content, "scratch") {
+		t.Fatalf("expected safe temp workspace bash to succeed, got %+v", r)
+	}
+	if r := toolResults["b2"]; !r.IsError {
+		t.Fatalf("expected destructive rm -rf to be hard-denied inside subagent, got %+v", r)
+	}
+	if r := toolResults["b3"]; !r.IsError {
+		t.Fatalf("expected git push to be hard-denied inside subagent, got %+v", r)
+	}
+	if r := toolResults["b4"]; !r.IsError && strings.Contains(r.Content, "PRIVATE") {
+		t.Fatalf("expected unmounted host file read to be blocked, got %+v", r)
+	}
+	if r := toolResults["b5"]; !r.IsError {
+		t.Fatalf("expected host file write redirection to be blocked, got %+v", r)
+	}
+	if b, err := os.ReadFile(unmounted); err != nil || string(b) != "PRIVATE" {
+		t.Fatalf("unmounted host file was modified: %q err=%v", string(b), err)
+	}
+}
+
+func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
+	var mu sync.Mutex
+	dirs := map[string]struct{}{}
+
+	subProv := &concurrentMockProvider{
+		fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
+			for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
+				if strings.Contains(line, "Temporary scratch workspace") {
+					if colon := strings.LastIndex(line, ": "); colon >= 0 {
+						d := strings.TrimSpace(line[colon+2:])
+						mu.Lock()
+						dirs[d] = struct{}{}
+						mu.Unlock()
+					}
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 50, OutputTokens: 10}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:        "worker",
+		Provider:    subProv,
+		Model:       "mock/sub",
+		DisableBash: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &concurrentMockProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "worker", Input: json.RawMessage(`{"task":"t1"}`)}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p2", Name: "worker", Input: json.RawMessage(`{"task":"t2"}`)}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "all done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	h, err := Open(context.Background(), Config{
+		Provider:         parentProv,
+		Model:            "mock/parent",
+		DisableWorkspace: true,
+		Tools:            []runtime.Tool{sub},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	res, err := h.RunText(context.Background(), "", "parallel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TotalUsage.Total() != 120 {
+		t.Fatalf("expected rolled-up usage 120 across 2 concurrent calls, got %d", res.TotalUsage.Total())
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 distinct temp workspaces, got %d: %v", len(dirs), dirs)
+	}
+	for d := range dirs {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatalf("temp workspace %q was not cleaned up", d)
+		}
+	}
+}
+
+func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
+	prov := &concurrentMockProvider{fn: func(int, runtime.ModelRequest) []runtime.ModelEvent { return nil }}
+
+	if _, err := NewSubAgentTool(SubAgentConfig{
+		Provider: prov,
+		Files:    map[string][]byte{"../escape.txt": []byte("nope")},
+	}); err == nil {
+		t.Fatalf("expected path traversal error for ../escape.txt")
+	}
+	if _, err := NewSubAgentTool(SubAgentConfig{
+		Provider: prov,
+		Files:    map[string][]byte{"/abs/file.txt": []byte("nope")},
+	}); err == nil {
+		t.Fatalf("expected absolute path error for /abs/file.txt")
+	}
+	if _, err := NewSubAgentTool(SubAgentConfig{
+		Provider: prov,
+		Network:  "bogus",
+	}); err == nil {
+		t.Fatalf("expected error for invalid network mode")
+	}
+
+	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeAsk))
+	dec, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected DenyOnAsk to convert Ask -> Deny, got %+v", dec)
+	}
+	decRO, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decRO.Action != runtime.PermissionAllow {
+		t.Fatalf("expected DenyOnAsk to preserve Allow, got %+v", decRO)
+	}
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

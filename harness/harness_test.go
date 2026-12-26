@@ -71,7 +71,7 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            cwd,
-		SkillSource:    staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}},
+		Skills:         []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}},
 		PermissionMode: permission.ModeBypass,
 	})
 	if err != nil {
@@ -155,7 +155,7 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            cwd,
-		SkillSource:    staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}},
+		Skills:         []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}},
 		PermissionMode: permission.ModeBypass,
 	})
 	if err != nil {
@@ -209,8 +209,10 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		Model:          "mock/test",
 		Cwd:            cwd,
 		PermissionMode: permission.ModeBypass,
-		WrapFS: func(fs workspace.FS) workspace.FS {
-			return denyFS{inner: fs, deny: secret}
+		Workspace: &WorkspaceConfig{
+			WrapFS: func(fs workspace.FS) workspace.FS {
+				return denyFS{inner: fs, deny: secret}
+			},
 		},
 	})
 	if err != nil {
@@ -264,14 +266,16 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Provider:              prov,
-		Model:                 "mock/test",
-		Cwd:                   cwd,
-		SkillSource:           staticSkills{{Name: "ext", Description: "ext", Path: skillPath}},
-		DisableProjectContext: true,
-		DisableBash:           true,
-		PermissionMode:        permission.ModeBypass,
-		AgentOptions:          []runtime.Option{runtime.WithMaxSteps(5)},
+		Provider:       prov,
+		Model:          "mock/test",
+		Cwd:            cwd,
+		Skills:         []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}},
+		PermissionMode: permission.ModeBypass,
+		Workspace: &WorkspaceConfig{
+			DisableProjectContext: true,
+			DisableBash:           true,
+		},
+		AgentOptions: []runtime.Option{runtime.WithMaxSteps(5)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -298,7 +302,7 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}
 }
 
-func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
+func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	prov := &scriptedProvider{next: func(int, runtime.ModelRequest) []runtime.ModelEvent {
 		return []runtime.ModelEvent{
 			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
@@ -306,49 +310,46 @@ func TestOpenDisableBuiltinsDoesNotAutoFillCwd(t *testing.T) {
 		}
 	}}
 
-	rt, err := Open(context.Background(), Config{
-		Provider:        prov,
-		Model:           "mock/test",
-		DisableBuiltins: true,
-		Instructions:    "Pure business agent.",
+	h, err := Open(context.Background(), Config{
+		Provider:         prov,
+		Model:            "mock/test",
+		DisableWorkspace: true,
+		Instructions:     "Pure business agent.",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer h.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist: true,
-	}); err != nil {
+	if h.Cwd() != "" {
+		t.Fatalf("expected empty Cwd with DisableWorkspace, got %q", h.Cwd())
+	}
+	if _, err := h.RunText(context.Background(), "", "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(prov.last.System.StaticPrefix, "<environment>") || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
-		t.Fatalf("DisableBuiltins without Cwd should not inject environment or discipline:\n%s", prov.last.System.StaticPrefix)
+		t.Fatalf("DisableWorkspace without Cwd should not inject environment or discipline:\n%s", prov.last.System.StaticPrefix)
 	}
 
-	// Explicitly passing Cwd still injects <environment> even when built-ins are disabled.
+	// Explicitly passing Cwd still injects <environment> even when workspace tools are disabled.
 	customCwd := t.TempDir()
-	rt2, err := Open(context.Background(), Config{
-		Provider:        prov,
-		Model:           "mock/test",
-		Cwd:             customCwd,
-		DisableBuiltins: true,
-		Instructions:    "Custom workspace agent.",
+	h2, err := Open(context.Background(), Config{
+		Provider:         prov,
+		Model:            "mock/test",
+		Cwd:              customCwd,
+		DisableWorkspace: true,
+		Instructions:     "Custom workspace agent.",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt2.Close()
+	defer h2.Close()
 
-	if _, err := rt2.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist: true,
-	}); err != nil {
+	if _, err := h2.RunText(context.Background(), "", "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(prov.last.System.StaticPrefix, customCwd) || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
-		t.Fatalf("explicit Cwd with DisableBuiltins should inject only environment:\n%s", prov.last.System.StaticPrefix)
+		t.Fatalf("explicit Cwd with DisableWorkspace should inject only environment:\n%s", prov.last.System.StaticPrefix)
 	}
 }
 
@@ -494,7 +495,7 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 		Provider:       prov,
 		Model:          "mock/test",
 		Cwd:            cwd,
-		PermissionMode: permission.ModeSafe,
+		PermissionMode: permission.ModeAsk,
 		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
 			approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
 			return true, nil
@@ -519,27 +520,36 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	}
 }
 
-func TestOpenDefaultPermissionDoesNotDoublePromptBash(t *testing.T) {
+func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *testing.T) {
 	cwd := t.TempDir()
 	var prompts int
 
 	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
-		if call == 0 {
-			input, _ := json.Marshal(map[string]string{"command": `touch single_prompt.txt`})
+		switch call {
+		case 0:
+			input, _ := json.Marshal(map[string]string{"command": `touch scratch.txt`})
 			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "sp1", Name: "bash", Input: input}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b1", Name: "bash", Input: input}},
 				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			}
-		}
-		return []runtime.ModelEvent{
-			{Type: runtime.ModelEventTextDelta, Delta: "done"},
-			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		case 1:
+			input, _ := json.Marshal(map[string]string{"command": `rm -rf scratch.txt`})
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b2", Name: "bash", Input: input}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		default:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
 		}
 	}}
 
-	// Permission omitted (empty) must still delegate bash approval to agsh
-	// rather than triggering both DefaultPermissionPolicy and agsh ModeSafe.
-	rt, err := Open(context.Background(), Config{
+	// When PermissionMode and Workspace.Shell are omitted, Open applies axle's unified
+	// 8/10 agsh baseline: normal workspace writes run autonomously, while destructive
+	// operations (rm -rf) prompt exactly once via the bridged Approver.
+	h, err := Open(context.Background(), Config{
 		Provider: prov,
 		Model:    "mock/test",
 		Cwd:      cwd,
@@ -551,16 +561,73 @@ func TestOpenDefaultPermissionDoesNotDoublePromptBash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer h.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
+	if _, err := h.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create and remove")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if prompts != 1 {
-		t.Fatalf("expected exactly 1 approval prompt with default Permission, got %d", prompts)
+		t.Fatalf("expected 0 prompts for touch and 1 prompt for rm -rf, got %d", prompts)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "scratch.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected scratch.txt removed after approval, stat err=%v", err)
+	}
+}
+
+func TestOpenEmptyCwdCreatesAndCleansUpIsolatedTempWorkspace(t *testing.T) {
+	procCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "w1",
+					Name:  "write",
+					Input: json.RawMessage(`{"path":"note.txt","content":"hello temp"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "written"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	h, err := Open(context.Background(), Config{
+		Provider: prov,
+		Model:    "mock/test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := h.Cwd()
+	if tmpDir == "" || tmpDir == procCwd {
+		t.Fatalf("expected isolated temp workspace distinct from process cwd %q, got %q", procCwd, tmpDir)
+	}
+	res, err := h.RunText(context.Background(), "s1", "write note")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Message.Text() != "written" {
+		t.Fatalf("unexpected text: %q", res.Message.Text())
+	}
+	data, err := os.ReadFile(filepath.Join(tmpDir, "note.txt"))
+	if err != nil || string(data) != "hello temp" {
+		t.Fatalf("expected note.txt inside temp workspace, got data=%q err=%v", string(data), err)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(tmpDir); !os.IsNotExist(err) {
+		t.Fatalf("expected temp workspace %q cleaned up after Close, stat err=%v", tmpDir, err)
 	}
 }
 
@@ -571,7 +638,9 @@ func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
 		Provider: &scriptedProvider{},
 		Model:    "mock/test",
 		Cwd:      cwd,
-		Shell:    &workspace.AgshConfig{FileConfig: &fc},
+		Workspace: &WorkspaceConfig{
+			Shell: &workspace.AgshConfig{FileConfig: &fc},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -588,11 +657,11 @@ func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
 	if got := eng.Mode().String(); got != "readonly" {
 		t.Fatalf("agsh mode = %q, want readonly", got)
 	}
-	if err := h.SetPermissionMode(permission.ModeSafe); err != nil {
+	if err := h.SetPermissionMode(permission.ModeAsk); err != nil {
 		t.Fatalf("SetPermissionMode(safe): %v", err)
 	}
-	if got := eng.Mode().String(); got != "safe" {
-		t.Fatalf("agsh mode = %q, want safe", got)
+	if got := eng.Mode().String(); got != "ask" {
+		t.Fatalf("agsh mode = %q, want ask", got)
 	}
 	if err := h.SetPermissionMode("invalid"); err == nil {
 		t.Fatal("expected invalid permission mode to fail")

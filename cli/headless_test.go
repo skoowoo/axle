@@ -56,11 +56,11 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	}
 
 	// 4. Explicit --shell-config overrides project and home.
-	if err := os.WriteFile(explicitCfg, []byte(`{"mode":"safe","command":{"allow":["git commit"]}}`), 0o600); err != nil {
+	if err := os.WriteFile(explicitCfg, []byte(`{"mode":"ask","command":{"allow":["git commit"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fc, label, loaded, err = resolveShellConfigWithHome(explicitCfg, ws, homeCfg)
-	if err != nil || fc.Mode != "safe" || loaded != explicitCfg {
+	if err != nil || fc.Mode != "ask" || loaded != explicitCfg {
 		t.Fatalf("expected explicit --shell-config override, got mode=%q loaded=%q err=%v", fc.Mode, loaded, err)
 	}
 

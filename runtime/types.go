@@ -241,9 +241,17 @@ const (
 	EventStatus       EventType = "status"
 	EventSteer        EventType = "steer"
 	EventSuspended    EventType = "suspended"
+	EventSubAgent     EventType = "subagent"
 	EventError        EventType = "error"
 	EventRunEnd       EventType = "run_end"
 )
+
+// SubAgentEvent wraps a child sub-agent event forwarded to the parent's EventSink.
+type SubAgentEvent struct {
+	Name       string `json:"name"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+	Event      Event  `json:"event"`
+}
 
 type Event struct {
 	Type          EventType      `json:"type"`
@@ -255,6 +263,7 @@ type Event struct {
 	ToolCall      *ToolCall      `json:"toolCall,omitempty"`
 	ToolResult    *ToolResult    `json:"toolResult,omitempty"`
 	PendingAction *PendingAction `json:"pending,omitempty"`
+	SubAgent      *SubAgentEvent `json:"subagent,omitempty"`
 	Usage         *Usage         `json:"usage,omitempty"`
 	DurationMs    int64          `json:"durationMs,omitempty"`
 	TTFTMs        int64          `json:"ttftMs,omitempty"`

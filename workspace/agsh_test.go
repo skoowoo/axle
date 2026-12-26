@@ -56,13 +56,13 @@ func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
 	}
 }
 
-func TestAgshExecModeSafeApprover(t *testing.T) {
+func TestAgshExecModeAskApprover(t *testing.T) {
 	ws := t.TempDir()
 	var asked [][]string
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeSafe,
+		Mode:       agsh.ModeAsk,
 		ModeSet:    true,
 		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
 			asked = append(asked, append([]string(nil), req.Argv...))
@@ -159,7 +159,7 @@ func TestAgshExecPreflightBatchApproval(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeSafe,
+		Mode:       agsh.ModeAsk,
 		ModeSet:    true,
 		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
 			calls = append(calls, req)
@@ -189,7 +189,7 @@ func TestAgshExecPreflightBatchApproval(t *testing.T) {
 	ws2 := t.TempDir()
 	execDeny, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws2,
-		Mode:       agsh.ModeSafe,
+		Mode:       agsh.ModeAsk,
 		ModeSet:    true,
 		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
 			return false, &agsh.RejectionError{Reason: "do not split"}

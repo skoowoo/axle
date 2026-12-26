@@ -191,10 +191,11 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			if !isOneShot {
+				jsonl, _ := rt.Store.(*session.JSONLStore)
 				return tui.Run(tui.Config{
 					Agent:          rt.Agent,
 					Router:         rt.Router,
-					Store:          rt.JSONLStore(),
+					Store:          jsonl,
 					MCP:            rt.MCP,
 					Bridge:         bridge,
 					Cwd:            resolvedCwd,
@@ -361,7 +362,7 @@ func newACPCmd() *cobra.Command {
 				if sc.RegisterModeSetter != nil {
 					sc.RegisterModeSetter(rt.SetPermissionMode)
 				}
-				return rt.Agent, rt.Close, nil
+				return rt.Agent, func() { _ = rt.Close() }, nil
 			}
 			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
 			if store, err := axlecfg.OpenSessionStore(cfg); err == nil {

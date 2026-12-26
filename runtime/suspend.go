@@ -337,13 +337,16 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		projectCtx = e.projectContext.Load(ctx, e.cwd)
 	}
 
-	e.emit(Event{Type: EventRunStart, SessionID: in.SessionID, Status: "resuming", Meta: meta})
+	e.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Status: "resuming", Meta: meta})
 	sq := e.registerActiveRun(in.SessionID)
 	defer e.unregisterActiveRun(in.SessionID, sq)
 
+	usageAcc := newUsageAccumulator(e.maxTotalTokens)
+	var resumedUsage Usage
+
 	tools, err := e.resolveTools(ctx, 1, in.SessionID, len(runSkills) > 0, HasCompactedOrPrunedHistory(records), meta)
 	if err != nil {
-		return e.failRun(in.SessionID, 0, Usage{}, 0, started, err)
+		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
 	}
 	toolMap := make(map[string]Tool, len(tools))
 	for _, t := range tools {
@@ -367,11 +370,11 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 			CreatedAt:   time.Now(),
 		})
 		if rerr != nil {
-			return e.failRun(in.SessionID, 0, Usage{}, 0, started, rerr)
+			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, rerr)
 		}
 		allCompleted := append([]ToolResult(nil), completedList...)
 		allCompleted = append(allCompleted, sig.Completed...)
-		return e.persistSuspend(ctx, e.sessions, in.SessionID, 0, started, Message{}, Usage{}, Usage{}, records, suspendPersistInput{
+		return e.persistSuspend(ctx, e.sessions, in.SessionID, 0, started, Message{}, resumedUsage, Usage{}, records, suspendPersistInput{
 			Kind:           sig.Kind,
 			Call:           sig.Call,
 			Err:            sig.Err,
@@ -399,7 +402,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		if resolved.Name == "" {
 			resolved.Name = cp.Action.ToolCall.Name
 		}
-		e.emit(Event{
+		e.emit(ctx, Event{
 			Type:       EventToolEnd,
 			SessionID:  in.SessionID,
 			ToolResult: &resolved,
@@ -415,7 +418,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 			Content:    reason,
 			IsError:    true,
 		}
-		e.emit(Event{
+		e.emit(ctx, Event{
 			Type:       EventToolEnd,
 			SessionID:  in.SessionID,
 			ToolResult: &resolved,
@@ -423,7 +426,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	default:
 		// Approved: run the tool directly (permission already granted).
 		var execErr error
-		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, 0, toolMap, cp.Action.ToolCall)
+		usageAcc.setParentUsage(resumedUsage)
+		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, 0, toolMap, cp.Action.ToolCall, usageAcc)
+		resumedUsage.Add(usageAcc.drainSubUsage())
 		if execErr != nil {
 			var isusp *internalSuspend
 			if errors.As(execErr, &isusp) {
@@ -437,7 +442,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 					OriginalOrder: cp.OriginalOrder,
 				})
 			}
-			return e.failRun(in.SessionID, 0, Usage{}, 0, started, execErr)
+			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, execErr)
 		}
 	}
 	completedMap[resolved.ToolCallID] = resolved
@@ -445,7 +450,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 
 	// 2. Run any remaining tool calls from the same batch.
 	if len(cp.RemainingCalls) > 0 {
-		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, 0, toolMap, cp.RemainingCalls, sq)
+		usageAcc.setParentUsage(resumedUsage)
+		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, 0, toolMap, cp.RemainingCalls, sq, usageAcc)
+		resumedUsage.Add(usageAcc.drainSubUsage())
 		if suspSig != nil {
 			return reSuspend(suspSig)
 		}
@@ -475,7 +482,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 				Message:   &toolMsg,
 				CreatedAt: time.Now(),
 			})
-			return e.failRun(in.SessionID, 0, Usage{}, 0, started, remErr)
+			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, remErr)
 		}
 	}
 
@@ -487,7 +494,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		CreatedAt:   time.Now(),
 	})
 	if err != nil {
-		return e.failRun(in.SessionID, 0, Usage{}, 0, started, err)
+		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
 	}
 	toolMsg := Message{
 		ID:        uuid.NewString(),
@@ -502,7 +509,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		CreatedAt: time.Now(),
 	})
 	if err != nil {
-		return e.failRun(in.SessionID, 0, Usage{}, 0, started, err)
+		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
 	}
 
 	// 4. Continue the shared agent loop!
@@ -519,6 +526,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		meta:           meta,
 		records:        records,
 		userRecID:      cp.KeepFrom,
+		totalUsage:     resumedUsage,
 		sq:             sq,
 	})
 }
@@ -578,16 +586,16 @@ func (e *Agent) persistSuspend(
 		Suspend:   &cp,
 		CreatedAt: time.Now(),
 	}); err != nil {
-		return e.failRun(sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+		return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 	}
-	e.emit(Event{
+	e.emit(ctx, Event{
 		Type:          EventSuspended,
 		SessionID:     sessionID,
 		Step:          steps,
 		PendingAction: &action,
 		StopReason:    "suspended",
 	})
-	e.emit(Event{
+	e.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  sessionID,
 		Step:       steps,

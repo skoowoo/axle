@@ -58,6 +58,7 @@ func (t *AskUserTool) Spec() runtime.ToolSpec {
 		Name:        "ask_user",
 		Description: "Ask the user a brief clarifying question with optional choices before taking ambiguous, high-impact, or irreversible actions (e.g. splitting commits, destructive git operations, or choosing between approaches).",
 		ReadOnly:    true,
+		Meta:        map[string]any{runtime.MetaKeyInteractive: true},
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {

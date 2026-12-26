@@ -52,7 +52,7 @@ cp agsh/config.example.json ~/.config/agsh/config.json
 
 ```json
 {
-  "mode": "safe",
+  "mode": "ask",
   "timeout": "2m",
   "command": {
     "allow": [
@@ -256,7 +256,7 @@ func main() {
 
 	// 2. 统一配置 Command 与 Path 防护（均支持运行时热更新，Path 规则自动透传至 OS 沙箱）
 	eng := agsh.NewEngine(agsh.PolicyConfig{
-		Mode:       agsh.ModeSafe,
+		Mode:       agsh.ModeAsk,
 		Classifier: cls,
 		PathGuard:  agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws}),
 	}).
@@ -351,7 +351,7 @@ func main() {
 | 模式 | 只读命令 | 变更/未分类命令 | 文件写 | 典型场景 |
 | --- | --- | --- | --- | --- |
 | `ModeReadOnly` | 允许 | 拒绝 | 拒绝 | 只读探测、代码理解 |
-| `ModeSafe` | 允许 | `Ask` | `Ask` | 交互式 Agent（默认） |
+| `ModeAsk` | 允许 | `Ask` | `Ask` | 交互式 Agent（默认） |
 | `ModeAllowlist` | 拒绝 | 拒绝 | 拒绝 | 仅允许显式 `Allow` 规则 |
 | `ModeBypass` | 允许 | 允许 | 允许 | 受信任自动化（仍受显式 `Deny` 与 `PathGuard` 兜底） |
 

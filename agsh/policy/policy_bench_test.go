@@ -3,7 +3,7 @@ package policy
 import "testing"
 
 func BenchmarkEvalCommandReadOnly(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeSafe})
+	eng := NewEngine(Config{Mode: ModeAsk})
 	req := CommandRequest{Argv: []string{"git", "log", "-n", "10", "--oneline"}, Cwd: "/tmp"}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -17,7 +17,7 @@ func BenchmarkEvalCommandReadOnly(b *testing.B) {
 
 func BenchmarkEvalCommandWithRules(b *testing.B) {
 	eng := NewEngine(Config{
-		Mode: ModeSafe,
+		Mode: ModeAsk,
 		Rules: []Rule{
 			{Action: Deny, Prefix: "git push"},
 			{Action: Deny, Prefix: "rm -rf"},
@@ -37,7 +37,7 @@ func BenchmarkEvalCommandWithRules(b *testing.B) {
 }
 
 func BenchmarkExplainFastPath(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeSafe})
+	eng := NewEngine(Config{Mode: ModeAsk})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -49,7 +49,7 @@ func BenchmarkExplainFastPath(b *testing.B) {
 }
 
 func BenchmarkExplainFullAST(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeSafe})
+	eng := NewEngine(Config{Mode: ModeAsk})
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

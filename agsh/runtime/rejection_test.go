@@ -12,7 +12,7 @@ func TestUserRejectionReasonNotMaskedByCategory(t *testing.T) {
 	ws := t.TempDir()
 	sh, err := New(Config{
 		Dir:      ws,
-		Policy:   policy.NewEngine(policy.Config{Mode: policy.ModeSafe, PathGuard: policy.NewPathGuard(policy.PathGuardConfig{Root: ws})}),
+		Policy:   policy.NewEngine(policy.Config{Mode: policy.ModeAsk, PathGuard: policy.NewPathGuard(policy.PathGuardConfig{Root: ws})}),
 		Approver: DenyApprover{},
 	})
 	if err != nil {
@@ -33,7 +33,7 @@ func TestUserRejectionReasonNotMaskedByCategory(t *testing.T) {
 
 	shFeedback, err := New(Config{
 		Dir:    ws,
-		Policy: policy.NewEngine(policy.Config{Mode: policy.ModeSafe, PathGuard: policy.NewPathGuard(policy.PathGuardConfig{Root: ws})}),
+		Policy: policy.NewEngine(policy.Config{Mode: policy.ModeAsk, PathGuard: policy.NewPathGuard(policy.PathGuardConfig{Root: ws})}),
 		Approver: ApproverFunc(func(context.Context, ApprovalRequest) (bool, error) {
 			return false, &RejectionError{Reason: "keep it as one commit"}
 		}),

@@ -1,3 +1,6 @@
+// Package permission adapts axle's runtime.PermissionPolicy interface to
+// simple permission modes (ask / readonly / bypass) and to agsh.PolicyEngine
+// (the single source of truth for workspace path and shell command rules).
 package permission
 
 import (
@@ -14,50 +17,25 @@ type Mode string
 
 const (
 	ModeBypass   Mode = "bypass"
-	ModeSafe     Mode = "safe"
+	ModeAsk      Mode = "ask"
 	ModeReadOnly Mode = "readonly"
 )
 
-var readOnlyTools = map[string]bool{
-	"read":               true,
-	"glob":               true,
-	"grep":               true,
-	"ask_user":           true,
-	"load_skill":         true,
-	"recall_history":     true,
-	"mcp_list_resources": true,
-	"mcp_read_resource":  true,
-	"mcp_list_prompts":   true,
-	"mcp_get_prompt":     true,
-}
-
 var (
 	agshReadOnlyEngine = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeReadOnly})
-	agshSafeEngine     = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeSafe})
+	agshAskEngine      = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeAsk})
 )
 
-type modePolicy struct {
-	mode          Mode
-	delegateShell bool
-}
-
-// NewModePolicy builds a mode-based PermissionPolicy. For bash calls evaluated before
-// execution (e.g. Suspend/Resume or standalone policy tests), it delegates
-// command analysis to agsh/policy.Explain.
+// NewModePolicy builds a mode-based PermissionPolicy for non-agsh hosts,
+// custom executors, or asynchronous Suspend/Resume pre-checks. For bash calls,
+// it delegates static command analysis to agsh.Explain.
 func NewModePolicy(mode Mode) runtime.PermissionPolicy {
 	return modePolicy{mode: mode}
 }
 
-// NewModePolicyWithAgshShell builds a mode-based PermissionPolicy for non-shell tools
-// while allowing "bash" calls straight through to the agsh runtime, where agsh
-// performs post-expansion policy evaluation and invokes the bridged Approver.
-func NewModePolicyWithAgshShell(mode Mode) runtime.PermissionPolicy {
-	return modePolicy{mode: mode, delegateShell: true}
-}
-
 // NewAgshPolicy builds a unified PermissionPolicy backed directly by an agsh.PolicyEngine
 // so built-in file tools (read/glob/grep/edit/write) and bash share the exact same
-// PathGuard and policy boundaries defined in agsh.FileConfig.
+// PathGuard and policy boundaries defined by agsh.
 func NewAgshPolicy(eng agsh.PolicyEngine, cwd string) runtime.PermissionPolicy {
 	absCwd := strings.TrimSpace(cwd)
 	if absCwd != "" {
@@ -66,6 +44,29 @@ func NewAgshPolicy(eng agsh.PolicyEngine, cwd string) runtime.PermissionPolicy {
 		}
 	}
 	return agshPolicy{eng: eng, cwd: absCwd}
+}
+
+// DenyOnAsk wraps base so any PermissionAsk verdict is converted to PermissionDeny.
+// It guarantees non-interactive execution (such as autonomous sub-agents) never
+// prompts for human approval or suspends waiting for confirmation.
+func DenyOnAsk(base runtime.PermissionPolicy) runtime.PermissionPolicy {
+	return runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		if base == nil {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "no permission policy configured"}, nil
+		}
+		dec, err := base.Evaluate(ctx, call, spec)
+		if err != nil {
+			return dec, err
+		}
+		if dec.Action == runtime.PermissionAsk {
+			reason := strings.TrimSpace(dec.Reason)
+			if reason == "" {
+				reason = "interactive approval is disabled"
+			}
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: reason}, nil
+		}
+		return dec, nil
+	})
 }
 
 type agshPolicy struct {
@@ -77,10 +78,10 @@ func (p agshPolicy) mode() agsh.Mode {
 	if m, ok := p.eng.(interface{ Mode() agsh.Mode }); ok {
 		return m.Mode()
 	}
-	return agsh.ModeSafe
+	return agsh.ModeAsk
 }
 
-func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+func (p agshPolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	if call.Name == "ask_user" {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
@@ -89,7 +90,7 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if p.eng == nil {
-		return modePolicy{mode: ModeSafe, delegateShell: true}.Evaluate(context.Background(), call, spec)
+		return modePolicy{mode: ModeAsk}.Evaluate(ctx, call, spec)
 	}
 
 	switch call.Name {
@@ -112,7 +113,7 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 		return verdictFromAgsh(dec), nil
 	}
 
-	if spec.ReadOnly || readOnlyTools[call.Name] {
+	if spec.ReadOnly || knownReadOnlyTools[call.Name] {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if p.mode() == agsh.ModeReadOnly {
@@ -120,6 +121,29 @@ func (p agshPolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runt
 	}
 	if p.mode() == agsh.ModeBypass {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	}
+	if isDestructiveSpec(spec) {
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+	}
+	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+}
+
+type modePolicy struct {
+	mode Mode
+}
+
+func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+	if m.mode == ModeBypass {
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	}
+	if spec.ReadOnly || knownReadOnlyTools[call.Name] {
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	}
+	if call.Name == "bash" {
+		return evaluateBashViaAgsh(m.mode, call.Input), nil
+	}
+	if m.mode == ModeReadOnly {
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
 	}
 	if isDestructiveSpec(spec) {
 		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
@@ -153,26 +177,17 @@ func resolvePolicyPath(cwd, target string) string {
 	return filepath.Clean(filepath.Join(cwd, target))
 }
 
-func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-	if m.mode == ModeBypass {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+func extractPathArg(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
 	}
-	if spec.ReadOnly || readOnlyTools[call.Name] {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	var payload struct {
+		Path string `json:"path"`
 	}
-	if call.Name == "bash" {
-		if m.delegateShell {
-			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-		}
-		return evaluateBashViaAgsh(m.mode, call.Input), nil
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
 	}
-	if m.mode == ModeReadOnly {
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
-	}
-	if isDestructiveSpec(spec) {
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-	}
-	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+	return payload.Path
 }
 
 func isDestructiveSpec(spec runtime.ToolSpec) bool {
@@ -192,7 +207,7 @@ func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionDecis
 		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for bash command"}
 	}
 
-	eng := agshSafeEngine
+	eng := agshAskEngine
 	if mode == ModeReadOnly {
 		eng = agshReadOnlyEngine
 	}
@@ -229,129 +244,4 @@ func firstReason(exp agsh.Explanation, fallback string) string {
 		}
 	}
 	return fallback
-}
-
-// ExtractBashCommand extracts the "command" string argument from a bash tool JSON payload.
-func ExtractBashCommand(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var payload struct {
-		Command string `json:"command"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return ""
-	}
-	return payload.Command
-}
-
-// BashApprovalScopeFromInput delegates to agsh/policy to derive a narrow
-// session-approval scope (e.g. "bash:go test") for TUI approval bars.
-func BashApprovalScopeFromInput(raw json.RawMessage) (key, label string, ok bool) {
-	keys, labels, allScoped := BashApprovalScopesFromInput(raw)
-	if !allScoped || len(keys) != 1 {
-		return "", "", false
-	}
-	return keys[0], labels[0], true
-}
-
-// BashApprovalScopesFromInput returns all distinct safe session/global approval
-// scopes required by a static bash command or chain (e.g. `go build && go test`
-// yields ["bash:go build", "bash:go test"]). Returns ok=false if the command has
-// syntax errors, dynamic code, write redirections, or any unscoped/destructive command.
-func BashApprovalScopesFromInput(raw json.RawMessage) (keys, labels []string, ok bool) {
-	cmd := strings.TrimSpace(ExtractBashCommand(raw))
-	if cmd == "" {
-		return nil, nil, false
-	}
-	exp := agsh.Explain(agshSafeEngine, cmd, "")
-	if exp.ParseError != "" || exp.HasDynamicCode || len(exp.Commands) == 0 {
-		return nil, nil, false
-	}
-	for _, r := range exp.Redirects {
-		if r.Write {
-			return nil, nil, false
-		}
-	}
-	seen := map[string]bool{}
-	for _, c := range exp.Commands {
-		if c.Decision.Category == agsh.CategoryReadOnly {
-			continue
-		}
-		if c.Decision.Category == agsh.CategoryDestructive {
-			return nil, nil, false
-		}
-		s := agsh.ApprovalScope(c.Argv)
-		if s == "" {
-			return nil, nil, false
-		}
-		k := "bash:" + s
-		if !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
-			labels = append(labels, s)
-		}
-	}
-	if len(keys) == 0 {
-		return nil, nil, false
-	}
-	return keys, labels, true
-}
-
-// IsDangerousToolCall reports whether a tool call involves destructive or high-risk
-// operations (such as rm, git reset --hard, git restore, git push --force, or MCP
-// tools annotated with destructiveHint=true).
-func IsDangerousToolCall(call runtime.ToolCall) bool {
-	if call.Meta != nil {
-		if d, ok := call.Meta["destructiveHint"].(bool); ok && d {
-			return true
-		}
-	}
-	if call.Name != "bash" {
-		return false
-	}
-	cmd := strings.TrimSpace(ExtractBashCommand(call.Input))
-	if cmd == "" {
-		return false
-	}
-	exp := agsh.Explain(agshSafeEngine, cmd, "")
-	if exp.ParseError != "" {
-		return false
-	}
-	for _, c := range exp.Commands {
-		if c.Decision.Category == agsh.CategoryDestructive {
-			return true
-		}
-	}
-	return false
-}
-
-// IsReadOnlyToolCall reports whether a tool call is purely read-only using the
-// built-in command classifier.
-func IsReadOnlyToolCall(name string, raw json.RawMessage) bool {
-	return IsReadOnlyToolCallWithEngine(nil, name, raw)
-}
-
-// IsReadOnlyToolCallWithEngine reports whether a tool call is purely read-only
-// (safe to group in TUI/headless exploration summaries), honoring any custom
-// command.classify entries configured on pol's agsh engine.
-func IsReadOnlyToolCallWithEngine(pol agsh.PolicyEngine, name string, raw json.RawMessage) bool {
-	if readOnlyTools[name] && name != "ask_user" {
-		return true
-	}
-	if name != "bash" {
-		return false
-	}
-	cmd := strings.TrimSpace(ExtractBashCommand(raw))
-	if cmd == "" {
-		return false
-	}
-	roEng := agshReadOnlyEngine
-	if eng, ok := pol.(*agsh.DefaultEngine); ok && eng != nil {
-		if cls := eng.Classifier(); cls != nil {
-			roEng = agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeReadOnly, Classifier: cls})
-		}
-	}
-	exp := agsh.Explain(roEng, cmd, "")
-	return exp.ParseError == "" && len(exp.Commands) > 0 && exp.Overall == agsh.Allow
 }

@@ -43,7 +43,7 @@ func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool
 			},
 			"required": ["task"]
 		}`),
-		Meta: map[string]any{"subagent": true},
+		Meta: map[string]any{runtime.MetaKeySubAgent: true},
 	}
 	return &subAgentTool{spec: spec, sub: sub}, nil
 }
@@ -51,6 +51,14 @@ func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool
 func (t *subAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
 func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+	if runtime.InSubAgent(ctx) {
+		return runtime.ToolResult{
+			ToolCallID: call.ID,
+			Name:       t.spec.Name,
+			Content:    "nested sub-agents are not allowed",
+			IsError:    true,
+		}, nil
+	}
 	var in struct {
 		Task    string `json:"task"`
 		Context string `json:"context"`
@@ -68,7 +76,8 @@ func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		prompt = fmt.Sprintf("Context:\n%s\n\nTask:\n%s", c, task)
 	}
 
-	res, err := t.sub.Run(ctx, runtime.RunInput{
+	subCtx := runtime.WithSubAgentContext(ctx, t.spec.Name, call.ID)
+	res, err := t.sub.Run(subCtx, runtime.RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 		NoPersist: true,
 	})

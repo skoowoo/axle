@@ -302,6 +302,33 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 		}
 		lines = append(lines, line)
 		return strings.Join(lines, "\n")
+	case runtime.EventSubAgent:
+		if ev.SubAgent == nil {
+			return ""
+		}
+		sub := ev.SubAgent
+		switch sub.Event.Type {
+		case runtime.EventToolStart:
+			if sub.Event.ToolCall != nil {
+				detail := sub.Event.ToolCall.Name
+				if sum := formatToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, ""); sum != "" {
+					detail += " " + truncateDisplay(sum, 32)
+				}
+				if at, ok := r.activeTools[sub.ToolCallID]; ok {
+					at.Summary = detail
+					r.activeTools[sub.ToolCallID] = at
+				} else {
+					r.statusText = fmt.Sprintf("%s · %s", sub.Name, detail)
+				}
+			}
+		case runtime.EventStepStart:
+			if sub.ToolCallID != "" {
+				if at, ok := r.activeTools[sub.ToolCallID]; ok && at.Summary == "" {
+					at.Summary = fmt.Sprintf("step %d…", sub.Event.Step)
+					r.activeTools[sub.ToolCallID] = at
+				}
+			}
+		}
 	case runtime.EventCompactStart:
 		r.statusText = "Compacting context…"
 		return th.Warning.Render("  ✦ compacting context: " + ev.Status)

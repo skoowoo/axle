@@ -60,7 +60,7 @@ type (
 
 const (
 	ModeReadOnly  = policy.ModeReadOnly
-	ModeSafe      = policy.ModeSafe
+	ModeAsk       = policy.ModeAsk
 	ModeAllowlist = policy.ModeAllowlist
 	ModeBypass    = policy.ModeBypass
 )

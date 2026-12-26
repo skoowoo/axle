@@ -137,6 +137,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modelsLoadedMsg:
 		if msg.Err == nil && len(msg.Models) > 0 {
 			a.cachedModels = msg.Models
+			if a.cfg.Agent != nil && a.cfg.Model != "" {
+				for _, m := range msg.Models {
+					if m.ID == a.cfg.Model && m.ContextWindow > 0 {
+						a.cfg.Agent.SetContextWindow(m.ContextWindow)
+						break
+					}
+				}
+			}
 		}
 		if msg.Open {
 			return a, a.openModelPicker()

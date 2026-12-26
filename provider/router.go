@@ -435,26 +435,39 @@ func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map
 }
 
 // LookupPresetModel resolves static model metadata without making any network requests.
+// If the target provider has no explicit preset for the model (e.g. a compat gateway serving
+// "deepseek-flash"), it falls back to known built-in presets matched by bare model ID.
 func (r *Router) LookupPresetModel(spec string) (runtime.ModelInfo, bool) {
 	p, modelID, err := r.Resolve(spec)
-	if err != nil {
-		return runtime.ModelInfo{}, false
-	}
-	pl, ok := p.(presetLister)
-	if !ok {
-		return runtime.ModelInfo{}, false
-	}
-	provID := p.ID()
-	for _, m := range pl.PresetModels() {
-		id := m.ID
-		if !strings.Contains(id, "/") {
-			id = provID + "/" + id
+	if err == nil {
+		provID := p.ID()
+		if pl, ok := p.(presetLister); ok {
+			for _, m := range pl.PresetModels() {
+				id := m.ID
+				if !strings.Contains(id, "/") {
+					id = provID + "/" + id
+				}
+				if m.ID == modelID || id == spec || id == provID+"/"+modelID {
+					m.ID = id
+					m.Provider = provID
+					return m, true
+				}
+			}
 		}
-		if m.ID == modelID || id == spec || id == provID+"/"+modelID {
-			m.ID = id
+		if m, ok := lookupKnownPresetModel(modelID); ok {
+			m.ID = provID + "/" + modelID
 			m.Provider = provID
 			return m, true
 		}
+		return runtime.ModelInfo{}, false
+	}
+	// Provider not registered in this Router; still allow static metadata lookup by bare ID.
+	if m, ok := lookupKnownPresetModel(spec); ok {
+		if prov, bare, hasSlash := strings.Cut(strings.TrimSpace(spec), "/"); hasSlash && prov != "" && bare != "" {
+			m.Provider = prov
+			m.ID = prov + "/" + bare
+		}
+		return m, true
 	}
 	return runtime.ModelInfo{}, false
 }

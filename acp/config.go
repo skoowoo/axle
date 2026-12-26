@@ -35,7 +35,7 @@ func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, i
 			}
 		case "mode", "permissionMode":
 			switch permission.Mode(value) {
-			case permission.ModeBypass, permission.ModeSafe, permission.ModeReadOnly:
+			case permission.ModeBypass, permission.ModeAsk, permission.ModeReadOnly:
 				cfg.PermissionMode = permission.Mode(value)
 			case "":
 			default:
@@ -66,7 +66,7 @@ func configValue(opt configOptionIn) string {
 func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[string]any {
 	mode := cfg.PermissionMode
 	if mode == "" {
-		mode = permission.ModeSafe
+		mode = permission.ModeAsk
 	}
 	reasoning := string(cfg.Reasoning)
 	if reasoning == "" {
@@ -74,7 +74,7 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 	}
 	opts := []map[string]any{
 		selectOption("mode", "Permission mode", "mode", string(mode), [][2]string{
-			{string(permission.ModeSafe), "Safe"},
+			{string(permission.ModeAsk), "Ask"},
 			{string(permission.ModeReadOnly), "Read-only"},
 			{string(permission.ModeBypass), "Bypass"},
 		}),

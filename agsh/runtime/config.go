@@ -70,11 +70,11 @@ type Config struct {
 
 	// Policy evaluates commands and shell-level file accesses (and carries PathGuard
 	// for workspace root and path allow/ask/deny rules).
-	// If nil, defaults to policy.ModeSafe with a PathGuard anchored at Dir.
+	// If nil, defaults to policy.ModeAsk with a PathGuard anchored at Dir.
 	Policy policy.Engine
 	// Approver handles policy.Ask verdicts at runtime. Defaults to DenyApprover.
 	Approver Approver
-	// BatchApproval enables pre-flight batch approval in ModeSafe for static scripts
+	// BatchApproval enables pre-flight batch approval in ModeAsk for static scripts
 	// containing multiple Ask operations, preventing partial side effects on rejection.
 	BatchApproval bool
 	// Env controls environment inheritance, overrides, and child-process filtering.

@@ -124,6 +124,9 @@ type PromptMessage struct {
 
 // ConnectOptions configures MCP Manager fault isolation, progress, and resource/prompt exposure.
 type ConnectOptions struct {
+	// ClientVersion optionally sets the MCP client version reported during initialize
+	// when Connect is called with an empty version string.
+	ClientVersion string
 	// BestEffort isolates single-server connection failures so remaining servers still work.
 	// Inspect failed servers via Manager.Statuses().
 	BestEffort bool
@@ -175,6 +178,9 @@ func Connect(ctx context.Context, version string, configs []ServerConfig, opts .
 	var o ConnectOptions
 	if len(opts) > 0 {
 		o = opts[0]
+	}
+	if strings.TrimSpace(version) == "" {
+		version = strings.TrimSpace(o.ClientVersion)
 	}
 	m := NewManager(o)
 	if len(configs) == 0 {

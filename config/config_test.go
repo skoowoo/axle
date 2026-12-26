@@ -31,7 +31,7 @@ func TestSaveAgshAllowRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFile: %v", err)
 	}
-	if fc.Mode != "safe" || fc.Path.Root != "." {
+	if fc.Mode != "ask" || fc.Path.Root != "." {
 		t.Fatalf("unexpected defaults: mode=%q root=%q", fc.Mode, fc.Path.Root)
 	}
 	if len(fc.Command.Allow) != 2 || fc.Command.Allow[0] != "go build" || fc.Command.Allow[1] != "go test" {

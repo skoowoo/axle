@@ -823,3 +823,52 @@ func TestRouterListModelsReportSurfacesErrorsWithPresetFallback(t *testing.T) {
 		t.Fatalf("ListModels = %d, %v", len(fallbackOnly), lerr)
 	}
 }
+
+func TestPresetContextWindowsAndCompatFallback(t *testing.T) {
+	r := provider.BuildRouter(provider.RouterConfig{
+		OpenAI:     provider.EndpointConfig{APIKey: "k1"},
+		OpenCodeGo: provider.EndpointConfig{APIKey: "k2"},
+		Compat:     provider.EndpointConfig{BaseURL: "https://gw.test/v1"},
+	})
+
+	cases := []struct {
+		spec string
+		want int
+	}{
+		{"openai/gpt-5", 400_000},
+		{"openai/gpt-5-mini", 400_000},
+		{"opencode-go/minimax-m3", 1_000_000},
+		{"compat/deepseek-flash", 1_000_000},
+		{"deepseek/deepseek-flash", 1_000_000}, // unregistered provider still falls back statically
+	}
+	for _, tc := range cases {
+		info, ok := r.LookupPresetModel(tc.spec)
+		if !ok || info.ContextWindow != tc.want {
+			t.Fatalf("LookupPresetModel(%q) = %+v (ok=%v), want ContextWindow=%d", tc.spec, info, ok, tc.want)
+		}
+	}
+}
+
+func TestOpenAICodecDecodeListModelsParsesContextWindow(t *testing.T) {
+	body := []byte(`{"data":[
+		{"id":"m1","context_length":1000000},
+		{"id":"m2","context_window":400000},
+		{"id":"m3","max_model_len":262144},
+		{"id":"m4","limit":{"context":512000}}
+	]}`)
+	models, err := (provider.OpenAICodec{}).DecodeListModels(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"m1": 1_000_000,
+		"m2": 400_000,
+		"m3": 262_144,
+		"m4": 512_000,
+	}
+	for _, m := range models {
+		if m.ContextWindow != want[m.ID] {
+			t.Fatalf("model %s ContextWindow = %d, want %d", m.ID, m.ContextWindow, want[m.ID])
+		}
+	}
+}

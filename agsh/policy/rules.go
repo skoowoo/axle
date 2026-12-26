@@ -353,7 +353,7 @@ func (e *DefaultEngine) EvalCommand(req CommandRequest) Decision {
 		}
 		return Decision{Action: Deny, Category: cat, Reason: "readonly mode blocks " + catReason}
 
-	case ModeSafe:
+	case ModeAsk:
 		if cat == CategoryReadOnly {
 			return Decision{Action: Allow, Category: cat, Reason: catReason}
 		}
@@ -390,7 +390,7 @@ func (e *DefaultEngine) EvalFile(req FileRequest) Decision {
 		return Decision{Action: Deny, Reason: "readonly mode blocks file write: " + req.Path}
 	case ModeAllowlist:
 		return Decision{Action: Deny, Reason: "allowlist mode blocks file write: " + req.Path}
-	case ModeSafe:
+	case ModeAsk:
 		return Decision{Action: Ask, Reason: "file write requires approval: " + req.Path}
 	default:
 		return Decision{Action: Deny, Reason: "unknown policy mode"}

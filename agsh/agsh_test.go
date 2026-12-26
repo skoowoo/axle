@@ -19,7 +19,7 @@ func TestSingleImportIntegration(t *testing.T) {
 	cls.Set("myinfo", agsh.CategoryReadOnly)
 
 	eng := agsh.NewEngine(agsh.PolicyConfig{
-		Mode:       agsh.ModeSafe,
+		Mode:       agsh.ModeAsk,
 		Classifier: cls,
 		PathGuard: agsh.NewPathGuard(agsh.PathGuardConfig{
 			Root:        ws,
@@ -111,7 +111,7 @@ func TestSingleImportIntegration(t *testing.T) {
 func TestSDKLoadConfigFile(t *testing.T) {
 	ws := t.TempDir()
 	raw := []byte(`{
-		"mode": "safe",
+		"mode": "ask",
 		"command": { "allow": ["touch"], "deny_categories": ["destructive"] },
 		"path": { "root": ".", "deny_write": [".git/hooks"] },
 		"env": { "non_interactive": true, "deny_sensitive": true, "deny": ["CORP_*"], "allow": ["CORP_OK"], "set": { "APP_ENV": "test" } },

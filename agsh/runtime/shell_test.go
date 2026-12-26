@@ -152,7 +152,7 @@ func TestApproverCallback(t *testing.T) {
 	ws := t.TempDir()
 	var seen []ApprovalRequest
 
-	sh := newTestShell(t, policy.ModeSafe, ws, func(c *Config) {
+	sh := newTestShell(t, policy.ModeAsk, ws, func(c *Config) {
 		c.Approver = ApproverFunc(func(_ context.Context, req ApprovalRequest) (bool, error) {
 			seen = append(seen, req)
 			return req.Kind == "file" || (len(req.Argv) > 0 && req.Argv[0] == "touch"), nil
@@ -328,7 +328,7 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 
 	// Verify permissive defaults when optional hardening flags are unset.
 	recDefault := &recordingSandbox{}
-	shDefault := newTestShell(t, policy.ModeSafe, ws, func(c *Config) {
+	shDefault := newTestShell(t, policy.ModeAsk, ws, func(c *Config) {
 		c.Sandbox = SandboxConfig{Backend: recDefault}
 	})
 	_ = shDefault.Run(context.Background(), `printenv`)
