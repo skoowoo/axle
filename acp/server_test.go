@@ -464,3 +464,54 @@ func TestACPSuspendAndResume(t *testing.T) {
 		t.Fatalf("expected resumed run to finish, got: %s", second.String())
 	}
 }
+
+func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *testing.T) {
+	var createdAgent *runtime.Agent
+	modeSetCalls := 0
+	factory := func(_ context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithContextWindow(200_000),
+		)
+		createdAgent = ag
+		if sc.RegisterModeSetter != nil {
+			sc.RegisterModeSetter(func(m permission.Mode) error {
+				modeSetCalls++
+				return nil
+			})
+		}
+		return ag, nil, err
+	}
+
+	var out bytes.Buffer
+	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(strings.Join([]string{
+		`{not valid json`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"s-cfg","permissionMode":"ask"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":"s-cfg","modelId":"deepseek/deepseek-flash"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s-cfg","configId":"reasoning","value":"high"}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"s-cfg","configId":"mode","value":"readonly"}}`,
+	}, "\n")+"\n"), &out)
+	srv.SetModelLister(func(context.Context) ([]runtime.ModelInfo, error) {
+		return []runtime.ModelInfo{
+			{ID: "deepseek/deepseek-flash", Label: "DeepSeek Flash", ContextWindow: 1_000_000},
+		}, nil
+	})
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	raw := out.String()
+	if !strings.Contains(raw, `"code":-32700`) {
+		t.Fatalf("expected JSON-RPC -32700 parse error for malformed line, got:\n%s", raw)
+	}
+	if createdAgent == nil || createdAgent.ContextWindow() != 1_000_000 {
+		t.Fatalf("expected session/set_model to sync ContextWindow=1000000, got %v", createdAgent)
+	}
+	if modeSetCalls != 1 {
+		t.Fatalf("expected modeSetter called once (only when mode changed), got %d", modeSetCalls)
+	}
+	if !strings.Contains(raw, `"sessionUpdate":"current_mode_update"`) || !strings.Contains(raw, `"modeId":"readonly"`) {
+		t.Fatalf("expected current_mode_update notification on mode config change, got:\n%s", raw)
+	}
+}

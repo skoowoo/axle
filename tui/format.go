@@ -22,11 +22,19 @@ func RenderMarkdown(md string, th Theme, width int) string {
 
 	flushCode := func() {
 		header := ""
+		maxLineW := 0
 		if codeLang != "" {
 			header = th.Muted.Render(codeLang) + "\n"
+			maxLineW = ansi.StringWidth(codeLang)
+		}
+		for _, cl := range codeLines {
+			if w := ansi.StringWidth(cl); w > maxLineW {
+				maxLineW = w
+			}
 		}
 		boxW := max(width-4, 32)
-		out = append(out, th.CodeBlock.MaxWidth(boxW).Render(header+strings.Join(codeLines, "\n")))
+		targetW := min(max(maxLineW+4, 16), boxW)
+		out = append(out, th.CodeBlock.Width(targetW).Render(header+strings.Join(codeLines, "\n")))
 		codeLines = nil
 		codeLang = ""
 	}
@@ -90,8 +98,8 @@ func formatInline(s string, th Theme) string {
 	return sb.String()
 }
 
-// formatToolSummary extracts a clean, human-readable summary from a tool call's JSON arguments.
-func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string {
+// FormatToolSummary extracts a clean, human-readable summary from a tool call's JSON arguments.
+func FormatToolSummary(name string, rawInput json.RawMessage, cwd string) string {
 	var m map[string]any
 	if len(rawInput) == 0 || json.Unmarshal(rawInput, &m) != nil || len(m) == 0 {
 		return ""
@@ -117,7 +125,7 @@ func formatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 				return filepath.ToSlash(rel)
 			}
 		}
-		return shortenHome(p)
+		return ShortenHome(p)
 	}
 
 	switch name {
@@ -219,7 +227,7 @@ func stripRedundantCD(cmd, cwd string) string {
 		return cmd
 	}
 	cleanCwd := filepath.Clean(cwd)
-	shortCwd := shortenHome(cleanCwd)
+	shortCwd := ShortenHome(cleanCwd)
 	candidates := []string{
 		cleanCwd,
 		`"` + cleanCwd + `"`,
@@ -290,9 +298,9 @@ func wrapLines(text string, width, maxLines int) []string {
 	return out
 }
 
-// compactBashLabel extracts the leading meaningful command from a chained shell
+// CompactBashLabel extracts the leading meaningful command from a chained shell
 // snippet for compact "explored N items: ..." summaries.
-func compactBashLabel(cmd string) string {
+func CompactBashLabel(cmd string) string {
 	cmd = strings.TrimSpace(cmd)
 	for _, sep := range []string{"&&", ";", "|"} {
 		if idx := strings.Index(cmd, sep); idx > 0 {
@@ -311,14 +319,29 @@ func compactBashLabel(cmd string) string {
 	return strings.TrimSpace(out)
 }
 
-func shortenHome(p string) string {
+// ShortenHome replaces a leading user home directory prefix with "~".
+func ShortenHome(p string) string {
 	if p == "" {
 		return ""
 	}
-	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home) {
-		return "~" + strings.TrimPrefix(p, home)
+	clean := filepath.Clean(p)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		if clean == cleanHome {
+			return "~"
+		}
+		if strings.HasPrefix(clean, cleanHome+string(filepath.Separator)) {
+			return "~" + strings.TrimPrefix(clean, cleanHome)
+		}
 	}
-	return filepath.Clean(p)
+	return clean
+}
+
+func renderUserBar(text string, th Theme, width int) string {
+	if width > 0 {
+		return th.UserBar.Width(max(width-2, 24)).Render(text)
+	}
+	return th.UserBar.Render(text)
 }
 
 func truncateDisplay(s string, maxCells int) string {

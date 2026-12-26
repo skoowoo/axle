@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/config"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/agsh"
+	axlecfg "github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
@@ -52,9 +53,16 @@ func NewRootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := axlecfg.Load()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
 			if model == "" {
 				model = cfg.DefaultModel
+			}
+			format = strings.ToLower(strings.TrimSpace(format))
+			if format != "text" && format != "json" {
+				return fmt.Errorf("invalid --format %q (want text or json)", format)
 			}
 
 			var instructions string
@@ -84,9 +92,24 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			resolvedCwd := cwd
-			if resolvedCwd == "" {
-				resolvedCwd, _ = os.Getwd()
+			var startupNotices []string
+			if !cfg.HasProvider() {
+				hint := missingProviderMessage()
+				if isOneShot {
+					return errors.New(hint)
+				}
+				startupNotices = append(startupNotices, hint)
+			}
+
+			resolvedCwd, wsNotice, err := resolveCLICwd(cwd)
+			if err != nil {
+				return err
+			}
+			if wsNotice != "" {
+				startupNotices = append(startupNotices, wsNotice)
+				if isOneShot && verbosity >= 1 {
+					fmt.Fprintf(os.Stderr, "· %s\n", wsNotice)
+				}
 			}
 
 			shellFC, modeLabel, loadedShellPath, err := resolveShellConfig(shellConfigPath, resolvedCwd)
@@ -203,6 +226,7 @@ func NewRootCmd() *cobra.Command {
 					Model:          model,
 					Reasoning:      runtime.ReasoningEffort(reasoning),
 					PermissionMode: modeLabel,
+					StartupNotices: startupNotices,
 					OnModelChange:  axlecfg.SaveDefaultModel,
 				})
 			}
@@ -272,7 +296,10 @@ func newACPCmd() *cobra.Command {
 		Use:   "acp",
 		Short: "Run as an ACP (Agent Client Protocol) JSON-RPC 2.0 server over stdio",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg := axlecfg.Load()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
 			factory := func(ctx context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
 				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
 				for _, ms := range sc.MCPServers {
@@ -381,7 +408,10 @@ func newModelsCmd() *cobra.Command {
 		Use:   "models",
 		Short: "List available models across configured providers",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg := axlecfg.Load()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
 			router := BuildRouter(cfg)
 			list, fetchErrs := router.ListModelsReport(cmd.Context())
 			if len(fetchErrs) > 0 {
@@ -467,6 +497,77 @@ func resolveCLISessionID(ctx context.Context, st *session.JSONLStore, sessionID,
 		}
 	}
 	return "", nil
+}
+
+func resolveCLICwd(explicitCwd string) (string, string, error) {
+	if explicit := strings.TrimSpace(explicitCwd); explicit != "" {
+		abs, err := normalizeCLIPath(explicit)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid --cwd %q: %w", explicitCwd, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid --cwd %q: %w", explicitCwd, err)
+		}
+		if !info.IsDir() {
+			return "", "", fmt.Errorf("invalid --cwd %q: not a directory", explicitCwd)
+		}
+		return abs, "", nil
+	}
+	wd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(wd) == "" {
+		return "", "using isolated temp workspace (pass --cwd to mount a directory)", nil
+	}
+	abs, err := filepath.Abs(wd)
+	if err == nil {
+		wd = filepath.Clean(abs)
+	}
+	if isBroadWorkspaceRoot(wd) {
+		return "", "using isolated temp workspace (running in home/root; pass --cwd to mount a directory)", nil
+	}
+	return wd, "", nil
+}
+
+func isBroadWorkspaceRoot(dir string) bool {
+	clean := filepath.Clean(dir)
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if clean == filepath.Clean(home) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCLIPath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", nil
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				p = home
+			} else {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+func missingProviderMessage() string {
+	cfgPath := "~/.config/axle/config.toml"
+	if p, err := axlecfg.ConfigPath(); err == nil && p != "" {
+		cfgPath = shortenPathForCLI(p)
+	}
+	return fmt.Sprintf("no model provider configured; set %s or edit %s", strings.Join(provider.APIKeyEnvNames(), " / "), cfgPath)
 }
 
 func isTerminal(f *os.File) bool {

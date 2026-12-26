@@ -65,6 +65,11 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		var msg rpcMessage
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			s.writeJSON(rpcMessage{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32700, Message: "parse error"},
+			})
 			continue
 		}
 		if msg.Method == "" && len(msg.ID) > 0 {

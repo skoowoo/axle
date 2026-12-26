@@ -2,10 +2,10 @@ package cli
 
 import (
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/config"
 	"os"
 	"strings"
 
+	axlecfg "github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/provider"
 	"github.com/spf13/cobra"
 )
@@ -39,11 +39,22 @@ func newConfigShowCmd() *cobra.Command {
 		Use:   "show",
 		Short: "Show effective configuration (with API keys masked)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg := axlecfg.Load()
+			cfg, loadErr := axlecfg.LoadStrict()
+			if loadErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: %v\n", loadErr)
+			}
 			p, _ := axlecfg.ConfigPath()
 			fmt.Fprintf(os.Stdout, "config_file:   %s\n", p)
 			fmt.Fprintf(os.Stdout, "data_dir:      %s\n", cfg.DataDir)
 			fmt.Fprintf(os.Stdout, "default_model: %s\n", cfg.DefaultModel)
+			wd, _ := os.Getwd()
+			if _, modeLabel, loadedShellPath, serr := resolveShellConfig("", wd); serr == nil {
+				policyDesc := modeLabel + " (built-in default)"
+				if loadedShellPath != "" {
+					policyDesc = fmt.Sprintf("%s (%s)", modeLabel, shortenPathForCLI(loadedShellPath))
+				}
+				fmt.Fprintf(os.Stdout, "shell_policy:  %s\n", policyDesc)
+			}
 			fmt.Fprintln(os.Stdout, "\nproviders:")
 			rc := cfg.RouterConfig(nil)
 			for _, bp := range provider.BuiltinProviders() {
@@ -76,10 +87,14 @@ func newConfigSetModelCmd() *cobra.Command {
 		Short: "Persist default_model in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if err := axlecfg.SaveDefaultModel(args[0]); err != nil {
+			model := strings.TrimSpace(args[0])
+			if model == "" {
+				return fmt.Errorf("model must not be empty")
+			}
+			if err := axlecfg.SaveDefaultModel(model); err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stdout, "default_model = %s\n", args[0])
+			fmt.Fprintf(os.Stdout, "default_model = %s\n", model)
 			return nil
 		},
 	}

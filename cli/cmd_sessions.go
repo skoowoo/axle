@@ -3,12 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/config"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	axlecfg "github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tui"
@@ -55,9 +56,13 @@ func newSessionsListCmd() *cobra.Command {
 				return err
 			}
 			if cwdFilter != "" {
+				wantCwd, nerr := normalizeCLIPath(cwdFilter)
+				if nerr != nil {
+					wantCwd = filepath.Clean(cwdFilter)
+				}
 				var filtered []session.Summary
 				for _, s := range list {
-					if s.Cwd == cwdFilter {
+					if s.Cwd != "" && filepath.Clean(s.Cwd) == wantCwd {
 						filtered = append(filtered, s)
 					}
 				}

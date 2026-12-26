@@ -2,15 +2,16 @@ package cli
 
 import (
 	"bytes"
-	axlecfg "github.com/skoowoo/axle/config"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	axlecfg "github.com/skoowoo/axle/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/tui"
 )
 
 func TestSaveMCPServerPersistsAllFields(t *testing.T) {
@@ -49,10 +50,10 @@ func TestTruncateInlineIsUTF8SafeAndHeadlessMCPSummary(t *testing.T) {
 	if !permission.IsReadOnlyToolCall("mcp_list_resources", nil) || !permission.IsReadOnlyToolCall("mcp_read_resource", nil) {
 		t.Fatal("expected MCP resource/prompt helper tools to be read-only")
 	}
-	if sum := formatHeadlessToolSummary("docs__search", []byte(`{"query":"mcp spec","limit":5}`), "/repo"); !strings.Contains(sum, `query="mcp spec"`) || !strings.Contains(sum, `limit=5`) {
+	if sum := tui.FormatToolSummary("docs__search", []byte(`{"query":"mcp spec","limit":5}`), "/repo"); !strings.Contains(sum, `query="mcp spec"`) || !strings.Contains(sum, `limit=5`) {
 		t.Fatalf("unexpected headless MCP summary: %q", sum)
 	}
-	if sum := formatHeadlessToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://guide"}`), "/repo"); sum != "docs doc://guide" {
+	if sum := tui.FormatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://guide"}`), "/repo"); sum != "docs doc://guide" {
 		t.Fatalf("unexpected mcp_read_resource summary: %q", sum)
 	}
 

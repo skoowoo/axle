@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -227,7 +228,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 					lines = append(lines, roLine)
 				}
 			}
-			summary := formatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, cwd)
+			summary := FormatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, cwd)
 			r.activeTools[ev.ToolCall.ID] = activeTool{
 				Name:     ev.ToolCall.Name,
 				Summary:  summary,
@@ -283,7 +284,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 				lbl := name
 				if summary != "" {
 					if name == "bash" {
-						lbl = compactBashLabel(summary)
+						lbl = CompactBashLabel(summary)
 					} else {
 						lbl = name + " " + truncateDisplay(summary, 24)
 					}
@@ -311,7 +312,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 		case runtime.EventToolStart:
 			if sub.Event.ToolCall != nil {
 				detail := sub.Event.ToolCall.Name
-				if sum := formatToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, ""); sum != "" {
+				if sum := FormatToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, ""); sum != "" {
 					detail += " " + truncateDisplay(sum, 32)
 				}
 				if at, ok := r.activeTools[sub.ToolCallID]; ok {
@@ -364,9 +365,18 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 		blocks = append(blocks, RenderMarkdown(r.textBuf.String(), th, width))
 	}
 	if err != nil {
-		blocks = append(blocks, th.Danger.Render("✗ "+err.Error()))
-	} else if res != nil && res.TotalUsage.Total() > 0 {
-		blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
+		if errors.Is(err, context.Canceled) {
+			blocks = append(blocks, th.Muted.Render("· stopped"))
+		} else {
+			blocks = append(blocks, th.Danger.Render("✗ "+err.Error()))
+		}
+	} else if res != nil {
+		if res.StopReason == "max_tokens" {
+			blocks = append(blocks, th.Warning.Render("⚠ output truncated (hit max_tokens limit)"))
+		}
+		if res.TotalUsage.Total() > 0 {
+			blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
+		}
 	}
 	r.thoughtBuf.Reset()
 	r.textBuf.Reset()
@@ -406,6 +416,9 @@ func (r *runView) HandleApprovalKey(msg tea.KeyPressMsg, cwd string, th Theme, w
 			return true, th.Danger.Render("  ↳ denied: " + shortTarget)
 		case "backspace":
 			r.rejectBuf = popLastRune(r.rejectBuf)
+			return true, ""
+		case "ctrl+u":
+			r.rejectBuf = ""
 			return true, ""
 		default:
 			if msg.Text != "" {
@@ -519,6 +532,9 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 		case "backspace":
 			r.qCustomBuf = popLastRune(r.qCustomBuf)
 			return true, ""
+		case "ctrl+u":
+			r.qCustomBuf = ""
+			return true, ""
 		default:
 			if msg.Text != "" {
 				r.qCustomBuf += msg.Text
@@ -585,7 +601,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 	return true, ""
 }
 
-func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) string {
+func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height int) (string, *tea.Cursor) {
 	if r.pending != nil {
 		return r.renderApprovalCard(cwd, th, width)
 	}
@@ -593,10 +609,21 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 		return r.renderQuestionCard(th, width)
 	}
 	if !r.running {
-		return ""
+		return "", nil
 	}
 	if r.textBuf.Len() > 0 {
-		return RenderMarkdown(r.textBuf.String(), th, width)
+		rendered := RenderMarkdown(r.textBuf.String(), th, width)
+		if height > 0 {
+			maxLines := max(height-8, 6)
+			lines := strings.Split(rendered, "\n")
+			if len(lines) > maxLines {
+				hidden := len(lines) - (maxLines - 1)
+				tail := lines[len(lines)-(maxLines-1):]
+				header := th.Muted.Render(fmt.Sprintf("… (streaming · %d lines above)", hidden))
+				return header + "\n" + strings.Join(tail, "\n"), nil
+			}
+		}
+		return rendered, nil
 	}
 	if len(r.activeOrder) > 0 {
 		var rows []string
@@ -619,7 +646,7 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 			}
 			rows = append(rows, th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", r.ro.count, unit)))
 		}
-		return strings.Join(rows, "\n")
+		return strings.Join(rows, "\n"), nil
 	}
 	if r.ro.count > 0 {
 		unit := "ops"
@@ -630,7 +657,7 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 		if st := strings.TrimSpace(r.statusText); st != "" {
 			detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", r.ro.count, unit, st)
 		}
-		return fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail))
+		return fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail)), nil
 	}
 	line := fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(r.statusText))
 	if r.thoughtBuf.Len() > 0 {
@@ -638,12 +665,12 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width int) stri
 			line += "\n    " + th.Thought.Render(preview)
 		}
 	}
-	return line
+	return line, nil
 }
 
-func (r *runView) renderApprovalCard(cwd string, th Theme, width int) string {
+func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *tea.Cursor) {
 	req := r.pending
-	summary := formatToolSummary(req.Call.Name, req.Call.Input, cwd)
+	summary := FormatToolSummary(req.Call.Name, req.Call.Input, cwd)
 	boxW := min(max(width-2, 48), 96)
 	innerW := max(boxW-6, 32)
 
@@ -688,9 +715,16 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) string {
 		body.WriteString(reasonStyle.Render("  "+truncateDisplay(req.Reason, innerW-2)) + "\n")
 	}
 
+	var cur *tea.Cursor
 	if r.rejecting {
-		body.WriteString("\n" + th.Danger.Render("  Reject reason: ") + th.Bold.Render(r.rejectBuf+"▌") + "\n")
-		body.WriteString(th.Muted.Render("  Enter send feedback · Esc back"))
+		body.WriteString("\n")
+		cursorY := strings.Count(body.String(), "\n") + 1
+		cursorX := 2 + ansi.StringWidth("  Reject reason: ") + ansi.StringWidth(r.rejectBuf)
+		cur = tea.NewCursor(cursorX, cursorY)
+		cur.Shape = tea.CursorBar
+		cur.Blink = true
+		body.WriteString(th.Danger.Render("  Reject reason: ") + th.Bold.Render(r.rejectBuf) + "\n")
+		body.WriteString(th.Muted.Render("  Enter send feedback · Ctrl+U clear · Esc back"))
 	} else {
 		var actions []string
 		actions = append(actions, th.Accent.Render("[y]")+" once")
@@ -710,12 +744,12 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) string {
 	}
 
 	if req.Dangerous {
-		return th.DangerBox.Width(boxW).Render(body.String())
+		return th.DangerBox.Width(boxW).Render(body.String()), cur
 	}
-	return th.ApprovalBox.Width(boxW).Render(body.String())
+	return th.ApprovalBox.Width(boxW).Render(body.String()), cur
 }
 
-func (r *runView) renderQuestionCard(th Theme, width int) string {
+func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) {
 	q := r.question
 	boxW := min(max(width-2, 48), 96)
 	innerW := max(boxW-6, 32)
@@ -727,13 +761,19 @@ func (r *runView) renderQuestionCard(th Theme, width int) string {
 	}
 
 	if r.qCustomMode {
-		body.WriteString("\n  " + th.Accent.Render("Answer: ") + th.Bold.Render(r.qCustomBuf+"▌") + "\n")
-		hint := "  Enter submit · Esc cancel"
+		body.WriteString("\n")
+		cursorY := strings.Count(body.String(), "\n") + 1
+		cursorX := 2 + ansi.StringWidth("  Answer: ") + ansi.StringWidth(r.qCustomBuf)
+		cur := tea.NewCursor(cursorX, cursorY)
+		cur.Shape = tea.CursorBar
+		cur.Blink = true
+		body.WriteString("  " + th.Accent.Render("Answer: ") + th.Bold.Render(r.qCustomBuf) + "\n")
+		hint := "  Enter submit · Ctrl+U clear · Esc cancel"
 		if len(q.Req.Options) > 0 {
-			hint = "  Enter submit · Esc back to options"
+			hint = "  Enter submit · Ctrl+U clear · Esc back to options"
 		}
 		body.WriteString(th.Muted.Render(hint))
-		return th.QuestionBox.Width(boxW).Render(body.String())
+		return th.QuestionBox.Width(boxW).Render(body.String()), cur
 	}
 
 	body.WriteByte('\n')
@@ -761,11 +801,11 @@ func (r *runView) renderQuestionCard(th Theme, width int) string {
 		body.WriteString(prefix + label + "\n")
 	}
 	body.WriteString("\n" + th.Muted.Render("  ↑/↓ move · 1-9 quick select · Enter confirm · Esc cancel"))
-	return th.QuestionBox.Width(boxW).Render(body.String())
+	return th.QuestionBox.Width(boxW).Render(body.String()), nil
 }
 
 func approvalAuditTarget(req *approvalReqMsg, cwd string, width int) string {
-	summary := formatToolSummary(req.Call.Name, req.Call.Input, cwd)
+	summary := FormatToolSummary(req.Call.Name, req.Call.Input, cwd)
 	if summary == "" {
 		return req.Call.Name
 	}

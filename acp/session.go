@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -73,9 +74,14 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		}
 		sid = uuid.NewString()
 	}
-	cwd := p.Cwd
+	cwd := strings.TrimSpace(p.Cwd)
 	if cwd == "" {
 		cwd, _ = os.Getwd()
+	}
+	if cwd != "" {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			cwd = filepath.Clean(abs)
+		}
 	}
 
 	cfg := SessionConfig{
@@ -196,9 +202,15 @@ func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
 		s.sessMu.Unlock()
 	}
 
+	wantCwd := strings.TrimSpace(p.Cwd)
+	if wantCwd != "" {
+		if abs, err := filepath.Abs(wantCwd); err == nil {
+			wantCwd = filepath.Clean(abs)
+		}
+	}
 	out := make([]map[string]any, 0, len(infos))
 	for _, info := range infos {
-		if p.Cwd != "" && info.Cwd != "" && info.Cwd != p.Cwd {
+		if wantCwd != "" && info.Cwd != "" && filepath.Clean(info.Cwd) != wantCwd {
 			continue
 		}
 		item := map[string]any{
@@ -280,7 +292,9 @@ func (s *Server) handleSetModel(msg rpcMessage) {
 	}
 	sess.mu.Lock()
 	sess.cfg.Model = p.ModelID
+	ag := sess.ag
 	sess.mu.Unlock()
+	s.syncModelContextWindow(context.Background(), ag, p.ModelID)
 	s.reply(msg.ID, map[string]any{}, nil)
 }
 
@@ -326,6 +340,8 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 	sess.mu.Lock()
 	cfg := sess.cfg
 	sess.mu.Unlock()
+	prevModel := cfg.Model
+	prevMode := cfg.PermissionMode
 	if err := s.applyConfigOptions(&cfg, []configOptionIn{{ConfigID: p.ConfigID, Type: p.Type, Value: p.Value}}, false); err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
 		return
@@ -337,7 +353,10 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 	ag := sess.ag
 	setter := sess.modeSetter
 	sess.mu.Unlock()
-	if cfg.PermissionMode != "" {
+	if cfg.Model != "" && cfg.Model != prevModel {
+		s.syncModelContextWindow(context.Background(), ag, cfg.Model)
+	}
+	if cfg.PermissionMode != "" && cfg.PermissionMode != prevMode {
 		if setter != nil {
 			if err := setter(cfg.PermissionMode); err != nil {
 				s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
@@ -347,8 +366,27 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 			ag.SetPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode))
 			ag.SetPermissionModeHint(string(cfg.PermissionMode))
 		}
+		s.notify("session/update", map[string]any{
+			"sessionId": p.SessionID,
+			"update": map[string]any{
+				"sessionUpdate": "current_mode_update",
+				"modeId":        string(cfg.PermissionMode),
+			},
+		})
 	}
 	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(context.Background(), cfg)}, nil)
+}
+
+func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, modelID string) {
+	if ag == nil || strings.TrimSpace(modelID) == "" {
+		return
+	}
+	for _, m := range s.listModels(ctx) {
+		if m.ID == modelID && m.ContextWindow > 0 {
+			ag.SetContextWindow(m.ContextWindow)
+			return
+		}
+	}
 }
 
 func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {

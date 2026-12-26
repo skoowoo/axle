@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tui"
 )
 
 // headlessPolicyApprover fails closed for any operation that resolves to Ask
@@ -34,7 +34,7 @@ func headlessRunError(res *runtime.RunResult) error {
 		return nil
 	}
 	switch res.StopReason {
-	case "error", "cancelled", "max_steps":
+	case "error", "cancelled", "max_steps", "token_budget", "suspended":
 		return fmt.Errorf("run stopped: %s", res.StopReason)
 	case "max_tokens":
 		return fmt.Errorf("run truncated: hit max_tokens limit")
@@ -164,7 +164,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		}
 		if ev.ToolCall != nil {
 			isRO := permission.IsReadOnlyToolCallWithEngine(s.policy, ev.ToolCall.Name, ev.ToolCall.Input)
-			summary := formatHeadlessToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, s.cwd)
+			summary := tui.FormatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, s.cwd)
 			s.activeTools[ev.ToolCall.ID] = headlessActiveTool{
 				Name:     ev.ToolCall.Name,
 				Summary:  summary,
@@ -233,7 +233,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		if sub.Event.Type == runtime.EventToolStart && sub.Event.ToolCall != nil {
 			s.endThoughtLocked()
 			s.flushROLocked()
-			sum := formatHeadlessToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, "")
+			sum := tui.FormatToolSummary(sub.Event.ToolCall.Name, sub.Event.ToolCall.Input, "")
 			if sum != "" {
 				fmt.Fprintf(s.stderr, "  ↳ [%s] %s %s\n", sub.Name, sub.Event.ToolCall.Name, truncateInline(sum, 96))
 			} else {
@@ -353,170 +353,12 @@ func formatDurationBrief(ms int64) string {
 	return fmt.Sprintf("%.1fs", float64(ms)/1000)
 }
 
-func formatHeadlessToolSummary(name string, rawInput json.RawMessage, cwd string) string {
-	var m map[string]any
-	if len(rawInput) == 0 || json.Unmarshal(rawInput, &m) != nil || len(m) == 0 {
-		return ""
-	}
-	str := func(k string) string {
-		if v, ok := m[k].(string); ok {
-			return strings.TrimSpace(v)
-		}
-		return ""
-	}
-	num := func(k string) int {
-		if v, ok := m[k].(float64); ok {
-			return int(v)
-		}
-		return 0
-	}
-	relPath := func(p string) string {
-		if p == "" {
-			return ""
-		}
-		if cwd != "" && filepath.IsAbs(p) {
-			if rel, err := filepath.Rel(cwd, p); err == nil && !strings.HasPrefix(rel, "..") {
-				return filepath.ToSlash(rel)
-			}
-		}
-		return p
-	}
-
-	switch name {
-	case "bash":
-		return stripHeadlessCD(str("command"), cwd)
-	case "read":
-		p := relPath(str("path"))
-		off, lim := num("offset"), num("limit")
-		if off > 0 && lim > 0 {
-			return fmt.Sprintf("%s:%d-%d", p, off, off+lim-1)
-		}
-		if off > 0 {
-			return fmt.Sprintf("%s:%d+", p, off)
-		}
-		return p
-	case "edit", "write":
-		return relPath(str("path"))
-	case "glob":
-		pat, p := str("pattern"), relPath(str("path"))
-		if pat != "" && p != "" && p != "." {
-			return fmt.Sprintf("%s in %s", pat, p)
-		}
-		if pat != "" {
-			return pat
-		}
-		return p
-	case "grep":
-		pat, p := str("pattern"), relPath(str("path"))
-		if p != "" && p != "." {
-			return fmt.Sprintf("%q in %s", pat, p)
-		}
-		return fmt.Sprintf("%q", pat)
-	case "load_skill":
-		n, p := str("name"), str("path")
-		if p != "" && p != "SKILL.md" {
-			return fmt.Sprintf("%s (%s)", n, p)
-		}
-		return n
-	case "recall_history":
-		if id := str("record_id"); id != "" {
-			return "#" + id
-		}
-		if q := str("query"); q != "" {
-			return fmt.Sprintf("%q", q)
-		}
-		return "timeline"
-	case "mcp_read_resource":
-		return fmt.Sprintf("%s %s", str("server"), str("uri"))
-	case "mcp_get_prompt":
-		return fmt.Sprintf("%s/%s", str("server"), str("name"))
-	case "mcp_list_resources", "mcp_list_prompts":
-		return ""
-	default:
-		if strings.Contains(name, "__") {
-			return formatCompactKVArgs(m)
-		}
-		return truncateInline(string(rawInput), 80)
-	}
-}
-
-func formatCompactKVArgs(m map[string]any) string {
-	if len(m) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	// Deterministic order.
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if keys[j] < keys[i] {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
-	parts := make([]string, 0, min(len(keys), 3))
-	for i, k := range keys {
-		if i >= 3 {
-			parts = append(parts, fmt.Sprintf("+%d", len(keys)-3))
-			break
-		}
-		var val string
-		switch v := m[k].(type) {
-		case string:
-			val = fmt.Sprintf("%q", truncateInline(v, 28))
-		default:
-			b, _ := json.Marshal(v)
-			val = truncateInline(string(b), 28)
-		}
-		parts = append(parts, k+"="+val)
-	}
-	return strings.Join(parts, " ")
-}
-
-func stripHeadlessCD(cmd, cwd string) string {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" || cwd == "" || !strings.HasPrefix(cmd, "cd ") {
-		return cmd
-	}
-	cleanCwd := filepath.Clean(cwd)
-	rest := strings.TrimSpace(strings.TrimPrefix(cmd, "cd "))
-	for _, c := range []string{cleanCwd, `"` + cleanCwd + `"`, `'` + cleanCwd + `'`} {
-		if !strings.HasPrefix(rest, c) {
-			continue
-		}
-		after := strings.TrimSpace(rest[len(c):])
-		if strings.HasPrefix(after, "&&") {
-			if stripped := strings.TrimSpace(after[2:]); stripped != "" {
-				return stripped
-			}
-		} else if strings.HasPrefix(after, ";") {
-			if stripped := strings.TrimSpace(after[1:]); stripped != "" {
-				return stripped
-			}
-		}
-	}
-	return cmd
-}
-
 func compactHeadlessLabel(name, summary string) string {
 	if summary == "" {
 		return name
 	}
 	if name == "bash" {
-		s := summary
-		for _, sep := range []string{"&&", ";", "|"} {
-			if idx := strings.Index(s, sep); idx > 0 {
-				s = strings.TrimSpace(s[:idx])
-			}
-		}
-		out := truncateInline(s, 26)
-		out = strings.TrimRight(out, `\`)
-		if strings.Count(out, `"`)%2 == 1 {
-			out = strings.ReplaceAll(out, `"`, "")
-		}
-		return strings.TrimSpace(out)
+		return tui.CompactBashLabel(summary)
 	}
 	return name + " " + truncateInline(summary, 24)
 }

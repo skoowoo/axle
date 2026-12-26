@@ -359,12 +359,59 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 		} else {
 			title = "Get MCP prompt"
 		}
-	case "read", "glob", "grep":
+	case "read":
 		kind = "read"
+		var in struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Path) != "" {
+			title = "Read: " + strings.TrimSpace(in.Path)
+		}
+	case "glob":
+		kind = "read"
+		var in struct {
+			Pattern string `json:"pattern"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Pattern) != "" {
+			title = "Glob: " + strings.TrimSpace(in.Pattern)
+		}
+	case "grep":
+		kind = "read"
+		var in struct {
+			Pattern string `json:"pattern"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Pattern) != "" {
+			title = fmt.Sprintf("Grep: %q", strings.TrimSpace(in.Pattern))
+		}
 	case "edit", "write":
 		kind = "edit"
+		var in struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil && strings.TrimSpace(in.Path) != "" {
+			label := "Edit"
+			if name == "write" {
+				label = "Write"
+			}
+			title = label + ": " + strings.TrimSpace(in.Path)
+		}
 	case "bash":
 		kind = "execute"
+		var in struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil {
+			if cmd := strings.Join(strings.Fields(in.Command), " "); cmd != "" {
+				if len(cmd) > 80 {
+					// UTF-8 safe truncation to <= 80 bytes.
+					runes := []rune(cmd)
+					if len(runes) > 77 {
+						cmd = string(runes[:77]) + "..."
+					}
+				}
+				title = "Run: " + cmd
+			}
+		}
 	default:
 		kind = "other"
 		if call.Meta != nil {
@@ -413,6 +460,7 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 
 		var rawInput any
 		_ = json.Unmarshal(call.Input, &rawInput)
+		title, kind := acpToolTitleAndKind(&call)
 		s.writeJSON(rpcMessage{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage(id),
@@ -421,7 +469,8 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 				"sessionId": sessionID,
 				"toolCall": map[string]any{
 					"toolCallId": call.ID,
-					"title":      call.Name,
+					"title":      title,
+					"kind":       kind,
 					"rawInput":   rawInput,
 				},
 				"options": []map[string]string{

@@ -90,7 +90,7 @@ func TestAppApprovalHandshake(t *testing.T) {
 	if app.run.pending == nil {
 		t.Fatalf("expected pending approval")
 	}
-	card := app.run.renderApprovalCard("", app.theme, 80)
+	card, _ := app.run.renderApprovalCard("", app.theme, 80)
 	if !strings.Contains(card, `allow "go test" (session)`) {
 		t.Fatalf("expected command-scoped session label in approval card, got:\n%s", card)
 	}
@@ -113,7 +113,7 @@ func TestAppApprovalHandshake(t *testing.T) {
 		ReplyCh: replyCh2,
 	})
 	app = m.(*App)
-	card2 := app.run.renderApprovalCard("", app.theme, 80)
+	card2, _ := app.run.renderApprovalCard("", app.theme, 80)
 	if strings.Contains(card2, "(session)") {
 		t.Fatalf("did not expect session allow option for un-scoped bash command, got:\n%s", card2)
 	}
@@ -164,13 +164,13 @@ func TestBridgeApprovalScopeMemory(t *testing.T) {
 }
 
 func TestFormatToolSummary(t *testing.T) {
-	if got := formatToolSummary("bash", []byte(`{"command":"git status -s"}`), "/repo"); got != "git status -s" {
+	if got := FormatToolSummary("bash", []byte(`{"command":"git status -s"}`), "/repo"); got != "git status -s" {
 		t.Fatalf("bash summary = %q", got)
 	}
-	if got := formatToolSummary("read", []byte(`{"path":"/repo/provider/presets.go","offset":10,"limit":20}`), "/repo"); got != "provider/presets.go:10-29" {
+	if got := FormatToolSummary("read", []byte(`{"path":"/repo/provider/presets.go","offset":10,"limit":20}`), "/repo"); got != "provider/presets.go:10-29" {
 		t.Fatalf("read summary = %q", got)
 	}
-	if got := formatToolSummary("grep", []byte(`{"pattern":"NewDeepSeek","path":"/repo/provider"}`), "/repo"); got != `"NewDeepSeek" in provider` {
+	if got := FormatToolSummary("grep", []byte(`{"pattern":"NewDeepSeek","path":"/repo/provider"}`), "/repo"); got != `"NewDeepSeek" in provider` {
 		t.Fatalf("grep summary = %q", got)
 	}
 }
@@ -182,7 +182,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", nil, th, 80)
 	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", nil, th, 80)
 
-	live := rv.View(NewApp(Config{}).spin, "", th, 80)
+	live, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
 	if !strings.Contains(live, "Hello! What can I help you with?") {
 		t.Fatalf("live view should stream the answer, got %q", live)
 	}
@@ -227,25 +227,25 @@ func TestHardwareCursorForIME(t *testing.T) {
 }
 
 func TestStripRedundantCDInBashSummary(t *testing.T) {
-	got := formatToolSummary("bash", []byte(`{"command":"cd /repo/proj && git status --short"}`), "/repo/proj")
+	got := FormatToolSummary("bash", []byte(`{"command":"cd /repo/proj && git status --short"}`), "/repo/proj")
 	if got != "git status --short" {
 		t.Fatalf("expected redundant cd stripped, got %q", got)
 	}
-	gotQuoted := formatToolSummary("bash", []byte(`{"command":"cd \"/repo/proj\" && go test ./..."}`), "/repo/proj")
+	gotQuoted := FormatToolSummary("bash", []byte(`{"command":"cd \"/repo/proj\" && go test ./..."}`), "/repo/proj")
 	if gotQuoted != "go test ./..." {
 		t.Fatalf("expected quoted redundant cd stripped, got %q", gotQuoted)
 	}
-	other := formatToolSummary("bash", []byte(`{"command":"cd /other && ls"}`), "/repo/proj")
+	other := FormatToolSummary("bash", []byte(`{"command":"cd /other && ls"}`), "/repo/proj")
 	if other != "cd /other && ls" {
 		t.Fatalf("expected different cd preserved, got %q", other)
 	}
 }
 
 func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
-	if got := formatToolSummary("load_skill", []byte(`{"name":"deploy-app"}`), "/repo"); got != "deploy-app" {
+	if got := FormatToolSummary("load_skill", []byte(`{"name":"deploy-app"}`), "/repo"); got != "deploy-app" {
 		t.Fatalf("load_skill summary = %q, want deploy-app", got)
 	}
-	if got := formatToolSummary("load_skill", []byte(`{"name":"deploy-app","path":"references/checklist.md"}`), "/repo"); got != "deploy-app · references/checklist.md" {
+	if got := FormatToolSummary("load_skill", []byte(`{"name":"deploy-app","path":"references/checklist.md"}`), "/repo"); got != "deploy-app · references/checklist.md" {
 		t.Fatalf("load_skill path summary = %q", got)
 	}
 
@@ -274,10 +274,10 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 }
 
 func TestMCPToolSummaryAndSlashMCPCommand(t *testing.T) {
-	if got := formatToolSummary("docs__search", []byte(`{"query":"auth","limit":3}`), "/repo"); got != `limit=3 query="auth"` {
+	if got := FormatToolSummary("docs__search", []byte(`{"query":"auth","limit":3}`), "/repo"); got != `limit=3 query="auth"` {
 		t.Fatalf("MCP tool summary = %q", got)
 	}
-	if got := formatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://intro"}`), "/repo"); got != "docs doc://intro" {
+	if got := FormatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://intro"}`), "/repo"); got != "docs doc://intro" {
 		t.Fatalf("mcp_read_resource summary = %q", got)
 	}
 	if !isKnownSlashCommand("/mcp") {
@@ -300,7 +300,7 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 		ReplyCh:    replyCh,
 	})
 	app = m.(*App)
-	card := app.run.renderApprovalCard("", app.theme, 72)
+	card, _ := app.run.renderApprovalCard("", app.theme, 72)
 	if !strings.Contains(card, "DANGEROUS") {
 		t.Fatalf("expected DANGEROUS badge on dangerous card:\n%s", card)
 	}
@@ -515,11 +515,11 @@ func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
 }
 
 func TestCompactBashLabel(t *testing.T) {
-	if got := compactBashLabel("git status --short && echo --- && git log"); got != "git status --short" {
-		t.Fatalf("compactBashLabel = %q", got)
+	if got := CompactBashLabel("git status --short && echo --- && git log"); got != "git status --short" {
+		t.Fatalf("CompactBashLabel = %q", got)
 	}
 	// Truncation mid-quote should not leave unbalanced quote/escape residue.
-	cleaned := compactBashLabel(`grep -rn "Mode()\|DefaultEngine" agsh/`)
+	cleaned := CompactBashLabel(`grep -rn "Mode()\|DefaultEngine" agsh/`)
 	if strings.Count(cleaned, `"`)%2 != 0 || strings.HasSuffix(cleaned, `\`) {
 		t.Fatalf("unclean truncated label: %q", cleaned)
 	}
@@ -550,7 +550,8 @@ func TestExploringStatusSingularAndNoTrailingSeparator(t *testing.T) {
 	rv.Start(nil)
 	rv.statusText = ""
 	rv.ro.count = 1
-	live := ansi.Strip(rv.View(NewApp(Config{}).spin, "", th, 80))
+	liveRaw, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
+	live := ansi.Strip(liveRaw)
 	if !strings.Contains(live, "1 read-only op)") || strings.Contains(live, "· )") {
 		t.Fatalf("unexpected Exploring status line: %q", live)
 	}
@@ -615,5 +616,140 @@ func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
 	})
 	if got := ag.ContextWindow(); got != 1_000_000 {
 		t.Fatalf("Agent.ContextWindow() = %d, want 1000000 after modelsLoadedMsg", got)
+	}
+}
+
+func TestStreamingHeightClampAndCodeBlockWrap(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		sb.WriteString("line content\n")
+	}
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: sb.String()}, "", nil, th, 80)
+
+	live, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 18)
+	lines := strings.Split(live, "\n")
+	if len(lines) > 10 {
+		t.Fatalf("expected live streaming view clamped to <= 10 lines for height=18, got %d", len(lines))
+	}
+	if !strings.Contains(ansi.Strip(live), "streaming ·") {
+		t.Fatalf("expected streaming overflow header, got:\n%s", live)
+	}
+
+	// Code blocks must wrap instead of truncating trailing tokens.
+	md := "```go\nconst longIdentifier = \"prefix-middle-end-sentinel-token-1234567890\"\n```"
+	rendered := ansi.Strip(RenderMarkdown(md, th, 44))
+	if !strings.Contains(rendered, "1234567890") {
+		t.Fatalf("expected code block to wrap without losing tail token, got:\n%s", rendered)
+	}
+}
+
+func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
+	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+
+	// Approval rejection mode sets hardware cursor and supports Ctrl+U.
+	m, _ := app.Update(approvalReqMsg{
+		Call:    runtime.ToolCall{ID: "a1", Name: "bash", Input: []byte(`{"command":"rm -rf build"}`)},
+		Reason:  "destructive",
+		ReplyCh: make(chan approvalDecision, 1),
+	})
+	app = m.(*App)
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	app = m.(*App)
+	m, _ = app.Update(tea.KeyPressMsg{Text: "no thanks"})
+	app = m.(*App)
+	v := app.View()
+	if v.Cursor == nil {
+		t.Fatal("expected hardware cursor in approval reject reason mode")
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if app.run.rejectBuf != "" {
+		t.Fatalf("expected Ctrl+U to clear rejectBuf, got %q", app.run.rejectBuf)
+	}
+
+	// Freeform ask_user mode sets hardware cursor and supports Ctrl+U.
+	app2 := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "ask"})
+	m, _ = app2.Update(questionReqMsg{
+		Req:     tool.QuestionRequest{Question: "Branch name?", AllowFreeform: true},
+		ReplyCh: make(chan tool.QuestionAnswer, 1),
+	})
+	app2 = m.(*App)
+	m, _ = app2.Update(tea.KeyPressMsg{Text: "feat/ux"})
+	app2 = m.(*App)
+	if app2.View().Cursor == nil {
+		t.Fatal("expected hardware cursor in ask_user freeform mode")
+	}
+	m, _ = app2.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	app2 = m.(*App)
+	if app2.run.qCustomBuf != "" {
+		t.Fatalf("expected Ctrl+U to clear qCustomBuf, got %q", app2.run.qCustomBuf)
+	}
+}
+
+func TestStatusBarWidthAndUsageLifecycle(t *testing.T) {
+	app := NewApp(Config{Model: "anthropic/claude-sonnet-4-5-20250929", Reasoning: runtime.ReasoningHigh})
+	app.width = 64
+
+	// Live EventUsage updates status bar immediately.
+	m, _ := app.Update(agentEventMsg{Event: runtime.Event{
+		Type:  runtime.EventUsage,
+		Usage: &runtime.Usage{InputTokens: 10000, CacheReadTokens: 8000},
+	}})
+	app = m.(*App)
+	if app.lastInputTokens != 10000 || app.lastCacheRead != 8000 {
+		t.Fatalf("unexpected live usage state: in=%d cache=%d", app.lastInputTokens, app.lastCacheRead)
+	}
+	bar := ansi.Strip(app.statusBar())
+	if ansi.StringWidth(bar) > app.width {
+		t.Fatalf("statusBar overflowed terminal width (%d > %d): %q", ansi.StringWidth(bar), app.width, bar)
+	}
+
+	// /new resets all usage counters including cache read.
+	app.handleSlash("/new")
+	if app.lastInputTokens != 0 || app.lastCacheRead != 0 || app.lastTotalIn != 0 {
+		t.Fatalf("expected /new to reset usage counters, got in=%d cache=%d total=%d", app.lastInputTokens, app.lastCacheRead, app.lastTotalIn)
+	}
+
+	// Restoring history recovers lastInputTokens.
+	m, _ = app.Update(historyLoadedMsg{Records: []runtime.Record{
+		{Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Usage: &runtime.Usage{InputTokens: 4200, CacheReadTokens: 800}}},
+	}})
+	app = m.(*App)
+	if app.lastInputTokens != 4200 {
+		t.Fatalf("expected historyLoadedMsg to restore lastInputTokens=4200, got %d", app.lastInputTokens)
+	}
+
+	// Cancelled run prints gentle stopped note instead of red error.
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+	out := ansi.Strip(rv.Finish(nil, context.Canceled, th, 80))
+	if !strings.Contains(out, "stopped") || strings.Contains(out, "context canceled") {
+		t.Fatalf("expected gentle stopped notice on Ctrl+C cancel, got %q", out)
+	}
+
+	// /reasoning rejects invalid effort values.
+	app.handleSlash("/reasoning turbo")
+	if app.cfg.Reasoning != runtime.ReasoningHigh {
+		t.Fatalf("invalid reasoning level should not overwrite current value, got %q", app.cfg.Reasoning)
+	}
+}
+
+func TestShortenHomeRespectsPathBoundary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got := ShortenHome(home); got != "~" {
+		t.Fatalf("ShortenHome(home) = %q, want ~", got)
+	}
+	if got := ShortenHome(home + "/proj"); got != "~/proj" {
+		t.Fatalf("ShortenHome(home/proj) = %q, want ~/proj", got)
+	}
+	sibling := home + "extra/proj"
+	if got := ShortenHome(sibling); strings.HasPrefix(got, "~") {
+		t.Fatalf("ShortenHome must not match sibling prefix %q -> %q", sibling, got)
 	}
 }

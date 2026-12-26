@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -250,10 +251,12 @@ func mutateConfigTOML(path string, fn func(doc map[string]any)) error {
 func DefaultSkillDirs(cwd string, extra ...string) []string {
 	raw := make([]string, 0, len(extra)+4)
 	raw = append(raw, extra...)
-	raw = append(raw,
-		filepath.Join(cwd, ".agents", "skills"),
-		filepath.Join(cwd, ".claude", "skills"),
-	)
+	if cwd = strings.TrimSpace(cwd); cwd != "" {
+		raw = append(raw,
+			filepath.Join(cwd, ".agents", "skills"),
+			filepath.Join(cwd, ".claude", "skills"),
+		)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		raw = append(raw,
 			filepath.Join(home, ".agents", "skills"),
@@ -312,6 +315,12 @@ func Load() Config {
 	return LoadWithEnv(nil)
 }
 
+// LoadStrict loads ~/.config/axle/config.toml overlaid with process env and returns
+// an error if an existing config.toml file contains invalid TOML syntax.
+func LoadStrict() (Config, error) {
+	return LoadWithBaseStrict(Config{}, nil)
+}
+
 // LoadWithEnv loads ~/.config/axle/config.toml overlaid with process env and optional overrides.
 func LoadWithEnv(overrides map[string]string) Config {
 	return LoadWithBase(Config{}, overrides)
@@ -320,10 +329,19 @@ func LoadWithEnv(overrides map[string]string) Config {
 // LoadWithBase loads ~/.config/axle/config.toml, overlays non-empty fields from base,
 // then overlays process environment variables and optional per-run overrides.
 func LoadWithBase(base Config, overrides map[string]string) Config {
+	cfg, _ := LoadWithBaseStrict(base, overrides)
+	return cfg
+}
+
+// LoadWithBaseStrict is like LoadWithBase but surfaces TOML parse errors for an existing config.toml.
+func LoadWithBaseStrict(base Config, overrides map[string]string) (Config, error) {
 	var cfg Config
+	var parseErr error
 	if p, err := ConfigPath(); err == nil {
 		if b, err := os.ReadFile(p); err == nil {
-			_ = toml.Unmarshal(b, &cfg)
+			if err := toml.Unmarshal(b, &cfg); err != nil {
+				parseErr = fmt.Errorf("parse %s: %w", p, err)
+			}
 		}
 	}
 	mergeConfig(&cfg, base)
@@ -345,7 +363,7 @@ func LoadWithBase(base Config, overrides map[string]string) Config {
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = "deepseek/deepseek-flash"
 	}
-	return cfg
+	return cfg, parseErr
 }
 
 func (c *Config) applyRouterConfig(rc provider.RouterConfig) {

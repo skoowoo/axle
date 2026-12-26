@@ -8,6 +8,7 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/provider"
@@ -26,6 +27,7 @@ type Config struct {
 	Model          string
 	Reasoning      runtime.ReasoningEffort
 	PermissionMode string
+	StartupNotices []string
 	OnModelChange  func(model string) error
 }
 
@@ -73,6 +75,11 @@ func NewApp(cfg Config) *App {
 func Run(cfg Config) error {
 	app := NewApp(cfg)
 	fmt.Println(app.banner())
+	for _, note := range cfg.StartupNotices {
+		if strings.TrimSpace(note) != "" {
+			fmt.Println(app.theme.Warning.Render("· " + note))
+		}
+	}
 	if cfg.MCP != nil {
 		for _, st := range cfg.MCP.FailedStatuses() {
 			fmt.Println(app.theme.Warning.Render(fmt.Sprintf("· MCP %s offline: %s", st.Name, truncateDisplay(st.Error, 96))))
@@ -96,9 +103,13 @@ func (a *App) Init() tea.Cmd {
 }
 
 func (a *App) banner() string {
+	loc := ShortenHome(a.cfg.Cwd)
+	if loc == "" {
+		loc = "temp workspace"
+	}
 	return fmt.Sprintf("%s  %s  %s",
 		a.theme.Bold.Render("axle"),
-		a.theme.Muted.Render(shortenHome(a.cfg.Cwd)),
+		a.theme.Muted.Render(loc),
 		a.theme.Badge.Render(strings.ToUpper(a.cfg.PermissionMode)),
 	)
 }
@@ -161,6 +172,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Err != nil {
 			return a, a.println(a.theme.Warning.Render("· failed to load session: " + msg.Err.Error()))
 		}
+		if lastIn := latestHistoryInputTokens(msg.Records); lastIn > 0 {
+			a.lastInputTokens = lastIn
+		}
 		out := formatHistory(msg.Records, a.theme, a.width)
 		if msg.Announce != "" {
 			if out != "" {
@@ -205,6 +219,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.println(a.theme.Muted.Render(msg.Text))
 
 	case agentEventMsg:
+		if msg.Event.Type == runtime.EventUsage && msg.Event.Usage != nil {
+			if pt := msg.Event.Usage.PromptTokens(); pt > 0 {
+				a.lastInputTokens = pt
+			}
+			if msg.Event.Usage.InputTokens > 0 {
+				a.lastTotalIn = msg.Event.Usage.InputTokens
+				a.lastCacheRead = msg.Event.Usage.CacheReadTokens
+			}
+		}
 		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.cfg.Bridge.IsReadOnlyTool, a.theme, a.width); line != "" {
 			return a, a.println(line)
 		}
@@ -217,6 +240,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.lastTotalIn = msg.Result.TotalUsage.InputTokens
 		}
 		out := a.run.Finish(msg.Result, msg.Err, a.theme, a.width)
+		a.composer.SetRunning(false)
 		a.composer.SetPlaceholder("Message axle…")
 		if a.picker == nil {
 			a.composer.Focus()
@@ -306,17 +330,27 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "ctrl+t":
 		a.run.showThought = !a.run.showThought
-		if a.run.lastThought != "" && a.run.showThought {
-			return a, a.println(a.theme.Thought.Render(a.run.lastThought) + "\n")
+		state := "off"
+		if a.run.showThought {
+			state = "on"
 		}
-		return a, nil
+		note := a.theme.Muted.Render("· thinking details: " + state)
+		if a.run.lastThought != "" && a.run.showThought {
+			note += "\n" + a.theme.Thought.Render(a.run.lastThought) + "\n"
+		}
+		return a, a.println(note)
 
 	case "ctrl+o":
 		a.run.showTool = !a.run.showTool
-		if a.run.lastTool != "" && a.run.showTool {
-			return a, a.println(a.theme.Muted.Render(a.run.lastTool) + "\n")
+		state := "off"
+		if a.run.showTool {
+			state = "on"
 		}
-		return a, nil
+		note := a.theme.Muted.Render("· tool details: " + state)
+		if a.run.lastTool != "" && a.run.showTool {
+			note += "\n" + a.theme.Muted.Render(a.run.lastTool) + "\n"
+		}
+		return a, a.println(note)
 
 	case "ctrl+l":
 		return a, tea.ClearScreen
@@ -325,15 +359,11 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if a.run.running {
 		submitted, cmd := a.composer.HandleKey(msg)
 		if submitted != "" {
-			if fields := strings.Fields(submitted); len(fields) > 0 && isKnownSlashCommand(fields[0]) {
-				switch fields[0] {
-				case "/help":
-					return a, a.handleSlash(submitted)
-				case "/permissions":
-					if len(fields) == 1 {
-						return a, a.handleSlash(submitted)
-					}
-				}
+			fields := strings.Fields(submitted)
+			if len(fields) == 1 && (fields[0] == "/help" || fields[0] == "/permissions") {
+				return a, a.handleSlash(submitted)
+			}
+			if len(fields) > 0 && isKnownSlashCommand(fields[0]) && fields[0] != "/help" {
 				return a, a.println(a.theme.Warning.Render("· slash commands are disabled mid-run (press Ctrl+C to stop first)"))
 			}
 			if a.cfg.Agent != nil && a.cfg.Agent.Steer(a.cfg.SessionID, runtime.TextBlock(submitted)) {
@@ -369,7 +399,7 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		return a.println(strings.TrimRight(sb.String(), "\n"))
 	case "/new":
 		a.cfg.SessionID = uuid.NewString()
-		a.lastInputTokens = 0
+		a.resetUsageStats()
 		return a.println(a.theme.Muted.Render("· new session → " + a.cfg.SessionID[:8]))
 	case "/model":
 		if len(fields) >= 2 {
@@ -394,11 +424,22 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 	case "/compact":
 		return a.compactCmd()
 	case "/reasoning":
+		levels := []string{"default", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
 		if len(fields) >= 2 {
-			a.cfg.Reasoning = runtime.ReasoningEffort(fields[1])
+			val := strings.ToLower(strings.TrimSpace(fields[1]))
+			valid := false
+			for _, lv := range levels {
+				if lv == val {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return a.println(a.theme.Warning.Render("· invalid reasoning level: " + fields[1] + " (want: " + strings.Join(levels, "|") + ")"))
+			}
+			a.cfg.Reasoning = runtime.ReasoningEffort(val)
 			return a.println(a.theme.Muted.Render("· reasoning → " + string(a.cfg.Reasoning)))
 		}
-		levels := []string{"default", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
 		items := make([]PickerItem, 0, len(levels))
 		for _, lv := range levels {
 			items = append(items, PickerItem{ID: lv, Title: lv, Current: string(a.cfg.Reasoning) == lv})
@@ -447,7 +488,7 @@ func (a *App) renderSkillCard(sk runtime.SkillMeta) string {
 		sb.WriteString("  " + line + "\n")
 	}
 	if sk.Path != "" {
-		sb.WriteString(a.theme.Muted.Render("  path: ") + a.theme.Muted.Render(shortenHome(sk.Path)) + "\n")
+		sb.WriteString(a.theme.Muted.Render("  path: ") + a.theme.Muted.Render(ShortenHome(sk.Path)) + "\n")
 	}
 	if sk.Compatibility != "" {
 		sb.WriteString(a.theme.Muted.Render("  compatibility: ") + sk.Compatibility + "\n")
@@ -601,7 +642,7 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	var sb strings.Builder
 	sb.WriteString(a.theme.Bold.Render("Active Security Policy (agsh)") + "\n")
 	if cfgPath != "" {
-		sb.WriteString(a.theme.Muted.Render("  config: ") + shortenHome(cfgPath) + "\n")
+		sb.WriteString(a.theme.Muted.Render("  config: ") + ShortenHome(cfgPath) + "\n")
 	} else {
 		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/agsh.json or ~/.config/axle/agsh.json to customize)\n")
 	}
@@ -620,9 +661,10 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 func (a *App) startRun(prompt string) tea.Cmd {
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.run.Start(cancel)
+	a.composer.SetRunning(true)
 	a.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
 
-	userEcho := "\n" + a.theme.UserBar.Render(prompt) + "\n"
+	userEcho := "\n" + renderUserBar(prompt, a.theme, a.width) + "\n"
 	runCmd := func() tea.Msg {
 		res, err := a.cfg.Agent.Run(runCtx, runtime.RunInput{
 			SessionID: a.cfg.SessionID,
@@ -633,6 +675,12 @@ func (a *App) startRun(prompt string) tea.Cmd {
 		return runDoneMsg{Result: res, Err: err}
 	}
 	return tea.Batch(tea.Println(userEcho), runCmd)
+}
+
+func (a *App) resetUsageStats() {
+	a.lastInputTokens = 0
+	a.lastCacheRead = 0
+	a.lastTotalIn = 0
 }
 
 func (a *App) openPicker(p *Picker) {
@@ -702,7 +750,7 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 		return a.switchModel(item.ID, cw)
 	case PickerSession:
 		a.cfg.SessionID = item.ID
-		a.lastInputTokens = 0
+		a.resetUsageStats()
 		return a.loadHistoryCmd(item.ID, a.theme.Muted.Render("· session → "+item.Title))
 	case PickerReasoning:
 		a.cfg.Reasoning = runtime.ReasoningEffort(item.ID)
@@ -711,7 +759,7 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 		a.composer.SetValue("Use the " + item.ID + " skill to ")
 		hint := "· skill → " + item.ID
 		if sk, ok := item.Payload.(runtime.SkillMeta); ok && sk.Path != "" {
-			hint += " (" + shortenHome(sk.Path) + ")"
+			hint += " (" + ShortenHome(sk.Path) + ")"
 		}
 		return a.println(a.theme.Muted.Render(hint))
 	case PickerMCP:
@@ -793,7 +841,7 @@ func formatHistory(records []runtime.Record, th Theme, width int) string {
 		switch rec.Message.Role {
 		case runtime.RoleUser:
 			if text := rec.Message.Text(); text != "" {
-				blocks = append(blocks, th.UserBar.Render(text))
+				blocks = append(blocks, renderUserBar(text, th, width))
 			}
 		case runtime.RoleAssistant:
 			if text := rec.Message.Text(); text != "" {
@@ -815,6 +863,23 @@ func formatHistory(records []runtime.Record, th Theme, width int) string {
 	return strings.Join(blocks, "\n\n")
 }
 
+func latestHistoryInputTokens(records []runtime.Record) int {
+	last := 0
+	for _, rec := range records {
+		switch rec.Kind {
+		case runtime.RecordCompact:
+			last = 0
+		case runtime.RecordMessage:
+			if rec.Message != nil && rec.Message.Usage != nil {
+				if pt := rec.Message.Usage.PromptTokens(); pt > 0 {
+					last = pt
+				}
+			}
+		}
+	}
+	return last
+}
+
 func (a *App) View() tea.View {
 	var sections []string
 	var cursor *tea.Cursor
@@ -827,8 +892,13 @@ func (a *App) View() tea.View {
 		return rows
 	}
 
-	if live := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width); live != "" {
+	if live, liveCur := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, a.height); live != "" {
+		top := prefixRows()
 		sections = append(sections, live)
+		if liveCur != nil {
+			liveCur.Position.Y += top
+			cursor = liveCur
+		}
 	}
 
 	if a.picker != nil {
@@ -879,15 +949,30 @@ func (a *App) statusBar() string {
 		parts = append(parts, "reasoning:"+string(a.cfg.Reasoning))
 	}
 	parts = append(parts, ctxStr)
+
+	var optional []string
 	if a.lastTotalIn > 0 && a.lastCacheRead > 0 {
-		parts = append(parts, fmt.Sprintf("cache %d%%", a.lastCacheRead*100/a.lastTotalIn))
+		optional = append(optional, fmt.Sprintf("cache %d%%", a.lastCacheRead*100/a.lastTotalIn))
 	}
 	if a.run.running {
-		parts = append(parts, "Ctrl+C stop")
+		optional = append(optional, "Ctrl+C stop")
 	} else {
-		parts = append(parts, "Ctrl+T thought · Ctrl+O tools")
+		optional = append(optional, "Ctrl+T thought · Ctrl+O tools")
 	}
-	bar := a.theme.StatusBar.Render(strings.Join(parts, " · "))
+
+	// Keep the status bar strictly single-line within terminal width so inline view height never jitters.
+	maxW := max(a.width-1, 24)
+	joined := strings.Join(parts, " · ")
+	for _, extra := range optional {
+		candidate := joined + " · " + extra
+		if ansi.StringWidth(candidate) <= maxW {
+			joined = candidate
+		}
+	}
+	if ansi.StringWidth(joined) > maxW {
+		joined = ansi.Truncate(joined, maxW, "…")
+	}
+	bar := a.theme.StatusBar.Render(joined)
 	if a.cursorNonce {
 		bar += " "
 	}

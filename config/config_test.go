@@ -106,4 +106,27 @@ func TestDefaultSkillDirsPrecedence(t *testing.T) {
 	if dirs[1] != filepath.Join(cwd, ".agents", "skills") || dirs[2] != filepath.Join(cwd, ".claude", "skills") {
 		t.Fatalf("unexpected project dirs order: %v", dirs)
 	}
+
+	// Empty cwd (e.g. temp workspace) must not emit relative .agents/skills entries.
+	emptyDirs := DefaultSkillDirs("")
+	for _, d := range emptyDirs {
+		if !filepath.IsAbs(d) {
+			t.Fatalf("DefaultSkillDirs(\"\") returned relative path %q: %v", d, emptyDirs)
+		}
+	}
+}
+
+func TestLoadStrictReportsInvalidTOML(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, ".config", "axle")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_model = [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadStrict(); err == nil {
+		t.Fatal("expected LoadStrict to return parse error for invalid config.toml")
+	}
 }

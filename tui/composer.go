@@ -44,6 +44,7 @@ func isKnownSlashCommand(cmd string) bool {
 // composer encapsulates the multiline input, prompt history, and interactive "/" menu.
 type composer struct {
 	ta          textarea.Model
+	running     bool
 	slashCursor int
 	history     []string
 	histIdx     int
@@ -66,9 +67,13 @@ func newComposer(th Theme) composer {
 func (c *composer) SetTheme(th Theme)       { c.ta.SetStyles(th.TextAreaStyles()) }
 func (c *composer) SetWidth(w int)          { c.ta.SetWidth(max(w-6, 24)) }
 func (c *composer) SetPlaceholder(s string) { c.ta.Placeholder = s }
-func (c *composer) Focus()                  { c.ta.Focus() }
-func (c *composer) Blur()                   { c.ta.Blur() }
-func (c *composer) Value() string           { return c.ta.Value() }
+func (c *composer) SetRunning(running bool) {
+	c.running = running
+	c.slashCursor = 0
+}
+func (c *composer) Focus()        { c.ta.Focus() }
+func (c *composer) Blur()         { c.ta.Blur() }
+func (c *composer) Value() string { return c.ta.Value() }
 func (c *composer) SetValue(s string) {
 	c.ta.SetValue(s)
 	c.ta.CursorEnd()
@@ -98,6 +103,9 @@ func (c *composer) matchingSlash() []slashCmd {
 	}
 	var out []slashCmd
 	for _, cmd := range slashCommands {
+		if c.running && cmd.Name != "/help" && cmd.Name != "/permissions" {
+			continue
+		}
 		if strings.HasPrefix(cmd.Name, val) {
 			out = append(out, cmd)
 		}
@@ -119,7 +127,11 @@ func (c *composer) HandleKey(msg tea.KeyPressMsg) (submitted string, cmd tea.Cmd
 			c.slashCursor = (c.slashCursor + 1) % len(matches)
 			return "", nil
 		case tea.KeyTab:
-			c.ta.SetValue(matches[c.slashCursor].Name)
+			name := matches[c.slashCursor].Name
+			if name == "/rename" || name == "/fork" {
+				name += " "
+			}
+			c.ta.SetValue(name)
 			c.ta.CursorEnd()
 			c.slashCursor = 0
 			return "", nil

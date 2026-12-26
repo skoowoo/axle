@@ -7,6 +7,7 @@ import (
 
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tui"
 )
 
 func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {
@@ -62,10 +63,10 @@ func TestHeadlessLoadSkillSummaryAndReadOnly(t *testing.T) {
 	if !permission.IsReadOnlyToolCall("load_skill", []byte(`{"name":"paseo"}`)) {
 		t.Fatal("expected load_skill to be classified as read-only")
 	}
-	if got := formatHeadlessToolSummary("load_skill", []byte(`{"name":"paseo"}`), "/repo"); got != "paseo" {
+	if got := tui.FormatToolSummary("load_skill", []byte(`{"name":"paseo"}`), "/repo"); got != "paseo" {
 		t.Fatalf("summary = %q, want paseo", got)
 	}
-	if got := formatHeadlessToolSummary("load_skill", []byte(`{"name":"paseo","path":"references/cli.md"}`), "/repo"); got != "paseo (references/cli.md)" {
+	if got := tui.FormatToolSummary("load_skill", []byte(`{"name":"paseo","path":"references/cli.md"}`), "/repo"); got != "paseo · references/cli.md" {
 		t.Fatalf("summary with path = %q", got)
 	}
 }

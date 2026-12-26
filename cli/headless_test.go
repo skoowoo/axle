@@ -87,6 +87,40 @@ func TestHeadlessRunError(t *testing.T) {
 	if err := headlessRunError(&runtime.RunResult{StopReason: "max_tokens"}); err == nil {
 		t.Fatal("expected max_tokens truncation to fail the process")
 	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: "token_budget"}); err == nil {
+		t.Fatal("expected token_budget to fail the process")
+	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: "suspended"}); err == nil {
+		t.Fatal("expected suspended to fail the headless process")
+	}
+}
+
+func TestResolveCLICwdSafetyAndNormalization(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Explicit missing path fails fast.
+	if _, _, err := resolveCLICwd(filepath.Join(home, "does-not-exist")); err == nil {
+		t.Fatal("expected error for non-existent --cwd")
+	}
+
+	// Explicit existing directory resolves to clean absolute path.
+	proj := filepath.Join(home, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, notice, err := resolveCLICwd("~/proj")
+	if err != nil || got != proj || notice != "" {
+		t.Fatalf("resolveCLICwd(~/proj) = (%q, %q, %v), want (%q, \"\", nil)", got, notice, err, proj)
+	}
+
+	// Home and filesystem root are classified as broad roots.
+	if !isBroadWorkspaceRoot(home) || !isBroadWorkspaceRoot(string(filepath.Separator)) {
+		t.Fatalf("expected home and root to be classified as broad roots")
+	}
+	if isBroadWorkspaceRoot(proj) {
+		t.Fatalf("project subdir should not be classified as broad root")
+	}
 }
 
 func emitSampleHeadlessRun(sink runtime.EventSink) {
