@@ -2,7 +2,6 @@ package provider
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"strings"
 
@@ -22,11 +21,7 @@ func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 		Auth:         HeaderAuth("anthropic", "x-api-key", cfg.APIKey),
 		Codec:        AnthropicCodec{},
 		HTTPClient:   cfg.Client,
-		Models: []runtime.ModelInfo{
-			{ID: "claude-sonnet-4-5", Provider: "anthropic", Label: "Claude Sonnet 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
-			{ID: "claude-opus-4-5", Provider: "anthropic", Label: "Claude Opus 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
-			{ID: "claude-haiku-4-5", Provider: "anthropic", Label: "Claude Haiku 4.5", ContextWindow: 200_000, Vision: true, Reasoning: true},
-		},
+		Models:       anthropicPresetModels,
 	})
 }
 
@@ -49,17 +44,10 @@ func (AnthropicCodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, e
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for i, t := range req.Tools {
-			schema := any(map[string]any{"type": "object", "properties": map[string]any{}})
-			if len(t.InputSchema) > 0 {
-				var parsed any
-				if json.Unmarshal(t.InputSchema, &parsed) == nil {
-					schema = parsed
-				}
-			}
 			entry := map[string]any{
 				"name":         t.Name,
 				"description":  t.Description,
-				"input_schema": schema,
+				"input_schema": decodeToolSchema(t.InputSchema),
 			}
 			if i == len(req.Tools)-1 {
 				entry["cache_control"] = map[string]string{"type": "ephemeral"}
@@ -126,7 +114,7 @@ func (AnthropicCodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error)
 		if label == "" {
 			label = id
 		}
-		out = append(out, runtime.ModelInfo{ID: id, Label: label, ContextWindow: 200_000, Vision: true, Reasoning: true})
+		out = append(out, runtime.ModelInfo{ID: id, Label: label, Vision: true, Reasoning: true})
 	}
 	return out, nil
 }
@@ -183,15 +171,11 @@ func buildAnthropicMessages(msgs []runtime.Message) []map[string]any {
 				}
 			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
-					var input any = map[string]any{}
-					if len(b.ToolCall.Input) > 0 {
-						_ = json.Unmarshal(b.ToolCall.Input, &input)
-					}
 					blocks = append(blocks, map[string]any{
 						"type":  "tool_use",
 						"id":    b.ToolCall.ID,
 						"name":  b.ToolCall.Name,
-						"input": input,
+						"input": decodeJSONObject(b.ToolCall.Input),
 					})
 				}
 			case runtime.BlockToolResult:
@@ -291,34 +275,10 @@ type anthropicStream struct {
 	sse       *sseScanner
 	toolCalls map[int]*partialAnthropicTool
 	pending   []runtime.ModelEvent
-	lastUsage runtime.Usage
+	usage     usageWatermarks
 }
 
 func (s *anthropicStream) Close() error { return s.body.Close() }
-
-func (s *anthropicStream) emitUsageDelta(cur runtime.Usage) (runtime.Usage, bool) {
-	merged := s.lastUsage
-	if cur.InputTokens > merged.InputTokens {
-		merged.InputTokens = cur.InputTokens
-	}
-	if cur.OutputTokens > merged.OutputTokens {
-		merged.OutputTokens = cur.OutputTokens
-	}
-	if cur.CacheReadTokens > merged.CacheReadTokens {
-		merged.CacheReadTokens = cur.CacheReadTokens
-	}
-	if cur.CacheWriteTokens > merged.CacheWriteTokens {
-		merged.CacheWriteTokens = cur.CacheWriteTokens
-	}
-	delta := runtime.Usage{
-		InputTokens:      merged.InputTokens - s.lastUsage.InputTokens,
-		OutputTokens:     merged.OutputTokens - s.lastUsage.OutputTokens,
-		CacheReadTokens:  merged.CacheReadTokens - s.lastUsage.CacheReadTokens,
-		CacheWriteTokens: merged.CacheWriteTokens - s.lastUsage.CacheWriteTokens,
-	}
-	s.lastUsage = merged
-	return delta, delta.Total() > 0
-}
 
 func prepareAnthropicSchema(raw json.RawMessage) any {
 	var parsed any
@@ -397,6 +357,7 @@ type anthropicSSEEvent struct {
 	} `json:"delta"`
 	Usage *anthropicUsageWire `json:"usage"`
 	Error *struct {
+		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -422,7 +383,7 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 		switch doc.Type {
 		case "message_start":
 			if doc.Message != nil && doc.Message.Usage != nil {
-				if delta, has := s.emitUsageDelta(doc.Message.Usage.toUsage()); has {
+				if delta, has := s.usage.delta(doc.Message.Usage.toUsage()); has {
 					return runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta}, nil
 				}
 			}
@@ -473,7 +434,7 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 			}
 		case "message_delta":
 			if doc.Usage != nil {
-				if delta, has := s.emitUsageDelta(doc.Usage.toUsage()); has {
+				if delta, has := s.usage.delta(doc.Usage.toUsage()); has {
 					s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
 				}
 			}
@@ -487,7 +448,7 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 			}
 		case "error":
 			if doc.Error != nil {
-				return runtime.ModelEvent{}, errors.New("anthropic stream error: " + doc.Error.Message)
+				return runtime.ModelEvent{}, classifyStreamError("anthropic", 0, doc.Error.Type, doc.Error.Message)
 			}
 		}
 	}

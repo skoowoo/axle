@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
@@ -870,5 +871,133 @@ func TestOpenAICodecDecodeListModelsParsesContextWindow(t *testing.T) {
 		if m.ContextWindow != want[m.ID] {
 			t.Fatalf("model %s ContextWindow = %d, want %d", m.ID, m.ContextWindow, want[m.ID])
 		}
+	}
+}
+
+func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
+	// 1. HTTP 400 context overflow variants across OpenAI, Gemini, and DeepSeek + HTTP 408 retryable + UTF-8 truncation.
+	overflowBodies := []string{
+		`{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window"}}`,
+		`{"error":{"message":"The input token count exceeds the maximum number of tokens allowed"}}`,
+		`{"error":{"message":"input is too long for this model"}}`,
+	}
+	for _, body := range overflowBodies {
+		p := provider.NewOpenAI(provider.OpenAIConfig{
+			APIKey:  "k",
+			BaseURL: "https://api.test",
+			Client: newMockClient(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}),
+		})
+		_, err := p.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
+		if !provider.IsErrorKind(err, provider.ErrContextOverflow) {
+			t.Fatalf("expected ErrContextOverflow for %q, got %v", body, err)
+		}
+	}
+
+	cjkBody := strings.Repeat("中文错误信息", 120)
+	p408 := provider.NewOpenAI(provider.OpenAIConfig{
+		APIKey:  "k",
+		BaseURL: "https://api.test",
+		Client: newMockClient(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusRequestTimeout, Body: io.NopCloser(strings.NewReader(cjkBody))}, nil
+		}),
+	})
+	_, err := p408.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
+	if !provider.IsErrorKind(err, provider.ErrNetwork) {
+		t.Fatalf("expected HTTP 408 to classify as ErrNetwork, got %v", err)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("truncated error message contains invalid UTF-8: %q", err.Error())
+	}
+
+	// 2. In-band SSE error frames on OpenAI, Gemini, and Anthropic must surface classified *APIError (not silent EOF).
+	openaiSSE := "data: {\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\",\"code\":503}}\n\n"
+	sOpenAI := (provider.OpenAICodec{}).DecodeStream(io.NopCloser(strings.NewReader(openaiSSE)))
+	if _, serr := sOpenAI.Next(); !provider.IsErrorKind(serr, provider.ErrServer) {
+		t.Fatalf("expected OpenAI SSE error classified as ErrServer, got %v", serr)
+	}
+
+	geminiSSE := "data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
+	sGemini := (provider.GeminiCodec{}).DecodeStream(io.NopCloser(strings.NewReader(geminiSSE)))
+	if _, serr := sGemini.Next(); !provider.IsErrorKind(serr, provider.ErrRateLimit) {
+		t.Fatalf("expected Gemini SSE error classified as ErrRateLimit, got %v", serr)
+	}
+
+	anthSSE := "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	sAnth := (provider.AnthropicCodec{}).DecodeStream(io.NopCloser(strings.NewReader(anthSSE)))
+	if _, serr := sAnth.Next(); !provider.IsErrorKind(serr, provider.ErrServer) {
+		t.Fatalf("expected Anthropic SSE error classified as ErrServer, got %v", serr)
+	}
+}
+
+func TestProviderNullToolSchemaAndGeminiMonotonicUsage(t *testing.T) {
+	req := runtime.ModelRequest{
+		Model: "test-model",
+		Tools: []runtime.ToolSpec{{
+			Name:        "ping",
+			Description: "zero-arg ping",
+			InputSchema: json.RawMessage("null"),
+		}},
+		Messages: []runtime.Message{{
+			Role: runtime.RoleAssistant,
+			Blocks: []runtime.ContentBlock{{
+				Type: runtime.BlockToolCall,
+				ToolCall: &runtime.ToolCall{
+					ID:    "tc1",
+					Name:  "ping",
+					Input: json.RawMessage("null"),
+				},
+			}},
+		}},
+	}
+
+	encOAI, err := (provider.OpenAICodec{}).EncodeRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encOAI.Body), `"parameters":null`) {
+		t.Fatalf("OpenAI codec emitted null tool parameters: %s", string(encOAI.Body))
+	}
+
+	encAnth, err := (provider.AnthropicCodec{}).EncodeRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encAnth.Body), `"input_schema":null`) || strings.Contains(string(encAnth.Body), `"input":null`) {
+		t.Fatalf("Anthropic codec emitted null schema or input: %s", string(encAnth.Body))
+	}
+
+	encGem, err := (provider.GeminiCodec{}).EncodeRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encGem.Body), `"args":null`) {
+		t.Fatalf("Gemini codec emitted null functionCall args: %s", string(encGem.Body))
+	}
+
+	// Gemini usage watermarks must never double-count when cachedContentTokenCount drops on final chunk.
+	gemSSE := strings.Join([]string{
+		`data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"cachedContentTokenCount":80}}`,
+		"",
+		`data: {"candidates":[{"content":{"parts":[{"text":"!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":25,"cachedContentTokenCount":0}}`,
+		"",
+	}, "\n")
+	stream := (provider.GeminiCodec{}).DecodeStream(io.NopCloser(strings.NewReader(gemSSE)))
+	var total runtime.Usage
+	for {
+		ev, serr := stream.Next()
+		if serr == io.EOF {
+			break
+		}
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if ev.Type == runtime.ModelEventUsage && ev.Usage != nil {
+			total.Add(*ev.Usage)
+		}
+	}
+	if total.InputTokens != 100 || total.OutputTokens != 25 || total.CacheReadTokens != 80 {
+		t.Fatalf("Gemini usage double-counted or wrong: %+v (want in=100 out=25 cacheRead=80)", total)
 	}
 }

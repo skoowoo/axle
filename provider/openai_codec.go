@@ -74,16 +74,12 @@ func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, er
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			var params any = map[string]any{"type": "object", "properties": map[string]any{}}
-			if len(t.InputSchema) > 0 {
-				_ = json.Unmarshal(t.InputSchema, &params)
-			}
 			tools = append(tools, map[string]any{
 				"type": "function",
 				"function": map[string]any{
 					"name":        t.Name,
 					"description": t.Description,
-					"parameters":  params,
+					"parameters":  decodeToolSchema(t.InputSchema),
 				},
 			})
 		}
@@ -378,6 +374,11 @@ func (f *flexText) UnmarshalJSON(data []byte) error {
 }
 
 type openaiSSEChunk struct {
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	} `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content          flexText `json:"content"`
@@ -499,6 +500,21 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 		var doc openaiSSEChunk
 		if json.Unmarshal([]byte(raw.Data), &doc) != nil {
 			continue
+		}
+		if doc.Error != nil {
+			status := 0
+			errType := doc.Error.Type
+			switch c := doc.Error.Code.(type) {
+			case float64:
+				status = int(c)
+			case string:
+				if errType == "" {
+					errType = c
+				} else if c != "" {
+					errType += " " + c
+				}
+			}
+			return runtime.ModelEvent{}, classifyStreamError("openai", status, errType, doc.Error.Message)
 		}
 		if doc.Usage != nil {
 			u := runtime.Usage{

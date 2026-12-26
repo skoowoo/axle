@@ -22,10 +22,7 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 		Auth:         HeaderAuth("google", "x-goog-api-key", cfg.APIKey),
 		Codec:        GeminiCodec{},
 		HTTPClient:   cfg.Client,
-		Models: []runtime.ModelInfo{
-			{ID: "gemini-2.5-pro", Provider: "google", Label: "Gemini 2.5 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "gemini-2.5-flash", Provider: "google", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-		},
+		Models:       geminiPresetModels,
 	})
 }
 
@@ -234,14 +231,10 @@ func buildGeminiContents(msgs []runtime.Message) []map[string]any {
 				}
 			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
-					var args any = map[string]any{}
-					if len(b.ToolCall.Input) > 0 {
-						_ = json.Unmarshal(b.ToolCall.Input, &args)
-					}
 					part := map[string]any{
 						"functionCall": map[string]any{
 							"name": b.ToolCall.Name,
-							"args": args,
+							"args": decodeJSONObject(b.ToolCall.Input),
 						},
 					}
 					sig := b.Signature
@@ -319,15 +312,20 @@ func geminiThinkingBudget(r runtime.ReasoningEffort) int {
 }
 
 type geminiStream struct {
-	body      io.ReadCloser
-	sse       *sseScanner
-	pending   []runtime.ModelEvent
-	lastUsage runtime.Usage
+	body    io.ReadCloser
+	sse     *sseScanner
+	pending []runtime.ModelEvent
+	usage   usageWatermarks
 }
 
 func (s *geminiStream) Close() error { return s.body.Close() }
 
 type geminiSSEChunk struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+	} `json:"error"`
 	Candidates []struct {
 		Content *struct {
 			Parts []struct {
@@ -368,6 +366,9 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 		var doc geminiSSEChunk
 		if json.Unmarshal([]byte(raw.Data), &doc) != nil {
 			continue
+		}
+		if doc.Error != nil {
+			return runtime.ModelEvent{}, classifyStreamError("google", doc.Error.Code, doc.Error.Status, doc.Error.Message)
 		}
 		if len(doc.Candidates) > 0 {
 			cand := doc.Candidates[0]
@@ -411,9 +412,7 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 				OutputTokens:    doc.UsageMetadata.CandidatesTokenCount + doc.UsageMetadata.ThoughtsTokenCount,
 				CacheReadTokens: doc.UsageMetadata.CachedContentTokenCount,
 			}
-			delta := usageDelta(s.lastUsage, cur)
-			s.lastUsage = cur
-			if delta.Total() > 0 {
+			if delta, has := s.usage.delta(cur); has {
 				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &delta})
 			}
 		}
@@ -423,16 +422,4 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 			return ev, nil
 		}
 	}
-}
-
-func usageDelta(prev, cur runtime.Usage) runtime.Usage {
-	delta := runtime.Usage{
-		InputTokens:     cur.InputTokens - prev.InputTokens,
-		OutputTokens:    cur.OutputTokens - prev.OutputTokens,
-		CacheReadTokens: cur.CacheReadTokens - prev.CacheReadTokens,
-	}
-	if delta.InputTokens < 0 || delta.OutputTokens < 0 || delta.CacheReadTokens < 0 {
-		return cur
-	}
-	return delta
 }

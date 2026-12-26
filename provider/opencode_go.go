@@ -54,16 +54,7 @@ func NewOpenCodeGo(cfg OpenCodeGoConfig) *HTTPProvider {
 			ModelsPath: modelsPath,
 		},
 		HTTPClient: cfg.Client,
-		Models: []runtime.ModelInfo{
-			{ID: "kimi-k3", Provider: "opencode-go", Label: "Kimi K3", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "kimi-k3.1-pro", Provider: "opencode-go", Label: "Kimi K3.1 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "kimi-k3.2-flash", Provider: "opencode-go", Label: "Kimi K3.2 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "glm-5.3", Provider: "opencode-go", Label: "GLM 5.3", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "glm-5.4", Provider: "opencode-go", Label: "GLM 5.4", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "minimax-m3", Provider: "opencode-go", Label: "MiniMax M3", ContextWindow: 1_000_000, Reasoning: true},
-			{ID: "qwen3.8-max", Provider: "opencode-go", Label: "Qwen 3.8 Max", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-			{ID: "qwen3.8-flash", Provider: "opencode-go", Label: "Qwen 3.8 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-		},
+		Models:     openCodeGoPresetModels,
 	})
 }
 
