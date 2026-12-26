@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -193,6 +194,10 @@ func walkDirFollowSymlinks(dir string, visited map[string]struct{}, onSkill func
 type FSSource struct {
 	FS   fs.FS
 	Root string
+
+	mu      sync.RWMutex
+	entries []fsSkillEntry
+	scanned bool
 }
 
 // NewFSSource creates a SkillSource + SkillReader + SkillResourceLister backed by fs.FS (such as //go:embed).
@@ -240,7 +245,24 @@ func (s *FSSource) scan() ([]fsSkillEntry, error) {
 		}
 		return nil
 	})
+	if err == nil {
+		s.mu.Lock()
+		s.entries = out
+		s.scanned = true
+		s.mu.Unlock()
+	}
 	return out, err
+}
+
+func (s *FSSource) cachedEntries() ([]fsSkillEntry, error) {
+	s.mu.RLock()
+	if s.scanned {
+		entries := s.entries
+		s.mu.RUnlock()
+		return entries, nil
+	}
+	s.mu.RUnlock()
+	return s.scan()
 }
 
 func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
@@ -257,7 +279,7 @@ func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 
 // LookupSkill implements runtime.SkillMetaLookup for FSSource.
 func (s *FSSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
-	entries, err := s.scan()
+	entries, err := s.cachedEntries()
 	if err != nil {
 		return runtime.SkillMeta{}, false
 	}
@@ -273,7 +295,7 @@ func (s *FSSource) findDir(name string) (string, error) {
 	if s.FS == nil {
 		return "", errors.New("skill fs is nil")
 	}
-	entries, err := s.scan()
+	entries, err := s.cachedEntries()
 	if err != nil {
 		return "", err
 	}
@@ -387,7 +409,7 @@ func (s *StaticSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 			Compatibility: strings.TrimSpace(sk.Compatibility),
 			AllowedTools:  append([]string(nil), sk.AllowedTools...),
 			License:       strings.TrimSpace(sk.License),
-			Metadata:      sk.Metadata,
+			Metadata:      maps.Clone(sk.Metadata),
 		})
 	}
 	return out, nil
@@ -402,7 +424,7 @@ func (s *StaticSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
 				Compatibility: strings.TrimSpace(sk.Compatibility),
 				AllowedTools:  append([]string(nil), sk.AllowedTools...),
 				License:       strings.TrimSpace(sk.License),
-				Metadata:      sk.Metadata,
+				Metadata:      maps.Clone(sk.Metadata),
 			}, true
 		}
 	}

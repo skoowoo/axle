@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/skoowoo/axle/mcpclient"
@@ -308,5 +309,31 @@ func TestMCPStdioFailureCapturesStderr(t *testing.T) {
 	failed := mgr.FailedStatuses()
 	if len(failed) != 1 || !strings.Contains(failed[0].Error, "missing API_TOKEN env") {
 		t.Fatalf("expected captured stderr in failure status, got %+v", failed)
+	}
+}
+
+func TestMCPDuplicateServerDedupAndUTF8Stderr(t *testing.T) {
+	ctx := context.Background()
+
+	// Duplicate server names in Connect must be deduplicated cleanly (last wins) and UTF-8 stderr stays valid.
+	cjkMsg := strings.Repeat("中文错误信息", 60)
+	mgr, err := mcpclient.Connect(ctx, "test", []mcpclient.ServerConfig{
+		{Name: "dup", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "echo 'first' >&2; exit 1"}},
+		{Name: "dup", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "echo '" + cjkMsg + "' >&2; exit 1"}},
+	}, mcpclient.ConnectOptions{BestEffort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	statuses := mgr.Statuses()
+	if len(statuses) != 1 {
+		t.Fatalf("expected deduplicated 1 status for duplicate server name, got %d: %+v", len(statuses), statuses)
+	}
+	if !utf8.ValidString(statuses[0].Error) {
+		t.Fatalf("truncated stderr error contains invalid UTF-8: %q", statuses[0].Error)
+	}
+	if strings.Contains(statuses[0].Error, "first") {
+		t.Fatalf("expected last duplicate config to win, got %q", statuses[0].Error)
 	}
 }

@@ -50,7 +50,8 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 					}
 					return "", err
 				}
-				if relPath == "" || relPath == "SKILL.md" {
+				cleanRel, _ := normalizeSkillRelPath(relPath)
+				if cleanRel == "SKILL.md" {
 					return formatLoadedSkill(ctx, ent.source, name, content), nil
 				}
 				return content, nil

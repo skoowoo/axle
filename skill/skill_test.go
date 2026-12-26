@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -437,6 +438,66 @@ func TestDirSourceValidateCatchesBrokenAndInvalidSkills(t *testing.T) {
 	}
 	if byName["no-desc"].Valid || len(byName["no-desc"].Issues) == 0 {
 		t.Fatalf("expected no-desc to fail: %+v", byName["no-desc"])
+	}
+}
+
+type countingFS struct {
+	base  fstest.MapFS
+	opens int
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	c.opens++
+	return c.base.Open(name)
+}
+
+func TestFSSourceCachesScansAndLoadSkillNormalizesDotSlashPath(t *testing.T) {
+	cfs := &countingFS{
+		base: fstest.MapFS{
+			"skills/demo/SKILL.md": {Data: []byte("---\nname: demo\ndescription: Demo skill\n---\n\n# Body\nHello!\n")},
+			"skills/demo/ref.md":   {Data: []byte("reference content")},
+		},
+	}
+	src := skill.NewFSSource(cfs, "skills")
+
+	if _, err := src.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	opensAfterList := cfs.opens
+
+	// Subsequent LookupSkill should hit cache (zero additional fs opens).
+	if meta, ok := src.LookupSkill("demo"); !ok || meta.Description != "Demo skill" {
+		t.Fatalf("LookupSkill failed: %+v ok=%v", meta, ok)
+	}
+	if cfs.opens != opensAfterList {
+		t.Fatalf("expected FSSource LookupSkill to use cache without rescanning (opens %d -> %d)", opensAfterList, cfs.opens)
+	}
+
+	// load_skill with "./SKILL.md" must still strip frontmatter and wrap in <skill>.
+	loader := skill.NewLoadSkillTool(src)
+	res, err := loader.Execute(context.Background(), runtime.ToolCall{
+		ID:    "s1",
+		Name:  "load_skill",
+		Input: json.RawMessage(`{"name":"demo","path":"./SKILL.md"}`),
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("load_skill failed: %+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, `<skill name="demo">`) || strings.Contains(res.Content, "description: Demo skill") {
+		t.Fatalf("expected ./SKILL.md to return formatted skill body without frontmatter:\n%s", res.Content)
+	}
+
+	// StaticSource metadata must be defensively cloned.
+	static := skill.NewStaticSource(skill.StaticSkill{
+		Name:        "st",
+		Description: "desc",
+		Metadata:    map[string]string{"owner": "core"},
+	})
+	m1, _ := static.LookupSkill("st")
+	m1.Metadata["owner"] = "mutated"
+	m2, _ := static.LookupSkill("st")
+	if m2.Metadata["owner"] != "core" {
+		t.Fatalf("StaticSource leaked mutable metadata map: %+v", m2.Metadata)
 	}
 }
 

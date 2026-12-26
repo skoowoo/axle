@@ -143,7 +143,7 @@ _, err = h.RunText(ctx, sessionID, prompt)
 - `DisableWorkspace: true` 可关闭工作区与 6 个内置工具；`Workspace: &harness.WorkspaceConfig{DisableBash: true}` 只关闭 `bash`。
 - 技能来源可以是磁盘目录 `skill.NewDirSource`、嵌入文件系统 `skill.NewFSSource`、内存 `skill.NewStaticSource`，或宿主已筛选好的 `skill.NewPathSource`。
 - `BestEffort: true` 时，单个 MCP 服务连不上仍会继续启动。之后可用 `h.MCP.Statuses()` 查看状态。
-- 需要让模型浏览 MCP 资源或提示词时，把 `h.MCP.ResourceTools()` / `h.MCP.PromptTools()` 放进 `Tools`。
+- 当已连接的 MCP Server 声明了 Resources 或 Prompts 能力时，`h.MCP` 会自动向模型暴露只读辅助工具（`mcp_list_resources` / `mcp_read_resource` / `mcp_list_prompts` / `mcp_get_prompt`）；如需关闭自动暴露，在 `MCPOptions` 中设置 `DisableAutoResourceTools` / `DisableAutoPromptTools`。
 - `SessionDir` 使用本地 JSONL；`SessionStore` 可换成自定义存储。未设置这两项时，会话保存在内存中。
 
 本地图片可用 `workspace.ImageFileBlocks` 转成内容块。宿主可设 `Root` 限制可读目录，并用 `SkipInvalid: true` 跳过无效文件。
