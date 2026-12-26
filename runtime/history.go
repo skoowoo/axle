@@ -12,57 +12,19 @@ const (
 	DefaultPruneSoftRatio = 0.60
 )
 
-// EffectiveRecords resolves append-only RecordRewind entries in a linear session log
-// and returns the active logical record sequence.
-func EffectiveRecords(records []Record) []Record {
-	if len(records) == 0 {
-		return nil
-	}
-	out := make([]Record, 0, len(records))
-	for _, r := range records {
-		if r.Kind != RecordRewind {
-			out = append(out, r)
-			continue
-		}
-		target := strings.TrimSpace(r.RewindTo)
-		if target == "" {
-			// Rewind all messages/checkpoints while retaining initial meta header if present.
-			var kept []Record
-			for _, prev := range out {
-				if prev.Kind == RecordMeta {
-					kept = append(kept, prev)
-				}
-			}
-			out = kept
-			continue
-		}
-		idx := -1
-		for i := len(out) - 1; i >= 0; i-- {
-			if out[i].ID == target {
-				idx = i
-				break
-			}
-		}
-		if idx >= 0 {
-			out = out[:idx+1]
-		}
-	}
-	return out
-}
-
-// ResolveRecordID matches an exact record ID or unique ID prefix against eff.
-func ResolveRecordID(eff []Record, target string) (int, error) {
+// ResolveRecordID matches an exact record ID or unique ID prefix against records.
+func ResolveRecordID(records []Record, target string) (int, error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return -1, fmt.Errorf("record id is required")
 	}
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].ID == target {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].ID == target {
 			return i, nil
 		}
 	}
 	var matches []int
-	for i, r := range eff {
+	for i, r := range records {
 		if strings.HasPrefix(r.ID, target) {
 			matches = append(matches, i)
 		}
@@ -77,40 +39,39 @@ func ResolveRecordID(eff []Record, target string) (int, error) {
 	}
 }
 
-// ActiveWindowRecords returns the logical record sequence currently visible to the LLM:
+// ActiveWindowRecords returns the record sequence currently visible to the LLM:
 // if a RecordCompact exists, it returns [lastCompact] followed by its preserved KeepFrom tail
 // and all subsequent records (in chronological order), excluding already-compacted older records.
 func ActiveWindowRecords(records []Record) []Record {
-	eff := EffectiveRecords(records)
-	if len(eff) == 0 {
+	if len(records) == 0 {
 		return nil
 	}
 	lastCompact := -1
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].Kind == RecordCompact {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Kind == RecordCompact {
 			lastCompact = i
 			break
 		}
 	}
 	if lastCompact < 0 {
-		return eff
+		return records
 	}
 	keepFrom := lastCompact + 1
-	if id := eff[lastCompact].KeepFrom; id != "" {
-		for i, r := range eff {
+	if id := records[lastCompact].KeepFrom; id != "" {
+		for i, r := range records {
 			if r.ID == id {
 				keepFrom = i
 				break
 			}
 		}
 	}
-	out := make([]Record, 0, len(eff)-keepFrom+1)
-	out = append(out, eff[lastCompact])
-	for i := keepFrom; i < len(eff); i++ {
+	out := make([]Record, 0, len(records)-keepFrom+1)
+	out = append(out, records[lastCompact])
+	for i := keepFrom; i < len(records); i++ {
 		if i == lastCompact {
 			continue
 		}
-		out = append(out, eff[i])
+		out = append(out, records[i])
 	}
 	return out
 }
@@ -118,8 +79,7 @@ func ActiveWindowRecords(records []Record) []Record {
 // HasCompactedOrPrunedHistory reports whether the session log has undergone L1 pruning
 // or L2 compaction, meaning earlier turns are compressed and recall_history is useful.
 func HasCompactedOrPrunedHistory(records []Record) bool {
-	eff := EffectiveRecords(records)
-	for _, r := range eff {
+	for _, r := range records {
 		if (r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "") ||
 			(r.Kind == RecordPrune && strings.TrimSpace(r.PruneUpTo) != "") {
 			return true
@@ -128,17 +88,16 @@ func HasCompactedOrPrunedHistory(records []Record) bool {
 	return false
 }
 
-// projectRecords applies EffectiveRecords, L2 compaction boundary, and L1 pruning watermark
-// to turn raw session records into a cache-friendly Message slice for LLM requests.
+// projectRecords applies the L2 compaction boundary and L1 pruning watermark
+// to turn linear session records into a cache-friendly Message slice for LLM requests.
 func projectRecords(records []Record) []Message {
-	eff := EffectiveRecords(records)
-	if len(eff) == 0 {
+	if len(records) == 0 {
 		return nil
 	}
 
 	lastCompact := -1
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].Kind == RecordCompact {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Kind == RecordCompact {
 			lastCompact = i
 			break
 		}
@@ -146,11 +105,11 @@ func projectRecords(records []Record) []Message {
 
 	// Find latest L1 prune watermark position (record index <= pruneIdx will have large tool outputs folded).
 	pruneIdx := -1
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].Kind == RecordPrune && strings.TrimSpace(eff[i].PruneUpTo) != "" {
-			target := eff[i].PruneUpTo
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Kind == RecordPrune && strings.TrimSpace(records[i].PruneUpTo) != "" {
+			target := records[i].PruneUpTo
 			for j := i - 1; j >= 0; j-- {
-				if eff[j].ID == target {
+				if records[j].ID == target {
 					pruneIdx = j
 					break
 				}
@@ -183,27 +142,27 @@ func projectRecords(records []Record) []Message {
 	}
 
 	if lastCompact < 0 {
-		for i, r := range eff {
+		for i, r := range records {
 			emit(i, r)
 		}
 		return sanitizeHistory(out)
 	}
 
-	emit(lastCompact, eff[lastCompact])
+	emit(lastCompact, records[lastCompact])
 	keepFrom := lastCompact + 1
-	if id := eff[lastCompact].KeepFrom; id != "" {
-		for i, r := range eff {
+	if id := records[lastCompact].KeepFrom; id != "" {
+		for i, r := range records {
 			if r.ID == id {
 				keepFrom = i
 				break
 			}
 		}
 	}
-	for i := keepFrom; i < len(eff); i++ {
+	for i := keepFrom; i < len(records); i++ {
 		if i == lastCompact {
 			continue
 		}
-		emit(i, eff[i])
+		emit(i, records[i])
 	}
 	return sanitizeHistory(out)
 }

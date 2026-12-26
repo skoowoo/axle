@@ -9,7 +9,7 @@
 - **轻量快速**：单二进制、不依赖重型第三方 LLM SDK、启动无多余网络请求。
 - **代码级可定制**：Prompt 组装、工具、权限规则、上下文压缩、会话存储、模型路由都可以直接用 Go 代码替换或扩展。
 - **原生开放协议**：支持 MCP（HTTP / SSE / Stdio，直接通过代码接入）与 Agent Skills 按需加载。
-- **长程会话与分层压缩**：线性追加 JSONL + 内容寻址 `blobs/` + 自愈索引，支持无损回滚（Rewind）、独立分叉（Fork）与 L1/L2/L3 渐进压缩及历史回溯。
+- **长程会话与分层压缩**：严格单调追加 JSONL + 内容寻址 `blobs/` + 自愈索引，支持独立分叉（Fork）与 L1/L2/L3 渐进压缩及历史回溯。
 - **自带参考宿主**：交互式终端（TUI）、脚本单次执行模式（`-p`）、标准 ACP（JSON-RPC 2.0）Server。
 
 ## 架构概览
@@ -115,6 +115,6 @@ CLI 会读取 `~/.config/axle/config.toml`（环境变量优先级更高）并�
 - [CLI 使用指南](./docs/cli.md) — 交互式 TUI、单次执行 `-p`、子命令与配置文件说明
 - [Prompt 管理与定制](./docs/prompts.md) — 静态系统提示词分段、动态上下文注入、Prompt Cache 机制与自定义组装
 - [工具注入与扩展](./docs/tools.md) — 内置工作区工具、自定义 Go 工具、同名覆盖、动态工具与 MCP 接入
-- [会话架构与长程压缩](./docs/sessions.md) — JSONL + Blob 存储、无损回滚与分叉、L1/L2/L3 分层压缩与自定义扩展
+- [会话架构与长程压缩](./docs/sessions.md) — JSONL + Blob 存储、独立分叉、L1/L2/L3 分层压缩与自定义扩展
 - [多模型路由与自定义协议](./docs/providers.md) — 内置供应商、模型路由与别名、跨协议能力归一化、动态凭据与自定义 `WireCodec`
 - [ACP 协议集成](./docs/acp.md) — ACP v1 Server、会话生命周期与 Axle 扩展方法

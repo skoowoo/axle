@@ -89,7 +89,7 @@ func TestSessionPreviewLatestAndDelete(t *testing.T) {
 	}
 }
 
-func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
+func TestJSONLStoreBlobsIndexForkRenameAndResolve(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewJSONLStore(dir)
 	if err != nil {
@@ -178,21 +178,6 @@ func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
 		t.Fatalf("unexpected indexed summary: %+v err=%v", list, err)
 	}
 
-	// Rewind drops r-user-2 logically while staying append-only.
-	if err := store.Rewind(ctx, id, "r-tool-1"); err != nil {
-		t.Fatalf("Rewind: %v", err)
-	}
-	afterRewind, err := store.Load(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eff := runtime.EffectiveRecords(afterRewind)
-	for _, r := range eff {
-		if r.ID == "r-user-2" {
-			t.Fatalf("r-user-2 should be excluded after Rewind")
-		}
-	}
-
 	// Fork creates an independent new linear session preserving lineage (also accepts unique record prefix).
 	forkedID, err := store.Fork(ctx, id, "r-tool", "")
 	if err != nil {
@@ -204,6 +189,16 @@ func TestJSONLStoreBlobsIndexForkRewindRenameAndResolve(t *testing.T) {
 	}
 	if len(forkedRecs) < 3 || forkedRecs[0].ForkedFrom == nil || forkedRecs[0].ForkedFrom.SessionID != id || forkedRecs[0].ForkedFrom.RecordID != "r-tool-1" {
 		t.Fatalf("expected ForkedFrom lineage on forked session, got %+v", forkedRecs[0])
+	}
+
+	// Invalid session IDs (traversal / dots) must be rejected.
+	for _, bad := range []string{".", "..", "a/b", `a\b`} {
+		if _, err := store.OpenOrCreate(ctx, bad, runtime.SessionMeta{}); err == nil {
+			t.Fatalf("expected OpenOrCreate(%q) to fail", bad)
+		}
+		if err := store.Delete(bad); err == nil {
+			t.Fatalf("expected Delete(%q) to fail", bad)
+		}
 	}
 }
 

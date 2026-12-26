@@ -26,7 +26,6 @@ func newSessionsCmd() *cobra.Command {
 		newSessionsShowCmd(),
 		newSessionsForkCmd(),
 		newSessionsRenameCmd(),
-		newSessionsRewindCmd(),
 		newSessionsRepairCmd(),
 		newSessionsDeleteCmd(),
 	)
@@ -93,10 +92,7 @@ func newSessionsListCmd() *cobra.Command {
 }
 
 func newSessionsShowCmd() *cobra.Command {
-	var (
-		asJSON bool
-		all    bool
-	)
+	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "show <session-id>",
 		Short: "Print records of a saved session (supports unique ID prefix)",
@@ -116,9 +112,6 @@ func newSessionsShowCmd() *cobra.Command {
 			}
 			if len(recs) == 0 {
 				return fmt.Errorf("session %q not found", args[0])
-			}
-			if !all {
-				recs = runtime.EffectiveRecords(recs)
 			}
 			if asJSON {
 				b, err := json.MarshalIndent(recs, "", "  ")
@@ -141,8 +134,6 @@ func newSessionsShowCmd() *cobra.Command {
 					fmt.Fprintf(os.Stdout, "[checkpoint seq=%d id=%s]\n%s\n\n", r.Seq, shortID(r.ID), strings.TrimSpace(r.Summary))
 				case runtime.RecordPrune:
 					fmt.Fprintf(os.Stdout, "[prune seq=%d up_to=%s]\n\n", r.Seq, shortID(r.PruneUpTo))
-				case runtime.RecordRewind:
-					fmt.Fprintf(os.Stdout, "[rewind seq=%d to=%s]\n\n", r.Seq, shortID(r.RewindTo))
 				case runtime.RecordMessage:
 					if r.Message == nil {
 						continue
@@ -159,7 +150,6 @@ func newSessionsShowCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output raw session records as JSON")
-	cmd.Flags().BoolVar(&all, "all", false, "Include rewound records (raw append-only log)")
 	return cmd
 }
 
@@ -209,29 +199,6 @@ func newSessionsRenameCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(os.Stdout, "renamed %s -> %s\n", shortID(id), title)
-			return nil
-		},
-	}
-}
-
-func newSessionsRewindCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "rewind <session-id> <record-id>",
-		Short: "Append a rewind marker rolling the session's active timeline back to a record",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
-			if err != nil {
-				return err
-			}
-			id, err := store.ResolveID(args[0])
-			if err != nil {
-				return err
-			}
-			if err := store.Rewind(cmd.Context(), id, args[1]); err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stdout, "rewound %s to record %s\n", shortID(id), args[1])
 			return nil
 		},
 	}

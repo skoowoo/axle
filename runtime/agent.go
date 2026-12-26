@@ -155,45 +155,8 @@ func (e *Agent) LoadSession(ctx context.Context, sessionID string) ([]Record, er
 	return e.sessions.Load(ctx, sessionID)
 }
 
-// Rewind appends an immutable RecordRewind rolling the session's active timeline
-// back to targetRecordID (empty string rewinds to before the first message).
-func (e *Agent) Rewind(ctx context.Context, sessionID, targetRecordID string) error {
-	if strings.TrimSpace(sessionID) == "" {
-		return errors.New("axle: session id is required")
-	}
-	unlock, err := e.lockSession(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	records, err := e.sessions.Load(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	if len(records) == 0 {
-		return fmt.Errorf("axle: session %q not found", sessionID)
-	}
-	target := strings.TrimSpace(targetRecordID)
-	if target != "" {
-		eff := EffectiveRecords(records)
-		idx, rerr := ResolveRecordID(eff, target)
-		if rerr != nil {
-			return fmt.Errorf("axle: session %q: %w", sessionID, rerr)
-		}
-		target = eff[idx].ID
-	}
-	_, err = appendRecord(ctx, e.sessions, sessionID, records, Record{
-		ID:        uuid.NewString(),
-		Kind:      RecordRewind,
-		RewindTo:  target,
-		CreatedAt: time.Now(),
-	})
-	return err
-}
-
 // Fork branches a new independent linear session from sourceSessionID at atRecordID
-// (or the latest effective record when atRecordID is empty).
+// (or the latest record when atRecordID is empty).
 func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error) {
 	if strings.TrimSpace(sourceSessionID) == "" {
 		return "", errors.New("axle: source session id is required")
@@ -212,18 +175,17 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	if err != nil {
 		return "", err
 	}
-	eff := EffectiveRecords(srcRecs)
-	cut := len(eff)
+	cut := len(srcRecs)
 	actualAt := ""
 	if strings.TrimSpace(atRecordID) != "" {
-		idx, rerr := ResolveRecordID(eff, atRecordID)
+		idx, rerr := ResolveRecordID(srcRecs, atRecordID)
 		if rerr != nil {
 			return "", fmt.Errorf("axle: session %q: %w", sourceSessionID, rerr)
 		}
 		cut = idx + 1
-		actualAt = eff[idx].ID
-	} else if len(eff) > 0 {
-		actualAt = eff[len(eff)-1].ID
+		actualAt = srcRecs[idx].ID
+	} else if len(srcRecs) > 0 {
+		actualAt = srcRecs[len(srcRecs)-1].ID
 	}
 
 	newID, err := e.sessions.OpenOrCreate(ctx, newSessionID, SessionMeta{Cwd: e.cwd, Model: e.model})
@@ -240,7 +202,7 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	if err != nil {
 		return "", err
 	}
-	for _, r := range eff[:cut] {
+	for _, r := range srcRecs[:cut] {
 		if r.Kind == RecordMeta || r.Kind == RecordSuspend || r.Kind == RecordResume {
 			continue
 		}
@@ -289,7 +251,7 @@ func (e *Agent) fillDefaults() {
 		e.stopCondition = ComposeStopConditions(conds...)
 	}
 	if e.sessions == nil {
-		e.sessions = newMemorySessionStore()
+		e.sessions = NewMemorySessionStore()
 	}
 }
 

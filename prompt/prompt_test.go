@@ -42,4 +42,12 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 	if strings.Contains(joined, "<workspace_discipline>") || !strings.Contains(joined, "You are a Go reviewer.") || !strings.Contains(joined, "/repo") {
 		t.Fatalf("expected clean section override via Join(): %q", joined)
 	}
+
+	secPermOnly := prompt.DefaultSections(runtime.PromptState{
+		Instructions:       "Pure tool agent.",
+		PermissionModeHint: "readonly",
+	})
+	if !strings.Contains(secPermOnly.Environment, "Permission mode: readonly") {
+		t.Fatalf("expected PermissionModeHint emitted even when Cwd is empty: %+v", secPermOnly)
+	}
 }

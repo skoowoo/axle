@@ -50,7 +50,7 @@ func DefaultSections(s runtime.PromptState) Sections {
 	sec.Instructions = strings.TrimSpace(s.Instructions)
 	sec.Discipline = workspaceDisciplineForTools(s.Tools)
 
-	if s.Cwd != "" || len(s.ExtraWritableDirs) > 0 {
+	if s.Cwd != "" || len(s.ExtraWritableDirs) > 0 || strings.TrimSpace(s.PermissionModeHint) != "" {
 		var sb strings.Builder
 		sb.WriteString("<environment>")
 		if s.Cwd != "" {

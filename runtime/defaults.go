@@ -182,21 +182,32 @@ func DefaultOutputTruncator(_ string, output string) string {
 		return output
 	}
 	head := defaultMaxToolOutputChars * 2 / 3
-	tail := defaultMaxToolOutputChars / 3
-	dropped := len(output) - head - tail
-	return output[:head] + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", dropped) + output[len(output)-tail:]
+	for head > 0 && !utf8.RuneStart(output[head]) {
+		head--
+	}
+	tailStart := len(output) - defaultMaxToolOutputChars/3
+	for tailStart < len(output) && !utf8.RuneStart(output[tailStart]) {
+		tailStart++
+	}
+	dropped := tailStart - head
+	if dropped <= 0 {
+		return output
+	}
+	return output[:head] + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", dropped) + output[tailStart:]
 }
 
-type memorySessionStore struct {
+// MemorySessionStore is a thread-safe in-memory SessionStore.
+type MemorySessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string][]Record
 }
 
-func newMemorySessionStore() *memorySessionStore {
-	return &memorySessionStore{sessions: map[string][]Record{}}
+// NewMemorySessionStore returns an in-memory SessionStore.
+func NewMemorySessionStore() *MemorySessionStore {
+	return &MemorySessionStore{sessions: map[string][]Record{}}
 }
 
-func (m *memorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
+func (m *MemorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
@@ -208,14 +219,14 @@ func (m *memorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _
 	return sessionID, nil
 }
 
-func (m *memorySessionStore) Append(_ context.Context, sessionID string, rec Record) error {
+func (m *MemorySessionStore) Append(_ context.Context, sessionID string, rec Record) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessions[sessionID] = append(m.sessions[sessionID], rec)
 	return nil
 }
 
-func (m *memorySessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
+func (m *MemorySessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	recs := m.sessions[sessionID]

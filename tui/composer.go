@@ -21,7 +21,6 @@ var slashCommands = []slashCmd{
 	{"/permissions", "Show active agsh security policy"},
 	{"/resume", "Resume a previous session (Ctrl+R)"},
 	{"/fork", "Fork current session into a new session"},
-	{"/rewind", "Rewind current session to an earlier turn"},
 	{"/rename", "Rename current session"},
 	{"/compact", "Compact current session context"},
 	{"/new", "Start a fresh session"},

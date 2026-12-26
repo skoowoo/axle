@@ -28,24 +28,22 @@ func NewRecallTool(store runtime.SessionStore, sessionID string) runtime.Tool {
 			if err != nil {
 				return "", err
 			}
-			eff := runtime.EffectiveRecords(records)
 			var blobReader runtime.BlobReader
 			if br, ok := store.(runtime.BlobReader); ok {
 				blobReader = br
 			}
 
 			if id := strings.TrimSpace(in.RecordID); id != "" {
-				for _, r := range eff {
-					if r.ID == id {
-						return formatRecalledRecord(r, blobReader), nil
-					}
+				idx, rerr := runtime.ResolveRecordID(records, id)
+				if rerr != nil {
+					return "", fmt.Errorf("record %q not found in session history: %w", id, rerr)
 				}
-				return "", fmt.Errorf("record %q not found in session history", id)
+				return formatRecalledRecord(records[idx], blobReader), nil
 			}
 
 			query := strings.TrimSpace(in.Query)
 			if query == "" {
-				return formatHistoryTimelineIndex(eff), nil
+				return formatHistoryTimelineIndex(records), nil
 			}
 			limit := in.Limit
 			if limit <= 0 {
@@ -54,7 +52,7 @@ func NewRecallTool(store runtime.SessionStore, sessionID string) runtime.Tool {
 			if limit > 20 {
 				limit = 20
 			}
-			return searchEffectiveRecords(eff, query, limit, blobReader), nil
+			return searchRecords(records, query, limit, blobReader), nil
 		},
 		tool.FuncToolReadOnly(),
 	)
@@ -121,7 +119,8 @@ func formatRecalledRecord(r runtime.Record, br runtime.BlobReader) string {
 						}
 					}
 					if len(content) > maxRecallBytes {
-						content = content[:maxRecallBytes] + fmt.Sprintf("\n... [%d bytes truncated]", len(content)-maxRecallBytes)
+						cut := alignUTF8End(content, maxRecallBytes)
+						content = content[:cut] + fmt.Sprintf("\n... [%d bytes truncated]", len(content)-cut)
 					}
 					fmt.Fprintf(&sb, "tool_result %s:\n%s\n", b.ToolResult.Name, content)
 				}
@@ -154,14 +153,14 @@ func formatHistoryTimelineIndex(eff []runtime.Record) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func searchEffectiveRecords(eff []runtime.Record, query string, limit int, br runtime.BlobReader) string {
+func searchRecords(records []runtime.Record, query string, limit int, br runtime.BlobReader) string {
 	terms := strings.Fields(strings.ToLower(query))
 	if len(terms) == 0 {
-		return formatHistoryTimelineIndex(eff)
+		return formatHistoryTimelineIndex(records)
 	}
 	var matches []string
-	for i := len(eff) - 1; i >= 0 && len(matches) < limit; i-- {
-		r := eff[i]
+	for i := len(records) - 1; i >= 0 && len(matches) < limit; i-- {
+		r := records[i]
 		haystack := recordSearchText(r, br)
 		if haystack == "" {
 			continue
@@ -215,10 +214,11 @@ func recordSearchText(r runtime.Record, br runtime.BlobReader) string {
 					txt := b.ToolResult.TextContent()
 					if b.ToolResult.BlobRef != "" && br != nil && len(txt) < 4096 {
 						if full, err := br.ReadBlob(b.ToolResult.BlobRef); err == nil && len(full) > 0 {
-							if len(full) > 64*1024 {
-								full = full[:64*1024]
+							s := string(full)
+							if len(s) > 64*1024 {
+								s = s[:alignUTF8End(s, 64*1024)]
 							}
-							txt = string(full)
+							txt = s
 						}
 					}
 					parts = append(parts, b.ToolResult.Name+": "+txt)
@@ -233,8 +233,11 @@ func recordSearchText(r runtime.Record, br runtime.BlobReader) string {
 
 func extractMatchSnippet(orig, lower, term string, maxChars int) string {
 	idx := strings.Index(lower, term)
-	if idx < 0 {
+	if idx < 0 || len(orig) == 0 {
 		return firstLinePreview(orig, maxChars)
+	}
+	if idx > len(orig) {
+		idx = len(orig)
 	}
 	start := max(idx-maxChars/3, 0)
 	end := min(start+maxChars, len(orig))

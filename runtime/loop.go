@@ -30,7 +30,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 
 	store := e.sessions
 	if in.NoPersist {
-		store = newMemorySessionStore()
+		store = NewMemorySessionStore()
 	}
 
 	var unlock func()

@@ -175,8 +175,6 @@ func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
 		s.handleCompact(ctx, msg)
 	case extFork:
 		s.handleFork(ctx, msg)
-	case extRewind:
-		s.handleRewind(ctx, msg)
 	case extSkills:
 		s.handleSkills(ctx, msg)
 	case extMCP:
@@ -242,7 +240,6 @@ func (s *Server) handleInitialize(msg rpcMessage) {
 				"local.axle/resume":  true,
 				"local.axle/compact": true,
 				"local.axle/fork":    true,
-				"local.axle/rewind":  true,
 				"local.axle/pending": true,
 				"local.axle/skills":  true,
 				"local.axle/mcp":     true,

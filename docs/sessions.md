@@ -2,12 +2,12 @@
 
 Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理、研究规划与代码工程），核心设计遵循四条原则：
 
-1. **线性追加日志（Append-Only Linear Log）**：每条会话是一条带单调序号 `seq` 的不可变 JSONL 时间线，不维护复杂的树形分支图。
-2. **回滚不删改、分叉即独立**：`Rewind` 通过追加回滚游标实现无损撤回；`Fork` 拷贝有效历史前缀生成独立新会话并记录血缘。
+1. **严格单调追加日志（Append-Only Linear Log）**：每条会话是一条带单调序号 `seq` 的不可变 JSONL 时间线，物理记录即有效历史，不维护复杂的非线性树形状态。
+2. **分叉即独立（Fork）**：需要基于某个历史节点探索不同方向时，`Fork` 拷贝历史前缀生成独立新会话并记录血缘，原会话完全不受影响。
 3. **存储与大对象分离**：超长工具输出与图片自动外置到内容寻址 `blobs/<sha256>`，读取时只水合最近活跃窗口，长会话依然轻量。
 4. **三层上下文压缩（L1 + L2 + L3）**：先零成本折叠旧工具输出，再做通用 6 维度滚动 Checkpoint（保留近期完整尾窗），压缩后按需暴露只读工具 `recall_history` 精确回溯原文。
 
-> **与跨会话 Memory 的边界**：`session` 专注单个会话内的历史持久化、分支回滚与长程上下文连续性；跨会话长期记忆由宿主通过 `runtime.WithContextSources`（见 [Prompt 管理](./prompts.md)）解耦注入，不在会话存储层耦合。
+> **与跨会话 Memory 的边界**：`session` 专注单个会话内的历史持久化、独立分叉与长程上下文连续性；跨会话长期记忆由宿主通过 `runtime.WithContextSources`（见 [Prompt 管理](./prompts.md)）解耦注入，不在会话存储层耦合。
 
 ---
 
@@ -25,7 +25,7 @@ Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理�
 
 ### 1.1 不可变记录类型（`runtime.Record`）
 
-每条记录包含唯一 `id`、单调递增的 `seq`、`kind` 与 `createdAt`，共 7 种类型：
+每条记录包含唯一 `id`、单调递增的 `seq`、`kind` 与 `createdAt`，共 6 种类型：
 
 | `RecordKind` | 作用 | 关键字段 |
 | :--- | :--- | :--- |
@@ -33,7 +33,6 @@ Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理�
 | `message` | 一条对话消息（`user` / `assistant` / `tool`） | `Message` |
 | `prune` | **L1 零成本折叠水位线**：标记此前旧工具输出在投影时折叠 | `PruneUpTo` |
 | `compact` | **L2 滚动 Checkpoint**：压缩摘要与保留尾窗起点 | `Summary`、`KeepFrom` |
-| `rewind` | **无损回滚游标**：将有效时间线回退到指定记录 | `RewindTo` |
 | `suspend` | 跨进程挂起断点（人工审批或异步工具） | `Suspend` |
 | `resume` | 恢复挂起的确认记录 | `ResumeToken` |
 
@@ -53,31 +52,17 @@ Axle 的会话系统面向**单会话长程连续对话**（兼顾个人助理�
 
 ---
 
-## 2. 线性拓扑：Rewind、Fork 与 Rename
+## 2. 线性拓扑：Fork 与 Rename
 
-相比在单个文件里维护多分支树，Axle 将“**撤回重来**”与“**并行探索**”明确解耦为两个简单原语：
+### 2.1 独立分叉（Fork）
 
-### 2.1 无损回滚（Rewind）
-
-回滚不会删除或改写 JSONL 中的任何历史行，而是在文件末尾追加一条 `RecordRewind{RewindTo: targetRecordID}`（留空则回滚到首条消息之前）：
-
-```text
-物理日志：[meta] → [u1] → [a1] → [u2] → [a2] → [rewind → a1] → [u2'] → [a2']
-逻辑视图（EffectiveRecords）：[meta] → [u1] → [a1] → [u2'] → [a2']
-```
-
-- `runtime.EffectiveRecords(records)` 负责还原当前有效时间线，统一被历史投影、TUI/ACP 回放、CLI `sessions show` 与 `recall_history` 使用。
-- 原日志保持完整可审计；CLI 中可用 `axle sessions show <id> --all` 查看包含回滚游标的原始日志。
-
-### 2.2 独立分叉（Fork）
-
-需要基于某个历史节点尝试不同方案时，`Fork` 会截取源会话有效时间线至 `atRecordID`（默认最新有效记录）的前缀，创建一个全新的独立会话：
+需要基于某个历史节点尝试不同方案时，`Fork` 会截取源会话至 `atRecordID`（默认最新记录）的前缀，创建一个全新的独立会话：
 
 - 新会话头部写入 `ForkedFrom: {SessionID, RecordID}` 记录血缘关系，标题自动附加 `(fork)`（如原会话有标题）。
 - 自动跳过源会话中的 `suspend` / `resume` 瞬态记录，保证新会话可直接运行。
-- 分叉后两条会话彻底解耦，互不干扰彼此的压缩、回滚与生命周期。
+- 分叉后两条会话彻底解耦，互不干扰彼此的压缩与生命周期，并零拷贝共享底层 SHA-256 Blob。
 
-### 2.3 命名与前缀解析
+### 2.2 命名与前缀解析
 
 - `Rename` 追加一条 `RecordMeta{Meta: {"title": title}}` 并同步更新 `index.json`，列表展示优先显示用户标题，否则回退到首条用户消息摘要。
 - `ResolveID` 支持精确 ID 或唯一前缀匹配（例如 `axle sessions show a1b2`）。
@@ -175,12 +160,8 @@ summary, err := rt.Agent.Compact(ctx, res.SessionID, "")
 // 3. 从当前（或指定记录 ID）分叉出独立新会话
 forkID, err := rt.Agent.Fork(ctx, res.SessionID, "", "")
 
-// 4. 无损回滚到指定记录（追加 RecordRewind）
-err = rt.Agent.Rewind(ctx, res.SessionID, targetRecordID)
-
-// 5. 读取历史并还原当前有效时间线
-raw, err := rt.Agent.LoadSession(ctx, res.SessionID)
-effective := runtime.EffectiveRecords(raw)
+// 4. 读取会话历史记录
+records, err := rt.Agent.LoadSession(ctx, res.SessionID)
 ```
 
 > 使用 `harness.Open` 时，默认自动启用 `session.ThresholdTrigger(0.80)` 与 `session.SummaryCompactor`（使用当前 Router/Provider）。未设置 `SessionDir` / `SessionStore` 时，会话仅保存在进程内存中。
@@ -224,14 +205,13 @@ rt, err := harness.Open(ctx, harness.Config{
 
 ## 5. 宿主交互一览（CLI / TUI / ACP）
 
-所有宿主共享同一套 `JSONLStore` 存储格式、`EffectiveRecords` 回放语义与 L1/L2/L3 压缩能力：
+所有宿主共享同一套 `JSONLStore` 存储格式与 L1/L2/L3 压缩能力：
 
 | 能力 | CLI 子命令 / 参数 | TUI 交互 | ACP 方法 |
 | :--- | :--- | :--- | :--- |
 | 列表与恢复 | `axle sessions list` / `axle -c` / `--session-id <id>` | `Ctrl+R` / `/resume` | `session/list` / `session/load` / `session/resume` |
-| 查看详情 | `axle sessions show <id> [--all] [--json]` | — | `session/load`（自动回放有效历史） |
+| 查看详情 | `axle sessions show <id> [--json]` | — | `session/load`（自动回放历史） |
 | 独立分叉 | `axle sessions fork <id> [--at <rec>]` / `axle --fork <id>` | `/fork [title]` | `_local.axle/session/fork` |
-| 无损回滚 | `axle sessions rewind <id> <rec-id>` | `/rewind` | `_local.axle/session/rewind` |
 | 重命名 | `axle sessions rename <id> <title>` | `/rename <title>` | — |
 | 手动压缩 | — | `/compact` | `_local.axle/session/compact` |
 | 修复损坏日志 | `axle sessions repair <id>` | — | — |

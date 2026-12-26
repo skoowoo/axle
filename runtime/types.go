@@ -196,7 +196,6 @@ const (
 	RecordMessage RecordKind = "message"
 	RecordCompact RecordKind = "compact"
 	RecordPrune   RecordKind = "prune"
-	RecordRewind  RecordKind = "rewind"
 	RecordMeta    RecordKind = "meta"
 	RecordSuspend RecordKind = "suspend"
 	RecordResume  RecordKind = "resume"
@@ -217,7 +216,6 @@ type Record struct {
 	Summary     string             `json:"summary,omitempty"`
 	KeepFrom    string             `json:"keepFrom,omitempty"`   // live-tail record kept verbatim after compact
 	PruneUpTo   string             `json:"pruneUpTo,omitempty"`  // L1 watermark: fold large tool outputs at or before this record
-	RewindTo    string             `json:"rewindTo,omitempty"`   // append-only rollback target record ID
 	ForkedFrom  *ForkOrigin        `json:"forkedFrom,omitempty"` // lineage metadata when forked from another session
 	Suspend     *SuspendCheckpoint `json:"suspend,omitempty"`
 	ResumeToken string             `json:"resumeToken,omitempty"`

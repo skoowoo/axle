@@ -26,8 +26,7 @@ func (e *Agent) maybeCompact(
 		return records, nil, nil
 	}
 
-	eff := EffectiveRecords(records)
-	if len(eff) == 0 {
+	if len(records) == 0 {
 		return records, nil, nil
 	}
 
@@ -40,7 +39,7 @@ func (e *Agent) maybeCompact(
 				est += estimateToolsTokens(tools)
 			}
 			if est >= int(float64(cw)*DefaultPruneSoftRatio) {
-				if cutoff := selectPruneCutoff(eff, keepFrom); cutoff != "" {
+				if cutoff := selectPruneCutoff(records, keepFrom); cutoff != "" {
 					if pruned, aerr := appendRecord(ctx, store, sessionID, records, Record{
 						ID:        uuid.NewString(),
 						Kind:      RecordPrune,
@@ -48,7 +47,6 @@ func (e *Agent) maybeCompact(
 						CreatedAt: time.Now(),
 					}); aerr == nil {
 						records = pruned
-						eff = EffectiveRecords(records)
 						// Re-estimate with pruned projection; lastUsage is now stale.
 						lastUsage = Usage{}
 					}
@@ -61,8 +59,8 @@ func (e *Agent) maybeCompact(
 		return records, nil, nil
 	}
 
-	effectiveKeepFrom := selectCompactTail(eff, keepFrom, e.ContextWindow())
-	prefix := recordsBefore(eff, effectiveKeepFrom)
+	effectiveKeepFrom := selectCompactTail(records, keepFrom, e.ContextWindow())
+	prefix := recordsBefore(records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		return records, nil, nil
 	}
@@ -81,7 +79,7 @@ func (e *Agent) maybeCompact(
 		EstimatedTokens:       est,
 		LastUsage:             lastUsage,
 		Records:               prefix,
-		StepsSinceLastCompact: stepsSinceCompact(eff),
+		StepsSinceLastCompact: stepsSinceCompact(records),
 		Meta:                  meta,
 	}
 	ok, reason := e.compactTrigger.ShouldCompact(ctx, cState)
@@ -108,12 +106,11 @@ func (e *Agent) forceCompact(
 	if e.compactor == nil {
 		return records, nil, nil
 	}
-	eff := EffectiveRecords(records)
-	effectiveKeepFrom := selectCompactTail(eff, keepFrom, e.ContextWindow())
-	prefix := recordsBefore(eff, effectiveKeepFrom)
+	effectiveKeepFrom := selectCompactTail(records, keepFrom, e.ContextWindow())
+	prefix := recordsBefore(records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		// Nothing before tail; compact everything up to the current records.
-		prefix = eff
+		prefix = records
 		effectiveKeepFrom = ""
 	}
 	if len(prefix) == 0 {
@@ -134,7 +131,7 @@ func (e *Agent) forceCompact(
 		EstimatedTokens:       est,
 		LastUsage:             lastUsage,
 		Records:               prefix,
-		StepsSinceLastCompact: stepsSinceCompact(eff),
+		StepsSinceLastCompact: stepsSinceCompact(records),
 		Meta:                  meta,
 	}
 	return e.runCompact(ctx, store, sessionID, step, records, cState, effectiveKeepFrom, reason)
@@ -195,11 +192,10 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if e.compactor == nil {
 		return "", errors.New("axle: compactor is not configured")
 	}
-	eff := EffectiveRecords(records)
-	keepFrom := selectCompactTail(eff, "", e.ContextWindow())
-	prefix := recordsBefore(eff, keepFrom)
+	keepFrom := selectCompactTail(records, "", e.ContextWindow())
+	prefix := recordsBefore(records, keepFrom)
 	if len(prefix) == 0 {
-		prefix = eff
+		prefix = records
 		keepFrom = ""
 	}
 	out, err := e.compactor.Compact(ctx, CompactState{

@@ -22,6 +22,7 @@ import (
 var (
 	ErrSessionNotFound    = errors.New("session not found")
 	ErrAmbiguousSessionID = errors.New("ambiguous session prefix")
+	ErrInvalidSessionID   = errors.New("invalid session id")
 )
 
 // JSONLStore persists each session as an append-only linear JSONL log with
@@ -39,9 +40,20 @@ func NewJSONLStore(dir string) (*JSONLStore, error) {
 	return &JSONLStore{dir: dir}, nil
 }
 
-func (s *JSONLStore) path(sessionID string) string {
-	clean := filepath.Base(strings.TrimSpace(sessionID))
-	return filepath.Join(s.dir, clean+".jsonl")
+func validateSessionID(sessionID string) (string, error) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
+	}
+	return id, nil
+}
+
+func (s *JSONLStore) path(sessionID string) (string, error) {
+	id, err := validateSessionID(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dir, id+".jsonl"), nil
 }
 
 func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runtime.SessionMeta) (string, error) {
@@ -51,7 +63,10 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runt
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = uuid.NewString()
 	}
-	p := s.path(sessionID)
+	p, err := s.path(sessionID)
+	if err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(p); err == nil {
 		return sessionID, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -79,6 +94,9 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runt
 func (s *JSONLStore) Append(_ context.Context, sessionID string, rec runtime.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := validateSessionID(sessionID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(rec.ID) == "" {
 		rec.ID = uuid.NewString()
 	}
@@ -100,7 +118,11 @@ func (s *JSONLStore) Append(_ context.Context, sessionID string, rec runtime.Rec
 }
 
 func (s *JSONLStore) nextSeqUnlocked(sessionID string) int64 {
-	f, err := os.Open(s.path(sessionID))
+	p, err := s.path(sessionID)
+	if err != nil {
+		return 1
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		return 1
 	}
@@ -133,7 +155,11 @@ func (s *JSONLStore) nextSeqUnlocked(sessionID string) int64 {
 }
 
 func (s *JSONLStore) appendUnlocked(sessionID string, rec runtime.Record) error {
-	f, err := os.OpenFile(s.path(sessionID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	p, err := s.path(sessionID)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -157,7 +183,11 @@ func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]runtime.Record
 }
 
 func (s *JSONLStore) loadUnlocked(sessionID string, hydrate bool) ([]runtime.Record, error) {
-	f, err := os.Open(s.path(sessionID))
+	p, err := s.path(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -208,7 +238,11 @@ func (s *JSONLStore) Rename(_ context.Context, sessionID, title string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := os.Stat(s.path(sessionID)); err != nil {
+	p, err := s.path(sessionID)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(p); err != nil {
 		return fmt.Errorf("session %q not found", sessionID)
 	}
 	rec := runtime.Record{
@@ -225,46 +259,8 @@ func (s *JSONLStore) Rename(_ context.Context, sessionID, title string) error {
 	return nil
 }
 
-// Rewind appends a RecordRewind rolling the active timeline back to targetRecordID.
-// The log stays append-only so history remains auditable.
-func (s *JSONLStore) Rewind(_ context.Context, sessionID, targetRecordID string) error {
-	targetRecordID = strings.TrimSpace(targetRecordID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	recs, err := s.loadUnlocked(sessionID, false)
-	if err != nil {
-		return err
-	}
-	if len(recs) == 0 {
-		return fmt.Errorf("session %q not found", sessionID)
-	}
-	if targetRecordID != "" {
-		eff := runtime.EffectiveRecords(recs)
-		idx, rerr := runtime.ResolveRecordID(eff, targetRecordID)
-		if rerr != nil {
-			return fmt.Errorf("session %q: %w", sessionID, rerr)
-		}
-		targetRecordID = eff[idx].ID
-	}
-	rec := runtime.Record{
-		ID:        uuid.NewString(),
-		Seq:       int64(len(recs) + 1),
-		Kind:      runtime.RecordRewind,
-		RewindTo:  targetRecordID,
-		CreatedAt: time.Now(),
-	}
-	if err := s.appendUnlocked(sessionID, rec); err != nil {
-		return err
-	}
-	doc := s.loadIndexUnlocked()
-	doc.Sessions[sessionID] = s.rebuildSummaryUnlocked(sessionID)
-	s.saveIndexUnlocked(doc)
-	return nil
-}
-
 // Fork creates a brand-new independent linear session branched from sourceSessionID
-// at atRecordID (or the latest effective record when atRecordID is empty).
+// at atRecordID (or the latest record when atRecordID is empty).
 // Implements runtime.SessionForker.
 func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error) {
 	s.mu.Lock()
@@ -277,26 +273,29 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 	if len(srcRecs) == 0 {
 		return "", fmt.Errorf("session %q not found", sourceSessionID)
 	}
-	eff := runtime.EffectiveRecords(srcRecs)
 
-	cut := len(eff)
+	cut := len(srcRecs)
 	actualAt := ""
 	if strings.TrimSpace(atRecordID) != "" {
-		idx, rerr := runtime.ResolveRecordID(eff, atRecordID)
+		idx, rerr := runtime.ResolveRecordID(srcRecs, atRecordID)
 		if rerr != nil {
 			return "", fmt.Errorf("session %q: %w", sourceSessionID, rerr)
 		}
 		cut = idx + 1
-		actualAt = eff[idx].ID
-	} else if len(eff) > 0 {
-		actualAt = eff[len(eff)-1].ID
+		actualAt = srcRecs[idx].ID
+	} else if len(srcRecs) > 0 {
+		actualAt = srcRecs[len(srcRecs)-1].ID
 	}
-	slice := eff[:cut]
+	slice := srcRecs[:cut]
 
 	if strings.TrimSpace(newSessionID) == "" {
 		newSessionID = uuid.NewString()
 	}
-	if _, err := os.Stat(s.path(newSessionID)); err == nil {
+	newPath, err := s.path(newSessionID)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(newPath); err == nil {
 		return "", fmt.Errorf("target session %q already exists", newSessionID)
 	}
 
@@ -347,9 +346,11 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 			return "", err
 		}
 	}
-	doc := s.loadIndexUnlocked()
-	doc.Sessions[newSessionID] = s.rebuildSummaryUnlocked(newSessionID)
-	s.saveIndexUnlocked(doc)
+	s.withIndexLockUnlocked(func() {
+		doc := s.loadIndexUnlocked()
+		doc.Sessions[newSessionID] = s.rebuildSummaryUnlocked(newSessionID)
+		s.saveIndexUnlocked(doc)
+	})
 	return newSessionID, nil
 }
 
@@ -359,12 +360,14 @@ func (s *JSONLStore) ResolveID(prefix string) (string, error) {
 	if prefix == "" {
 		return "", errors.New("session id is required")
 	}
-	s.mu.Lock()
-	if _, err := os.Stat(s.path(prefix)); err == nil {
+	if p, err := s.path(prefix); err == nil {
+		s.mu.Lock()
+		_, statErr := os.Stat(p)
 		s.mu.Unlock()
-		return prefix, nil
+		if statErr == nil {
+			return prefix, nil
+		}
 	}
-	s.mu.Unlock()
 
 	list, err := s.List()
 	if err != nil {
@@ -392,7 +395,10 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	p := s.path(sessionID)
+	p, err := s.path(sessionID)
+	if err != nil {
+		return 0, err
+	}
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return 0, err
@@ -439,9 +445,11 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	if err := os.Rename(tmpName, p); err != nil {
 		return 0, err
 	}
-	doc := s.loadIndexUnlocked()
-	doc.Sessions[sessionID] = s.rebuildSummaryUnlocked(sessionID)
-	s.saveIndexUnlocked(doc)
+	s.withIndexLockUnlocked(func() {
+		doc := s.loadIndexUnlocked()
+		doc.Sessions[sessionID] = s.rebuildSummaryUnlocked(sessionID)
+		s.saveIndexUnlocked(doc)
+	})
 	return dropped, nil
 }
 
@@ -471,17 +479,20 @@ func (sum Summary) DisplayTitle() string {
 func (s *JSONLStore) Delete(sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if strings.TrimSpace(sessionID) == "" {
-		return errors.New("session id is required")
-	}
-	if err := os.Remove(s.path(sessionID)); err != nil {
+	p, err := s.path(sessionID)
+	if err != nil {
 		return err
 	}
-	doc := s.loadIndexUnlocked()
-	if _, ok := doc.Sessions[sessionID]; ok {
-		delete(doc.Sessions, sessionID)
-		s.saveIndexUnlocked(doc)
+	if err := os.Remove(p); err != nil {
+		return err
 	}
+	s.withIndexLockUnlocked(func() {
+		doc := s.loadIndexUnlocked()
+		if _, ok := doc.Sessions[sessionID]; ok {
+			delete(doc.Sessions, sessionID)
+			s.saveIndexUnlocked(doc)
+		}
+	})
 	return nil
 }
 
@@ -504,39 +515,41 @@ func (s *JSONLStore) List() ([]Summary, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc := s.loadIndexUnlocked()
-	dirty := false
-	present := make(map[string]struct{}, len(entries))
 	out := make([]Summary, 0, len(entries))
+	s.withIndexLockUnlocked(func() {
+		doc := s.loadIndexUnlocked()
+		dirty := false
+		present := make(map[string]struct{}, len(entries))
 
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		id := strings.TrimSuffix(e.Name(), ".jsonl")
-		present[id] = struct{}{}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".jsonl")
+			present[id] = struct{}{}
 
-		cached, ok := doc.Sessions[id]
-		if !ok || cached.Bytes != info.Size() || !cached.UpdatedAt.Equal(info.ModTime()) {
-			cached = s.rebuildSummaryUnlocked(id)
-			doc.Sessions[id] = cached
-			dirty = true
+			cached, ok := doc.Sessions[id]
+			if !ok || cached.Bytes != info.Size() || !cached.UpdatedAt.Equal(info.ModTime()) {
+				cached = s.rebuildSummaryUnlocked(id)
+				doc.Sessions[id] = cached
+				dirty = true
+			}
+			out = append(out, cached)
 		}
-		out = append(out, cached)
-	}
-	for id := range doc.Sessions {
-		if _, ok := present[id]; !ok {
-			delete(doc.Sessions, id)
-			dirty = true
+		for id := range doc.Sessions {
+			if _, ok := present[id]; !ok {
+				delete(doc.Sessions, id)
+				dirty = true
+			}
 		}
-	}
-	if dirty {
-		s.saveIndexUnlocked(doc)
-	}
+		if dirty {
+			s.saveIndexUnlocked(doc)
+		}
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	return out, nil
 }

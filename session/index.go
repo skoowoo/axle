@@ -12,7 +12,10 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-const indexFileName = "index.json"
+const (
+	indexFileName = "index.json"
+	indexLockName = ".index.lock"
+)
 
 type sessionIndexDoc struct {
 	Version  int                `json:"version"`
@@ -21,6 +24,17 @@ type sessionIndexDoc struct {
 
 func (s *JSONLStore) indexPath() string {
 	return filepath.Join(s.dir, indexFileName)
+}
+
+func (s *JSONLStore) withIndexLockUnlocked(fn func()) {
+	f, err := os.OpenFile(filepath.Join(s.dir, indexLockName), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err == nil {
+		if lockFile(f) == nil {
+			defer unlockFile(f)
+		}
+		defer f.Close()
+	}
+	fn()
 }
 
 func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
@@ -69,25 +83,34 @@ func (s *JSONLStore) saveIndexUnlocked(doc sessionIndexDoc) {
 }
 
 func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.Record) {
-	doc := s.loadIndexUnlocked()
-	sum, exists := doc.Sessions[sessionID]
-	if !exists {
-		sum = Summary{ID: sessionID}
-	}
-	applyRecordToSummary(&sum, rec)
-	if info, err := os.Stat(s.path(sessionID)); err == nil {
-		sum.UpdatedAt = info.ModTime()
-		sum.Bytes = info.Size()
-	} else {
-		sum.UpdatedAt = time.Now()
-	}
-	doc.Sessions[sessionID] = sum
-	s.saveIndexUnlocked(doc)
+	s.withIndexLockUnlocked(func() {
+		doc := s.loadIndexUnlocked()
+		sum, exists := doc.Sessions[sessionID]
+		if !exists {
+			sum = Summary{ID: sessionID}
+		}
+		applyRecordToSummary(&sum, rec)
+		if p, err := s.path(sessionID); err == nil {
+			if info, err := os.Stat(p); err == nil {
+				sum.UpdatedAt = info.ModTime()
+				sum.Bytes = info.Size()
+			} else {
+				sum.UpdatedAt = time.Now()
+			}
+		} else {
+			sum.UpdatedAt = time.Now()
+		}
+		doc.Sessions[sessionID] = sum
+		s.saveIndexUnlocked(doc)
+	})
 }
 
 func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) Summary {
 	sum := Summary{ID: sessionID}
-	p := s.path(sessionID)
+	p, err := s.path(sessionID)
+	if err != nil {
+		return sum
+	}
 	if info, err := os.Stat(p); err == nil {
 		sum.UpdatedAt = info.ModTime()
 		sum.Bytes = info.Size()

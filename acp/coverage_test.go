@@ -873,7 +873,7 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 	}
 }
 
-func TestACPForkAndRewindExtensions(t *testing.T) {
+func TestACPForkExtension(t *testing.T) {
 	store, err := session.NewJSONLStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -900,12 +900,9 @@ func TestACPForkAndRewindExtensions(t *testing.T) {
 	c.write(`{"jsonrpc":"2.0","id":4,"method":"_local.axle/session/fork","params":{"sessionId":"sess-orig","newSessionId":"sess-forked"}}`)
 	c.waitContains(`"sessionId":"sess-forked"`)
 
-	c.write(`{"jsonrpc":"2.0","id":5,"method":"_local.axle/session/rewind","params":{"sessionId":"sess-orig","targetRecordId":""}}`)
-	c.waitContains(`"rewoundTo":""`)
-
 	raw := c.output()
-	if !strings.Contains(raw, `"local.axle/fork":true`) || !strings.Contains(raw, `"local.axle/rewind":true`) {
-		t.Fatalf("expected fork/rewind capabilities advertised: %s", raw)
+	if !strings.Contains(raw, `"local.axle/fork":true`) {
+		t.Fatalf("expected fork capability advertised: %s", raw)
 	}
 	if !strings.Contains(raw, `"forkedFrom":"sess-orig"`) {
 		t.Fatalf("expected fork reply: %s", raw)

@@ -357,7 +357,9 @@ func Open(ctx context.Context, cfg Config) (*Harness, error) {
 			effectivePerm = permission.ModeAsk
 		}
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectivePerm)))
-		opts = append(opts, runtime.WithPermissionModeHint(string(effectivePerm)))
+		if !cfg.DisableWorkspace || cfg.PermissionMode != "" {
+			opts = append(opts, runtime.WithPermissionModeHint(string(effectivePerm)))
+		}
 	}
 
 	if len(skills) > 0 {

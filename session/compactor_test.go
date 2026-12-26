@@ -2,9 +2,11 @@ package session_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -178,5 +180,60 @@ func TestRollingCompactionPreservesPreviousCheckpointWhenOverInputBudget(t *test
 	}
 	if !strings.Contains(sent, "Earlier messages omitted") {
 		t.Fatalf("expected omission marker between checkpoint and recent turns:\n%s", sent)
+	}
+}
+
+func TestCompactorTruncatesMultiByteUTF8Cleanly(t *testing.T) {
+	prov := &mockCompactProvider{}
+	comp := &session.SummaryCompactor{Provider: prov}
+
+	cjkInput, _ := json.Marshal(map[string]string{"text": strings.Repeat("中文参数测试", 400)})
+	cjkOutput := strings.Repeat("中文输出内容", 400)
+	records := []runtime.Record{
+		{
+			ID:   "a1",
+			Seq:  1,
+			Kind: runtime.RecordMessage,
+			Message: &runtime.Message{
+				Role: runtime.RoleAssistant,
+				Blocks: []runtime.ContentBlock{{
+					Type: runtime.BlockToolCall,
+					ToolCall: &runtime.ToolCall{
+						ID:    "tc1",
+						Name:  "bash",
+						Input: cjkInput,
+					},
+				}},
+			},
+		},
+		{
+			ID:   "t1",
+			Seq:  2,
+			Kind: runtime.RecordMessage,
+			Message: &runtime.Message{
+				Role: runtime.RoleTool,
+				Blocks: []runtime.ContentBlock{{
+					Type: runtime.BlockToolResult,
+					ToolResult: &runtime.ToolResult{
+						ToolCallID: "tc1",
+						Name:       "bash",
+						Content:    cjkOutput,
+					},
+				}},
+			},
+		},
+	}
+
+	if _, err := comp.Compact(context.Background(), runtime.CompactState{
+		SessionID:     "s-utf8",
+		Model:         "mock/fast",
+		ContextWindow: 100_000,
+		Records:       records,
+	}); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	sent := prov.lastReq.Messages[0].Text()
+	if !utf8.ValidString(sent) {
+		t.Fatalf("compactor transcript contains invalid UTF-8 after truncation")
 	}
 }

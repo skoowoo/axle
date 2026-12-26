@@ -7,21 +7,20 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
-func TestEffectiveRecordsRewindPruneAndHistoryProjection(t *testing.T) {
+func TestPruneAndHistoryProjection(t *testing.T) {
 	big := strings.Repeat("output-line ", 80)
 	recs := []runtime.Record{
 		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}}},
 		{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)}}}}},
 		{ID: "t1", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleTool, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "read", Content: big}}}}},
 		{ID: "p1", Seq: 4, Kind: runtime.RecordPrune, PruneUpTo: "t1"},
-		{ID: "u2", Seq: 5, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("wrong branch")}}},
-		{ID: "rw1", Seq: 6, Kind: runtime.RecordRewind, RewindTo: "p1"},
-		{ID: "u3", Seq: 7, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 2 fixed")}}},
+		{ID: "u2", Seq: 5, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 2")}}},
 	}
 
 	msgs, err := runtime.DefaultHistoryView(context.Background(), recs)
@@ -29,14 +28,24 @@ func TestEffectiveRecordsRewindPruneAndHistoryProjection(t *testing.T) {
 		t.Fatalf("DefaultHistoryView: %v", err)
 	}
 	if len(msgs) != 4 {
-		t.Fatalf("expected 4 projected messages (u1, a1, pruned t1, u3), got %d", len(msgs))
+		t.Fatalf("expected 4 projected messages (u1, a1, pruned t1, u2), got %d", len(msgs))
 	}
 	if !strings.Contains(msgs[2].Blocks[0].ToolResult.Content, "pruned tool output: read") ||
 		!strings.Contains(msgs[2].Blocks[0].ToolResult.Content, `record_id="t1"`) {
 		t.Fatalf("expected L1 pruned placeholder, got: %q", msgs[2].Blocks[0].ToolResult.Content)
 	}
-	if msgs[3].Text() != "turn 2 fixed" {
-		t.Fatalf("expected rewound u2 excluded and u3 kept, got: %q", msgs[3].Text())
+	if msgs[3].Text() != "turn 2" {
+		t.Fatalf("expected u2 kept, got: %q", msgs[3].Text())
+	}
+
+	// DefaultOutputTruncator must stay valid UTF-8 on multi-byte CJK output.
+	cjk := strings.Repeat("中文日志测试内容", 6000)
+	trunc := runtime.DefaultOutputTruncator("bash", cjk)
+	if !utf8.ValidString(trunc) {
+		t.Fatalf("DefaultOutputTruncator produced invalid UTF-8")
+	}
+	if !strings.Contains(trunc, "bytes truncated") {
+		t.Fatalf("expected truncation marker")
 	}
 }
 
@@ -147,7 +156,7 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 					ID: "rc1", Name: "recall_history", Input: json.RawMessage(`{"query":"SECRET_PORT"}`),
 				}},
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
-					ID: "rc2", Name: "recall_history", Input: json.RawMessage(`{"record_id":"rec-tool-secret"}`),
+					ID: "rc2", Name: "recall_history", Input: json.RawMessage(`{"record_id":"rec-tool-sec"}`),
 				}},
 				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},

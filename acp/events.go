@@ -15,7 +15,7 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 		return err
 	}
 	caps := s.clientCaps()
-	for _, rec := range runtime.EffectiveRecords(records) {
+	for _, rec := range records {
 		if rec.Kind == runtime.RecordCompact && strings.TrimSpace(rec.Summary) != "" {
 			if caps.compaction {
 				s.notify("session/update", map[string]any{
