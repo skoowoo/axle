@@ -5,8 +5,3 @@ use (
 	./agsh
 	./cmd/axle
 )
-
-replace (
-	github.com/skoowoo/axle v0.0.0 => .
-	github.com/skoowoo/axle/agsh v0.0.0 => ./agsh
-)
