@@ -243,7 +243,7 @@ Call `hB.Agent.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspe
 
 | Group | Fields | Notes |
 | :--- | :--- | :--- |
-| **Model** | `Provider`, `Router`, `Model`, `Reasoning` | Set either `Provider` (custom/mock) or `Router` (API keys). Empty `Model` is inferred from `Router` |
+| **Model** | `Provider`, `Router`, `Model`, `Reasoning` | Set either `Provider` (custom/mock) or `Router` (API keys). Empty `Model` is inferred from `Router`. `Reasoning` defaults to `ReasoningMedium` (`none`/`low`/`medium`/`high`/`max`) |
 | **Workspace** | `Cwd`, `DisableWorkspace`, `Workspace` | Empty `Cwd` creates an ephemeral temp workspace. `Workspace` configures `ExtraWritableDirs`, `ReadOnlyDirs`, `FS`, `WrapFS`, `Exec`, `Shell`, `ProjectContext`, `DisableProjectContext` |
 | **Capabilities** | `Instructions`, `Skills`, `Tools` (+ `axle.Option` plugins) | `Instructions` enters the cacheable prefix; `Tools` override built-ins by name; opt into MCP via `mcpclient.WithServers` |
 | **Safety** | `PermissionMode`, `PermissionPolicy`, `Approver`, `QuestionPrompter` | See [Permissions & Security](./permissions.md) |

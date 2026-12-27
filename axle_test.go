@@ -1409,6 +1409,41 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected error for invalid network mode")
 	}
+	if _, err := NewSubAgentTool(SubAgentConfig{
+		Provider:  prov,
+		Reasoning: "xhigh",
+	}); err == nil {
+		t.Fatalf("expected error for invalid subagent reasoning effort")
+	}
+	if _, err := Open(context.Background(), Config{
+		Provider:         prov,
+		DisableWorkspace: true,
+		Reasoning:        "off",
+	}); err == nil {
+		t.Fatalf("expected error for invalid Open reasoning effort")
+	}
+
+	var gotDefaultReasoning ReasoningEffort
+	h, err := Open(context.Background(), Config{
+		Provider: &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
+			gotDefaultReasoning = req.Reasoning
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+				{Type: runtime.ModelEventDone, StopReason: runtime.StopEndTurn},
+			}
+		}},
+		DisableWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("Open default reasoning: %v", err)
+	}
+	defer h.Close()
+	if _, err := h.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("hi")}}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotDefaultReasoning != ReasoningMedium {
+		t.Fatalf("default reasoning = %q, want %q", gotDefaultReasoning, ReasoningMedium)
+	}
 
 	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeSupervised))
 	dec, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})

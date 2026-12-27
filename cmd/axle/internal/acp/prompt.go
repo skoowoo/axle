@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
@@ -58,7 +59,13 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 	}
 	reasoning := sess.cfg.Reasoning
 	if p.Meta.Reasoning != "" {
-		reasoning = runtime.ReasoningEffort(p.Meta.Reasoning)
+		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
+		if !ok {
+			sess.mu.Unlock()
+			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			return
+		}
+		reasoning = parsed
 	}
 	ag := sess.ag
 	sess.mu.Unlock()

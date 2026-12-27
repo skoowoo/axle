@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/skoowoo/axle/runtime"
 )
@@ -68,13 +69,23 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 	ag := sess.ag
 	sess.mu.Unlock()
 
+	var resumeReasoning runtime.ReasoningEffort
+	if p.Meta.Reasoning != "" {
+		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
+		if !ok {
+			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			return
+		}
+		resumeReasoning = parsed
+	}
+
 	res, err := ag.Resume(runCtx, runtime.ResumeInput{
 		SessionID:  p.SessionID,
 		Token:      p.Token,
 		Approved:   p.Approved,
 		ToolResult: p.ToolResult,
 		Model:      p.Meta.Model,
-		Reasoning:  runtime.ReasoningEffort(p.Meta.Reasoning),
+		Reasoning:  resumeReasoning,
 		Reminder:   p.Meta.Instructions,
 	})
 	s.markIdle(p.SessionID)

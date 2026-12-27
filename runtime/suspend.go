@@ -318,8 +318,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	if reasoning == "" {
 		reasoning = e.reasoning
 	}
-	if in.Reasoning != "" && in.Reasoning != ReasoningDefault {
-		reasoning = in.Reasoning
+	reasoning = NormalizeReasoningEffort(reasoning)
+	if parsed, ok := ParseReasoningEffort(string(in.Reasoning)); ok {
+		reasoning = parsed
 	}
 	runReminder := cp.Reminder
 	if strings.TrimSpace(in.Reminder) != "" {

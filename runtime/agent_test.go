@@ -710,3 +710,63 @@ func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
 		t.Fatalf("expected typed ErrorKind=auth Retryable=false on EventError, got %+v", errEv)
 	}
 }
+
+func TestReasoningEffortNormalizationAndDefault(t *testing.T) {
+	wantLevels := []runtime.ReasoningEffort{
+		runtime.ReasoningNone,
+		runtime.ReasoningLow,
+		runtime.ReasoningMedium,
+		runtime.ReasoningHigh,
+		runtime.ReasoningMax,
+	}
+	gotLevels := runtime.ReasoningEfforts()
+	if len(gotLevels) != len(wantLevels) {
+		t.Fatalf("ReasoningEfforts() = %v, want %v", gotLevels, wantLevels)
+	}
+	for i := range wantLevels {
+		if gotLevels[i] != wantLevels[i] {
+			t.Fatalf("ReasoningEfforts()[%d] = %q, want %q", i, gotLevels[i], wantLevels[i])
+		}
+		if parsed, ok := runtime.ParseReasoningEffort(" " + strings.ToUpper(string(wantLevels[i])) + " "); !ok || parsed != wantLevels[i] {
+			t.Fatalf("ParseReasoningEffort(%q) = (%q, %v)", wantLevels[i], parsed, ok)
+		}
+	}
+	for _, bad := range []string{"", "default", "off", "minimal", "xhigh", "turbo"} {
+		if _, ok := runtime.ParseReasoningEffort(bad); ok {
+			t.Fatalf("expected ParseReasoningEffort(%q) to fail", bad)
+		}
+		if norm := runtime.NormalizeReasoningEffort(runtime.ReasoningEffort(bad)); norm != runtime.ReasoningMedium {
+			t.Fatalf("NormalizeReasoningEffort(%q) = %q, want medium", bad, norm)
+		}
+	}
+
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "a"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "b"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "c"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(runtime.WithProvider(prov))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("1")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("2")}, Reasoning: runtime.ReasoningNone}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("3")}, Reasoning: runtime.ReasoningMax}); err != nil {
+		t.Fatal(err)
+	}
+	wantSeen := []runtime.ReasoningEffort{runtime.ReasoningMedium, runtime.ReasoningNone, runtime.ReasoningMax}
+	if len(prov.reqs) != len(wantSeen) {
+		t.Fatalf("reqs = %d, want %d", len(prov.reqs), len(wantSeen))
+	}
+	for i := range wantSeen {
+		if prov.reqs[i].Reasoning != wantSeen[i] {
+			t.Fatalf("req[%d].Reasoning = %q, want %q", i, prov.reqs[i].Reasoning, wantSeen[i])
+		}
+	}
+}

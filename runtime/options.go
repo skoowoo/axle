@@ -20,7 +20,11 @@ func WithContextWindow(tokens int) Option {
 }
 
 func WithReasoning(effort ReasoningEffort) Option {
-	return func(a *Agent) { a.reasoning = effort }
+	return func(a *Agent) {
+		if parsed, ok := ParseReasoningEffort(string(effort)); ok {
+			a.reasoning = parsed
+		}
+	}
 }
 
 func WithMaxTokens(n int) Option {

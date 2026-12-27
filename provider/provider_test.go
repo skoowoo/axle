@@ -1053,3 +1053,120 @@ func TestRouterReloadPreservesPoolAliasesAndClassifiesErrors(t *testing.T) {
 		t.Fatalf("ClassifyError(rate_limit) = (%q, %v), want (rate_limit, true)", kind, retryable)
 	}
 }
+
+func TestNormalizedReasoningCodecs(t *testing.T) {
+	baseReq := func(r runtime.ReasoningEffort) runtime.ModelRequest {
+		return runtime.ModelRequest{
+			Model:     "test-model",
+			Reasoning: r,
+			Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+		}
+	}
+
+	// OpenAI dialect
+	oaiWant := map[runtime.ReasoningEffort]string{
+		runtime.ReasoningNone:   "none",
+		runtime.ReasoningLow:    "low",
+		runtime.ReasoningMedium: "medium",
+		runtime.ReasoningHigh:   "high",
+		runtime.ReasoningMax:    "high",
+	}
+	for lv, want := range oaiWant {
+		enc, err := (provider.OpenAICodec{Dialect: provider.DialectOpenAI}).EncodeRequest(baseReq(lv))
+		if err != nil {
+			t.Fatalf("OpenAI %s: %v", lv, err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(enc.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["reasoning_effort"] != want {
+			t.Fatalf("OpenAI(%s) reasoning_effort = %v, want %q", lv, body["reasoning_effort"], want)
+		}
+	}
+
+	// DeepSeek dialect
+	dsWant := map[runtime.ReasoningEffort]struct {
+		effort   string
+		thinking string
+	}{
+		runtime.ReasoningNone:   {"none", "disabled"},
+		runtime.ReasoningLow:    {"low", "enabled"},
+		runtime.ReasoningMedium: {"high", "enabled"},
+		runtime.ReasoningHigh:   {"high", "enabled"},
+		runtime.ReasoningMax:    {"max", "enabled"},
+	}
+	for lv, want := range dsWant {
+		enc, err := (provider.OpenAICodec{Dialect: provider.DialectDeepSeek}).EncodeRequest(baseReq(lv))
+		if err != nil {
+			t.Fatalf("DeepSeek %s: %v", lv, err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(enc.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["reasoning_effort"] != want.effort {
+			t.Fatalf("DeepSeek(%s) reasoning_effort = %v, want %q", lv, body["reasoning_effort"], want.effort)
+		}
+		thinking, _ := body["thinking"].(map[string]any)
+		if thinking["type"] != want.thinking {
+			t.Fatalf("DeepSeek(%s) thinking.type = %v, want %q", lv, thinking["type"], want.thinking)
+		}
+	}
+
+	// Anthropic codec
+	anthWant := map[runtime.ReasoningEffort]float64{
+		runtime.ReasoningNone:   0,
+		runtime.ReasoningLow:    2048,
+		runtime.ReasoningMedium: 4096,
+		runtime.ReasoningHigh:   8192,
+		runtime.ReasoningMax:    16384,
+	}
+	for lv, wantBudget := range anthWant {
+		enc, err := (provider.AnthropicCodec{}).EncodeRequest(baseReq(lv))
+		if err != nil {
+			t.Fatalf("Anthropic %s: %v", lv, err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(enc.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		thinking, hasThinking := body["thinking"].(map[string]any)
+		if wantBudget == 0 {
+			if hasThinking {
+				t.Fatalf("Anthropic(%s) expected no thinking block, got %v", lv, thinking)
+			}
+			continue
+		}
+		if !hasThinking || thinking["budget_tokens"] != wantBudget {
+			t.Fatalf("Anthropic(%s) thinking = %v, want budget_tokens=%v", lv, thinking, wantBudget)
+		}
+	}
+
+	// Gemini codec
+	gemWant := map[runtime.ReasoningEffort]struct {
+		budget  float64
+		include bool
+	}{
+		runtime.ReasoningNone:   {0, false},
+		runtime.ReasoningLow:    {2048, true},
+		runtime.ReasoningMedium: {4096, true},
+		runtime.ReasoningHigh:   {8192, true},
+		runtime.ReasoningMax:    {16384, true},
+	}
+	for lv, want := range gemWant {
+		enc, err := (provider.GeminiCodec{}).EncodeRequest(baseReq(lv))
+		if err != nil {
+			t.Fatalf("Gemini %s: %v", lv, err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(enc.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		genCfg, _ := body["generationConfig"].(map[string]any)
+		tc, _ := genCfg["thinkingConfig"].(map[string]any)
+		if tc["thinkingBudget"] != want.budget || tc["includeThoughts"] != want.include {
+			t.Fatalf("Gemini(%s) thinkingConfig = %v, want budget=%v include=%v", lv, tc, want.budget, want.include)
+		}
+	}
+}

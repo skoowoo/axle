@@ -87,7 +87,7 @@ func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, er
 	}
 	if d.SendThinkingToggle {
 		thinkingType := "enabled"
-		if req.Reasoning == runtime.ReasoningOff {
+		if req.Reasoning == runtime.ReasoningNone {
 			thinkingType = "disabled"
 		}
 		payload["thinking"] = map[string]any{"type": thinkingType}
@@ -307,11 +307,13 @@ func encodeOpenAIMessages(sys runtime.SystemPrompt, msgs []runtime.Message, d Op
 
 func mapOpenAIReasoning(r runtime.ReasoningEffort) string {
 	switch r {
-	case runtime.ReasoningMinimal, runtime.ReasoningLow:
+	case runtime.ReasoningNone:
+		return "none"
+	case runtime.ReasoningLow:
 		return "low"
 	case runtime.ReasoningMedium:
 		return "medium"
-	case runtime.ReasoningHigh, runtime.ReasoningXHigh, runtime.ReasoningMax:
+	case runtime.ReasoningHigh, runtime.ReasoningMax:
 		return "high"
 	default:
 		return ""
@@ -320,14 +322,14 @@ func mapOpenAIReasoning(r runtime.ReasoningEffort) string {
 
 func mapDeepSeekReasoning(r runtime.ReasoningEffort) string {
 	switch r {
-	case runtime.ReasoningMinimal, runtime.ReasoningLow:
+	case runtime.ReasoningNone:
+		return "none"
+	case runtime.ReasoningLow:
 		return "low"
-	case runtime.ReasoningMedium, runtime.ReasoningHigh, runtime.ReasoningXHigh:
+	case runtime.ReasoningMedium, runtime.ReasoningHigh:
 		return "high"
 	case runtime.ReasoningMax:
 		return "max"
-	case runtime.ReasoningOff:
-		return "none"
 	default:
 		return ""
 	}

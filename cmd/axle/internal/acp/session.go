@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,13 +89,21 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		SessionID:         sid,
 		Cwd:               cwd,
 		Model:             p.Meta.Model,
-		Reasoning:         runtime.ReasoningEffort(p.Meta.Reasoning),
+		Reasoning:         runtime.DefaultReasoning,
 		PermissionMode:    permission.Mode(p.Meta.PermissionMode),
 		Instructions:      strings.TrimSpace(p.Meta.Instructions),
 		ExtraWritableDirs: append([]string{}, p.AdditionalDirectories...),
 		SkillsDirs:        p.Meta.SkillsDirs,
 		MCPServers:        p.MCPServers,
 		ApprovalMode:      p.Meta.ApprovalMode,
+	}
+	if p.Meta.Reasoning != "" {
+		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
+		if !ok {
+			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			return
+		}
+		cfg.Reasoning = parsed
 	}
 	if cfg.PermissionMode == "" {
 		cfg.PermissionMode = permission.ModeStandard

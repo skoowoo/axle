@@ -736,10 +736,22 @@ func TestStatusBarWidthAndUsageLifecycle(t *testing.T) {
 		t.Fatalf("expected gentle stopped notice on Ctrl+C cancel, got %q", out)
 	}
 
-	// /reasoning rejects invalid effort values.
-	app.handleSlash("/reasoning turbo")
-	if app.cfg.Reasoning != runtime.ReasoningHigh {
-		t.Fatalf("invalid reasoning level should not overwrite current value, got %q", app.cfg.Reasoning)
+	// Default reasoning is medium.
+	defaultApp := NewApp(Config{Model: "anthropic/claude-sonnet-4-5-20250929"})
+	if defaultApp.cfg.Reasoning != runtime.ReasoningMedium {
+		t.Fatalf("expected default reasoning=medium, got %q", defaultApp.cfg.Reasoning)
+	}
+
+	// /reasoning rejects invalid effort values (including legacy names) and accepts normalized levels.
+	for _, bad := range []string{"turbo", "default", "off", "minimal", "xhigh"} {
+		app.handleSlash("/reasoning " + bad)
+		if app.cfg.Reasoning != runtime.ReasoningHigh {
+			t.Fatalf("invalid reasoning level %q should not overwrite current value, got %q", bad, app.cfg.Reasoning)
+		}
+	}
+	app.handleSlash("/reasoning none")
+	if app.cfg.Reasoning != runtime.ReasoningNone {
+		t.Fatalf("expected /reasoning none to set reasoning=none, got %q", app.cfg.Reasoning)
 	}
 }
 

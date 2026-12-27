@@ -58,9 +58,7 @@ func NewApp(cfg Config) *App {
 	if cfg.SessionID == "" {
 		cfg.SessionID = uuid.NewString()
 	}
-	if cfg.Reasoning == "" {
-		cfg.Reasoning = runtime.ReasoningDefault
-	}
+	cfg.Reasoning = runtime.NormalizeReasoningEffort(cfg.Reasoning)
 	th := DefaultTheme()
 	sp := spinner.New()
 	sp.Spinner = spinner.MiniDot
@@ -388,20 +386,17 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 	case "/compact":
 		return a.compactCmd()
 	case "/reasoning":
-		levels := []string{"default", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
+		efforts := runtime.ReasoningEfforts()
+		levels := make([]string, len(efforts))
+		for i, lv := range efforts {
+			levels[i] = string(lv)
+		}
 		if len(fields) >= 2 {
-			val := strings.ToLower(strings.TrimSpace(fields[1]))
-			valid := false
-			for _, lv := range levels {
-				if lv == val {
-					valid = true
-					break
-				}
-			}
-			if !valid {
+			parsed, ok := runtime.ParseReasoningEffort(fields[1])
+			if !ok {
 				return a.println(a.theme.Warning.Render("· invalid reasoning level: " + fields[1] + " (want: " + strings.Join(levels, "|") + ")"))
 			}
-			a.cfg.Reasoning = runtime.ReasoningEffort(val)
+			a.cfg.Reasoning = parsed
 			return a.println(a.theme.Muted.Render("· reasoning → " + string(a.cfg.Reasoning)))
 		}
 		items := make([]PickerItem, 0, len(levels))
@@ -1005,7 +1000,7 @@ func (a *App) statusBar() string {
 		}
 	}
 	parts := []string{dot + " " + a.cfg.Model}
-	if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.ReasoningDefault {
+	if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.DefaultReasoning {
 		parts = append(parts, "reasoning:"+string(a.cfg.Reasoning))
 	}
 	parts = append(parts, ctxStr)

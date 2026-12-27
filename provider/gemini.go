@@ -294,17 +294,15 @@ func buildGeminiContents(msgs []runtime.Message) []map[string]any {
 
 func geminiThinkingBudget(r runtime.ReasoningEffort) int {
 	switch r {
-	case runtime.ReasoningOff:
+	case runtime.ReasoningNone:
 		return 0
-	case runtime.ReasoningMinimal:
-		return 512
 	case runtime.ReasoningLow:
 		return 2048
 	case runtime.ReasoningMedium:
 		return 4096
 	case runtime.ReasoningHigh:
 		return 8192
-	case runtime.ReasoningXHigh, runtime.ReasoningMax:
+	case runtime.ReasoningMax:
 		return 16384
 	default:
 		return -1

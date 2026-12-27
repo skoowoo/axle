@@ -440,3 +440,18 @@ func (s *headlessMockStream) Next() (runtime.ModelEvent, error) {
 	return ev, nil
 }
 func (s *headlessMockStream) Close() error { return nil }
+
+func TestCLIReasoningFlagDefaultAndValidation(t *testing.T) {
+	cmd := NewRootCmd()
+	if got := cmd.Flags().Lookup("reasoning").DefValue; got != "medium" {
+		t.Fatalf("--reasoning default = %q, want medium", got)
+	}
+
+	t.Setenv("AXLE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	cmd2 := NewRootCmd()
+	cmd2.SetArgs([]string{"-p", "hi", "--reasoning", "off"})
+	err := cmd2.Execute()
+	if err == nil || !strings.Contains(err.Error(), "invalid --reasoning") {
+		t.Fatalf("expected invalid --reasoning error for legacy value, got %v", err)
+	}
+}

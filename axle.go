@@ -147,15 +147,21 @@ const (
 	BlockToolCall   = runtime.BlockToolCall
 	BlockToolResult = runtime.BlockToolResult
 
-	ReasoningDefault = runtime.ReasoningDefault
-	ReasoningOff     = runtime.ReasoningOff
-	ReasoningMinimal = runtime.ReasoningMinimal
+	ReasoningNone    = runtime.ReasoningNone
 	ReasoningLow     = runtime.ReasoningLow
 	ReasoningMedium  = runtime.ReasoningMedium
 	ReasoningHigh    = runtime.ReasoningHigh
-	ReasoningXHigh   = runtime.ReasoningXHigh
 	ReasoningMax     = runtime.ReasoningMax
+	DefaultReasoning = runtime.DefaultReasoning
 )
+
+func ParseReasoningEffort(s string) (ReasoningEffort, bool) {
+	return runtime.ParseReasoningEffort(s)
+}
+
+func NormalizeReasoningEffort(r ReasoningEffort) ReasoningEffort {
+	return runtime.NormalizeReasoningEffort(r)
+}
 
 func TextBlock(text string) ContentBlock { return runtime.TextBlock(text) }
 func ImageBase64Block(mimeType, b64 string) ContentBlock {
@@ -305,10 +311,10 @@ type WorkspaceConfig struct {
 // Optional capabilities such as MCP servers attach via Open(..., mcpclient.WithServers(...)).
 type Config struct {
 	// Model & Provider
-	Model     string       // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
-	Provider  Provider     // custom Provider or shared *axle.Router (takes precedence over Router)
-	Router    RouterConfig // built-in multi-provider config (call .WithEnv() to read env vars)
-	Reasoning ReasoningEffort
+	Model     string          // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
+	Provider  Provider        // custom Provider or shared *axle.Router (takes precedence over Router)
+	Router    RouterConfig    // built-in multi-provider config (call .WithEnv() to read env vars)
+	Reasoning ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
 	Instructions string        // replaces prompt.DefaultBaseInstructions when non-empty
@@ -580,6 +586,16 @@ func Open(ctx context.Context, cfg Config, openOpts ...Option) (*Harness, error)
 		effectiveLevel = parsed
 	}
 
+	effectiveReasoning := runtime.DefaultReasoning
+	if cfg.Reasoning != "" {
+		parsed, ok := runtime.ParseReasoningEffort(string(cfg.Reasoning))
+		if !ok {
+			cleanupOnErr(nil, nil)
+			return nil, fmt.Errorf("axle: unknown reasoning effort %q (want none|low|medium|high|max)", cfg.Reasoning)
+		}
+		effectiveReasoning = parsed
+	}
+
 	// Resolve declarative agsh.FileConfig in precedence order:
 	//   Workspace.Shell.FileConfig > PermissionMode preset (defaults to standard 8/10 baseline).
 	var effectiveShellFC *agsh.FileConfig
@@ -653,7 +669,7 @@ func Open(ctx context.Context, cfg Config, openOpts ...Option) (*Harness, error)
 		runtime.WithProvider(prov),
 		runtime.WithModel(model),
 		runtime.WithContextWindow(contextWindow),
-		runtime.WithReasoning(cfg.Reasoning),
+		runtime.WithReasoning(effectiveReasoning),
 		runtime.WithCwd(cwd),
 		runtime.WithExtraWritableDirs(rwDirs...),
 		runtime.WithPromptComposer(prompt.NewComposer()),
@@ -868,10 +884,10 @@ type SubAgentConfig struct {
 	Description string // tool description shown to parent model
 
 	// Model & Provider
-	Model     string       // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
-	Provider  Provider     // custom Provider or shared *Router (takes precedence over Router)
-	Router    RouterConfig // built-in multi-provider configuration
-	Reasoning ReasoningEffort
+	Model     string          // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
+	Provider  Provider        // custom Provider or shared *Router (takes precedence over Router)
+	Router    RouterConfig    // built-in multi-provider configuration
+	Reasoning ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
 	Instructions string        // replaces DefaultSubAgentInstructions when non-empty
@@ -954,6 +970,16 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 			return nil, fmt.Errorf("axle: invalid subagent network mode %q", cfg.Network)
 		}
 	}
+
+	reasoning := runtime.DefaultReasoning
+	if cfg.Reasoning != "" {
+		parsed, ok := runtime.ParseReasoningEffort(string(cfg.Reasoning))
+		if !ok {
+			return nil, fmt.Errorf("axle: invalid subagent reasoning effort %q (want none|low|medium|high|max)", cfg.Reasoning)
+		}
+		reasoning = parsed
+	}
+	cfg.Reasoning = reasoning
 
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {

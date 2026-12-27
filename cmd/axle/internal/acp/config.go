@@ -30,8 +30,14 @@ func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, i
 				cfg.Model = value
 			}
 		case "reasoning":
-			if value != "" {
-				cfg.Reasoning = runtime.ReasoningEffort(value)
+			if value == "" {
+				continue
+			}
+			parsed, ok := runtime.ParseReasoningEffort(value)
+			if ok {
+				cfg.Reasoning = parsed
+			} else if !initial {
+				return fmt.Errorf("unknown reasoning %q", value)
 			}
 		case "mode", "permissionMode":
 			if value == "" {
@@ -68,10 +74,7 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 	if mode == "" {
 		mode = permission.ModeStandard
 	}
-	reasoning := string(cfg.Reasoning)
-	if reasoning == "" {
-		reasoning = string(runtime.ReasoningDefault)
-	}
+	reasoning := string(runtime.NormalizeReasoningEffort(cfg.Reasoning))
 	opts := []map[string]any{
 		selectOption("mode", "Permission mode", "mode", string(mode), [][2]string{
 			{string(permission.ModeReadOnly), "Read-only"},
@@ -80,13 +83,10 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 			{string(permission.ModePermissive), "Permissive"},
 		}),
 		selectOption("reasoning", "Reasoning", "thought_level", reasoning, [][2]string{
-			{string(runtime.ReasoningDefault), "Default"},
-			{string(runtime.ReasoningOff), "Off"},
-			{string(runtime.ReasoningMinimal), "Minimal"},
+			{string(runtime.ReasoningNone), "None"},
 			{string(runtime.ReasoningLow), "Low"},
 			{string(runtime.ReasoningMedium), "Medium"},
 			{string(runtime.ReasoningHigh), "High"},
-			{string(runtime.ReasoningXHigh), "XHigh"},
 			{string(runtime.ReasoningMax), "Max"},
 		}),
 	}

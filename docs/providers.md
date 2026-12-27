@@ -97,7 +97,7 @@ Axle normalizes reasoning depth, prompt caching, structured outputs, and errors 
 
 | Provider | Reasoning (`runtime.ReasoningEffort`) | Prompt Caching | Structured Outputs (`runtime.ResponseFormat`) |
 | :--- | :--- | :--- | :--- |
-| **OpenAI** | `reasoning_effort` (`low` / `medium` / `high`) | Automatic server-side prefix cache | Native `response_format` (`json_schema`, strict) |
+| **OpenAI** | `reasoning_effort` (`none` / `low` / `medium` / `high`) | Automatic server-side prefix cache | Native `response_format` (`json_schema`, strict) |
 | **DeepSeek** | `thinking` toggle + `reasoning_effort` + tool-turn `reasoning_content` echo + `<think>` stream splitting | Automatic server-side prefix cache | Degrades to `response_format: {type: "json_object"}` |
 | **Anthropic** | `thinking.budget_tokens` (auto-raises `max_tokens` when `<= budget_tokens`) | Explicit `cache_control: {"type": "ephemeral"}` on static system prefix, last tool, and latest history message before `<system-reminder>` | Native `output_config.format` (`json_schema`, auto-injects `additionalProperties: false`) |
 | **Gemini** | `generationConfig.thinkingConfig` (`thinkingBudget` + `includeThoughts`) | Automatic server-side prefix cache | `responseMimeType: "application/json"` + sanitized `responseSchema` |
@@ -106,7 +106,7 @@ Axle normalizes reasoning depth, prompt caching, structured outputs, and errors 
 
 Key normalization guarantees:
 
-- **Reasoning scale**: Runtime defines `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; `<think>...</think>` spans emit `EventThoughtDelta`.
+- **Reasoning scale**: Runtime normalizes reasoning effort to `none`, `low`, `medium` (default), `high`, and `max`; `<think>...</think>` spans emit `EventThoughtDelta`.
 - **Cache-friendly prompt layout**: All prefix-cached providers benefit automatically from Axle's byte-stable static system prefix and ephemeral tail `<system-reminder>` messages (see [Prompt Management](./prompts.md)).
 - **Unified stop reasons**: Provider-native finish reasons (`stop`, `stop_sequence`, `length`, `content_filter`, `safety`) normalize onto `runtime.Stop*` constants (`StopEndTurn`, `StopMaxTokens`, `StopRefusal`) so callers never branch on provider quirks.
 - **Unified token accounting**: Every built-in provider normalizes `Usage.InputTokens` to total input tokens inclusive of cache reads and writes, so `Usage.PromptTokens()` never double-counts `CacheReadTokens` or `CacheWriteTokens`.

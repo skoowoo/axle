@@ -103,10 +103,17 @@ func TestACPSetModelAndConfigOptionReachPrompt(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-cfg"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":"sess-cfg","modelId":"deepseek/deepseek-flash"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"sess-cfg","configId":"reasoning","value":"high"}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess-cfg","prompt":[{"type":"text","text":"hi"}]}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"sess-cfg","configId":"reasoning","value":"xhigh"}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess-cfg","prompt":[{"type":"text","text":"hi"}]}}`,
 	)
+	if !strings.Contains(raw, `"currentValue":"medium"`) {
+		t.Fatalf("expected default reasoning=medium in session/new configOptions, got: %s", raw)
+	}
 	if !strings.Contains(raw, `"currentValue":"high"`) {
 		t.Fatalf("expected reasoning config update, got: %s", raw)
+	}
+	if !strings.Contains(raw, `unknown reasoning`) {
+		t.Fatalf("expected invalid reasoning error for xhigh, got: %s", raw)
 	}
 	mu.Lock()
 	defer mu.Unlock()

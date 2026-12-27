@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -78,15 +79,54 @@ const (
 type ReasoningEffort string
 
 const (
-	ReasoningDefault ReasoningEffort = "default"
-	ReasoningOff     ReasoningEffort = "off"
-	ReasoningMinimal ReasoningEffort = "minimal"
-	ReasoningLow     ReasoningEffort = "low"
-	ReasoningMedium  ReasoningEffort = "medium"
-	ReasoningHigh    ReasoningEffort = "high"
-	ReasoningXHigh   ReasoningEffort = "xhigh"
-	ReasoningMax     ReasoningEffort = "max"
+	ReasoningNone   ReasoningEffort = "none"
+	ReasoningLow    ReasoningEffort = "low"
+	ReasoningMedium ReasoningEffort = "medium"
+	ReasoningHigh   ReasoningEffort = "high"
+	ReasoningMax    ReasoningEffort = "max"
+
+	// DefaultReasoning is the default normalized reasoning effort when unspecified.
+	DefaultReasoning = ReasoningMedium
 )
+
+// ReasoningEfforts returns all normalized reasoning effort levels in ascending order.
+func ReasoningEfforts() []ReasoningEffort {
+	return []ReasoningEffort{
+		ReasoningNone,
+		ReasoningLow,
+		ReasoningMedium,
+		ReasoningHigh,
+		ReasoningMax,
+	}
+}
+
+// ParseReasoningEffort parses a normalized reasoning effort level:
+// none, low, medium, high, or max.
+func ParseReasoningEffort(s string) (ReasoningEffort, bool) {
+	switch ReasoningEffort(strings.ToLower(strings.TrimSpace(s))) {
+	case ReasoningNone:
+		return ReasoningNone, true
+	case ReasoningLow:
+		return ReasoningLow, true
+	case ReasoningMedium:
+		return ReasoningMedium, true
+	case ReasoningHigh:
+		return ReasoningHigh, true
+	case ReasoningMax:
+		return ReasoningMax, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeReasoningEffort returns r as a normalized ReasoningEffort, falling back
+// to DefaultReasoning ("medium") when r is empty or unrecognized.
+func NormalizeReasoningEffort(r ReasoningEffort) ReasoningEffort {
+	if parsed, ok := ParseReasoningEffort(string(r)); ok {
+		return parsed
+	}
+	return DefaultReasoning
+}
 
 type Location struct {
 	Path   string `json:"path"`

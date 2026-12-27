@@ -93,6 +93,10 @@ func NewRootCmd() *cobra.Command {
 				}
 				parsedPermMode = pm
 			}
+			parsedReasoning, ok := runtime.ParseReasoningEffort(reasoning)
+			if !ok {
+				return fmt.Errorf("invalid --reasoning %q (want none|low|medium|high|max)", reasoning)
+			}
 			if noWorkspace && strings.TrimSpace(cwd) != "" {
 				return errors.New("--cwd and --no-workspace cannot be used together")
 			}
@@ -256,7 +260,7 @@ func NewRootCmd() *cobra.Command {
 				ExtraDirs:         extraDirs,
 				SkillsDirs:        skillsDirs,
 				Model:             model,
-				Reasoning:         runtime.ReasoningEffort(reasoning),
+				Reasoning:         parsedReasoning,
 				PermissionMode:    parsedPermMode,
 				Shell:             shellCfg,
 				Instructions:      instructions,
@@ -321,7 +325,7 @@ func NewRootCmd() *cobra.Command {
 					Cwd:             resolvedCwd,
 					SessionID:       sessionID,
 					Model:           model,
-					Reasoning:       runtime.ReasoningEffort(reasoning),
+					Reasoning:       parsedReasoning,
 					PermissionMode:  modeLabel,
 					StartupNotices:  startupNotices,
 					OnModelChange:   axlecfg.SaveDefaultModel,
@@ -351,7 +355,7 @@ func NewRootCmd() *cobra.Command {
 				SessionID: sessionID,
 				Blocks:    blocks,
 				Model:     model,
-				Reasoning: runtime.ReasoningEffort(reasoning),
+				Reasoning: parsedReasoning,
 				NoPersist: noSession,
 			}
 			if len(schemaBytes) > 0 {
@@ -383,7 +387,7 @@ func NewRootCmd() *cobra.Command {
 	f.StringVarP(&promptText, "prompt", "p", "", "Run a single non-interactive prompt (use '-' for stdin)")
 	f.StringVar(&format, "format", "text", "Output format for -p mode: text or json (JSONL events)")
 	f.StringVarP(&model, "model", "m", "", "Model in provider/model format")
-	f.StringVar(&reasoning, "reasoning", "default", "Reasoning effort: default|off|minimal|low|medium|high|xhigh|max")
+	f.StringVar(&reasoning, "reasoning", string(runtime.DefaultReasoning), "Reasoning effort: none|low|medium|high|max")
 	f.StringVar(&cwd, "cwd", "", "Working directory")
 	f.BoolVar(&noWorkspace, "no-workspace", false, "Disable workspace tools, bash, and temporary workspace creation")
 	f.StringVar(&sessionID, "session-id", "", "Session ID (or unique prefix) to open or create")

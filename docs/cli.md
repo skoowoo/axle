@@ -120,7 +120,7 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | `--format <text\|json>` | `text` | `text` prints final answer to stdout; `json` streams JSONL `runtime.Event` records |
 | `--output-schema <json\|file>` | — | Validate final answer against JSON Schema (inline JSON or file/`@file`) with auto-repair |
 | `-m, --model <provider/model>` | `default_model` | Override model for this run |
-| `--reasoning <level>` | `default` | `default\|off\|minimal\|low\|medium\|high\|xhigh\|max` |
+| `--reasoning <level>` | `medium` | `none\|low\|medium\|high\|max` |
 | `--permission-mode <mode>` | `standard` | `readonly\|supervised\|standard\|permissive` |
 | `--shell-config <path>` | auto | Explicit `agsh` JSON policy file |
 | `--cwd <dir>` | auto | Workspace root directory |
@@ -166,7 +166,7 @@ axle -m deepseek/deepseek-flash
 | `/permissions` | Inspect the active `agsh` policy and session allow rules |
 | `/context [dump [path]]` | Inspect latest LLM prompt context, token breakdown, and cache hash (or dump to a file) |
 | `/compact` | Compact the current session context |
-| `/reasoning` | Switch reasoning effort (`default`, `off`, `low`, `medium`, `high`, etc.) |
+| `/reasoning` | Switch reasoning effort (`none`, `low`, `medium`, `high`, `max`; default `medium`) |
 
 **In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `agsh.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
 

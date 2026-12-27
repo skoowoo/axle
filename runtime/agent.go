@@ -107,7 +107,7 @@ func New(opts ...Option) (*Agent, error) {
 	e := &Agent{
 		sessionLocks:       map[string]*sessionLock{},
 		contextWindow:      200_000,
-		reasoning:          ReasoningDefault,
+		reasoning:          DefaultReasoning,
 		maxTokens:          8192,
 		maxSteps:           DefaultMaxSteps,
 		toolTimeout:        DefaultToolTimeout,

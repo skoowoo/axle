@@ -39,7 +39,7 @@ Standard ACP fields always take precedence over `_meta` fields.
 
 | Request | `_meta` Keys |
 | :--- | :--- |
-| `session/new`, `load`, `resume` | `sessionId`, `model`, `reasoning`, `permissionMode` (`readonly`/`supervised`/`standard`/`permissive`), `instructions` (static), `skillsDirs`, `extraAllowedDirs`, `approvalMode` (`callback` default or `suspend`), `replay` (`session/load` only) |
+| `session/new`, `load`, `resume` | `sessionId`, `model`, `reasoning` (`none`/`low`/`medium`/`high`/`max`, default `medium`), `permissionMode` (`readonly`/`supervised`/`standard`/`permissive`), `instructions` (static), `skillsDirs`, `extraAllowedDirs`, `approvalMode` (`callback` default or `suspend`), `replay` (`session/load` only) |
 | `session/prompt` | `instructions` (ephemeral per-turn reminder), `model`, `reasoning`, `noPersist`, `responseFormat` (JSON Schema or `{"name", "schema", "strict"}`) |
 
 ---

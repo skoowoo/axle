@@ -29,9 +29,9 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	if in.Model != "" && in.Model != "default" {
 		model = in.Model
 	}
-	reasoning := e.reasoning
-	if in.Reasoning != "" && in.Reasoning != ReasoningDefault {
-		reasoning = in.Reasoning
+	reasoning := NormalizeReasoningEffort(e.reasoning)
+	if parsed, ok := ParseReasoningEffort(string(in.Reasoning)); ok {
+		reasoning = parsed
 	}
 	runReminder := strings.TrimSpace(in.Reminder)
 	meta := map[string]any{}

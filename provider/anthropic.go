@@ -249,15 +249,15 @@ func buildAnthropicMessages(msgs []runtime.Message) []map[string]any {
 
 func anthropicThinkingBudget(r runtime.ReasoningEffort) int {
 	switch r {
-	case runtime.ReasoningMinimal:
-		return 1024
+	case runtime.ReasoningNone:
+		return 0
 	case runtime.ReasoningLow:
 		return 2048
 	case runtime.ReasoningMedium:
 		return 4096
 	case runtime.ReasoningHigh:
 		return 8192
-	case runtime.ReasoningXHigh, runtime.ReasoningMax:
+	case runtime.ReasoningMax:
 		return 16384
 	default:
 		return 0

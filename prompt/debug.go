@@ -98,7 +98,7 @@ func FormatRequest(req runtime.ModelRequest, opts DebugOptions) string {
 	if req.Model != "" {
 		header += " · " + req.Model
 	}
-	if req.Reasoning != "" && req.Reasoning != runtime.ReasoningDefault {
+	if req.Reasoning != "" {
 		header += " · reasoning=" + string(req.Reasoning)
 	}
 	sb.WriteString(header + "\n")
