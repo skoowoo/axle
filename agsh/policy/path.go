@@ -534,6 +534,16 @@ func (g *PathGuard) CheckDirChange(absDir string) (Action, string) {
 	if isWithin(cleaned, g.root) || isWithin(resolved, g.resolvedRoot) {
 		return Allow, ""
 	}
+	for _, extra := range g.writableExtra {
+		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
+			return Allow, ""
+		}
+	}
+	for _, extra := range g.readableExtra {
+		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
+			return Allow, ""
+		}
+	}
 	if _, ok := matchPathRules(s.allowRules, req, cleaned, resolved); ok {
 		return Allow, ""
 	}

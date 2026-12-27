@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 
-	"github.com/skoowoo/axle/acp"
+	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	"github.com/skoowoo/axle/session"
 )
 

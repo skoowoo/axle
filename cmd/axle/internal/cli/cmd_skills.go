@@ -3,7 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,9 +11,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
-	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

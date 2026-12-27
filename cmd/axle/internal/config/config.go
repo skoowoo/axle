@@ -41,11 +41,30 @@ type Config struct {
 }
 
 func ConfigPath() (string, error) {
+	if envPath := strings.TrimSpace(os.Getenv("AXLE_CONFIG")); envPath != "" {
+		return expandHomePath(envPath), nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, ".config", "axle", "config.toml"), nil
+}
+
+func expandHomePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }
 
 // AgshConfigPath returns axle's user-level agsh policy path (~/.config/axle/agsh.json).
@@ -351,6 +370,11 @@ func LoadWithBaseStrict(base Config, overrides map[string]string) (Config, error
 			}
 		}
 		return os.Getenv(key)
+	}
+	if envDataDir := strings.TrimSpace(getEnv("AXLE_DATA_DIR")); envDataDir != "" {
+		cfg.DataDir = expandHomePath(envDataDir)
+	} else if cfg.DataDir != "" {
+		cfg.DataDir = expandHomePath(cfg.DataDir)
 	}
 	rc := cfg.RouterConfig(nil).OverlayEnv(getEnv)
 	cfg.applyRouterConfig(rc)

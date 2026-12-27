@@ -6,7 +6,7 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 ## 1. Built-In Workspace Tools
 
-`harness.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
+`axle.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
 
 | Tool | Execution | Purpose |
 | :--- | :--- | :--- |
@@ -14,7 +14,7 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 | `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Write (serial) | Create or overwrite a file |
 | `bash` | Execute (serial) | Run shell commands inside `agsh` (listing/searching files, git, builds, tests, scripts) |
-| `ask_user` | Read-only (interactive) | Auto-registered when `harness.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
+| `ask_user` | Read-only (interactive) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
 
 > **Concurrency**: When every tool call in a turn has `ReadOnly: true`, Axle executes the batch concurrently (default limit: 8) and returns results in call order. If any call is non-read-only, the entire batch runs serially in order.
 
@@ -98,16 +98,23 @@ func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]r
 
 ### Remote & Local MCP Tools
 
-`mcpclient.Connect` supports Streamable HTTP, SSE (with custom headers and OAuth2), and Stdio transports directly in Go:
+`mcpclient.WithServers` attaches Streamable HTTP, SSE (with custom headers and OAuth2), and Stdio MCP servers directly to `axle.Open` with automatic cleanup on `h.Close()`, or call `mcpclient.Connect` directly with `runtime.New`:
 
 ```go
-mgr, err := mcpclient.Connect(ctx, "0.1.0", []mcpclient.ServerConfig{
-    {
-        Name:    "docs",
-        URL:     "http://127.0.0.1:8080/mcp",
-        Headers: map[string]string{"X-Run-ID": runID},
-    },
-}, mcpclient.ConnectOptions{BestEffort: true}) // Isolate single-server failures
+// With axle.Open (recommended):
+h, err := axle.Open(ctx, axle.Config{Router: routerCfg},
+    mcpclient.WithServers([]mcpclient.ServerConfig{
+        {
+            Name:    "docs",
+            URL:     "http://127.0.0.1:8080/mcp",
+            Headers: map[string]string{"X-Run-ID": runID},
+        },
+    }, mcpclient.ConnectOptions{BestEffort: true}),
+)
+defer h.Close()
+
+// Or standalone with runtime.New:
+mgr, err := mcpclient.Connect(ctx, "0.1.0", servers, mcpclient.ConnectOptions{BestEffort: true})
 defer mgr.Close()
 
 ag, _ := runtime.New(

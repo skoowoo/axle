@@ -19,10 +19,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/skoowoo/axle/harness"
-	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tool"
 )
 
 func main() {
@@ -51,7 +49,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	type publishInput struct {
 		Version string `json:"version" jsonschema:"Release tag to publish"`
 	}
-	publishTool := tool.NewFuncTool(
+	publishTool := axle.NewFuncTool(
 		"publish_release",
 		"Publish a release tag to production",
 		func(_ context.Context, in publishInput) (string, error) {
@@ -76,14 +74,14 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 		},
 	}
 
-	hA, err := harness.Open(ctx, harness.Config{
+	hA, err := axle.Open(ctx, axle.Config{
 		Provider:         procAProv,
 		Model:            "demo/model",
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
-		Tools:            []runtime.Tool{publishTool},
-		PermissionMode:   permission.ModeSupervised, // non-read-only tool triggers Ask
-		Approver:         runtime.SuspendApprover(), // suspend instead of blocking a goroutine
+		Tools:            []axle.Tool{publishTool},
+		PermissionMode:   axle.ModeSupervised,    // non-read-only tool triggers Ask
+		Approver:         axle.SuspendApprover(), // suspend instead of blocking a goroutine
 	})
 	if err != nil {
 		return err
@@ -114,14 +112,14 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 		},
 	}
 
-	hB, err := harness.Open(ctx, harness.Config{
+	hB, err := axle.Open(ctx, axle.Config{
 		Provider:         procBProv,
 		Model:            "demo/model",
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
-		Tools:            []runtime.Tool{publishTool},
-		PermissionMode:   permission.ModeSupervised,
-		Approver:         runtime.SuspendApprover(),
+		Tools:            []axle.Tool{publishTool},
+		PermissionMode:   axle.ModeSupervised,
+		Approver:         axle.SuspendApprover(),
 	})
 	if err != nil {
 		return err
@@ -130,7 +128,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 
 	// Tip: if approval timed out instead, call hB.Agent.CancelPending(ctx, sessionID, "approval timed out").
 	approved := true
-	resB, err := hB.Agent.Resume(ctx, runtime.ResumeInput{
+	resB, err := hB.Resume(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		Approved:  &approved,
@@ -165,13 +163,13 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 		},
 	}
 
-	hA, err := harness.Open(ctx, harness.Config{
+	hA, err := axle.Open(ctx, axle.Config{
 		Provider:         procAProv,
 		Model:            "demo/model",
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
-		Tools:            []runtime.Tool{deployTool},
-		PermissionMode:   permission.ModePermissive, // tool itself decides to suspend, no approval needed
+		Tools:            []axle.Tool{deployTool},
+		PermissionMode:   axle.ModePermissive, // tool itself decides to suspend, no approval needed
 	})
 	if err != nil {
 		return err
@@ -203,23 +201,23 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 		},
 	}
 
-	hB, err := harness.Open(ctx, harness.Config{
+	hB, err := axle.Open(ctx, axle.Config{
 		Provider:         procBProv,
 		Model:            "demo/model",
 		DisableWorkspace: true,
 		SessionDir:       sessionDir,
-		Tools:            []runtime.Tool{deployTool},
-		PermissionMode:   permission.ModePermissive,
+		Tools:            []axle.Tool{deployTool},
+		PermissionMode:   axle.ModePermissive,
 	})
 	if err != nil {
 		return err
 	}
 	defer hB.Close()
 
-	resB, err := hB.Agent.Resume(ctx, runtime.ResumeInput{
+	resB, err := hB.Resume(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
-		ToolResult: &runtime.ToolResult{
+		ToolResult: &axle.ToolResult{
 			Content: "CI job ci-job-42 succeeded: https://staging.example.com",
 		},
 	})

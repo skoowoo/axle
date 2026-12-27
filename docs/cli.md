@@ -1,12 +1,151 @@
-# CLI Guide
+# CLI & Headless Integration Guide
 
-`axle` ships as a single binary backed by one config (`~/.config/axle/config.toml`), one MCP registry, one Agent Skills discovery pipeline, and one local session store across **Interactive TUI**, **Headless (`-p`)**, and **ACP Server** modes.
+`axle` ships as a single binary backed by one config (`~/.config/axle/config.toml` or `AXLE_CONFIG`), one MCP registry, one Agent Skills discovery pipeline, and one local session store across **Headless (`-p`)**, **Interactive TUI**, and **ACP Server** modes.
+
+## Install
+
+```sh
+# Install directly from Go modules
+go install github.com/skoowoo/axle/cmd/axle@latest
+
+# Or build from a local checkout
+go build -o axle ./cmd/axle
+```
 
 ---
 
-## 1. Execution Modes
+## 1. Headless Integration (`-p`)
 
-### Interactive TUI (Default)
+Designed for subprocess integration from Python, Node.js, Go, Rust, CI/CD, cron jobs, and Unix pipelines.
+
+### 1.1 Invocation & Input
+
+Headless mode activates automatically when `-p` / `--prompt`, positional arguments, or non-TTY piped `stdin` are provided:
+
+```sh
+# Basic single-shot
+axle -p "Summarize the repository layout"
+
+# Pipe context via stdin + instruction via -p (stdin is appended after -p)
+git diff | axle -p "Review this diff for bugs and concurrency risks"
+
+# Read the entire prompt from stdin
+echo "Check README for broken links" | axle
+cat prompt.txt | axle -p -
+
+# Attach images, inline system instructions, or run without workspace/file tools
+axle -p "Explain this error screenshot" -i ./error.png --no-session
+axle -p "Draft a changelog entry" --no-workspace --system-prompt "Write concise Markdown bullet points."
+```
+
+### 1.2 Output Formats & Structured JSON
+
+- **`--format text` (default)**: `stdout` receives **only the final assistant answer** (safe for pipes and command substitution). Intermediate narration, tool progress, thinking summaries, warnings, and usage go strictly to `stderr`:
+
+  | Flag | `stderr` Diagnostics |
+  | :--- | :--- |
+  | *(default)* | Silent except errors and truncation warnings |
+  | `-v` | Phase narration, grouped read-only summaries, mutating/error tools, thinking summary, elapsed time, and usage |
+  | `-vv` | Phase narration, every individual tool call with byte counts, per-step thinking summaries, and usage |
+  | `-vvv` | Full streamed `[thinking]`, raw JSON tool arguments, every tool result, and usage |
+
+- **`--format json`**: Streams newline-delimited JSON (`runtime.Event` JSONL) to `stdout` (`run_start`, `step_start`, `thought_delta`, `text_delta`, `tool_start`, `tool_end`, `usage`, `step_end`, `error`, `run_end`). The terminal `run_end` event includes `runId`, `sessionId`, `message`, `usage`, `step`, `stopReason`, and `durationMs`:
+
+  ```sh
+  # Extract the final text and session ID from the terminal run_end event
+  axle -p "List all Go packages" --format json \
+    | tail -n 1 \
+    | jq '{sessionId, stopReason, usage, text: (.message.blocks[] | select(.type=="text") | .text)}'
+  ```
+
+- **`--output-schema <json-or-file>`**: Enforces a JSON Schema on the final answer (accepts an inline JSON object or a `.json` file path, with optional `@` prefix). Axle sends the schema to the provider, validates the decoded JSON locally, automatically runs repair turns if validation fails, and writes **only the validated JSON** to `stdout` in text mode:
+
+  ```sh
+  git diff | axle -p "Assess release risk" \
+    --permission-mode readonly \
+    --output-schema @./schemas/review.json
+  ```
+
+### 1.3 Exit Codes & Error Contract
+
+- **Exit `0`**: Run completed normally (`stopReason == "end_turn"`, and passed `--output-schema` validation when enabled).
+- **Exit `1`** (diagnostic message written to `stderr`; in `--format json`, `error` + `run_end` events are also emitted on `stdout` for runtime failures):
+  - Missing provider credentials, invalid flags, or malformed `config.toml` / `--output-schema` / `--shell-config`
+  - Any operation resolving to `Ask` under the active permission policy (headless always fails closed)
+  - Abnormal stop reasons: `error`, `max_tokens` (truncated output), `max_steps`, `token_budget`, `max_duration`, `doom_loop`, `refusal`, `suspended`, or `cancelled`
+
+### 1.4 Permissions, Workspace & Guardrails
+
+- **Restriction levels (`--permission-mode`)**: Choose `readonly`, `supervised`, `standard` *(default)*, or `permissive` directly on the CLI without creating an `agsh.json` file:
+  ```sh
+  axle -p "Audit auth middleware" --permission-mode readonly
+  axle -p "Clean artifacts and rebuild" --permission-mode permissive
+  ```
+- **Policy precedence**: `--shell-config <path>` > `<cwd>/.axle/agsh.json` > `~/.config/axle/agsh.json` > built-in `standard` 8/10 baseline (with the active `agsh.json` write-protected). Passing `--permission-mode` alongside an `agsh.json` updates the restriction level and OS sandbox network posture while preserving custom rules. See [Permissions & Security](./permissions.md).
+- **Workspace safety**:
+  - Launching without `--cwd` from `$HOME` or `/` automatically creates an isolated ephemeral temp workspace (cleaned up on exit) instead of mounting `$HOME` or `/`.
+  - Pass `--cwd <dir>` to mount a specific directory (`--add-dir <dir>` for extra writable dirs), or `--no-workspace` to disable built-in file/shell tools and project context completely.
+- **Execution guardrails** (recommended for CI/workers):
+  ```sh
+  axle -p "Fix failing unit tests" \
+    --cwd ./repo \
+    --max-steps 16 \
+    --max-total-tokens 120000 \
+    --timeout 3m
+  ```
+
+### 1.5 Sessions & Service Isolation
+
+```sh
+# Deterministic session ID across multi-step automation
+axle -p "Inspect runtime/loop.go" --session-id pr-128
+axle -p "List edge cases in tool cancellation" --session-id pr-128
+
+# Continue most recent session, fork a branch, or disable persistence
+axle -c -p "Summarize findings"
+axle --fork pr-128 -p "Try an alternative approach"
+axle -p "One-off classification" --no-session
+
+# Isolate config and session storage per worker/tenant without touching $HOME
+AXLE_CONFIG=/etc/axle/prod.toml \
+AXLE_DATA_DIR=/var/lib/axle/tenant-a \
+  axle -p "Generate daily report" --format json
+```
+
+### 1.6 Headless Flags Reference
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `-p, --prompt <text>` | — | Single-shot prompt (`-` reads prompt solely from `stdin`; piped `stdin` is appended when `-p` is set) |
+| `--format <text\|json>` | `text` | `text` prints final answer to stdout; `json` streams JSONL `runtime.Event` records |
+| `--output-schema <json\|file>` | — | Validate final answer against JSON Schema (inline JSON or file/`@file`) with auto-repair |
+| `-m, --model <provider/model>` | `default_model` | Override model for this run |
+| `--reasoning <level>` | `default` | `default\|off\|minimal\|low\|medium\|high\|xhigh\|max` |
+| `--permission-mode <mode>` | `standard` | `readonly\|supervised\|standard\|permissive` |
+| `--shell-config <path>` | auto | Explicit `agsh` JSON policy file |
+| `--cwd <dir>` | auto | Workspace root directory |
+| `--no-workspace` | `false` | Disable workspace tools (`read`/`edit`/`write`/`bash`), project context, and temp dir |
+| `--add-dir <dir>` | — | Additional writable workspace directory (repeatable) |
+| `--skills-dir <dir>` | — | Additional Agent Skills directory (repeatable) |
+| `-i, --image <path>` | — | Attach image file (repeatable) |
+| `--mcp-config <json>` | — | Inline JSON MCP server config (merges/overrides `config.toml`) |
+| `--system-prompt <text>` | — | Inline static system instructions |
+| `--system-prompt-file <path>` | — | Load static system instructions from file |
+| `--session-id <id>` | auto | Open, create, or resume a session (unique prefix supported) |
+| `-c, --continue` | `false` | Continue the most recent saved session |
+| `--fork <id>` | — | Fork a new independent session from `<id>` |
+| `--no-session` | `false` | Do not persist this run to the session store |
+| `--max-steps <n>` | `64` | Maximum reasoning steps per run |
+| `--max-total-tokens <n>` | unlimited | Cumulative token budget cap |
+| `--timeout <duration>` | unlimited | Wall-clock timeout (e.g. `30s`, `2m`) |
+| `--dump-context <dir\|->` | — | Dump per-step assembled LLM context to dir or stderr (`-`); also `AXLE_DUMP_CONTEXT` |
+| `-v / -vv / -vvv` | `0` | Headless progress/diagnostic verbosity to `stderr` |
+
+---
+
+## 2. Interactive TUI
+
+Run `axle` with no prompt in a terminal to open the interactive TUI:
 
 ```sh
 axle                    # Start a new session
@@ -31,54 +170,21 @@ axle -m deepseek/deepseek-flash
 
 **In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `agsh.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
 
-### Headless One-Shot (`-p`)
-
-Triggered by `-p`, positional arguments, or piped stdin. `stdout` always receives **only the final answer** (safe for pipes and redirection); progress and diagnostics go to `stderr`.
-
-```sh
-axle -p "Summarize the repository layout"
-echo "Check README for typos" | axle
-
-# Continue the same session across turns (shared with the TUI store)
-axle -p "Review the execution loop in runtime/loop.go"
-axle -c -p "Explain how read-only tools run concurrently"
-
-# Stream structured JSONL events to stdout
-axle -p "List all Go packages" --format json
-
-# Override policy, dump per-step LLM context, attach images, or skip session persistence
-axle -p "Fix the failing tests" --shell-config .axle/agsh.json
-axle -p "Review runtime/loop.go" --dump-context ./tmp/ctx  # or '-' for stderr; also AXLE_DUMP_CONTEXT
-axle -p "Explain this screenshot" -i ./error.png --no-session
-```
-
-| Flag | `stderr` Output |
-| :--- | :--- |
-| *(default)* | Silent except errors and truncation warnings |
-| `-v` | Phase narration, grouped read-only summaries, mutating/error tools, thinking summary, elapsed time, and usage |
-| `-vv` | Phase narration, every individual tool call with byte counts, per-step thinking summaries, and usage |
-| `-vvv` | Full streamed `[thinking]`, raw JSON tool arguments, every tool result, and usage |
-
-### Workspace & Security Policy Defaults
-
-- **Safe workspace default**: When launched without `--cwd` from `$HOME` or `/`, `axle` automatically runs in an isolated ephemeral temp workspace (cleaned up on exit) instead of mounting `$HOME` or `/`. Pass `--cwd <dir>` to mount a directory explicitly (and `--add-dir <dir>` for extra allowed paths).
-- **Policy precedence**: `axle` loads `agsh` security rules in order: `--shell-config <path>` > `<cwd>/.axle/agsh.json` > `~/.config/axle/agsh.json` > built-in 8/10 baseline (with the active `agsh.json` write-protected). High-impact actions prompt in the TUI and fail closed in headless mode; see [Permissions, Approvals & Security Boundaries](./permissions.md).
-
 ---
 
-## 2. Subcommands
+## 3. Subcommands
 
 ### `axle prompt`
 
-Preview the assembled static system prompt, per-section sizes, and registered tools for a workspace with zero LLM calls or API keys (see [Prompt Management & Customization](./prompts.md#4-debugging-and-inspecting-assembled-context)):
+Preview the assembled static system prompt, per-section sizes, and registered tools for a workspace with zero LLM calls or API keys (see [Prompt Management](./prompts.md#4-debugging-and-inspecting-assembled-context)):
 
 ```sh
-axle prompt [--cwd <dir>] [--schemas] [--json]
+axle prompt [--cwd <dir>] [--no-workspace] [--permission-mode <mode>] [--system-prompt <text>] [--schemas] [--json]
 ```
 
 ### `axle models`
 
-Query live models across configured providers (see [Multi-Model Routing and Custom Protocols](./providers.md)):
+Query live models across configured providers (see [Providers & Routing](./providers.md)):
 
 ```sh
 axle models [--json]
@@ -86,7 +192,7 @@ axle models [--json]
 
 ### `axle sessions` *(alias: `session`)*
 
-Manage append-only JSONL sessions in `~/.local/share/axle/sessions` (see [Session Architecture and Long-Horizon Compaction](./sessions.md)):
+Manage append-only JSONL sessions in `$AXLE_DATA_DIR/sessions` (default `~/.local/share/axle/sessions`; see [Sessions & Compaction](./sessions.md)):
 
 ```sh
 axle sessions list                   # Recent sessions chronologically (--cwd, -n, --json)
@@ -109,7 +215,7 @@ axle skills validate               # Validate all SKILL.md files against the spe
 
 ### `axle mcp`
 
-Manage `[mcp_servers.*]` entries in `config.toml` (shared across TUI, Headless, and ACP). For one-off runs, override or append servers with `--mcp-config '{...}'`.
+Manage `[mcp_servers.*]` entries in `config.toml` (shared across Headless, TUI, and ACP). For one-off runs, override or append servers with `--mcp-config '{...}'`.
 
 ```sh
 # Add HTTP/SSE server (default --type auto; supports auto/http/sse, --allow-tool, --deny-tool, --timeout)
@@ -138,7 +244,7 @@ axle config set-model deepseek/deepseek-flash
 
 ### `axle acp`
 
-Run as an **ACP v1** (JSON-RPC 2.0 over stdio) server for IDEs and non-Go hosts; see [ACP Protocol Integration](./acp.md).
+Run as an **ACP v1** (JSON-RPC 2.0 over stdio) server for IDEs and non-Go hosts; see [ACP Integration](./acp.md).
 
 ```sh
 axle acp
@@ -146,12 +252,13 @@ axle acp
 
 ---
 
-## 3. Configuration (`config.toml`)
+## 4. Configuration (`config.toml`) & Environment Variables
 
-Location: `~/.config/axle/config.toml` (template: [config.toml.example](../config.toml.example)). Environment variables override file values.
+Default path: `~/.config/axle/config.toml` (override with `AXLE_CONFIG`; template: [config.toml.example](../config.toml.example)). Environment variables override file values.
 
 ```toml
 default_model = "deepseek/deepseek-flash"
+# data_dir = "~/.local/share/axle"
 
 [deepseek]
 api_key = "sk-..."
@@ -178,4 +285,11 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 ```
 
-**Environment variables**: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `AXLE_MODEL`, `AXLE_DATA_DIR`, `AXLE_DUMP_CONTEXT`, `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`.
+| Environment Variable | Purpose |
+| :--- | :--- |
+| `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY` | Official provider API keys |
+| `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`, `AXLE_COMPAT_MODEL` | OpenAI-compatible endpoint (Ollama, vLLM, LiteLLM, gateways) |
+| `AXLE_MODEL` | Overrides `default_model` |
+| `AXLE_CONFIG` | Overrides `config.toml` file path |
+| `AXLE_DATA_DIR` | Overrides `data_dir` (sessions stored in `<data_dir>/sessions`) |
+| `AXLE_DUMP_CONTEXT` | Default target for `--dump-context` (directory or `-` for stderr in headless/ACP) |

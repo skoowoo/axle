@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
+	"time"
 
-	"github.com/skoowoo/axle/acp"
 	"github.com/skoowoo/axle/agsh"
-	axlecfg "github.com/skoowoo/axle/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/acp"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
@@ -21,12 +23,21 @@ import (
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
-	"github.com/skoowoo/axle/tui"
 	"github.com/skoowoo/axle/workspace"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
-const Version = "0.2.0-dev"
+var Version = resolveVersion()
+
+func resolveVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v := strings.TrimSpace(bi.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "0.2.0-dev"
+}
 
 func NewRootCmd() *cobra.Command {
 	var (
@@ -35,16 +46,23 @@ func NewRootCmd() *cobra.Command {
 		model            string
 		reasoning        string
 		cwd              string
+		noWorkspace      bool
 		sessionID        string
 		continueLast     bool
 		forkFrom         string
 		noSession        bool
+		permissionMode   string
 		shellConfigPath  string
 		extraDirs        []string
 		skillsDirs       []string
 		imagePaths       []string
 		mcpConfigJSON    string
+		systemPrompt     string
 		systemPromptFile string
+		outputSchema     string
+		maxSteps         int
+		maxTotalTokens   int
+		timeout          time.Duration
 		dumpContext      string
 		verbosity        int
 	)
@@ -67,8 +85,25 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("invalid --format %q (want text or json)", format)
 			}
 
+			var parsedPermMode permission.Mode
+			if strings.TrimSpace(permissionMode) != "" {
+				pm, ok := permission.ParseMode(permissionMode)
+				if !ok {
+					return fmt.Errorf("invalid --permission-mode %q (want readonly|supervised|standard|permissive)", permissionMode)
+				}
+				parsedPermMode = pm
+			}
+			if noWorkspace && strings.TrimSpace(cwd) != "" {
+				return errors.New("--cwd and --no-workspace cannot be used together")
+			}
+			if strings.TrimSpace(systemPrompt) != "" && strings.TrimSpace(systemPromptFile) != "" {
+				return errors.New("--system-prompt and --system-prompt-file cannot be used together")
+			}
+
 			var instructions string
-			if systemPromptFile != "" {
+			if strings.TrimSpace(systemPrompt) != "" {
+				instructions = strings.TrimSpace(systemPrompt)
+			} else if systemPromptFile != "" {
 				b, err := os.ReadFile(systemPromptFile)
 				if err != nil {
 					return err
@@ -76,22 +111,25 @@ func NewRootCmd() *cobra.Command {
 				instructions = strings.TrimSpace(string(b))
 			}
 
+			schemaBytes, resolvedSchema, err := loadOutputSchema(outputSchema)
+			if err != nil {
+				return err
+			}
+
 			mcpServers, err := axlecfg.ParseMCPConfigJSON(mcpConfigJSON)
 			if err != nil {
 				return fmt.Errorf("invalid --mcp-config: %w", err)
 			}
 
-			isOneShot := cmd.Flags().Changed("prompt") || len(args) > 0 || !isTerminal(os.Stdin)
-			if isOneShot && promptText == "" {
-				if len(args) > 0 {
-					promptText = strings.Join(args, " ")
-				} else if !isTerminal(os.Stdin) {
-					b, err := io.ReadAll(os.Stdin)
-					if err != nil {
-						return err
-					}
-					promptText = strings.TrimSpace(string(b))
+			stdinIsTTY := isTerminal(os.Stdin)
+			isOneShot := cmd.Flags().Changed("prompt") || len(args) > 0 || !stdinIsTTY
+			if isOneShot {
+				promptText, err = resolveHeadlessPrompt(promptText, cmd.Flags().Changed("prompt"), args, os.Stdin, stdinIsTTY)
+				if err != nil {
+					return err
 				}
+			} else if len(schemaBytes) > 0 {
+				return errors.New("--output-schema is only supported in headless (-p) mode")
 			}
 
 			var startupNotices []string
@@ -103,30 +141,53 @@ func NewRootCmd() *cobra.Command {
 				startupNotices = append(startupNotices, hint)
 			}
 
-			resolvedCwd, wsNotice, err := resolveCLICwd(cwd)
-			if err != nil {
-				return err
-			}
-			if wsNotice != "" {
-				startupNotices = append(startupNotices, wsNotice)
-				if isOneShot && verbosity >= 1 {
-					fmt.Fprintf(os.Stderr, "· %s\n", wsNotice)
+			var (
+				resolvedCwd     string
+				wsNotice        string
+				shellCfg        *workspace.AgshConfig
+				modeLabel       string
+				loadedShellPath string
+			)
+			if noWorkspace {
+				if parsedPermMode != "" {
+					modeLabel = string(parsedPermMode)
+				} else {
+					modeLabel = string(permission.ModeStandard)
 				}
-			}
+			} else {
+				resolvedCwd, wsNotice, err = resolveCLICwd(cwd)
+				if err != nil {
+					return err
+				}
+				if wsNotice != "" {
+					startupNotices = append(startupNotices, wsNotice)
+					if isOneShot && verbosity >= 1 {
+						fmt.Fprintf(os.Stderr, "· %s\n", wsNotice)
+					}
+				}
 
-			shellFC, modeLabel, loadedShellPath, err := resolveShellConfig(shellConfigPath, resolvedCwd)
-			if err != nil {
-				return err
-			}
-			var shellPathRules []agsh.PathRule
-			if loadedShellPath != "" {
-				shellPathRules = append(shellPathRules, agsh.PathRule{
-					Name:   "deny:write:active-agsh-config",
-					Action: agsh.Deny,
-					Op:     agsh.FileWrite,
-					Path:   loadedShellPath,
-					Reason: "modifying active agsh policy config is denied",
-				})
+				var shellFC agsh.FileConfig
+				shellFC, modeLabel, loadedShellPath, err = resolveShellConfig(shellConfigPath, resolvedCwd)
+				if err != nil {
+					return err
+				}
+				if loadedShellPath == "" && parsedPermMode != "" {
+					if preset, ok := permission.FileConfig(parsedPermMode); ok {
+						shellFC = preset
+						modeLabel = string(parsedPermMode)
+					}
+				}
+				var shellPathRules []agsh.PathRule
+				if loadedShellPath != "" {
+					shellPathRules = append(shellPathRules, agsh.PathRule{
+						Name:   "deny:write:active-agsh-config",
+						Action: agsh.Deny,
+						Op:     agsh.FileWrite,
+						Path:   loadedShellPath,
+						Reason: "modifying active agsh policy config is denied",
+					})
+				}
+				shellCfg = &workspace.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules}
 			}
 
 			var sink runtime.EventSink
@@ -163,6 +224,9 @@ func NewRootCmd() *cobra.Command {
 				flush = js.Flush
 			} else {
 				textSink = newHeadlessTextSink(verbosity, resolvedCwd)
+				if len(schemaBytes) > 0 {
+					textSink.SetSuppressStdout(true)
+				}
 				sink = textSink
 				flush = textSink.Flush
 			}
@@ -188,23 +252,35 @@ func NewRootCmd() *cobra.Command {
 				Version:           Version,
 				Config:            cfg,
 				Cwd:               resolvedCwd,
+				DisableWorkspace:  noWorkspace,
 				ExtraDirs:         extraDirs,
 				SkillsDirs:        skillsDirs,
 				Model:             model,
 				Reasoning:         runtime.ReasoningEffort(reasoning),
-				Shell:             &workspace.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules},
+				PermissionMode:    parsedPermMode,
+				Shell:             shellCfg,
 				Instructions:      instructions,
 				MCPServers:        mcpServers,
 				Approver:          approver,
 				QuestionPrompter:  prompter,
 				Sink:              sink,
 				ModelInterceptors: modelInterceptors,
+				MaxSteps:          maxSteps,
+				MaxTotalTokens:    maxTotalTokens,
+				Timeout:           timeout,
 			})
 			if err != nil {
 				return err
 			}
 			rt := h
 			defer rt.Close()
+
+			if !noWorkspace && loadedShellPath != "" && parsedPermMode != "" {
+				if merr := rt.SetPermissionMode(parsedPermMode); merr != nil {
+					return merr
+				}
+				modeLabel = string(parsedPermMode)
+			}
 
 			if bridge != nil {
 				persistPath := loadedShellPath
@@ -265,13 +341,34 @@ func NewRootCmd() *cobra.Command {
 			if len(blocks) == 0 {
 				return fmt.Errorf("empty prompt")
 			}
-			res, err := rt.Agent.Run(cmd.Context(), runtime.RunInput{
+			runCtx := cmd.Context()
+			var cancelRun context.CancelFunc
+			if timeout > 0 {
+				runCtx, cancelRun = context.WithTimeout(runCtx, timeout)
+				defer cancelRun()
+			}
+			runIn := runtime.RunInput{
 				SessionID: sessionID,
 				Blocks:    blocks,
 				Model:     model,
 				Reasoning: runtime.ReasoningEffort(reasoning),
 				NoPersist: noSession,
-			})
+			}
+			if len(schemaBytes) > 0 {
+				typedRes, err := runHeadlessWithSchema(runCtx, rt.Agent, runIn, schemaBytes, resolvedSchema)
+				if flush != nil {
+					flush()
+				}
+				if err != nil {
+					return err
+				}
+				if format == "text" {
+					out := strings.TrimSpace(typedRes.Raw)
+					fmt.Fprintln(os.Stdout, out)
+				}
+				return headlessRunError(typedRes.Result)
+			}
+			res, err := rt.Agent.Run(runCtx, runIn)
 			if flush != nil {
 				flush()
 			}
@@ -283,21 +380,28 @@ func NewRootCmd() *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVarP(&promptText, "prompt", "p", "", "Run a single non-interactive prompt")
-	f.StringVar(&format, "format", "text", "Output format for -p mode: text or json")
+	f.StringVarP(&promptText, "prompt", "p", "", "Run a single non-interactive prompt (use '-' for stdin)")
+	f.StringVar(&format, "format", "text", "Output format for -p mode: text or json (JSONL events)")
 	f.StringVarP(&model, "model", "m", "", "Model in provider/model format")
 	f.StringVar(&reasoning, "reasoning", "default", "Reasoning effort: default|off|minimal|low|medium|high|xhigh|max")
 	f.StringVar(&cwd, "cwd", "", "Working directory")
+	f.BoolVar(&noWorkspace, "no-workspace", false, "Disable workspace tools, bash, and temporary workspace creation")
 	f.StringVar(&sessionID, "session-id", "", "Session ID (or unique prefix) to open or create")
 	f.BoolVarP(&continueLast, "continue", "c", false, "Continue the most recent saved session")
 	f.StringVar(&forkFrom, "fork", "", "Fork a new independent session from an existing session ID (or unique prefix)")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
+	f.StringVar(&permissionMode, "permission-mode", "", "Permission restriction level: readonly|supervised|standard|permissive")
 	f.StringVar(&shellConfigPath, "shell-config", "", "Path to agsh JSON security config (default: .axle/agsh.json, then ~/.config/axle/agsh.json)")
 	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional allowed directories")
 	f.StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional Agent Skills directories")
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
 	f.StringVar(&mcpConfigJSON, "mcp-config", "", "Inline JSON MCP server configuration")
+	f.StringVar(&systemPrompt, "system-prompt", "", "Inline static system instructions")
 	f.StringVar(&systemPromptFile, "system-prompt-file", "", "Load static system instructions from file")
+	f.StringVar(&outputSchema, "output-schema", "", "JSON Schema string or file path for validated structured JSON output (-p mode)")
+	f.IntVar(&maxSteps, "max-steps", 0, "Maximum reasoning steps per run (0 uses runtime default 64)")
+	f.IntVar(&maxTotalTokens, "max-total-tokens", 0, "Maximum cumulative token budget per run (0 disables cap)")
+	f.DurationVar(&timeout, "timeout", 0, "Wall-clock timeout for headless runs, e.g. 2m or 30s (0 disables)")
 	f.StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr in -p mode; also AXLE_DUMP_CONTEXT)")
 	f.CountVarP(&verbosity, "verbose", "v", "Headless verbosity to stderr: -v progress, -vv detailed tools, -vvv raw thinking & args")
 
@@ -635,9 +739,8 @@ func missingProviderMessage() string {
 }
 
 func isTerminal(f *os.File) bool {
-	st, err := f.Stat()
-	if err != nil {
+	if f == nil {
 		return false
 	}
-	return (st.Mode() & os.ModeCharDevice) != 0
+	return term.IsTerminal(int(f.Fd()))
 }

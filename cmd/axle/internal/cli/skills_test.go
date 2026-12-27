@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tui"
 )
 
 func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {

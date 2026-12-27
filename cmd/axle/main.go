@@ -8,7 +8,7 @@ import (
 	"syscall"
 
 	"github.com/skoowoo/axle/agsh"
-	"github.com/skoowoo/axle/cli"
+	"github.com/skoowoo/axle/cmd/axle/internal/cli"
 )
 
 func main() {

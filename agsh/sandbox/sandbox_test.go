@@ -284,3 +284,22 @@ func BenchmarkCompileSeatbeltProfile(b *testing.B) {
 		}
 	}
 }
+
+func TestDefaultCacheDirsIncludesGoModCache(t *testing.T) {
+	customModCache := filepath.Join(t.TempDir(), "custom-modcache")
+	t.Setenv("GOMODCACHE", customModCache)
+	t.Setenv("GOCACHE", "")
+	t.Setenv("GOPATH", "")
+
+	prof := Profile{
+		WorkspaceRoot: t.TempDir(),
+		AllowWrite:    true,
+	}
+	sbpl, err := compileSeatbeltProfile(prof)
+	if err != nil {
+		t.Fatalf("compileSeatbeltProfile: %v", err)
+	}
+	if !strings.Contains(sbpl, customModCache) {
+		t.Fatalf("expected Seatbelt profile to allow GOMODCACHE %q:\n%s", customModCache, sbpl)
+	}
+}

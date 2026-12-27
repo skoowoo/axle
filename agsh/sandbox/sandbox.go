@@ -196,12 +196,13 @@ func Resolve(name string) (Sandbox, error) {
 	}
 }
 
-// defaultCacheDirs returns the OS-standard user cache directories (language-agnostic):
-// os.UserCacheDir() (e.g. ~/Library/Caches on macOS, ~/.cache on Linux), $XDG_CACHE_HOME
-// if set, and ~/.cache.
+// defaultCacheDirs returns the OS-standard user cache directories and Go cache
+// locations (os.UserCacheDir(), $XDG_CACHE_HOME, ~/.cache, $GOCACHE, $GOMODCACHE
+// / $GOPATH/pkg/mod / ~/go/pkg/mod) so standard toolchains work smoothly under
+// Seatbelt and Landlock without spurious EPERM errors on cache lock/stat files.
 func defaultCacheDirs() []string {
 	var out []string
-	seen := make(map[string]struct{}, 3)
+	seen := make(map[string]struct{}, 6)
 	add := func(p string) {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -219,8 +220,23 @@ func defaultCacheDirs() []string {
 	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
 		add(xdg)
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	home, homeErr := os.UserHomeDir()
+	if homeErr == nil && home != "" {
 		add(filepath.Join(home, ".cache"))
+	}
+	if gocache := os.Getenv("GOCACHE"); gocache != "" {
+		add(gocache)
+	}
+	if gomod := os.Getenv("GOMODCACHE"); gomod != "" {
+		add(gomod)
+	} else if gopath := os.Getenv("GOPATH"); gopath != "" {
+		for _, gp := range filepath.SplitList(gopath) {
+			if gp = strings.TrimSpace(gp); gp != "" {
+				add(filepath.Join(gp, "pkg", "mod"))
+			}
+		}
+	} else if homeErr == nil && home != "" {
+		add(filepath.Join(home, "go", "pkg", "mod"))
 	}
 	return out
 }

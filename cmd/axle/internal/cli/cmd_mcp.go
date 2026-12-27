@@ -3,7 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"io"
 	"os"
 	"sort"
@@ -11,9 +11,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 )
 
@@ -44,7 +44,10 @@ func newMCPListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Short:   "List configured MCP servers from config.toml",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg := axlecfg.Load()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
 			servers := axlecfg.MergeMCPServers(cfg.MCPServers, nil)
 			if asJSON {
 				if servers == nil {
@@ -377,7 +380,10 @@ func newMCPPromptsCmd() *cobra.Command {
 }
 
 func loadFilteredMCPServers(mcpConfigJSON string, args []string) ([]mcpclient.ServerConfig, error) {
-	cfg := axlecfg.Load()
+	cfg, err := axlecfg.LoadStrict()
+	if err != nil {
+		return nil, err
+	}
 	inline, err := axlecfg.ParseMCPConfigJSON(mcpConfigJSON)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --mcp-config: %w", err)

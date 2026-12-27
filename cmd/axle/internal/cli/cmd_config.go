@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/provider"
 	"github.com/spf13/cobra"
 )

@@ -284,3 +284,58 @@ func TestSameSessionRunsSerialize(t *testing.T) {
 		t.Fatalf("expected same-session runs to serialize, max concurrent=%d", prov.maxSeen.Load())
 	}
 }
+
+func TestMaxStepsWrapUpReminder(t *testing.T) {
+	noopTool := tool.NewFuncTool("noop", "no-op", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, tool.FuncToolReadOnly())
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "1", Name: "noop", Input: json.RawMessage(`{}`)}}, {Type: runtime.ModelEventDone, StopReason: "tool_use"}},
+			{{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "2", Name: "noop", Input: json.RawMessage(`{}`)}}, {Type: runtime.ModelEventDone, StopReason: "tool_use"}},
+			{{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "3", Name: "noop", Input: json.RawMessage(`{}`)}}, {Type: runtime.ModelEventDone, StopReason: "tool_use"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "Final wrapped-up review."}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(noopTool),
+		runtime.WithMaxSteps(4),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("review")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.StopReason != runtime.StopEndTurn || res.Steps != 4 {
+		t.Fatalf("expected clean wrap-up at step 4, got stop=%q steps=%d", res.StopReason, res.Steps)
+	}
+	if len(prov.reqs) != 4 {
+		t.Fatalf("expected 4 requests, got %d", len(prov.reqs))
+	}
+	// Step 1 and 2 must have no budget reminder; step 3 gets penultimate notice; step 4 gets final notice.
+	lastMsgText := func(req runtime.ModelRequest) string {
+		if len(req.Messages) == 0 {
+			return ""
+		}
+		return req.Messages[len(req.Messages)-1].Text()
+	}
+	if strings.Contains(lastMsgText(prov.reqs[0]), "Step budget notice") || strings.Contains(lastMsgText(prov.reqs[1]), "Step budget notice") {
+		t.Fatalf("steps 1-2 should not inject step budget notice")
+	}
+	if !strings.Contains(lastMsgText(prov.reqs[2]), "step 3 of 4") {
+		t.Fatalf("step 3 missing penultimate budget notice, got: %q", lastMsgText(prov.reqs[2]))
+	}
+	if !strings.Contains(lastMsgText(prov.reqs[3]), "final step (4 of 4)") {
+		t.Fatalf("step 4 missing final budget notice, got: %q", lastMsgText(prov.reqs[3]))
+	}
+	// StaticPrefix and Tools must stay identical across all 4 steps (cache-hot).
+	if prov.reqs[0].System.StaticPrefix != prov.reqs[3].System.StaticPrefix || len(prov.reqs[0].Tools) != len(prov.reqs[3].Tools) {
+		t.Fatalf("step budget notice must not mutate StaticPrefix or Tools")
+	}
+}

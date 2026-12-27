@@ -15,7 +15,7 @@ import (
 
 // DefaultPromptComposer is a minimal, tool-agnostic fallback assembling StaticPrefix
 // from Instructions and ProjectContext. Use prompt.NewComposer() (wired automatically
-// by harness.Open) for the full 5-section workspace/skills prompt template.
+// by axle.Open) for the full 5-section workspace/skills prompt template.
 func DefaultPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
 	var parts []string
 	if trimmed := strings.TrimSpace(s.Instructions); trimmed != "" {

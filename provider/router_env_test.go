@@ -12,6 +12,7 @@ func clearProviderEnv(t *testing.T) {
 		"OPENCODE_API_KEY",
 		"AXLE_COMPAT_BASE_URL",
 		"AXLE_COMPAT_API_KEY",
+		"AXLE_COMPAT_MODEL",
 		"AXLE_MODEL",
 	} {
 		t.Setenv(key, "")
@@ -85,5 +86,35 @@ func TestBuildRouterDefaultsToFirstRegisteredProviderAndSharesClient(t *testing.
 	oc := r.providers["opencode-go"].(*HTTPProvider)
 	if ant.cfg.HTTPClient == nil || ant.cfg.HTTPClient != oc.cfg.HTTPClient {
 		t.Fatalf("expected providers built by BuildRouter to share one default http.Client")
+	}
+}
+
+func TestRouterDefaultModelCompatEnvAndAuthError(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv("AXLE_COMPAT_BASE_URL", "http://localhost:11434/v1")
+	t.Setenv("AXLE_COMPAT_MODEL", "qwen2.5-coder:32b")
+
+	cfg := RouterConfig{}.WithEnv()
+	if cfg.DefaultModel != "compat/qwen2.5-coder:32b" {
+		t.Fatalf("DefaultModel = %q, want compat/qwen2.5-coder:32b", cfg.DefaultModel)
+	}
+	r := BuildRouter(cfg)
+	if r.DefaultModel() != "compat/qwen2.5-coder:32b" {
+		t.Fatalf("Router.DefaultModel() = %q", r.DefaultModel())
+	}
+	p, model, err := r.Resolve("")
+	if err != nil || p.ID() != "compat" || model != "qwen2.5-coder:32b" {
+		t.Fatalf("Resolve(\"\") = p=%v model=%q err=%v", p, model, err)
+	}
+
+	// Missing built-in provider classifies as ErrAuth rather than ErrUnknown.
+	if _, _, err := r.Resolve("anthropic/claude-sonnet-4-5"); !IsErrorKind(err, ErrAuth) {
+		t.Fatalf("expected ErrAuth for unconfigured built-in provider, got %v", err)
+	}
+
+	// Empty router also classifies as ErrAuth.
+	empty := BuildRouter(RouterConfig{})
+	if _, _, err := empty.Resolve(""); !IsErrorKind(err, ErrAuth) {
+		t.Fatalf("expected ErrAuth for empty router, got %v", err)
 	}
 }

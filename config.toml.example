@@ -1,50 +1,51 @@
-# Axle CLI 配置文件示例
-# 复制到 ~/.config/axle/config.toml 使用（同名环境变量优先级高于本文件）：
+# Axle CLI configuration template
+# Copy to ~/.config/axle/config.toml (or set AXLE_CONFIG=/path/to/config.toml).
+# Matching environment variables override values in this file.
 #   mkdir -p ~/.config/axle
 #   cp config.toml.example ~/.config/axle/config.toml
 
-# 默认模型，格式为 "<provider>/<model>"（对应环境变量：AXLE_MODEL）
-# 示例："deepseek/deepseek-flash"、"anthropic/claude-sonnet-4-5"、"openai/gpt-5"、"google/gemini-2.5-pro"、"opencode-go/kimi-k3"
+# Default model in "<provider>/<model>" format (env: AXLE_MODEL)
+# Examples: "deepseek/deepseek-flash", "anthropic/claude-sonnet-4-5", "openai/gpt-5", "google/gemini-2.5-pro", "opencode-go/kimi-k3"
 default_model = "deepseek/deepseek-flash"
 
-# 本地会话与运行数据目录（默认 ~/.local/share/axle）
+# Local session and runtime data directory (default: ~/.local/share/axle; env: AXLE_DATA_DIR)
 # data_dir = "~/.local/share/axle"
 
 # ---------------------------------------------------------------------------
-# 模型供应商配置（按需取消注释对应区块）
+# Model Providers (uncomment the blocks you use)
 # ---------------------------------------------------------------------------
 
-# DeepSeek（环境变量：DEEPSEEK_API_KEY）
+# DeepSeek (env: DEEPSEEK_API_KEY)
 # [deepseek]
 # api_key = "sk-..."
 
-# Anthropic（环境变量：ANTHROPIC_API_KEY）
+# Anthropic (env: ANTHROPIC_API_KEY)
 # [anthropic]
 # api_key = "sk-ant-..."
 
-# OpenAI（环境变量：OPENAI_API_KEY）
+# OpenAI (env: OPENAI_API_KEY)
 # [openai]
 # api_key = "sk-..."
 
-# Google Gemini（环境变量：GEMINI_API_KEY）
+# Google Gemini (env: GEMINI_API_KEY)
 # [google]
 # api_key = "AIza..."
 
-# OpenCode Go（环境变量：OPENCODE_API_KEY）
+# OpenCode Go (env: OPENCODE_API_KEY)
 # [opencode-go]
 # api_key = "sk-..."
 
-# 任意 OpenAI 兼容接口（环境变量：AXLE_COMPAT_BASE_URL、AXLE_COMPAT_API_KEY）
+# Any OpenAI-compatible API (env: AXLE_COMPAT_BASE_URL, AXLE_COMPAT_API_KEY, AXLE_COMPAT_MODEL)
 # [compat]
 # base_url = "http://localhost:11434/v1"
 # api_key = ""
 # model = "qwen2.5-coder:32b"
 
 # ---------------------------------------------------------------------------
-# MCP Servers（按需取消注释；也可用 `axle mcp add` 管理）
+# MCP Servers (uncomment or manage with `axle mcp add`)
 # ---------------------------------------------------------------------------
 
-# HTTP / SSE MCP Server 示例
+# HTTP / SSE MCP Server example
 # [mcp_servers.docs]
 # type = "http" # "http" | "sse" | "auto"
 # url = "https://mcp.example.com"
@@ -53,7 +54,7 @@ default_model = "deepseek/deepseek-flash"
 # deny_tools = []
 # timeout_seconds = 60
 
-# Stdio MCP Server 示例
+# Stdio MCP Server example
 # [mcp_servers.fs]
 # type = "stdio"
 # command = "npx"

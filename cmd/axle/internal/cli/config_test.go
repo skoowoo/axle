@@ -1,7 +1,7 @@
 package cli
 
 import (
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"os"
 	"path/filepath"
 	"strings"

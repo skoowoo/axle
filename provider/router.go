@@ -26,6 +26,7 @@ type BuiltinProvider struct {
 	Label        string // human-friendly display name (e.g. "Google Gemini")
 	APIKeyEnv    string
 	BaseURLEnv   string // non-empty only for providers that require a user-configured base URL (compat)
+	ModelEnv     string // optional env var for overriding default model on compat endpoints
 	DefaultModel string // bare model ID without "provider/" prefix
 	NeedsBaseURL bool
 }
@@ -103,6 +104,7 @@ var builtinSpecs = []builtinSpec{
 			Label:        "OpenAI-Compatible",
 			APIKeyEnv:    "AXLE_COMPAT_API_KEY",
 			BaseURLEnv:   "AXLE_COMPAT_BASE_URL",
+			ModelEnv:     "AXLE_COMPAT_MODEL",
 			DefaultModel: "default",
 			NeedsBaseURL: true,
 		},
@@ -155,7 +157,7 @@ func APIKeyEnvNames() []string {
 }
 
 // RouterConfig is a pure-Go provider configuration (independent of CLI TOML files)
-// used by BuildRouter and harness.Open.
+// used by BuildRouter and axle.Open.
 type RouterConfig struct {
 	DefaultModel string
 	UserAgent    string
@@ -237,6 +239,7 @@ func (c RouterConfig) applyEnv(lookup func(string) string, overwrite bool) Route
 		ep := s.endpoint(&c)
 		apply(&ep.APIKey, s.APIKeyEnv)
 		apply(&ep.BaseURL, s.BaseURLEnv)
+		apply(&ep.Model, s.ModelEnv)
 	}
 	apply(&c.DefaultModel, "AXLE_MODEL")
 	if strings.TrimSpace(c.DefaultModel) == "" {
@@ -289,6 +292,7 @@ type Router struct {
 	providers       map[string]runtime.Provider
 	aliases         map[string]string
 	defaultProvider string
+	defaultModel    string
 	httpClient      *http.Client
 }
 
@@ -361,6 +365,18 @@ func (r *Router) Reload(cfg RouterConfig) {
 
 	r.providers = next
 	r.defaultProvider = defaultProv
+	r.defaultModel = cfg.InferDefaultModel()
+}
+
+// DefaultModel returns the router's inferred or configured default model spec
+// (e.g. "deepseek/deepseek-flash"), or empty if no provider is configured.
+func (r *Router) DefaultModel() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.defaultModel
 }
 
 func (r *Router) Register(p runtime.Provider) {
@@ -384,6 +400,10 @@ func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	spec = strings.TrimSpace(spec)
+	if (spec == "" || spec == "default") && r.defaultModel != "" {
+		spec = r.defaultModel
+	}
 	if target, ok := r.aliases[spec]; ok {
 		spec = target
 	}
@@ -394,6 +414,22 @@ func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 	}
 	p, exists := r.providers[provID]
 	if !exists {
+		if len(r.providers) == 0 {
+			return nil, "", &APIError{
+				Provider: provID,
+				Kind:     ErrAuth,
+				Message:  "no model provider configured (missing API key or base URL)",
+			}
+		}
+		for _, s := range builtinSpecs {
+			if s.ID == provID {
+				return nil, "", &APIError{
+					Provider: provID,
+					Kind:     ErrAuth,
+					Message:  fmt.Sprintf("provider %q is not configured (missing API key or base URL)", provID),
+				}
+			}
+		}
 		return nil, "", fmt.Errorf("axle: unknown provider %q (model %q)", provID, spec)
 	}
 	return p, modelID, nil

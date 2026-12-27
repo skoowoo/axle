@@ -130,3 +130,32 @@ func TestLoadStrictReportsInvalidTOML(t *testing.T) {
 		t.Fatal("expected LoadStrict to return parse error for invalid config.toml")
 	}
 }
+
+func TestAxleConfigAndDataDirEnvOverrides(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	customCfg := filepath.Join(t.TempDir(), "custom.toml")
+	customData := filepath.Join(t.TempDir(), "custom-data")
+	if err := os.WriteFile(customCfg, []byte("default_model = \"anthropic/claude-sonnet-4-5\"\n[anthropic]\napi_key = \"sk-custom\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXLE_CONFIG", customCfg)
+	t.Setenv("AXLE_DATA_DIR", customData)
+	t.Setenv("AXLE_MODEL", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	gotPath, err := ConfigPath()
+	if err != nil || gotPath != customCfg {
+		t.Fatalf("ConfigPath() = %q, %v; want %q", gotPath, err, customCfg)
+	}
+	cfg, err := LoadStrict()
+	if err != nil {
+		t.Fatalf("LoadStrict: %v", err)
+	}
+	if cfg.DataDir != customData {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, customData)
+	}
+	if cfg.Anthropic.APIKey != "sk-custom" || cfg.DefaultModel != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("unexpected custom config load: %+v", cfg)
+	}
+}

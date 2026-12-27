@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/runtime"
 )
@@ -335,5 +336,28 @@ func TestMCPDuplicateServerDedupAndUTF8Stderr(t *testing.T) {
 	}
 	if strings.Contains(statuses[0].Error, "first") {
 		t.Fatalf("expected last duplicate config to win, got %q", statuses[0].Error)
+	}
+}
+
+func TestWithServersOption(t *testing.T) {
+	ctx := context.Background()
+	var captured *mcpclient.Manager
+	h, err := axle.Open(ctx, axle.Config{
+		DisableWorkspace: true,
+	}, mcpclient.WithServers([]mcpclient.ServerConfig{
+		{Name: "offline", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "exit 1"}},
+	}, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Manager) {
+		captured = m
+	}))
+	if err != nil {
+		t.Fatalf("axle.Open with BestEffort MCP failed: %v", err)
+	}
+	defer h.Close()
+
+	if captured == nil {
+		t.Fatal("expected onReady callback to receive *mcpclient.Manager")
+	}
+	if failed := captured.FailedStatuses(); len(failed) != 1 || failed[0].Name != "offline" {
+		t.Fatalf("expected 1 failed offline status, got %+v", failed)
 	}
 }

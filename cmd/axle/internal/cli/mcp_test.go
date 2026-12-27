@@ -8,10 +8,10 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/tui"
 )
 
 func TestSaveMCPServerPersistsAllFields(t *testing.T) {

@@ -15,6 +15,14 @@ import (
 // Run executes the core agent loop:
 // Session -> Context/Compact -> Model Stream -> Tool Dispatch (concurrent read-only, sequential write) -> Repeat.
 func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr error) {
+	store := e.sessions
+	if in.NoPersist {
+		store = NewMemorySessionStore()
+	}
+	return e.run(ctx, store, in.NoPersist, in)
+}
+
+func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
 	runID := uuid.NewString()
 	model := e.model
@@ -30,13 +38,8 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	maps.Copy(meta, in.Meta)
 	ctx, rc := withRunContext(ctx, runID, in.SessionID, in.Sink, in.Approver, meta)
 
-	store := e.sessions
-	if in.NoPersist {
-		store = NewMemorySessionStore()
-	}
-
 	var unlock func()
-	if !in.NoPersist && in.SessionID != "" {
+	if !ephemeral && in.SessionID != "" {
 		var lerr error
 		unlock, lerr = e.lockSession(ctx, in.SessionID)
 		if lerr != nil {
@@ -54,7 +57,7 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 		return nil, err
 	}
 	rc.sessionID = sessionID
-	if !in.NoPersist && unlock == nil {
+	if !ephemeral && unlock == nil {
 		var lerr error
 		unlock, lerr = e.lockSession(ctx, sessionID)
 		if lerr != nil {
@@ -411,10 +414,16 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 		}
 	}
 
+	var finalMsg *Message
+	if len(lastAssistant.Blocks) > 0 {
+		msgCopy := lastAssistant
+		finalMsg = &msgCopy
+	}
 	e.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  sessionID,
 		Step:       steps,
+		Message:    finalMsg,
 		Usage:      &totalUsage,
 		StopReason: stopReason,
 		DurationMs: time.Since(started).Milliseconds(),
@@ -485,6 +494,9 @@ func (e *Agent) prepareContext(
 			}
 		}
 	}
+	if wrapReminder := stepBudgetReminder(step, e.maxSteps); wrapReminder != "" {
+		reminderParts = append(reminderParts, wrapReminder)
+	}
 	var reminder string
 	if len(reminderParts) > 0 {
 		reminder = "<system-reminder>\n" + strings.Join(reminderParts, "\n\n") + "\n</system-reminder>"
@@ -501,6 +513,19 @@ func (e *Agent) prepareContext(
 	}
 	msgs = appendEphemeralReminder(msgs, reminder)
 	return sysPrompt, msgs, reminder, records, compactUsage, nil
+}
+
+func stepBudgetReminder(step, maxSteps int) string {
+	if maxSteps <= 1 || step <= 0 {
+		return ""
+	}
+	if step >= maxSteps {
+		return fmt.Sprintf("Step budget notice: this is the final step (%d of %d). Do not call any more tools; deliver your complete, concise final answer now based on everything gathered so far.", step, maxSteps)
+	}
+	if maxSteps >= 4 && step == maxSteps-1 {
+		return fmt.Sprintf("Step budget notice: this is step %d of %d (1 step remaining after this). Finish any final verification now and prepare to present your complete final answer on the next step.", step, maxSteps)
+	}
+	return ""
 }
 
 // appendEphemeralReminder attaches per-turn/per-step dynamic context as an ephemeral
@@ -726,7 +751,7 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 			}
 		case ModelEventDone:
 			if ev.StopReason != "" {
-				stopReason = ev.StopReason
+				stopReason = normalizeModelStopReason(ev.StopReason)
 			}
 		}
 	}
@@ -787,4 +812,21 @@ func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID
 		CreatedAt: time.Now(),
 	}
 	return msg, usage, stopReason, ttftMs, emittedAny, nil
+}
+
+// normalizeModelStopReason maps provider-native finish reasons (OpenAI "stop"/"length",
+// Gemini "stop"/"safety", Anthropic "end_turn"/"max_tokens") onto runtime.Stop* constants.
+func normalizeModelStopReason(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "end_turn", "stop", "stop_sequence":
+		return StopEndTurn
+	case "max_tokens", "length":
+		return StopMaxTokens
+	case "tool_use", "tool_calls":
+		return "tool_use"
+	case "refusal", "content_filter", "safety", "recitation", "prohibited_content":
+		return StopRefusal
+	default:
+		return strings.TrimSpace(raw)
+	}
 }

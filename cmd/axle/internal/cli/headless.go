@@ -11,21 +11,22 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tui"
 )
 
 // headlessPolicyApprover fails closed for any operation that resolves to Ask
-// under the active agsh policy during non-interactive headless runs.
+// under the active policy during non-interactive headless runs.
 func headlessPolicyApprover() runtime.Approver {
 	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		detail := strings.TrimSpace(reason)
 		if detail != "" {
-			return false, fmt.Errorf("blocked in headless mode (%s); allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", detail)
+			return false, fmt.Errorf("blocked in headless mode (%s); pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", detail)
 		}
-		return false, fmt.Errorf("blocked in headless mode for %s; allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", call.Name)
+		return false, fmt.Errorf("blocked in headless mode for %s; pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", call.Name)
 	})
 }
 
@@ -34,13 +35,102 @@ func headlessRunError(res *runtime.RunResult) error {
 		return nil
 	}
 	switch res.StopReason {
-	case "error", "cancelled", "max_steps", "token_budget", "suspended":
-		return fmt.Errorf("run stopped: %s", res.StopReason)
-	case "max_tokens":
+	case "", runtime.StopEndTurn:
+		return nil
+	case runtime.StopMaxTokens:
 		return fmt.Errorf("run truncated: hit max_tokens limit")
 	default:
-		return nil
+		return fmt.Errorf("run stopped: %s", res.StopReason)
 	}
+}
+
+// resolveHeadlessPrompt combines -p / positional args / piped stdin cleanly:
+//   - "git diff | axle -p 'Review this'" appends piped stdin after the -p instruction.
+//   - "echo 'hi' | axle" or "echo 'hi' | axle -p -" uses stdin directly as the prompt.
+//   - Subprocesses with stdin=/dev/null read empty stdin immediately without blocking.
+func resolveHeadlessPrompt(promptFlag string, flagChanged bool, args []string, stdin io.Reader, stdinIsTTY bool) (string, error) {
+	promptText := strings.TrimSpace(promptFlag)
+	if !flagChanged && promptText == "" && len(args) > 0 {
+		promptText = strings.TrimSpace(strings.Join(args, " "))
+	}
+	if !stdinIsTTY && stdin != nil {
+		b, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", err
+		}
+		stdinText := strings.TrimSpace(string(b))
+		switch {
+		case promptText == "" || promptText == "-":
+			promptText = stdinText
+		case stdinText != "":
+			promptText = promptText + "\n\n" + stdinText
+		}
+	} else if promptText == "-" {
+		promptText = ""
+	}
+	return promptText, nil
+}
+
+// loadOutputSchema loads a JSON Schema from either an inline JSON object string
+// or a file path (with optional leading '@'), validating and resolving it up front.
+func loadOutputSchema(raw string) (json.RawMessage, *jsonschema.Resolved, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil, nil
+	}
+	var data []byte
+	if strings.HasPrefix(raw, "{") {
+		data = []byte(raw)
+	} else {
+		path := strings.TrimPrefix(raw, "@")
+		abs, err := normalizeCLIPath(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --output-schema %q: %w", raw, err)
+		}
+		b, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read --output-schema %q: %w", raw, err)
+		}
+		data = bytesTrimSpace(b)
+	}
+	var sch jsonschema.Schema
+	if err := json.Unmarshal(data, &sch); err != nil {
+		return nil, nil, fmt.Errorf("invalid --output-schema JSON: %w", err)
+	}
+	resolved, err := sch.Resolve(nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid --output-schema: %w", err)
+	}
+	return json.RawMessage(data), resolved, nil
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func runHeadlessWithSchema(
+	ctx context.Context,
+	ag *runtime.Agent,
+	in runtime.RunInput,
+	schemaBytes json.RawMessage,
+	resolved *jsonschema.Resolved,
+) (*runtime.TypedResult[json.RawMessage], error) {
+	in.ResponseFormat = &runtime.ResponseFormat{
+		Name:   "output",
+		Schema: schemaBytes,
+		Strict: true,
+	}
+	var opts []runtime.TypedOption[json.RawMessage]
+	if resolved != nil {
+		opts = append(opts, runtime.WithTypedValidator(func(raw json.RawMessage) error {
+			var v any
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return err
+			}
+			return resolved.Validate(v)
+		}))
+	}
+	return runtime.RunTyped[json.RawMessage](ctx, ag, in, opts...)
 }
 
 type headlessActiveTool struct {
@@ -88,6 +178,7 @@ type headlessTextSink struct {
 	ro              headlessROGroup
 	emittedProgress bool
 	flushedFinal    bool
+	suppressStdout  bool
 }
 
 func newHeadlessTextSink(verbosity int, cwd string) *headlessTextSink {
@@ -105,6 +196,14 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbosity int, cwd string) 
 		cwd:         cwd,
 		activeTools: map[string]headlessActiveTool{},
 	}
+}
+
+// SetSuppressStdout prevents the sink from writing final text to stdout (used when
+// --output-schema validates and prints the structured JSON payload separately).
+func (s *headlessTextSink) SetSuppressStdout(suppress bool) {
+	s.mu.Lock()
+	s.suppressStdout = suppress
+	s.mu.Unlock()
 }
 
 // SetPolicyEngine attaches the active agsh policy engine so read-only grouping
@@ -348,6 +447,9 @@ func (s *headlessTextSink) flushFinalStdoutLocked() {
 	text := s.stepText.String()
 	s.stepText.Reset()
 	s.flushedFinal = true
+	if s.suppressStdout {
+		return
+	}
 	fmt.Fprint(s.stdout, text)
 	if !strings.HasSuffix(text, "\n") {
 		fmt.Fprint(s.stdout, "\n")

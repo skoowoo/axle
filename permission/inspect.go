@@ -20,6 +20,7 @@ var knownReadOnlyTools = map[string]bool{
 }
 
 // ExtractBashCommand extracts the "command" string argument from a bash tool JSON payload.
+// Primarily a host/UI helper for rendering or inspecting bash tool calls.
 func ExtractBashCommand(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -33,10 +34,11 @@ func ExtractBashCommand(raw json.RawMessage) string {
 	return payload.Command
 }
 
-// BashApprovalScopesFromInput returns all distinct safe session/global approval
-// scopes required by a static bash command or chain (e.g. `go build && go test`
-// yields ["bash:go build", "bash:go test"]). Returns ok=false if the command has
-// syntax errors, dynamic code, write redirections, or any unscoped/destructive command.
+// BashApprovalScopesFromInput is a host/UI helper returning all distinct safe
+// session/global approval scopes required by a static bash command or chain (e.g.
+// `go build && go test` yields ["bash:go build", "bash:go test"]). Returns ok=false
+// if the command has syntax errors, dynamic code, write redirections, or any
+// unscoped/destructive command.
 func BashApprovalScopesFromInput(raw json.RawMessage) (keys, labels []string, ok bool) {
 	cmd := strings.TrimSpace(ExtractBashCommand(raw))
 	if cmd == "" {
@@ -76,9 +78,9 @@ func BashApprovalScopesFromInput(raw json.RawMessage) (keys, labels []string, ok
 	return keys, labels, true
 }
 
-// IsDangerousToolCall reports whether a tool call involves destructive or high-risk
-// operations (such as rm, git reset --hard, git restore, git push --force, or MCP
-// tools annotated with destructiveHint=true).
+// IsDangerousToolCall is a host/UI helper reporting whether a tool call involves
+// destructive or high-risk operations (such as rm, git reset --hard, git restore,
+// git push --force, or MCP tools annotated with destructiveHint=true).
 func IsDangerousToolCall(call runtime.ToolCall) bool {
 	if call.Meta != nil {
 		if d, ok := call.Meta["destructiveHint"].(bool); ok && d {
@@ -104,15 +106,15 @@ func IsDangerousToolCall(call runtime.ToolCall) bool {
 	return false
 }
 
-// IsReadOnlyToolCall reports whether a tool call is purely read-only using the
-// built-in command classifier.
+// IsReadOnlyToolCall is a host/UI helper reporting whether a tool call is purely
+// read-only using the built-in command classifier.
 func IsReadOnlyToolCall(name string, raw json.RawMessage) bool {
 	return IsReadOnlyToolCallWithEngine(nil, name, raw)
 }
 
-// IsReadOnlyToolCallWithEngine reports whether a tool call is purely read-only
-// (safe to group in TUI/headless exploration summaries), honoring any custom
-// command.classify entries configured on pol's agsh engine.
+// IsReadOnlyToolCallWithEngine is a host/UI helper reporting whether a tool call is
+// purely read-only (safe to group in TUI/headless exploration summaries), honoring
+// any custom command.classify entries configured on pol's agsh engine.
 func IsReadOnlyToolCallWithEngine(pol agsh.PolicyEngine, name string, raw json.RawMessage) bool {
 	if knownReadOnlyTools[name] && name != "ask_user" {
 		return true

@@ -5,15 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/agsh"
-	axlecfg "github.com/skoowoo/axle/config"
-	"github.com/skoowoo/axle/harness"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/workspace"
@@ -47,6 +47,7 @@ type HarnessParams struct {
 	Version           string
 	Config            Config
 	Cwd               string
+	DisableWorkspace  bool
 	ExtraDirs         []string
 	SkillsDirs        []string
 	Model             string
@@ -59,6 +60,9 @@ type HarnessParams struct {
 	QuestionPrompter  tool.QuestionPrompter
 	Sink              runtime.EventSink
 	ModelInterceptors []runtime.ModelInterceptor
+	MaxSteps          int
+	MaxTotalTokens    int
+	Timeout           time.Duration
 }
 
 // resolveShellConfig loads axle's declarative agsh policy in precedence order:
@@ -97,7 +101,13 @@ func resolveShellConfigWithHome(explicitPath, cwd, homePath string) (agsh.FileCo
 	return fc, labelFor(fc), "", nil
 }
 
-func BuildHarness(ctx context.Context, p HarnessParams) (*harness.Harness, error) {
+// BuiltHarness wraps *axle.Harness with the CLI host's optional MCP manager.
+type BuiltHarness struct {
+	*axle.Harness
+	MCP *mcpclient.Manager
+}
+
+func BuildHarness(ctx context.Context, p HarnessParams) (*BuiltHarness, error) {
 	sessionDir := ""
 	if p.Config.DataDir != "" {
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
@@ -111,34 +121,50 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*harness.Harness, error
 	if len(p.ModelInterceptors) > 0 {
 		agentOpts = append(agentOpts, runtime.WithModelInterceptors(p.ModelInterceptors...))
 	}
-	return harness.Open(ctx, harness.Config{
-		Router:    routerCfg,
-		Model:     p.Model,
-		Reasoning: p.Reasoning,
-		Cwd:       p.Cwd,
-		Workspace: &harness.WorkspaceConfig{
+	if p.MaxSteps > 0 {
+		agentOpts = append(agentOpts, runtime.WithMaxSteps(p.MaxSteps))
+	}
+	if p.MaxTotalTokens > 0 {
+		agentOpts = append(agentOpts, runtime.WithMaxTotalTokens(p.MaxTotalTokens))
+	}
+	if p.Timeout > 0 {
+		agentOpts = append(agentOpts, runtime.WithStopConditions(runtime.MaxDuration(p.Timeout)))
+	}
+	var wsCfg *axle.WorkspaceConfig
+	if !p.DisableWorkspace {
+		wsCfg = &axle.WorkspaceConfig{
 			ExtraWritableDirs: p.ExtraDirs,
 			ReadOnlyDirs:      skillDirs,
 			Shell:             p.Shell,
-		},
+		}
+	}
+	var mcpMgr *mcpclient.Manager
+	var openOpts []axle.Option
+	if mergedMCP := axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers); len(mergedMCP) > 0 {
+		openOpts = append(openOpts, mcpclient.WithServers(
+			mergedMCP,
+			mcpclient.ConnectOptions{BestEffort: true, ClientVersion: p.Version},
+			func(m *mcpclient.Manager) { mcpMgr = m },
+		))
+	}
+	h, err := axle.Open(ctx, axle.Config{
+		Router:           routerCfg,
+		Model:            p.Model,
+		Reasoning:        p.Reasoning,
+		Cwd:              p.Cwd,
+		DisableWorkspace: p.DisableWorkspace,
+		Workspace:        wsCfg,
 		Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
 		PermissionMode:   p.PermissionMode,
 		Instructions:     p.Instructions,
-		MCPServers:       axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers),
-		MCPOptions:       mcpclient.ConnectOptions{BestEffort: true, ClientVersion: p.Version},
 		Approver:         p.Approver,
 		QuestionPrompter: p.QuestionPrompter,
 		Sink:             p.Sink,
 		SessionDir:       sessionDir,
 		AgentOptions:     agentOpts,
-	})
-}
-
-func BuildAgent(ctx context.Context, p HarnessParams) (*runtime.Agent, *provider.Router, *session.JSONLStore, func(), error) {
-	h, err := BuildHarness(ctx, p)
+	}, openOpts...)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
-	jsonl, _ := h.Store.(*session.JSONLStore)
-	return h.Agent, h.Router, jsonl, func() { _ = h.Close() }, nil
+	return &BuiltHarness{Harness: h, MCP: mcpMgr}, nil
 }

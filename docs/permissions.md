@@ -109,10 +109,10 @@ fc.Path.RestrictReads = true                           // opt into OS kernel str
 fc.Path.DenyRead = append(fc.Path.DenyRead, "secrets/")
 fc.Command.Allow = append(fc.Command.Allow, "git push")
 
-h, err := harness.Open(ctx, harness.Config{
+h, err := axle.Open(ctx, axle.Config{
 	Router: routerCfg,
 	Cwd:    "/path/to/repo",
-	Workspace: &harness.WorkspaceConfig{
+	Workspace: &axle.WorkspaceConfig{
 		Shell: &workspace.AgshConfig{FileConfig: &fc},
 	},
 })
@@ -122,14 +122,14 @@ h, err := harness.Open(ctx, harness.Config{
 
 ## 5. Sub-Agent Security Model
 
-Sub-agents (`harness.NewSubAgentTool`) are structurally locked down for autonomous, low-harm work:
+Sub-agents (`axle.NewSubAgentTool`) are structurally locked down for autonomous, low-harm work:
 - **Zero approval**: All `Ask` decisions become `Deny` (`permission.DenyOnAsk`), `ask_user` is stripped, and `Suspend` is forbidden.
 - **No nesting**: Sub-agents can never spawn nested sub-agents.
 - **Isolated temp workspace**: Uses `workspace.SubAgentAgshFileConfig()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes limited to the ephemeral temp dir (`DenyTempWrite: true`), OS kernel reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
 
 ---
 
-## 6. Declarative Policy Files (CLI / TUI / ACP)
+## 6. Declarative Policy Files & CLI Mode Override (CLI / TUI / ACP)
 
 When running the CLI, TUI, or ACP server, `agsh` loads policy JSON in precedence order:
 
@@ -138,4 +138,6 @@ When running the CLI, TUI, or ACP server, `agsh` loads policy JSON in precedence
 3. `~/.config/axle/agsh.json` (user policy)
 4. Built-in `standard` 8/10 baseline (`permission.FileConfig(permission.ModeStandard)`)
 
-See [CLI Guide](./cli.md) and [`agsh` Documentation](../agsh/README.md).
+In the CLI, `--permission-mode readonly|supervised|standard|permissive` overrides the restriction level (and OS sandbox network posture) directly on the command line while preserving any custom rules loaded from an `agsh.json` file.
+
+See [CLI & Headless Integration Guide](./cli.md) and [`agsh` Documentation](../agsh/README.md).

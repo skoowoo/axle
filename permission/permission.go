@@ -77,7 +77,7 @@ func ParseMode(s string) (Mode, bool) {
 
 // FileConfig returns the canonical agsh.FileConfig preset for mode.
 // Callers can customize any field of the returned config and pass it via
-// harness.WorkspaceConfig.Shell for fine-grained control.
+// axle.WorkspaceConfig.Shell for fine-grained control.
 func FileConfig(mode Mode) (agsh.FileConfig, bool) {
 	base := agsh.FileConfig{
 		Command: agsh.CommandFileConfig{

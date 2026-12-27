@@ -13,7 +13,7 @@ Axle's session system supports **long-running, continuous single-session convers
 
 ## 1. Storage Layout (`JSONL + blobs/ + index.json`)
 
-The default local store, `session.JSONLStore` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `harness.Config.SessionDir`), needs no database or CGO:
+The default local store, `session.JSONLStore` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `axle.Config.SessionDir`), needs no database or CGO:
 
 ```text
 <sessions-dir>/
@@ -123,11 +123,11 @@ if err != nil {
 	return err
 }
 
-h, err := harness.Open(ctx, harness.Config{
+h, err := axle.Open(ctx, axle.Config{
 	Router:         routerCfg,
 	Cwd:            cwd,
 	SessionStore:   store, // Or set SessionDir: "/path/to/sessions" directly
-	PermissionMode: permission.ModeSupervised,
+	PermissionMode: axle.ModeSupervised,
 })
 if err != nil {
 	return err
@@ -156,7 +156,7 @@ if err := store.Delete(res.SessionID); err != nil {
 gcReport, err := store.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
 ```
 
-> `harness.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `SessionDir` and `SessionStore` keeps sessions in memory only.
+> `axle.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `SessionDir` and `SessionStore` keeps sessions in memory only.
 
 ### 4.2 Pluggable Extension Interfaces
 
@@ -181,10 +181,10 @@ compactor := &session.SummaryCompactor{
 	// Empty Prompt uses the built-in 6-section rolling checkpoint template
 }
 
-h, err := harness.Open(ctx, harness.Config{
+h, err := axle.Open(ctx, axle.Config{
 	Router:     routerCfg,
 	SessionDir: sessionDir,
-	AgentOptions: []runtime.Option{
+	AgentOptions: []axle.AgentOption{
 		runtime.WithCompactTrigger(session.ThresholdTrigger(0.75)),
 		runtime.WithCompactor(compactor),
 	},

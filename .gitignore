@@ -27,8 +27,7 @@ profile.cov
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
-# Go workspace file
-go.work
+# Go workspace checksums (go.work itself is tracked for multi-module local builds)
 go.work.sum
 
 # env file

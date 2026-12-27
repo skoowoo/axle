@@ -298,10 +298,14 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 	if !fc.Path.DenySensitivePaths {
 		t.Fatalf("expected DefaultAgshFileConfig DenySensitivePaths=true")
 	}
-	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "outside.txt")
+	outsideFile := filepath.Join(string(filepath.Separator), "nonexistent-outside-root", "outside.txt")
 	if r, err := exec.Run(context.Background(), ExecRequest{Command: "echo bad > " + outsideFile}); err != nil || r.ExitCode != 126 {
 		t.Fatalf("expected outside write redirect blocked, got res=%+v err=%v", r, err)
+	}
+	tmpFile := filepath.Join("/tmp", "axle-ws-tmp-"+filepath.Base(ws)+".txt")
+	defer os.Remove(tmpFile)
+	if r, err := exec.Run(context.Background(), ExecRequest{Command: "echo ok > " + tmpFile + " && cd /tmp && pwd"}); err != nil || r.ExitCode != 0 {
+		t.Fatalf("expected /tmp write and cd /tmp allowed under default baseline, got res=%+v err=%v", r, err)
 	}
 
 	// Red-line hard denies (privilege escalation, catastrophic rm in any flag spelling,

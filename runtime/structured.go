@@ -103,22 +103,50 @@ func RunTyped[T any](ctx context.Context, ag *Agent, in RunInput, opts ...TypedO
 		runIn.Reminder = schemaGuidance
 	}
 
-	// If NoPersist was requested and retries > 0, use a temporary in-memory session across repair turns
-	// without touching the agent's configured store by cloning an ephemeral store only if needed.
-	// When using a regular session, repair turns naturally continue the same SessionID.
+	// When NoPersist is requested, share one ephemeral in-memory store across repair
+	// attempts so repair turns keep full prompt and tool history without writing to ag.sessions.
+	var ephemeralStore SessionStore
+	if in.NoPersist {
+		ephemeralStore = NewMemorySessionStore()
+	}
+
 	var totalUsage Usage
 	var totalSteps int
 	var lastRes *RunResult
 	var lastErr error
 
 	for attempt := 0; attempt <= cfg.retries; attempt++ {
-		res, err := ag.Run(ctx, runIn)
+		var (
+			res *RunResult
+			err error
+		)
+		if ephemeralStore != nil {
+			res, err = ag.run(ctx, ephemeralStore, true, runIn)
+		} else {
+			res, err = ag.Run(ctx, runIn)
+		}
 		if err != nil {
 			return nil, err
 		}
 		lastRes = res
 		totalSteps += res.Steps
 		totalUsage.Add(res.TotalUsage)
+
+		if res.StopReason != "" && res.StopReason != StopEndTurn {
+			outRes := *res
+			outRes.Steps = totalSteps
+			outRes.TotalUsage = totalUsage
+			if res.StopReason == StopSuspended {
+				return &TypedResult[T]{
+					Raw:    res.Message.Text(),
+					Result: &outRes,
+				}, ErrSessionSuspended
+			}
+			return &TypedResult[T]{
+				Raw:    res.Message.Text(),
+				Result: &outRes,
+			}, fmt.Errorf("axle: structured output stopped early: %s", res.StopReason)
+		}
 
 		raw := extractJSONPayload(res.Message.Text())
 		var val T
@@ -158,9 +186,12 @@ func RunTyped[T any](ctx context.Context, ag *Agent, in RunInput, opts ...TypedO
 		runIn.Blocks = []ContentBlock{TextBlock(repairMsg)}
 	}
 
+	outRes := *lastRes
+	outRes.Steps = totalSteps
+	outRes.TotalUsage = totalUsage
 	return &TypedResult[T]{
 		Raw:    lastRes.Message.Text(),
-		Result: lastRes,
+		Result: &outRes,
 	}, fmt.Errorf("axle: structured output failed after %d repair attempt(s): %w", cfg.retries, lastErr)
 }
 

@@ -9,10 +9,10 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	axlecfg "github.com/skoowoo/axle/config"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/tui"
 	"github.com/spf13/cobra"
 )
 
@@ -44,7 +44,11 @@ func newSessionsListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Short:   "List saved sessions (oldest first, most recent at bottom)",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}
@@ -103,7 +107,11 @@ func newSessionsShowCmd() *cobra.Command {
 		Short: "Print records of a saved session (supports unique ID prefix)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}
@@ -165,7 +173,11 @@ func newSessionsForkCmd() *cobra.Command {
 		Short: "Fork a session into a new independent linear session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}
@@ -191,7 +203,11 @@ func newSessionsRenameCmd() *cobra.Command {
 		Short: "Set a human-friendly title for a saved session",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}
@@ -215,7 +231,11 @@ func newSessionsRepairCmd() *cobra.Command {
 		Short: "Drop corrupted JSONL lines from a saved session file",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}
@@ -240,7 +260,11 @@ func newSessionsDeleteCmd() *cobra.Command {
 		Short:   "Delete a saved session (supports unique ID prefix)",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			store, err := axlecfg.OpenSessionStore(axlecfg.Load())
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return err
+			}
+			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
 				return err
 			}

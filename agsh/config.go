@@ -220,11 +220,20 @@ func (fc FileConfig) BuildPolicy(dir, modeOverride string) (*DefaultEngine, erro
 	addPathRules(Allow, FileReadAny, fc.Path.AllowRead)
 	addPathRules(Allow, FileWrite, fc.Path.AllowWrite)
 
+	var writableExtra []string
+	if root != "" && !fc.Sandbox.DenyTempWrite && mode != policy.ModeReadOnly {
+		writableExtra = append(writableExtra, "/tmp")
+		if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+			writableExtra = append(writableExtra, tmp)
+		}
+	}
+
 	var pg *PathGuard
-	if root != "" || len(pathRules) > 0 || fc.Path.RestrictReads {
+	if root != "" || len(pathRules) > 0 || fc.Path.RestrictReads || len(writableExtra) > 0 {
 		pg = NewPathGuard(PathGuardConfig{
 			Root:          root,
 			RestrictReads: fc.Path.RestrictReads,
+			WritableExtra: writableExtra,
 			Rules:         pathRules,
 		})
 	}

@@ -14,7 +14,7 @@ import (
 const maxSkillDescriptionRunes = 220
 
 // DefaultBaseInstructions is the concise default identity and behavioral prompt
-// placed at the head of StaticPrefix by harness.Open when no custom Instructions are set.
+// placed at the head of StaticPrefix by axle.Open when no custom Instructions are set.
 const DefaultBaseInstructions = `You are a concise, capable autonomous agent.
 
 Core principles:

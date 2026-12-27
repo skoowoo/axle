@@ -131,7 +131,7 @@ func WithStopConditions(conds ...StopCondition) Option {
 func MaxSteps(n int) StopCondition {
 	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
 		if n > 0 && s.Step >= n {
-			return true, "max_steps"
+			return true, StopMaxSteps
 		}
 		return false, ""
 	})
@@ -141,7 +141,7 @@ func MaxSteps(n int) StopCondition {
 func MaxTotalTokens(limit int) StopCondition {
 	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
 		if limit > 0 && s.TotalUsage.Total() >= limit {
-			return true, "token_budget"
+			return true, StopTokenBudget
 		}
 		return false, ""
 	})
@@ -151,7 +151,7 @@ func MaxTotalTokens(limit int) StopCondition {
 func MaxDuration(limit time.Duration) StopCondition {
 	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
 		if limit > 0 && s.Elapsed >= limit {
-			return true, "max_duration"
+			return true, StopMaxDuration
 		}
 		return false, ""
 	})

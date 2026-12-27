@@ -31,7 +31,7 @@ Listed in default precedence order (`provider.BuiltinProviders()`):
 | `openai` | OpenAI Chat Completions | `gpt-5` | `OPENAI_API_KEY` | `max_completion_tokens`, `reasoning_effort`, native `json_schema` structured outputs |
 | `google` | Gemini `streamGenerateContent` | `gemini-2.5-pro` | `GEMINI_API_KEY` | Native `thinkingConfig`, sanitized `responseSchema`, SSE stream decoding |
 | `opencode-go` | OpenCode Go gateway | `kimi-k3` | `OPENCODE_API_KEY` | Subscription gateway (Kimi / GLM / MiniMax / Qwen, etc.); attaches `x-opencode-session` and `User-Agent`, discovers models and context windows via `/v1/models` |
-| `compat` | Any OpenAI-compatible API | `default` *(configurable)* | `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY` | Ollama, vLLM, LiteLLM, OneAPI, or internal gateways; enabled when `base_url` is set (`api_key` optional) |
+| `compat` | Any OpenAI-compatible API | `default` *(configurable)* | `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`, `AXLE_COMPAT_MODEL` | Ollama, vLLM, LiteLLM, OneAPI, or internal gateways; enabled when `base_url` is set (`api_key` optional) |
 
 ### 2.1 Go SDK Configuration
 
@@ -53,7 +53,7 @@ cfg = cfg.WithEnv()
 router := provider.BuildRouter(cfg)
 ```
 
-Pass `cfg` directly via `harness.Config.Router`. When `DefaultModel` is empty, `InferDefaultModel()` selects the default model of the first configured provider in the priority order above.
+Pass `cfg` directly via `axle.Config.Router`. When `DefaultModel` is empty, `InferDefaultModel()` selects the default model of the first configured provider in the priority order above.
 
 ### 2.2 CLI Configuration (`~/.config/axle/config.toml`)
 
@@ -72,6 +72,10 @@ router := provider.BuildRouter(cfg)
 router.Alias("fast", "deepseek/deepseek-flash")
 router.Alias("smart", "anthropic/claude-opus-4-5")
 router.Alias("local", "compat/qwen2.5-coder:32b")
+
+// Inspect inferred default model or hot-swap credentials without tearing down active harnesses:
+_ = router.DefaultModel()
+router.Reload(updatedCfg) // preserves HTTP connection pool, aliases, and custom providers
 ```
 
 ### 3.2 Static Presets vs. Live Discovery
@@ -80,7 +84,7 @@ Live results are automatically merged with static presets to populate `Label`, `
 
 | Method | Network Call | Failure Behavior | Typical Use Case |
 | :--- | :--- | :--- | :--- |
-| `Router.LookupPresetModel(spec)` | No | Returns `false` on miss | Zero-latency context window lookup during `harness.Open` |
+| `Router.LookupPresetModel(spec)` | No | Returns `false` on miss | Zero-latency context window lookup during `axle.Open` |
 | `Router.ListModels(ctx)` | Yes (concurrent) | Falls back to static presets per failing provider | TUI model picker (`/model`) |
 | `Router.ListModelsReport(ctx)` | Yes (concurrent) | Returns merged list + per-provider error map | `axle models` diagnostics and health checks |
 | `HTTPProvider.FetchModels(ctx)` | Yes (5s timeout) | Returns `*provider.APIError` directly | Probing a single provider's key and connectivity |
@@ -104,16 +108,17 @@ Key normalization guarantees:
 
 - **Reasoning scale**: Runtime defines `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; `<think>...</think>` spans emit `EventThoughtDelta`.
 - **Cache-friendly prompt layout**: All prefix-cached providers benefit automatically from Axle's byte-stable static system prefix and ephemeral tail `<system-reminder>` messages (see [Prompt Management](./prompts.md)).
+- **Unified stop reasons**: Provider-native finish reasons (`stop`, `stop_sequence`, `length`, `content_filter`, `safety`) normalize onto `runtime.Stop*` constants (`StopEndTurn`, `StopMaxTokens`, `StopRefusal`) so callers never branch on provider quirks.
 - **Unified token accounting**: Every built-in provider normalizes `Usage.InputTokens` to total input tokens inclusive of cache reads and writes, so `Usage.PromptTokens()` never double-counts `CacheReadTokens` or `CacheWriteTokens`.
 - **Structured output retries**: On codecs that degrade to `json_object`, `runtime.RunTyped[T]` enforces strict decoding and feeds validation errors back for automatic retries.
 
-### 4.1 Unified Error Classification (`provider.APIError`)
+### 4.1 Unified Error Classification (`provider.APIError` & `runtime.ClassifyError`)
 
-HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*provider.APIError` (inspectable via `provider.IsErrorKind(err, provider.ErrRateLimit)`):
+HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*provider.APIError` (inspectable via `provider.IsErrorKind(err, provider.ErrRateLimit)` or `runtime.ClassifyError(err)`):
 
 | `ErrorKind` | Trigger Condition | Runtime Behavior |
 | :--- | :--- | :--- |
-| `ErrAuth` | Missing API key or HTTP 401/403 | Fails immediately without retry |
+| `ErrAuth` | Missing API key / unconfigured provider or HTTP 401/403 | Fails immediately without retry |
 | `ErrRateLimit` | HTTP 429 | `Retryable() == true`; retried with exponential backoff |
 | `ErrServer` / `ErrNetwork` | HTTP 5xx or connection/read failure | `Retryable() == true`; retried if no events have been emitted yet |
 | `ErrContextOverflow` | HTTP 400/422 matching context-length overflow signatures | `IsContextOverflow() == true`; triggers reactive L2 `forceCompact` + step retry |
@@ -171,5 +176,5 @@ corpGateway := provider.NewHTTPProvider(provider.HTTPConfig{
 ### 5.3 Option C: Custom Protocols & Interceptors
 
 - **HTTP/SSE protocols**: Implement `provider.WireCodec` (`EncodeRequest` / `DecodeStream`)—plus optional `provider.ModelListCodec` (`EncodeListModels` / `DecodeListModels`)—and pass it to `provider.NewHTTPProvider` to inherit pooling, proxies, timeouts, auth, preset merging, and error classification.
-- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement the 3-method `runtime.Provider` (`ID`, `Stream`, `ListModels`) and pass it via `harness.Config.Provider` or `runtime.WithProvider`.
+- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement the 3-method `runtime.Provider` (`ID`, `Stream`, `ListModels`) and pass it via `axle.Config.Provider` or `runtime.WithProvider`.
 - **Cross-cutting interception**: Wrap `Provider.Stream` with `runtime.WithModelInterceptors` for audit logging, cross-provider fallback, rate limiting, or custom caching without modifying any provider.

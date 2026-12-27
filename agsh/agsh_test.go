@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -139,5 +140,74 @@ func TestSDKLoadConfigFile(t *testing.T) {
 	res := sh.Run(context.Background(), `mkdir sub && echo "$APP_ENV|$GIT_PAGER"`)
 	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout.Text) != "test|cat" {
 		t.Fatalf("unexpected run result: %+v", res)
+	}
+}
+
+func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
+	ws := t.TempDir()
+	tmpFile := filepath.Join("/tmp", "agsh-tmp-align-"+filepath.Base(ws)+".txt")
+	defer os.Remove(tmpFile)
+
+	// 1. Default bypass (DenyTempWrite: false) allows shell redirection to /tmp and cd /tmp.
+	fc := agsh.FileConfig{
+		Mode:    "bypass",
+		Path:    agsh.PathFileConfig{Root: "."},
+		Sandbox: agsh.SandboxFileConfig{Backend: "off"},
+	}
+	cfg, _, err := fc.BuildConfig(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := agsh.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+
+	res := sh.Run(context.Background(), "echo ok > "+tmpFile+" && cd /tmp && pwd")
+	if res.ExitCode != 0 || res.Denied {
+		t.Fatalf("expected /tmp write and cd /tmp allowed when DenyTempWrite=false, got exit=%d denied=%v stderr=%q", res.ExitCode, res.Denied, res.Stderr.Text)
+	}
+
+	// 2. DenyTempWrite: true (e.g. sub-agent) blocks both /tmp writes and cd /tmp.
+	fc.Sandbox.DenyTempWrite = true
+	cfgDenied, _, err := fc.BuildConfig(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shDenied, err := agsh.New(cfgDenied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shDenied.Close()
+
+	resDenyWrite := shDenied.Run(context.Background(), "echo no > "+tmpFile)
+	if !resDenyWrite.Denied {
+		t.Fatalf("expected /tmp write denied when DenyTempWrite=true, got %+v", resDenyWrite)
+	}
+	resDenyCD := shDenied.Run(context.Background(), "cd /tmp")
+	if !resDenyCD.Denied {
+		t.Fatalf("expected cd /tmp denied when DenyTempWrite=true, got %+v", resDenyCD)
+	}
+
+	// 3. ModeReadOnly never allows writing /tmp.
+	fcRO := agsh.FileConfig{
+		Mode:    "readonly",
+		Path:    agsh.PathFileConfig{Root: "."},
+		Sandbox: agsh.SandboxFileConfig{Backend: "off"},
+	}
+	cfgRO, _, err := fcRO.BuildConfig(ws, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shRO, err := agsh.New(cfgRO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shRO.Close()
+
+	resRO := shRO.Run(context.Background(), "echo no > "+tmpFile)
+	if !resRO.Denied {
+		t.Fatalf("expected /tmp write denied in readonly mode, got %+v", resRO)
 	}
 }

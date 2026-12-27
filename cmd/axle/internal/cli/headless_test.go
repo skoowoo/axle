@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,15 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: "suspended"}); err == nil {
 		t.Fatal("expected suspended to fail the headless process")
+	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopDoomLoop}); err == nil {
+		t.Fatal("expected doom_loop to fail the headless process")
+	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopMaxDuration}); err == nil {
+		t.Fatal("expected max_duration to fail the headless process")
+	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopRefusal}); err == nil {
+		t.Fatal("expected refusal to fail the headless process")
 	}
 }
 
@@ -296,3 +306,137 @@ func TestHeadlessJSONSinkCoalescesDeltas(t *testing.T) {
 		t.Fatalf("unexpected text event: %+v", text)
 	}
 }
+
+func TestResolveHeadlessPromptCombinations(t *testing.T) {
+	// 1. Classic Unix pipe: git diff | axle -p "Review this diff"
+	got, err := resolveHeadlessPrompt("Review this diff", true, nil, strings.NewReader("diff --git a/x b/x\n"), false)
+	if err != nil || got != "Review this diff\n\ndiff --git a/x b/x" {
+		t.Fatalf("pipe + -p = %q, err=%v", got, err)
+	}
+
+	// 2. Subprocess with empty /dev/null stdin + -p
+	got, err = resolveHeadlessPrompt("Summarize repo", true, nil, strings.NewReader(""), false)
+	if err != nil || got != "Summarize repo" {
+		t.Fatalf("empty stdin + -p = %q, err=%v", got, err)
+	}
+
+	// 3. Stdin-only via pipe or -p -
+	got, err = resolveHeadlessPrompt("-", true, nil, strings.NewReader("hello from stdin\n"), false)
+	if err != nil || got != "hello from stdin" {
+		t.Fatalf("-p - = %q, err=%v", got, err)
+	}
+	got, err = resolveHeadlessPrompt("", false, nil, strings.NewReader("piped only\n"), false)
+	if err != nil || got != "piped only" {
+		t.Fatalf("piped only = %q, err=%v", got, err)
+	}
+
+	// 4. Positional args with TTY stdin
+	got, err = resolveHeadlessPrompt("", false, []string{"explain", "loop.go"}, nil, true)
+	if err != nil || got != "explain loop.go" {
+		t.Fatalf("positional args = %q, err=%v", got, err)
+	}
+}
+
+func TestLoadAndRunOutputSchemaValidation(t *testing.T) {
+	// Inline JSON schema
+	raw, resolved, err := loadOutputSchema(`{"type":"object","properties":{"status":{"type":"string","enum":["ok","fail"]},"count":{"type":"integer"}},"required":["status","count"]}`)
+	if err != nil || len(raw) == 0 || resolved == nil {
+		t.Fatalf("loadOutputSchema inline failed: err=%v", err)
+	}
+
+	// File path schema (including @prefix)
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	if err := os.WriteFile(schemaFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadOutputSchema("@" + schemaFile); err != nil {
+		t.Fatalf("loadOutputSchema @file failed: %v", err)
+	}
+
+	// Invalid JSON fails fast
+	if _, _, err := loadOutputSchema(`{not-json`); err == nil {
+		t.Fatal("expected error for invalid schema JSON")
+	}
+
+	// Verify schema validation triggers automatic repair turn.
+	prov := &headlessMockProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: `{"status":"bad","count":1}`}, {Type: runtime.ModelEventDone, StopReason: "stop"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: `{"status":"ok","count":3}`}, {Type: runtime.ModelEventDone, StopReason: "stop"}},
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	sink := newHeadlessTextSinkTo(&stdout, &stderr, 0, "")
+	sink.SetSuppressStdout(true)
+
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithEventSinks(sink),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed, err := runHeadlessWithSchema(context.Background(), ag, runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check")},
+		NoPersist: true,
+	}, raw, resolved)
+	if err != nil {
+		t.Fatalf("runHeadlessWithSchema: %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("suppressed text sink must not write raw attempts to stdout, got %q", stdout.String())
+	}
+	if strings.TrimSpace(typed.Raw) != `{"status":"ok","count":3}` {
+		t.Fatalf("unexpected validated output: %q", typed.Raw)
+	}
+}
+
+func TestHeadlessFlagValidationErrors(t *testing.T) {
+	cases := [][]string{
+		{"-p", "hi", "--permission-mode", "bogus"},
+		{"-p", "hi", "--cwd", t.TempDir(), "--no-workspace"},
+		{"-p", "hi", "--system-prompt", "a", "--system-prompt-file", "b.txt"},
+		{"-p", "hi", "--output-schema", "{invalid"},
+	}
+	for _, args := range cases {
+		cmd := NewRootCmd()
+		cmd.SetArgs(args)
+		if err := cmd.ExecuteContext(context.Background()); err == nil {
+			t.Fatalf("expected error for args %v, got nil", args)
+		}
+	}
+}
+
+type headlessMockProvider struct {
+	turns [][]runtime.ModelEvent
+	idx   int
+}
+
+func (p *headlessMockProvider) ID() string { return "mock" }
+func (p *headlessMockProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
+	return nil, nil
+}
+func (p *headlessMockProvider) Stream(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+	var evs []runtime.ModelEvent
+	if p.idx < len(p.turns) {
+		evs = p.turns[p.idx]
+	}
+	p.idx++
+	return &headlessMockStream{evs: evs}, nil
+}
+
+type headlessMockStream struct {
+	evs []runtime.ModelEvent
+	i   int
+}
+
+func (s *headlessMockStream) Next() (runtime.ModelEvent, error) {
+	if s.i >= len(s.evs) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.i]
+	s.i++
+	return ev, nil
+}
+func (s *headlessMockStream) Close() error { return nil }

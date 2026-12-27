@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/axle/acp"
+	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"

@@ -5,8 +5,8 @@ Guidelines for AI coding agents and human contributors working in the `axle` rep
 ## 1. Product Positioning
 
 - **General-purpose assistant Agent Harness**: Axle is a lightweight, embeddable Go SDK for building autonomous assistant agents (personal assistant, research, planning, automation, coding). Coding is **one capability**, not the whole identity — do not hardcode coding-only assumptions into `runtime/`, `session/`, or `prompt/`.
-- **Embed-first DX**: `harness.Open` is the primary entry point for Go hosts. It must stay minimal, predictable, zero-network on startup (preset metadata lookup only), and **never** implicitly read `~/.config/axle` or scan user home directories.
-- **Reference surfaces**: `cli/`, `tui/`, and `acp/` are reference host implementations built on top of `harness/`. Host-specific config files, directory scanning, and UI state stay strictly in the surface layer.
+- **Embed-first DX**: `axle.Open` (root package `github.com/skoowoo/axle`) is the primary entry point for Go hosts. It must stay minimal, predictable, zero-network on startup (preset metadata lookup only), and **never** implicitly read `~/.config/axle` or scan user home directories.
+- **Reference surfaces**: `cmd/axle` (its own Go module `github.com/skoowoo/axle/cmd/axle`) isolates `internal/cli`, `internal/tui`, `internal/acp`, and `internal/config` so CLI/TUI/TOML dependencies never leak into the root Go SDK module (`github.com/skoowoo/axle`). Host-specific config files, directory scanning, and UI state stay strictly inside `cmd/axle/internal/`.
 
 ## 2. Core Engineering Principles
 
@@ -18,26 +18,30 @@ Guidelines for AI coding agents and human contributors working in the `axle` rep
 ## 3. Layered Architecture & Hard Boundaries
 
 ```text
-Surfaces (cli · tui · acp · Go SDK)
+Surfaces (cmd/axle module: internal/cli · internal/tui · internal/acp · internal/config)
    ↓
-Harness (harness)
+Go SDK (root package axle: axle.go)
    ↓
 Core Runtime (runtime)
    ↓
-Capabilities (provider · tool · mcpclient · skill)
-Safety       (permission · workspace · agsh)
+Capabilities (provider · tool · mcpclient [opt-in axle.Option] · skill)
+Safety       (permission · workspace · agsh [submodule])
 Context      (prompt · session)
 ```
 
 Follow these hard architectural invariants:
 
+- **Three Go modules (`go.work`)**:
+  - Root `github.com/skoowoo/axle`: pure Go SDK (no BubbleTea/Lipgloss/Cobra/TOML deps, no `replace` directives in `go.mod`).
+  - `agsh/` (`github.com/skoowoo/axle/agsh`): independent agent shell module; keep the `agsh` name unchanged.
+  - `cmd/axle/` (`github.com/skoowoo/axle/cmd/axle`): standalone CLI/TUI/ACP binary module isolating all UI/CLI/TOML deps and `internal/{cli,tui,acp,config}`.
+- **Root Go SDK stability (`axle.go`)**: Keep `github.com/skoowoo/axle` as the single minimal-import stable entry point. Never add breaking methods to core `runtime` interfaces (use optional extension interfaces instead); keep optional heavy integrations like `mcpclient` decoupled from root `axle` via `axle.Option` (`mcpclient.WithServers`).
 - **`runtime/` purity**: `runtime` is a pure orchestration kernel. It must **never** import `os`, `path/filepath`, or any other internal Axle package.
-- **`agsh/` submodule**: Independent Go module (`github.com/skoowoo/axle/agsh`); keep the `agsh` name unchanged. `agsh` is the single source of truth for workspace path containment (`PathGuard`), shell AST command policy, env scrubbing, and OS sandboxing.
 - **Permissions (`permission/`)**: Keep `permission` as a thin adapter (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`, `FileConfig`, `ApplyModeToEngine`, `NewAgshPolicy`, `NewModePolicy`, `DenyOnAsk`). Do not re-introduce parallel rule engines; file/command rules belong in `agsh.FileConfig`, custom tool/MCP rules belong in `runtime.PermissionPolicyFunc`, and approval interaction belongs in `runtime.Approver`.
 - **Sessions (`session/`)**: Strictly monotonic append-only linear JSONL logs with content-addressed `blobs/<sha256>` and self-healing `index.json` (protected by `.index.lock`). Do not add non-linear session rewind; use `Fork` for branching.
 - **Prompt caching (`prompt/`)**: Keep `SystemPrompt.StaticPrefix` byte-stable across turns and steps. Attach per-turn or per-step dynamic context (`ContextSource`, `Reminder`) as ephemeral tail `<system-reminder>` messages.
-- **Sub-agents (`runtime/subagent.go`, `tool/subagent.go`, `harness/subagent.go`)**: Positioned for autonomous, low-harm, isolated work — always zero-approval (no `Approver`, no `ask_user`, no `Suspend`), structurally forbidden from nesting, isolated in per-invocation ephemeral temporary workspaces, with automatic usage/budget rollup and `EventSubAgent` forwarding.
-- **Workspace defaults (`harness/`)**: When `Cwd` is empty and workspace is not disabled, `harness.Open` creates an isolated ephemeral temp workspace cleaned up on `Close()`. Never mount `$HOME` implicitly.
+- **Sub-agents (`runtime/subagent.go`, `tool/subagent.go`, `axle.go`)**: Positioned for autonomous, low-harm, isolated work — always zero-approval (no `Approver`, no `ask_user`, no `Suspend`), structurally forbidden from nesting, isolated in per-invocation ephemeral temporary workspaces, with automatic usage/budget rollup and `EventSubAgent` forwarding.
+- **Workspace defaults (`axle.go`)**: When `Cwd` is empty and workspace is not disabled, `axle.Open` creates an isolated ephemeral temp workspace cleaned up on `Close()`. Never mount `$HOME` implicitly.
 
 ## 4. Coding & Safety Standards
 
@@ -55,6 +59,7 @@ gofmt -w .
 go vet ./...
 go build ./...
 go test -race -count=1 ./...
+(cd cmd/axle && go vet ./... && go build ./... && go test -race -count=1 ./...)
 ```
 
 If `agsh/` was modified, also verify the submodule:

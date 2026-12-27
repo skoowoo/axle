@@ -22,7 +22,7 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
 
 ## 1. Five Sections of `StaticPrefix`
 
-`prompt.DefaultComposer` (wired automatically by `harness.Open`) builds `StaticPrefix` via `prompt.DefaultSections(state)` in descending order of stability. Sections are independent and omitted when unconfigured:
+`prompt.DefaultComposer` (wired automatically by `axle.Open`) builds `StaticPrefix` via `prompt.DefaultSections(state)` in descending order of stability. Sections are independent and omitted when unconfigured:
 
 | Order | `prompt.Sections` Field | Driven By | Content |
 | :--- | :--- | :--- | :--- |
@@ -38,7 +38,7 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
 
 ### Pattern A: Static Role & Domain Instructions
 
-Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping all other sections intact (maps to `harness.Config.Instructions` and CLI `--system-prompt-file`):
+Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping all other sections intact (maps to `axle.Config.Instructions` and CLI `--system-prompt` / `--system-prompt-file`):
 
 ```go
 ag, _ := runtime.New(
@@ -101,7 +101,7 @@ Keep specialized playbooks out of the initial prompt by registering skill source
 ```go
 src := skill.NewDirSource(".agents/skills", "/path/to/shared/skills")
 
-// harness.Open wires load_skill automatically when SkillSource is set.
+// axle.Open wires load_skill automatically when SkillSource is set.
 // With runtime.New directly, register both the prompt source and tool source:
 runtime.WithSkillSources(src),
 runtime.WithToolSources(skill.NewToolSource(src)),
@@ -159,10 +159,10 @@ Context dumping plugs directly into `runtime.WithModelInterceptors` (keeping `ru
 
 ```go
 // Write one readable Markdown (or JSON) file per LLM step
-h, err := harness.Open(ctx, harness.Config{
+h, err := axle.Open(ctx, axle.Config{
 	Router: routerCfg,
-	AgentOptions: []runtime.Option{
-		runtime.WithModelInterceptors(prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
+	AgentOptions: []axle.AgentOption{
+		axle.WithModelInterceptors(prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
 			// Full: true,               // Disable cross-step prefix folding
 			// IncludeToolSchemas: true, // Print tool JSON schemas
 			// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)

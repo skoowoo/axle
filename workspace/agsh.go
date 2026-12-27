@@ -87,8 +87,9 @@ func SubAgentAgshFileConfig(allowReadPaths ...string) agsh.FileConfig {
 	return fc
 }
 
-// DescribeAgshMode returns the user-facing restriction level label for a compiled agsh mode
-// and optional FileConfig: readonly, supervised, standard, permissive, allowlist, or bypass.
+// DescribeAgshMode is a host/UI helper returning the user-facing restriction level
+// label for a compiled agsh mode and optional FileConfig: readonly, supervised,
+// standard, permissive, allowlist, or bypass.
 func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
 	switch mode {
 	case agsh.ModeReadOnly:
@@ -110,7 +111,8 @@ func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
 	}
 }
 
-// DescribeAgshFileConfig returns the user-facing policy label for a declarative FileConfig.
+// DescribeAgshFileConfig is a host/UI helper returning the user-facing policy label
+// for a declarative FileConfig.
 func DescribeAgshFileConfig(fc agsh.FileConfig) string {
 	mode := agsh.ModeAsk
 	if raw := strings.TrimSpace(fc.Mode); raw != "" {
@@ -563,10 +565,10 @@ func (a *AgshExec) policyMode() agsh.Mode {
 	return a.mode
 }
 
-// BridgeAgshApprover forwards agsh post-expansion and batch pre-flight approval
-// requests to axle's runtime.Approver (honoring per-run RunInput.Approver overrides
-// and Resume-approved calls via ctx), attaching structured policy metadata in
-// ToolCall.Meta so downstream UIs never have to re-parse display strings.
+// BridgeAgshApprover is an assembly helper forwarding agsh post-expansion and batch
+// pre-flight approval requests to axle's runtime.Approver (honoring per-run
+// RunInput.Approver overrides and Resume-approved calls via ctx), attaching structured
+// policy metadata in ToolCall.Meta so downstream UIs never have to re-parse display strings.
 func BridgeAgshApprover(fallback runtime.Approver) agsh.Approver {
 	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
 		if runtime.IsApprovedCall(ctx) {
