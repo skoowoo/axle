@@ -71,7 +71,6 @@ type Agent struct {
 	maxTokens          int
 	cwd                string
 	extraWritableDirs  []string
-	permissionModeHint string
 	instructions       string
 	retry              RetryPolicy
 	modelInterceptors  []ModelInterceptor
@@ -100,7 +99,8 @@ type Agent struct {
 	sessions           SessionStore
 	skillSources       []SkillSource
 	sinks              []EventSink
-	contextSources     []ContextSource
+	turnReminders      []TurnReminder
+	stepReminders      []StepReminder
 }
 
 func New(opts ...Option) (*Agent, error) {
@@ -157,18 +157,6 @@ func (e *Agent) SetPermissionPolicy(policy PermissionPolicy) {
 	e.mu.Lock()
 	e.permission = policy
 	e.mu.Unlock()
-}
-
-func (e *Agent) SetPermissionModeHint(mode string) {
-	e.mu.Lock()
-	e.permissionModeHint = mode
-	e.mu.Unlock()
-}
-
-func (e *Agent) permissionModeHintValue() string {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.permissionModeHint
 }
 
 func (e *Agent) LoadSession(ctx context.Context, sessionID string) ([]Record, error) {

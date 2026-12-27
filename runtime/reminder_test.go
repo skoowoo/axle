@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
 
-func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) {
+func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	echoTool := tool.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
 	}, tool.FuncToolReadOnly())
@@ -31,6 +32,8 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		},
 	}
 
+	var turnCalls atomic.Int32
+	var stepCalls atomic.Int32
 	var order []runtime.EventType
 	var stepEndMsgs []string
 	ag, err := runtime.New(
@@ -38,8 +41,16 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(echoTool),
 		runtime.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
-		runtime.WithContextSources(runtime.ContextSourceFunc(func(_ context.Context, st runtime.ContextState) (string, error) {
-			return fmt.Sprintf("<memory step=%d>User prefers concise Chinese.</memory>", st.Step), nil
+		runtime.WithTurnReminders(runtime.TurnReminderFunc(func(_ context.Context, st runtime.TurnState) (string, error) {
+			turnCalls.Add(1)
+			return "<memory>User prefers concise Chinese.</memory>", nil
+		})),
+		runtime.WithStepReminders(runtime.StepReminderFunc(func(_ context.Context, st runtime.StepState) (string, error) {
+			stepCalls.Add(1)
+			if st.Step == 1 {
+				return fmt.Sprintf("<step_notice step=%d>one-shot step 1 notice</step_notice>", st.Step), nil
+			}
+			return "", nil
 		})),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			switch ev.Type {
@@ -71,8 +82,16 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		t.Fatalf("unexpected EventStepEnd messages: %v", stepEndMsgs)
 	}
 
-	// 1. Instructions live at the front of StaticPrefix, and StaticPrefix
-	// stays 100% byte-identical across steps even when ContextSource output changes per step!
+	// TurnReminder must be invoked strictly once per turn; StepReminder once per step.
+	if got := turnCalls.Load(); got != 1 {
+		t.Fatalf("expected TurnReminder called once per turn, got %d", got)
+	}
+	if got := stepCalls.Load(); got != 2 {
+		t.Fatalf("expected StepReminder called once per step (2), got %d", got)
+	}
+
+	// 1. Instructions live at the front of StaticPrefix, and StaticPrefix stays
+	// 100% byte-identical across steps even when StepReminder output changes per step.
 	sys0 := prov.reqs[0].System
 	sys1 := prov.reqs[1].System
 	if !strings.HasPrefix(sys0.StaticPrefix, "You are a Go security auditor. Always cite file and line numbers.") {
@@ -82,18 +101,33 @@ func TestEventSinkLifecycleAndContextProviderPreservesCachePrefix(t *testing.T) 
 		t.Fatalf("SystemPrompt drifted across steps: step1=%+v step2=%+v", sys0, sys1)
 	}
 
-	// 2. Dynamic reminders must be attached as an ephemeral tail user message, NOT in SystemPrompt,
-	// leaving Messages[0] byte-identical between Step 1 and Step 2!
+	// 2. Dynamic reminders are attached as an ephemeral tail user message, leaving
+	// persisted Messages[0] byte-identical across steps.
 	if prov.reqs[0].Messages[0].Text() != "hello" || prov.reqs[1].Messages[0].Text() != "hello" {
 		t.Fatalf("persisted user message was mutated: step1=%q step2=%q", prov.reqs[0].Messages[0].Text(), prov.reqs[1].Messages[0].Text())
 	}
 	tail0 := prov.reqs[0].Messages[len(prov.reqs[0].Messages)-1]
 	tail1 := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1]
-	if isEph, _ := tail0.Meta["ephemeral"].(bool); !isEph || !strings.Contains(tail0.Text(), "<memory step=1>") || !strings.Contains(tail0.Text(), "Limit answer to 2 bullets.") {
-		t.Fatalf("step 1 missing ephemeral reminder tail: %+v", tail0)
+	if isEph, _ := tail0.Meta["ephemeral"].(bool); !isEph {
+		t.Fatalf("step 1 tail missing ephemeral meta: %+v", tail0)
 	}
-	if isEph, _ := tail1.Meta["ephemeral"].(bool); !isEph || !strings.Contains(tail1.Text(), "<memory step=2>") {
-		t.Fatalf("step 2 missing ephemeral reminder tail: %+v", tail1)
+	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>", "one-shot step 1 notice"} {
+		if !strings.Contains(tail0.Text(), want) {
+			t.Fatalf("step 1 reminder missing %q:\n%s", want, tail0.Text())
+		}
+	}
+	// On Step 2: TurnReminder + RunInput.Reminder stay active automatically, while
+	// the single-step StepReminder from Step 1 is gone.
+	if isEph, _ := tail1.Meta["ephemeral"].(bool); !isEph {
+		t.Fatalf("step 2 tail missing ephemeral meta: %+v", tail1)
+	}
+	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>"} {
+		if !strings.Contains(tail1.Text(), want) {
+			t.Fatalf("step 2 reminder missing turn-wide content %q:\n%s", want, tail1.Text())
+		}
+	}
+	if strings.Contains(tail1.Text(), "one-shot step 1 notice") {
+		t.Fatalf("step 1 transient StepReminder leaked into step 2:\n%s", tail1.Text())
 	}
 
 	// 3. Ephemeral reminders must NEVER be persisted to SessionStore.

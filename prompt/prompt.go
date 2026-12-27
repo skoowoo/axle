@@ -1,11 +1,12 @@
 // Package prompt provides Axle's default cache-aware SystemPrompt composition,
-// including base instructions, workspace tool discipline, environment metadata,
-// project context, and lazy-loaded Agent Skills indexes.
+// including base instructions, host environment metadata, cross-tool runtime
+// facts, project context, and lazy-loaded Agent Skills indexes.
 package prompt
 
 import (
 	"context"
 	"fmt"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
@@ -29,8 +30,8 @@ Core principles:
 // Call DefaultSections(state), edit any field, and call Join() inside a custom runtime.PromptComposer.
 type Sections struct {
 	Instructions string // static identity & business instructions
-	Discipline   string // built-in workspace tool discipline (auto-derived from Tools)
-	Environment  string // workspace directory & permission mode hint declaration
+	Environment  string // host OS/arch, working directory, extra writable directories
+	Tools        string // cross-tool runtime facts (e.g. read-only concurrency)
 	Project      string // project context (e.g. AGENTS.md or custom source)
 	Skills       string // <available_skills> lazy-load index
 }
@@ -38,7 +39,7 @@ type Sections struct {
 // Join concatenates non-empty sections in canonical cache-stability order.
 func (ps Sections) Join() string {
 	var parts []string
-	for _, p := range []string{ps.Instructions, ps.Discipline, ps.Environment, ps.Project, ps.Skills} {
+	for _, p := range []string{ps.Instructions, ps.Environment, ps.Tools, ps.Project, ps.Skills} {
 		if trimmed := strings.TrimSpace(p); trimmed != "" {
 			parts = append(parts, trimmed)
 		}
@@ -51,33 +52,27 @@ func (ps Sections) Join() string {
 func DefaultSections(s runtime.PromptState) Sections {
 	var sec Sections
 	sec.Instructions = strings.TrimSpace(s.Instructions)
-	sec.Discipline = workspaceDisciplineForTools(s.Tools)
 
-	if s.Cwd != "" || len(s.ExtraWritableDirs) > 0 || strings.TrimSpace(s.PermissionModeHint) != "" {
+	if s.Cwd != "" || len(s.ExtraWritableDirs) > 0 {
 		var sb strings.Builder
 		sb.WriteString("<environment>")
+		fmt.Fprintf(&sb, "\nHost: %s/%s", goruntime.GOOS, goruntime.GOARCH)
 		if s.Cwd != "" {
 			fmt.Fprintf(&sb, "\nWorking directory: %s", s.Cwd)
 		}
 		if len(s.ExtraWritableDirs) > 0 {
-			fmt.Fprintf(&sb, "\nAdditional allowed directories: %s", strings.Join(s.ExtraWritableDirs, ", "))
-		}
-		if mode := strings.TrimSpace(s.PermissionModeHint); mode != "" {
-			switch mode {
-			case "readonly":
-				sb.WriteString("\nPermission mode: readonly (only read-only operations are permitted; mutating actions are blocked — do not attempt them)")
-			case "supervised":
-				sb.WriteString("\nPermission mode: supervised (read-only operations run automatically; writes and mutating actions require approval)")
-			case "standard":
-				sb.WriteString("\nPermission mode: standard (autonomous within workspace boundaries; destructive or publishing actions require approval)")
-			case "permissive":
-				sb.WriteString("\nPermission mode: permissive (autonomous within workspace boundaries without prompts; hard safety red lines still apply)")
-			default:
-				fmt.Fprintf(&sb, "\nPermission mode: %s", mode)
-			}
+			fmt.Fprintf(&sb, "\nAdditional writable directories: %s", strings.Join(s.ExtraWritableDirs, ", "))
 		}
 		sb.WriteString("\n</environment>")
 		sec.Environment = sb.String()
+	}
+
+	if len(s.Tools) > 0 && s.MaxToolConcurrency > 0 {
+		if hasToolNamed(s.Tools, "bash") {
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls (including pure read-only bash commands) run in parallel per step; mutating or shell-state-changing calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		} else {
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls run in parallel per step; mutating calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		}
 	}
 
 	sec.Project = strings.TrimSpace(s.ProjectContext)
@@ -122,47 +117,6 @@ func DefaultComposer(_ context.Context, s runtime.PromptState) (runtime.SystemPr
 // NewComposer returns the default runtime.PromptComposer backed by DefaultComposer.
 func NewComposer() runtime.PromptComposer {
 	return runtime.PromptComposerFunc(DefaultComposer)
-}
-
-func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
-	var hasRead, hasEdit, hasWrite, hasBash, hasAskUser bool
-	for _, t := range tools {
-		switch t.Name {
-		case "read":
-			hasRead = true
-		case "edit":
-			hasEdit = true
-		case "write":
-			hasWrite = true
-		case "bash":
-			hasBash = true
-		case "ask_user":
-			hasAskUser = true
-		}
-	}
-	var rules []string
-	if hasRead {
-		if hasBash {
-			rules = append(rules, "- Read files with read (not bash cat/head/tail/sed); batch independent read calls (up to 6-8) and independent read-only lookups in parallel in one step instead of chaining sed into bash or issuing 1 call at a time.")
-		} else {
-			rules = append(rules, "- Read files with read; batch up to 6-8 independent read calls in parallel instead of 1-2 at a time.")
-		}
-	}
-	if hasEdit && hasWrite {
-		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text; use write only for new files or full rewrites.")
-	} else if hasEdit {
-		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
-	}
-	if hasBash {
-		rules = append(rules, "- Use bash for listing/searching files (ls, find, rg, grep), git, builds, tests, and scripts; run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes, and use subshells (cd subdir && ...) for subdirectory commands.")
-	}
-	if hasAskUser {
-		rules = append(rules, "- Use ask_user to present structured choices when clarification or confirmation is needed.")
-	}
-	if len(rules) == 0 {
-		return ""
-	}
-	return "<workspace_discipline>\n" + strings.Join(rules, "\n") + "\n</workspace_discipline>"
 }
 
 func truncateRunes(s string, maxRunes int) string {

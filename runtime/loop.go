@@ -82,15 +82,39 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		return nil, ErrSessionSuspended
 	}
 
+	if len(e.turnReminders) > 0 {
+		var parts []string
+		if runReminder != "" {
+			parts = append(parts, runReminder)
+		}
+		tState := TurnState{
+			SessionID: sessionID,
+			Cwd:       e.cwd,
+			Input:     in.Blocks,
+			Records:   records,
+			Meta:      meta,
+		}
+		for _, tr := range e.turnReminders {
+			chunk, rerr := tr.Remind(ctx, tState)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		runReminder = strings.Join(parts, "\n\n")
+	}
+
 	var totalUsage Usage
 
 	prePrompt, err := e.promptComposer.Compose(ctx, PromptState{
 		Cwd:                e.cwd,
 		ExtraWritableDirs:  e.extraWritableDirs,
-		PermissionModeHint: e.permissionModeHintValue(),
 		Instructions:       e.instructions,
 		ProjectContext:     projectCtx,
 		Skills:             runSkills,
+		MaxToolConcurrency: e.maxToolConcurrency,
 		Meta:               meta,
 	})
 	if err != nil {
@@ -243,7 +267,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			toolMap[sp.Name] = t
 		}
 
-		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, specs, meta, userRecID)
+		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, repeatFailCount, specs, meta, userRecID)
 		if err != nil {
 			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
@@ -453,6 +477,7 @@ func (e *Agent) prepareContext(
 	inputBlocks []ContentBlock,
 	records []Record,
 	lastUsage Usage,
+	repeatFailCount int,
 	tools []ToolSpec,
 	meta map[string]any,
 	keepFrom string,
@@ -460,11 +485,11 @@ func (e *Agent) prepareContext(
 	sysPrompt, err := e.promptComposer.Compose(ctx, PromptState{
 		Cwd:                e.cwd,
 		ExtraWritableDirs:  e.extraWritableDirs,
-		PermissionModeHint: e.permissionModeHintValue(),
 		Instructions:       e.instructions,
 		ProjectContext:     projectCtx,
 		Skills:             skills,
 		Tools:              tools,
+		MaxToolConcurrency: e.maxToolConcurrency,
 		Meta:               meta,
 	})
 	if err != nil {
@@ -475,8 +500,8 @@ func (e *Agent) prepareContext(
 	if trimmed := strings.TrimSpace(runReminder); trimmed != "" {
 		reminderParts = append(reminderParts, trimmed)
 	}
-	if len(e.contextSources) > 0 {
-		cState := ContextState{
+	if len(e.stepReminders) > 0 {
+		sState := StepState{
 			SessionID: sessionID,
 			Step:      step,
 			Cwd:       e.cwd,
@@ -484,10 +509,10 @@ func (e *Agent) prepareContext(
 			Records:   records,
 			Meta:      meta,
 		}
-		for _, cs := range e.contextSources {
-			chunk, cerr := cs.Provide(ctx, cState)
-			if cerr != nil {
-				return SystemPrompt{}, nil, "", records, nil, cerr
+		for _, sr := range e.stepReminders {
+			chunk, serr := sr.Remind(ctx, sState)
+			if serr != nil {
+				return SystemPrompt{}, nil, "", records, nil, serr
 			}
 			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
 				reminderParts = append(reminderParts, trimmed)
@@ -496,6 +521,9 @@ func (e *Agent) prepareContext(
 	}
 	if wrapReminder := stepBudgetReminder(step, e.maxSteps); wrapReminder != "" {
 		reminderParts = append(reminderParts, wrapReminder)
+	}
+	if doomReminder := doomLoopWarningReminder(repeatFailCount, e.doomLoopLimit); doomReminder != "" {
+		reminderParts = append(reminderParts, doomReminder)
 	}
 	var reminder string
 	if len(reminderParts) > 0 {
@@ -527,6 +555,13 @@ func stepBudgetReminder(step, maxSteps int) string {
 	}
 	if maxSteps >= 16 && step == maxSteps-4 {
 		return fmt.Sprintf("Step budget notice: this is step %d of %d (4 steps remaining). Start converging: avoid repeating already-verified checks, wrap up remaining verification, and prepare your final answer.", step, maxSteps)
+	}
+	return ""
+}
+
+func doomLoopWarningReminder(repeatFailCount, doomLoopLimit int) string {
+	if doomLoopLimit >= 2 && repeatFailCount == doomLoopLimit-1 {
+		return fmt.Sprintf("Failure repetition notice: the exact same failing tool call has failed %d consecutive times; repeating it once more will reach the doom-loop limit (%d) and stop this run.", repeatFailCount, doomLoopLimit)
 	}
 	return ""
 }

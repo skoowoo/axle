@@ -10,10 +10,13 @@ import (
 	"time"
 )
 
-// dispatchTools runs all-read-only batches concurrently (bounded by maxToolConcurrency)
-// while keeping mutating batches sequential. If a tool or approver triggers Suspend,
-// dispatchTools returns a non-nil *toolSuspendSignal capturing already-completed results
-// and remaining unstarted calls so Agent.Resume can continue cleanly.
+// dispatchTools partitions calls into contiguous read-only waves executed
+// concurrently (bounded by maxToolConcurrency) separated by sequential mutating
+// or state-changing barrier calls. Tools may declare static read-only status via
+// ToolSpec.ReadOnly or per-call read-only status via ReadOnlyClassifier.
+// If a tool or approver triggers Suspend, dispatchTools returns a non-nil
+// *toolSuspendSignal capturing already-completed results and remaining unstarted
+// calls so Agent.Resume can continue cleanly.
 func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue, usageAcc *usageAccumulator) ([]ContentBlock, *toolSuspendSignal, error) {
 	results := make([]ToolResult, len(calls))
 	errs := make([]error, len(calls))
@@ -22,138 +25,85 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		order[i] = c.ID
 	}
 
-	allReadOnly := len(calls) > 1
-	if allReadOnly {
-		for _, c := range calls {
-			t, ok := toolMap[c.Name]
-			if !ok || !t.Spec().ReadOnly {
-				allReadOnly = false
-				break
-			}
-		}
+	limit := e.maxToolConcurrency
+	if limit <= 0 {
+		limit = DefaultMaxToolConcurrency
 	}
 
-	if allReadOnly {
-		limit := e.maxToolConcurrency
-		if limit <= 0 {
-			limit = DefaultMaxToolConcurrency
+	readOnly := make([]bool, len(calls))
+	for i, c := range calls {
+		readOnly[i] = isReadOnlyToolCall(ctx, toolMap, c)
+	}
+
+	var firstFatalErr error
+	for i := 0; i < len(calls); {
+		if sq.hasInterrupt() {
+			for j := i; j < len(calls); j++ {
+				results[j] = ToolResult{
+					ToolCallID: calls[j].ID,
+					Name:       calls[j].Name,
+					Content:    "skipped: superseded by user steering message",
+				}
+			}
+			break
 		}
-		sem := make(chan struct{}, limit)
-		var wg sync.WaitGroup
-		for i, call := range calls {
-			wg.Add(1)
-			go func(idx int, c ToolCall) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-					if sq.hasInterrupt() {
-						results[idx] = ToolResult{
+
+		// Find contiguous read-only wave [i, end).
+		end := i
+		for end < len(calls) && readOnly[end] {
+			end++
+		}
+
+		if end-i > 1 {
+			sem := make(chan struct{}, limit)
+			var wg sync.WaitGroup
+			for idx := i; idx < end; idx++ {
+				wg.Add(1)
+				go func(pos int, c ToolCall) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+						if sq.hasInterrupt() {
+							results[pos] = ToolResult{
+								ToolCallID: c.ID,
+								Name:       c.Name,
+								Content:    "skipped: superseded by user steering message",
+							}
+							return
+						}
+						results[pos], errs[pos] = e.executeTool(ctx, sessionID, step, toolMap, c, usageAcc)
+					case <-ctx.Done():
+						results[pos] = ToolResult{
 							ToolCallID: c.ID,
 							Name:       c.Name,
-							Content:    "skipped: superseded by user steering message",
+							Content:    ctx.Err().Error(),
+							IsError:    true,
 						}
-						return
+						errs[pos] = ctx.Err()
 					}
-					results[idx], errs[idx] = e.executeTool(ctx, sessionID, step, toolMap, c, usageAcc)
-				case <-ctx.Done():
-					results[idx] = ToolResult{
-						ToolCallID: c.ID,
-						Name:       c.Name,
-						Content:    ctx.Err().Error(),
-						IsError:    true,
-					}
-					errs[idx] = ctx.Err()
-				}
-			}(i, call)
-		}
-		wg.Wait()
+				}(idx, calls[idx])
+			}
+			wg.Wait()
 
-		// Check if any concurrent read-only tool suspended.
-		firstSuspIdx := -1
-		var firstSusp *internalSuspend
-		for i, err := range errs {
-			if err == nil {
-				continue
-			}
-			var isusp *internalSuspend
-			if errors.As(err, &isusp) {
-				if firstSuspIdx == -1 {
-					firstSuspIdx = i
-					firstSusp = isusp
-				}
-			} else {
-				// Non-suspend fatal error takes precedence.
-				blocks := make([]ContentBlock, len(results))
-				for k := range results {
-					r := results[k]
-					blocks[k] = ContentBlock{Type: BlockToolResult, ToolResult: &r}
-				}
-				return blocks, nil, err
-			}
-		}
-		if firstSuspIdx >= 0 {
-			var completed []ToolResult
-			var remaining []ToolCall
-			for i := range calls {
-				if i == firstSuspIdx {
+			firstSuspIdx := -1
+			var firstSusp *internalSuspend
+			for pos := i; pos < end; pos++ {
+				if errs[pos] == nil {
 					continue
 				}
-				if errs[i] == nil {
-					completed = append(completed, results[i])
-				} else {
-					remaining = append(remaining, calls[i])
-				}
-			}
-			return nil, &toolSuspendSignal{
-				Kind:          firstSusp.Kind,
-				Call:          calls[firstSuspIdx],
-				Err:           firstSusp.Err,
-				Completed:     completed,
-				Remaining:     remaining,
-				OriginalOrder: order,
-			}, nil
-		}
-	} else {
-		for i, call := range calls {
-			if sq.hasInterrupt() {
-				for j := i; j < len(calls); j++ {
-					results[j] = ToolResult{
-						ToolCallID: calls[j].ID,
-						Name:       calls[j].Name,
-						Content:    "skipped: superseded by user steering message",
-					}
-				}
-				break
-			}
-			if err := ctx.Err(); err != nil {
-				results[i] = ToolResult{
-					ToolCallID: call.ID,
-					Name:       call.Name,
-					Content:    err.Error(),
-					IsError:    true,
-				}
-				errs[i] = err
-				continue
-			}
-			results[i], errs[i] = e.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
-			if errs[i] != nil {
 				var isusp *internalSuspend
-				if errors.As(errs[i], &isusp) {
-					completed := append([]ToolResult(nil), results[:i]...)
-					remaining := append([]ToolCall(nil), calls[i+1:]...)
-					return nil, &toolSuspendSignal{
-						Kind:          isusp.Kind,
-						Call:          call,
-						Err:           isusp.Err,
-						Completed:     completed,
-						Remaining:     remaining,
-						OriginalOrder: order,
-					}, nil
+				if errors.As(errs[pos], &isusp) {
+					if firstSuspIdx == -1 {
+						firstSuspIdx = pos
+						firstSusp = isusp
+					}
+				} else if firstFatalErr == nil {
+					firstFatalErr = errs[pos]
 				}
-				// Stop running remaining mutating tools after a fatal error (e.g. approver rejection error),
-				// but synthesize paired tool_result entries so session history remains valid.
-				for j := i + 1; j < len(calls); j++ {
+			}
+			if firstFatalErr != nil {
+				for j := end; j < len(calls); j++ {
 					results[j] = ToolResult{
 						ToolCallID: calls[j].ID,
 						Name:       calls[j].Name,
@@ -163,7 +113,79 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 				}
 				break
 			}
+			if firstSuspIdx >= 0 {
+				completed := make([]ToolResult, 0, i+(end-i)-1)
+				completed = append(completed, results[:i]...)
+				var remaining []ToolCall
+				for pos := i; pos < end; pos++ {
+					if pos == firstSuspIdx {
+						continue
+					}
+					if errs[pos] == nil {
+						completed = append(completed, results[pos])
+					} else {
+						remaining = append(remaining, calls[pos])
+					}
+				}
+				remaining = append(remaining, calls[end:]...)
+				return nil, &toolSuspendSignal{
+					Kind:          firstSusp.Kind,
+					Call:          calls[firstSuspIdx],
+					Err:           firstSusp.Err,
+					Completed:     completed,
+					Remaining:     remaining,
+					OriginalOrder: order,
+				}, nil
+			}
+			i = end
+			continue
 		}
+
+		// Sequential execution for a single read-only call or a mutating barrier call.
+		call := calls[i]
+		if err := ctx.Err(); err != nil {
+			results[i] = ToolResult{
+				ToolCallID: call.ID,
+				Name:       call.Name,
+				Content:    err.Error(),
+				IsError:    true,
+			}
+			errs[i] = err
+			if firstFatalErr == nil {
+				firstFatalErr = err
+			}
+			i++
+			continue
+		}
+		results[i], errs[i] = e.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
+		if errs[i] != nil {
+			var isusp *internalSuspend
+			if errors.As(errs[i], &isusp) {
+				completed := append([]ToolResult(nil), results[:i]...)
+				remaining := append([]ToolCall(nil), calls[i+1:]...)
+				return nil, &toolSuspendSignal{
+					Kind:          isusp.Kind,
+					Call:          call,
+					Err:           isusp.Err,
+					Completed:     completed,
+					Remaining:     remaining,
+					OriginalOrder: order,
+				}, nil
+			}
+			// Stop running remaining tools after a fatal error (e.g. approver error),
+			// synthesizing paired tool_result entries so session history stays valid.
+			firstFatalErr = errs[i]
+			for j := i + 1; j < len(calls); j++ {
+				results[j] = ToolResult{
+					ToolCallID: calls[j].ID,
+					Name:       calls[j].Name,
+					Content:    "skipped: earlier tool call aborted",
+					IsError:    true,
+				}
+			}
+			break
+		}
+		i++
 	}
 
 	blocks := make([]ContentBlock, len(results))
@@ -171,12 +193,24 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		r := results[i]
 		blocks[i] = ContentBlock{Type: BlockToolResult, ToolResult: &r}
 	}
-	for _, err := range errs {
-		if err != nil {
-			return blocks, nil, err
-		}
+	if firstFatalErr != nil {
+		return blocks, nil, firstFatalErr
 	}
 	return blocks, nil, nil
+}
+
+func isReadOnlyToolCall(ctx context.Context, toolMap map[string]Tool, call ToolCall) bool {
+	t, ok := toolMap[call.Name]
+	if !ok {
+		return false
+	}
+	if t.Spec().ReadOnly {
+		return true
+	}
+	if cls, ok := t.(ReadOnlyClassifier); ok {
+		return cls.IsReadOnlyCall(ctx, call)
+	}
+	return false
 }
 
 func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {

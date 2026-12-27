@@ -11,12 +11,15 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ Ephemeral Tail (not persisted)                                  │
-│   <system-reminder>  (Reminder + ContextSources)                │
+│   <system-reminder>  (TurnReminder / Reminder + StepReminder)   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 - **Static System Prompt (`SystemPrompt.StaticPrefix`)**: Invariant across turns so provider prefix caches stay hot.
-- **Dynamic Context (`<system-reminder>`)**: `RunInput.Reminder` and `WithContextSources` (memory/RAG/live state) are merged into a transient tail message on each request. It is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix.
+- **Dynamic Reminders (`<system-reminder>`)**:
+  - **Turn-wide (`RunInput.Reminder`, `WithTurnReminders`)**: Evaluated once per turn and reused across every step of that turn (ideal for memory/RAG recall or live tenant/ticket context).
+  - **Single-step transient (`WithStepReminders`)**: Evaluated before each individual model call and applies **only to that single step** (ideal for live status probes or mid-run notices).
+  - Both are merged into an ephemeral tail message that is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix. Use `Agent.Steer` when mid-run context should persist into conversation history.
 
 ---
 
@@ -27,8 +30,8 @@ Axle separates session-stable instructions from per-turn dynamic context to **ma
 | Order | `prompt.Sections` Field | Driven By | Content |
 | :--- | :--- | :--- | :--- |
 | 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`) |
-| 2 | `Discipline` | Registered workspace tools | `<workspace_discipline>` tailored to registered `read`/`edit`/`write`/`bash`/`ask_user` tools |
-| 3 | `Environment` | `WithCwd`, `WithExtraWritableDirs`, mode hint | `<environment>` declaring working directory, extra allowed dirs, and permission mode |
+| 2 | `Environment` | `WithCwd`, `WithExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories |
+| 3 | `Tools` | Registered tools & `WithMaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
 | 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
 | 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |
 
@@ -47,18 +50,24 @@ ag, _ := runtime.New(
 )
 ```
 
-### Pattern B: Dynamic Memory & Per-Turn Reminders
+### Pattern B: Dynamic Memory (Turn-Wide) & Transient Step Reminders
 
-Injects changing state at the request tail as `<system-reminder>` without mutating `StaticPrefix` or session history:
+Inject changing state at the request tail as `<system-reminder>` without mutating `StaticPrefix` or session history:
 
 ```go
 ag, _ := runtime.New(
     runtime.WithProvider(router),
-    runtime.WithContextSources(runtime.ContextSourceFunc(func(ctx context.Context, st runtime.ContextState) (string, error) {
+    // Evaluated once per turn; automatically active across every step of the turn:
+    runtime.WithTurnReminders(runtime.TurnReminderFunc(func(ctx context.Context, st runtime.TurnState) (string, error) {
         return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil
+    })),
+    // Evaluated before each model step; applies only to that single step:
+    runtime.WithStepReminders(runtime.StepReminderFunc(func(ctx context.Context, st runtime.StepState) (string, error) {
+        return "", nil
     })),
 )
 
+// Or pass a one-off turn-wide reminder directly at call time:
 _, err := ag.Run(ctx, runtime.RunInput{
     SessionID: sid,
     Blocks:    []runtime.ContentBlock{runtime.TextBlock("Review the current changes")},
@@ -83,7 +92,7 @@ runtime.WithProjectContext(runtime.ProjectContextFunc(func(ctx context.Context, 
 ```go
 runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
     sec := prompt.DefaultSections(s)
-    sec.Discipline = "" // Drop workspace tool discipline; keep all other sections
+    sec.Tools = "" // Drop <tools> concurrency note; keep all other sections
     return runtime.SystemPrompt{StaticPrefix: sec.Join()}, nil
 }))
 ```

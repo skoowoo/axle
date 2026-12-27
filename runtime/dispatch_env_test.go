@@ -1,0 +1,234 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type stepEventsProvider struct {
+	steps [][]ModelEvent
+	idx   int
+}
+
+func (p *stepEventsProvider) ID() string { return "mock" }
+
+func (p *stepEventsProvider) ListModels(context.Context) ([]ModelInfo, error) { return nil, nil }
+
+func (p *stepEventsProvider) Stream(_ context.Context, _ ModelRequest) (ModelStream, error) {
+	var evs []ModelEvent
+	if p.idx < len(p.steps) {
+		evs = p.steps[p.idx]
+	}
+	p.idx++
+	return &stepEventsStream{evs: evs}, nil
+}
+
+type stepEventsStream struct {
+	evs []ModelEvent
+	pos int
+}
+
+func (s *stepEventsStream) Next() (ModelEvent, error) {
+	if s.pos >= len(s.evs) {
+		return ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.pos]
+	s.pos++
+	return ev, nil
+}
+
+func (s *stepEventsStream) Close() error { return nil }
+
+type dynamicClassifierTool struct {
+	name      string
+	execFn    func(ctx context.Context, call ToolCall) (ToolResult, error)
+	isROCheck func(call ToolCall) bool
+}
+
+func (d *dynamicClassifierTool) Spec() ToolSpec {
+	return ToolSpec{Name: d.name, Description: "dynamic test tool", ReadOnly: false}
+}
+
+func (d *dynamicClassifierTool) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
+	return d.execFn(ctx, call)
+}
+
+func (d *dynamicClassifierTool) IsReadOnlyCall(_ context.Context, call ToolCall) bool {
+	if d.isROCheck == nil {
+		return false
+	}
+	return d.isROCheck(call)
+}
+
+func TestDispatchToolsWaveConcurrencyAndDynamicReadOnlyClassifier(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		timeline []string
+		wave1Hit atomic.Int32
+		wave2Hit atomic.Int32
+		wave1Go  = make(chan struct{})
+		wave2Go  = make(chan struct{})
+	)
+	record := func(ev string) {
+		mu.Lock()
+		timeline = append(timeline, ev)
+		mu.Unlock()
+	}
+
+	dynTool := &dynamicClassifierTool{
+		name: "shell",
+		isROCheck: func(call ToolCall) bool {
+			return strings.Contains(string(call.Input), `"ro":true`)
+		},
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			var in struct {
+				ID   string `json:"id"`
+				Wave int    `json:"wave"`
+				RO   bool   `json:"ro"`
+			}
+			_ = json.Unmarshal(call.Input, &in)
+			if in.RO && in.Wave == 1 {
+				if wave1Hit.Add(1) == 2 {
+					close(wave1Go)
+				}
+				select {
+				case <-wave1Go:
+				case <-time.After(2 * time.Second):
+					return ToolResult{ToolCallID: call.ID, Name: "shell", Content: "wave1 did not run concurrently", IsError: true}, nil
+				}
+			}
+			if in.RO && in.Wave == 2 {
+				if wave2Hit.Add(1) == 2 {
+					close(wave2Go)
+				}
+				select {
+				case <-wave2Go:
+				case <-time.After(2 * time.Second):
+					return ToolResult{ToolCallID: call.ID, Name: "shell", Content: "wave2 did not run concurrently", IsError: true}, nil
+				}
+			}
+			record(in.ID)
+			return ToolResult{ToolCallID: call.ID, Name: "shell", Content: "ok:" + in.ID}, nil
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "c1", Name: "shell", Input: json.RawMessage(`{"id":"r1","wave":1,"ro":true}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "c2", Name: "shell", Input: json.RawMessage(`{"id":"r2","wave":1,"ro":true}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "c3", Name: "shell", Input: json.RawMessage(`{"id":"w1","wave":0,"ro":false}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "c4", Name: "shell", Input: json.RawMessage(`{"id":"r3","wave":2,"ro":true}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "c5", Name: "shell", Input: json.RawMessage(`{"id":"r4","wave":2,"ro":true}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "all done"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(dynTool),
+		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+			return PermissionDecision{Action: PermissionAllow}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), RunInput{
+		Blocks: []ContentBlock{TextBlock("go")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Message.Text() != "all done" {
+		t.Fatalf("unexpected final text: %q", res.Message.Text())
+	}
+
+	// Verify wave 1 finished before write barrier w1, and w1 finished before wave 2.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(timeline) != 5 || timeline[2] != "w1" {
+		t.Fatalf("expected w1 strictly between wave1 and wave2, got timeline=%v", timeline)
+	}
+}
+
+func TestLoopDoomLoopWarningReminder(t *testing.T) {
+	failTool := &dynamicClassifierTool{
+		name: "flaky",
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			return ToolResult{ToolCallID: call.ID, Name: "flaky", Content: "boom", IsError: true}, nil
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "f1", Name: "flaky", Input: json.RawMessage(`{"x":1}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "f2", Name: "flaky", Input: json.RawMessage(`{"x":1}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "changed approach"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var capturedReqs []ModelRequest
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(failTool),
+		WithDoomLoopLimit(3),
+		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+			return PermissionDecision{Action: PermissionAllow}, nil
+		})),
+		WithModelInterceptors(func(next StreamFunc) StreamFunc {
+			return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+				capturedReqs = append(capturedReqs, req)
+				return next(ctx, req)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), RunInput{
+		Blocks: []ContentBlock{TextBlock("try")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.StopReason != StopEndTurn {
+		t.Fatalf("expected StopEndTurn, got %s", res.StopReason)
+	}
+	if len(capturedReqs) != 3 {
+		t.Fatalf("expected 3 model calls, got %d", len(capturedReqs))
+	}
+
+	// Step 3 request should carry the doom-loop warning after 2 identical failures (limit 3).
+	lastMsg := capturedReqs[2].Messages[len(capturedReqs[2].Messages)-1]
+	if !strings.Contains(lastMsg.Text(), "Failure repetition notice: the exact same failing tool call has failed 2 consecutive times") {
+		t.Fatalf("step 3 reminder missing doom-loop warning:\n%s", lastMsg.Text())
+	}
+	if got := doomLoopWarningReminder(1, 3); got != "" {
+		t.Fatalf("expected no doom-loop warning at 1/3, got %q", got)
+	}
+}

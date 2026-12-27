@@ -21,6 +21,7 @@ type (
 	Config          = runtime.Config
 	EnvConfig       = runtime.EnvConfig
 	SandboxConfig   = runtime.SandboxConfig
+	EnvironmentInfo = runtime.EnvironmentInfo
 	Result          = runtime.Result
 	Approver        = runtime.Approver
 	ApproverFunc    = runtime.ApproverFunc
@@ -102,6 +103,9 @@ func Explain(eng PolicyEngine, script, cwd string) Explanation {
 	return policy.Explain(eng, script, cwd)
 }
 func FormatExplanation(exp Explanation) string { return policy.FormatExplanation(exp) }
+func IsReadOnlyScript(eng PolicyEngine, script, cwd string) bool {
+	return policy.IsReadOnlyScript(eng, script, cwd)
+}
 
 // --- Sandbox ---
 

@@ -43,7 +43,7 @@ type ReadTool struct {
 func (t *ReadTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "read",
-		Description: "Read a text file with optional 1-based line offset and limit. Always use this instead of bash cat/head/tail/sed.",
+		Description: "Read a text file with 1-based line numbers (default 500 lines; paginate with offset/limit) or an image file up to 5 MiB. Read-only.",
 		ReadOnly:    true,
 		InputSchema: json.RawMessage(`{
 			"type": "object",
@@ -209,7 +209,7 @@ type EditTool struct {
 func (t *EditTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "edit",
-		Description: "Perform targeted text replacements in an existing file. Each old_text must uniquely match. Batch all changes to the same file (including imports) in one call via edits.",
+		Description: "Perform targeted text replacements in an existing file. Each old_text must uniquely match. Batch all changes to the same file via edits.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -355,9 +355,17 @@ type BashTool struct {
 }
 
 func (t *BashTool) Spec() runtime.ToolSpec {
+	desc := "Execute shell commands in the workspace (searching, git, builds, tests, scripts). Shell state (working directory, variables, functions, and '&' background jobs) persists across calls."
+	if t != nil && t.Exec != nil {
+		if d, ok := t.Exec.(workspace.ExecToolDescriber); ok {
+			if custom := strings.TrimSpace(d.ToolDescription()); custom != "" {
+				desc = custom
+			}
+		}
+	}
 	return runtime.ToolSpec{
 		Name:        "bash",
-		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Shell state (working directory, exported env vars, and '&' background jobs managed via jobs/wait/kill) persists across calls — use subshells (cd dir && ...) or inline VAR=1 cmd for temporary overrides. Use read for reading files and edit/write for modifying files.",
+		Description: desc,
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -367,6 +375,25 @@ func (t *BashTool) Spec() runtime.ToolSpec {
 			"required": ["command"]
 		}`),
 	}
+}
+
+// IsReadOnlyCall implements runtime.ReadOnlyClassifier by delegating static
+// read-only analysis to the backing workspace.Exec (e.g. agsh).
+func (t *BashTool) IsReadOnlyCall(_ context.Context, call runtime.ToolCall) bool {
+	if t == nil || t.Exec == nil {
+		return false
+	}
+	cls, ok := t.Exec.(workspace.ExecReadOnlyClassifier)
+	if !ok {
+		return false
+	}
+	var in struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(call.Input, &in); err != nil {
+		return false
+	}
+	return cls.IsReadOnlyCommand(in.Command)
 }
 
 func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
@@ -384,7 +411,7 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
 	})
-	if err != nil {
+	if err != nil && !res.TimedOut && res.Stdout == "" && res.Stderr == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: err.Error(), IsError: true}, nil
 	}
 	var sb strings.Builder
@@ -398,8 +425,31 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		sb.WriteString("[stderr]\n")
 		sb.WriteString(res.Stderr)
 	}
-	if sb.Len() == 0 {
+
+	var meta []string
+	if res.TimedOut {
+		if res.Timeout > 0 {
+			meta = append(meta, fmt.Sprintf("timed out after %s", formatExecDuration(res.Timeout)))
+		} else {
+			meta = append(meta, "timed out")
+		}
+	} else if err != nil {
+		meta = append(meta, err.Error())
+	}
+	if res.ExitCode != 0 {
+		meta = append(meta, fmt.Sprintf("exit: %d", res.ExitCode))
+	}
+
+	if sb.Len() == 0 && len(meta) == 0 {
 		fmt.Fprintf(&sb, "(exit code %d)", res.ExitCode)
+	}
+	if len(meta) > 0 {
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+		sb.WriteByte('[')
+		sb.WriteString(strings.Join(meta, " | "))
+		sb.WriteByte(']')
 	}
 	if res.Cwd != "" {
 		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
@@ -411,6 +461,16 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		ToolCallID: call.ID,
 		Name:       "bash",
 		Content:    sb.String(),
-		IsError:    res.ExitCode != 0,
+		IsError:    err != nil || res.ExitCode != 0 || res.TimedOut,
 	}, nil
+}
+
+func formatExecDuration(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+	return d.String()
 }

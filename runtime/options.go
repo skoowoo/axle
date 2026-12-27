@@ -39,14 +39,6 @@ func WithExtraWritableDirs(dirs ...string) Option {
 	return func(a *Agent) { a.extraWritableDirs = append([]string(nil), dirs...) }
 }
 
-// WithPermissionModeHint annotates the prompt's <environment> section with a human-readable
-// permission mode hint (e.g. "readonly", "ask", "agsh", "bypass") so the model respects
-// execution boundaries up front. It does NOT enforce permissions; configure enforcement via
-// WithPermissionPolicy.
-func WithPermissionModeHint(mode string) Option {
-	return func(a *Agent) { a.permissionModeHint = mode }
-}
-
 // WithInstructions sets the static identity/business instructions in StaticPrefix
 // (replaces DefaultBaseInstructions). Pass an empty string to omit this section.
 func WithInstructions(s string) Option {
@@ -244,14 +236,28 @@ func WithEventSinks(sinks ...EventSink) Option {
 	}
 }
 
-// WithContextSources registers dynamic context/memory sources whose output is attached
-// as an ephemeral <system-reminder> at the tail of each model request without invalidating
-// StaticPrefix or prior conversation history prompt caches.
-func WithContextSources(sources ...ContextSource) Option {
+// WithTurnReminders registers per-turn ephemeral reminder providers invoked once
+// at the start of each turn (Agent.Run). Their output is attached as an ephemeral
+// <system-reminder> at the tail of every step in that turn without invalidating
+// StaticPrefix or persisted history prompt caches.
+func WithTurnReminders(reminders ...TurnReminder) Option {
 	return func(a *Agent) {
-		for _, cs := range sources {
-			if cs != nil {
-				a.contextSources = append(a.contextSources, cs)
+		for _, r := range reminders {
+			if r != nil {
+				a.turnReminders = append(a.turnReminders, r)
+			}
+		}
+	}
+}
+
+// WithStepReminders registers transient single-step reminder providers invoked
+// before each individual model call. Their output applies only to that single step
+// and is not automatically carried over to subsequent steps.
+func WithStepReminders(reminders ...StepReminder) Option {
+	return func(a *Agent) {
+		for _, r := range reminders {
+			if r != nil {
+				a.stepReminders = append(a.stepReminders, r)
 			}
 		}
 	}

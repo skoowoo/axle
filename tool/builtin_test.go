@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/workspace"
@@ -130,5 +131,98 @@ func TestEditPreservesFileModeAndRejectsEmptyOldText(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o755 {
 		t.Fatalf("expected mode 0755 preserved after edit, got %04o", got)
+	}
+}
+
+type mockRichExec struct {
+	res      workspace.ExecResult
+	err      error
+	toolDesc string
+	roCmds   map[string]bool
+}
+
+func (m *mockRichExec) Run(_ context.Context, _ workspace.ExecRequest) (workspace.ExecResult, error) {
+	return m.res, m.err
+}
+
+func (m *mockRichExec) ToolDescription() string { return m.toolDesc }
+
+func (m *mockRichExec) IsReadOnlyCommand(cmd string) bool { return m.roCmds[cmd] }
+
+func TestBashToolMetadataTimeoutAndOptionalInterfaces(t *testing.T) {
+	exec := &mockRichExec{
+		toolDesc: "Execute shell commands in the workspace via agsh (POSIX/Bash subset).",
+		roCmds:   map[string]bool{"git status": true},
+		res: workspace.ExecResult{
+			Stdout:   "partial output line\n",
+			Stderr:   "still working...\n",
+			ExitCode: 124,
+			TimedOut: true,
+			Timeout:  2 * time.Second,
+		},
+		err: context.DeadlineExceeded,
+	}
+	bt := &BashTool{Exec: exec}
+
+	// BashTool.Spec().Description embeds agsh's tool description; ReadOnlyClassifier delegates to Exec.
+	if got := bt.Spec().Description; !strings.Contains(got, "agsh") {
+		t.Fatalf("unexpected BashTool Description: %q", got)
+	}
+	if !bt.IsReadOnlyCall(context.Background(), runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"git status"}`)}) {
+		t.Fatalf("expected git status classified read-only")
+	}
+	if bt.IsReadOnlyCall(context.Background(), runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm foo"}`)}) {
+		t.Fatalf("expected rm foo NOT classified read-only")
+	}
+
+	// Timeout preserves partial stdout/stderr and appends concise timeout + exit footer.
+	res, err := bt.Execute(context.Background(), runtime.ToolCall{
+		ID:    "b1",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"sleep 10"}`),
+	})
+	if err != nil {
+		t.Fatalf("Execute returned err: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected IsError=true on timeout")
+	}
+	for _, want := range []string{
+		"partial output line",
+		"still working...",
+		"[timed out after 2s | exit: 124]",
+	} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("timeout output missing %q:\n%s", want, res.Content)
+		}
+	}
+
+	// Non-zero exit surfaces exact exit code alongside stderr.
+	exec.err = nil
+	exec.res = workspace.ExecResult{
+		Stderr:   "command failed\n",
+		ExitCode: 137,
+	}
+	res2, err := bt.Execute(context.Background(), runtime.ToolCall{
+		ID:    "b2",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"bad"}`),
+	})
+	if err != nil || !res2.IsError {
+		t.Fatalf("expected error result, got res=%+v err=%v", res2, err)
+	}
+	if !strings.Contains(res2.Content, "[exit: 137]") {
+		t.Fatalf("failure output missing [exit: 137]:\n%s", res2.Content)
+	}
+
+	// Fast, clean exit-0 output stays uncluttered.
+	exec.res = workspace.ExecResult{Stdout: "ok\n", ExitCode: 0}
+	res3, err := bt.Execute(context.Background(), runtime.ToolCall{
+		ID:    "b3",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"echo ok"}`),
+	})
+	if err != nil || res3.IsError || res3.Content != "ok\n" {
+		t.Fatalf("expected clean stdout on fast success, got res=%+v err=%v", res3, err)
 	}
 }

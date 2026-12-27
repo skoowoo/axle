@@ -435,8 +435,8 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	if _, err := h.RunText(context.Background(), "", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(prov.last.System.StaticPrefix, "<environment>") || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
-		t.Fatalf("DisableWorkspace without Cwd should not inject environment or discipline:\n%s", prov.last.System.StaticPrefix)
+	if strings.Contains(prov.last.System.StaticPrefix, "<environment>") || strings.Contains(prov.last.System.StaticPrefix, "<tools>") {
+		t.Fatalf("DisableWorkspace without Cwd should not inject environment or tools:\n%s", prov.last.System.StaticPrefix)
 	}
 
 	// Explicitly passing Cwd still injects <environment> even when workspace tools are disabled.
@@ -456,7 +456,7 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	if _, err := h2.RunText(context.Background(), "", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prov.last.System.StaticPrefix, customCwd) || strings.Contains(prov.last.System.StaticPrefix, "<workspace_discipline>") {
+	if !strings.Contains(prov.last.System.StaticPrefix, customCwd) || strings.Contains(prov.last.System.StaticPrefix, "<tools>") {
 		t.Fatalf("explicit Cwd with DisableWorkspace should inject only environment:\n%s", prov.last.System.StaticPrefix)
 	}
 }
@@ -1531,5 +1531,125 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 	// Harness.Close must stop the surviving background job cleanly.
 	if err := h.Close(); err != nil {
 		t.Fatalf("Harness.Close: %v", err)
+	}
+}
+
+func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *testing.T) {
+	ws := t.TempDir()
+	refDir := t.TempDir()
+
+	var capturedPrefix string
+	var bashDesc string
+	var spilledPath string
+	var readArtifactResult string
+	step := 0
+	prov := &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
+		step++
+		if step == 1 {
+			capturedPrefix = req.System.StaticPrefix
+			for _, ts := range req.Tools {
+				if ts.Name == "bash" {
+					bashDesc = ts.Description
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "b1",
+					Name:  "bash",
+					Input: mustJSON(t, map[string]any{"command": `i=0; while [ $i -lt 60 ]; do echo "row-$i-payload-0123456789abcdef"; i=$((i+1)); done`}),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		if step == 2 {
+			// Extract the spilled artifact path from the bash tool result and inspect it with read.
+			for _, tr := range lastToolResults(req) {
+				const prefix = "full output saved to "
+				if idx := strings.Index(tr, prefix); idx >= 0 {
+					rest := tr[idx+len(prefix):]
+					if end := strings.IndexByte(rest, ']'); end > 0 {
+						spilledPath = strings.TrimSpace(rest[:end])
+					}
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "r1",
+					Name:  "read",
+					Input: mustJSON(t, map[string]any{"path": spilledPath, "offset": 30, "limit": 5}),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "inspected"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	h, err := Open(context.Background(), Config{
+		Provider:       prov,
+		Cwd:            ws,
+		PermissionMode: ModeStandard,
+		Workspace: &WorkspaceConfig{
+			ReadOnlyDirs: []string{refDir},
+			Shell: &workspace.AgshConfig{
+				OutputLimit: 256,
+			},
+		},
+		AgentOptions: []AgentOption{
+			WithMaxToolConcurrency(10),
+		},
+		Sink: EventSinkFunc(func(ev Event) {
+			if ev.Type == EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "r1" {
+				readArtifactResult = ev.ToolResult.Content
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	res, err := h.RunText(context.Background(), "env-test", "inspect output")
+	if err != nil || res.StopReason != StopEndTurn {
+		t.Fatalf("RunText failed: res=%+v err=%v", res, err)
+	}
+
+	// <environment> stays minimal: host + cwd only; no read-only dirs, no permission mode, no context window, no shell dump.
+	for _, want := range []string{
+		"<environment>",
+		"Host:",
+		"Working directory: " + ws,
+		"<tools>",
+		"up to 10 consecutive read-only tool calls (including pure read-only bash commands)",
+	} {
+		if !strings.Contains(capturedPrefix, want) {
+			t.Fatalf("StaticPrefix missing %q:\n%s", want, capturedPrefix)
+		}
+	}
+	for _, unwanted := range []string{
+		"Additional read-only directories:",
+		"Permission mode:",
+		"context window",
+		"<workspace_discipline>",
+		"Shell (bash):",
+	} {
+		if strings.Contains(capturedPrefix, unwanted) {
+			t.Fatalf("StaticPrefix should not contain %q:\n%s", unwanted, capturedPrefix)
+		}
+	}
+
+	// agsh contract lives directly on Tools -> bash Description.
+	for _, want := range []string{"agsh", "POSIX/Bash subset", "virtual job ID", "overflow spills to readable file"} {
+		if !strings.Contains(bashDesc, want) {
+			t.Fatalf("bash tool description missing %q:\n%s", want, bashDesc)
+		}
+	}
+	if spilledPath == "" {
+		t.Fatalf("expected bash output to spill to an artifact path")
+	}
+	if !strings.Contains(readArtifactResult, "30: row-29-payload-0123456789abcdef") {
+		t.Fatalf("expected read tool to read spilled artifact cleanly, got:\n%s", readArtifactResult)
 	}
 }

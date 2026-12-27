@@ -12,7 +12,7 @@ Guidelines for AI coding agents and human contributors working in the `axle` rep
 
 - **Simple and reliable, never over-engineered**: Prefer subtraction over addition. Reject speculative abstractions, parallel engines doing the same job, and unnecessary config knobs.
 - **Clean encapsulation, zero redundancy**: Keep one single source of truth per concern. Remove duplicate implementations, dead APIs, and stale wrappers promptly.
-- **Pluggable by design**: Extend behavior through small, composable `runtime` interfaces (`Provider`, `Tool`/`ToolSource`, `SessionStore`, `PromptComposer`, `ContextSource`, `PermissionPolicy`, `Approver`, `Compactor`, `CompactTrigger`, `StopCondition`, `EventSink`, `ModelInterceptor`, `ToolInterceptor`).
+- **Pluggable by design**: Extend behavior through small, composable `runtime` interfaces (`Provider`, `Tool`/`ToolSource`, `SessionStore`, `PromptComposer`, `TurnReminder`, `StepReminder`, `PermissionPolicy`, `Approver`, `Compactor`, `CompactTrigger`, `StopCondition`, `EventSink`, `ModelInterceptor`, `ToolInterceptor`).
 - **Keep files focused**: Split overly large monolithic files by responsibility rather than letting single files grow past readability.
 
 ## 3. Layered Architecture & Hard Boundaries
@@ -39,7 +39,7 @@ Follow these hard architectural invariants:
 - **`runtime/` purity**: `runtime` is a pure orchestration kernel. It must **never** import `os`, `path/filepath`, or any other internal Axle package.
 - **Permissions (`permission/`)**: Keep `permission` as a thin adapter (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`, `FileConfig`, `ApplyModeToEngine`, `NewAgshPolicy`, `NewModePolicy`, `DenyOnAsk`). Do not re-introduce parallel rule engines; file/command rules belong in `agsh.FileConfig`, custom tool/MCP rules belong in `runtime.PermissionPolicyFunc`, and approval interaction belongs in `runtime.Approver`.
 - **Sessions (`session/`)**: Strictly monotonic append-only linear JSONL logs with content-addressed `blobs/<sha256>` and self-healing `index.json` (protected by `.index.lock`). Do not add non-linear session rewind; use `Fork` for branching.
-- **Prompt caching (`prompt/`)**: Keep `SystemPrompt.StaticPrefix` byte-stable across turns and steps. Attach per-turn or per-step dynamic context (`ContextSource`, `Reminder`) as ephemeral tail `<system-reminder>` messages.
+- **Prompt caching (`prompt/`)**: Keep `SystemPrompt.StaticPrefix` byte-stable across turns and steps. Attach per-turn (`RunInput.Reminder`, `TurnReminder`) or single-step transient (`StepReminder`) dynamic context as ephemeral tail `<system-reminder>` messages.
 - **Sub-agents (`runtime/subagent.go`, `tool/subagent.go`, `axle.go`)**: Positioned for autonomous, low-harm, isolated work — always zero-approval (no `Approver`, no `ask_user`, no `Suspend`), structurally forbidden from nesting, isolated in per-invocation ephemeral temporary workspaces, with automatic usage/budget rollup and `EventSubAgent` forwarding.
 - **Workspace defaults (`axle.go`)**: When `Cwd` is empty and workspace is not disabled, `axle.Open` creates an isolated ephemeral temp workspace cleaned up on `Close()`. Never mount `$HOME` implicitly.
 

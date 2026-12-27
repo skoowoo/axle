@@ -59,9 +59,12 @@ type (
 	SessionStore       = runtime.SessionStore
 	SkillSource        = runtime.SkillSource
 	SkillMeta          = runtime.SkillMeta
-	ContextSource      = runtime.ContextSource
-	ContextSourceFunc  = runtime.ContextSourceFunc
-	ContextState       = runtime.ContextState
+	TurnReminder       = runtime.TurnReminder
+	TurnReminderFunc   = runtime.TurnReminderFunc
+	TurnState          = runtime.TurnState
+	StepReminder       = runtime.StepReminder
+	StepReminderFunc   = runtime.StepReminderFunc
+	StepState          = runtime.StepState
 	StopCondition      = runtime.StopCondition
 	StopConditionFunc  = runtime.StopConditionFunc
 	StopState          = runtime.StopState
@@ -230,13 +233,14 @@ func ClassifyError(err error) (ErrorKind, bool) { return runtime.ClassifyError(e
 
 // Tool definitions and typed constructors.
 type (
-	Tool             = runtime.Tool
-	ToolSpec         = runtime.ToolSpec
-	ToolCall         = runtime.ToolCall
-	ToolResult       = runtime.ToolResult
-	ToolSource       = runtime.ToolSource
-	FuncToolOption   = tool.FuncToolOption
-	QuestionPrompter = tool.QuestionPrompter
+	Tool               = runtime.Tool
+	ToolSpec           = runtime.ToolSpec
+	ToolCall           = runtime.ToolCall
+	ToolResult         = runtime.ToolResult
+	ToolSource         = runtime.ToolSource
+	ReadOnlyClassifier = runtime.ReadOnlyClassifier
+	FuncToolOption     = tool.FuncToolOption
+	QuestionPrompter   = tool.QuestionPrompter
 )
 
 func NewFuncTool[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...FuncToolOption) Tool {
@@ -278,10 +282,14 @@ func DenyOnAsk(base PermissionPolicy) PermissionPolicy { return permission.DenyO
 // Common AgentOptions forwarded for Config.AgentOptions.
 func WithMaxSteps(n int) AgentOption              { return runtime.WithMaxSteps(n) }
 func WithMaxTotalTokens(limit int) AgentOption    { return runtime.WithMaxTotalTokens(limit) }
+func WithMaxToolConcurrency(n int) AgentOption    { return runtime.WithMaxToolConcurrency(n) }
 func WithDoomLoopLimit(n int) AgentOption         { return runtime.WithDoomLoopLimit(n) }
 func WithToolTimeout(d time.Duration) AgentOption { return runtime.WithToolTimeout(d) }
-func WithContextSources(src ...ContextSource) AgentOption {
-	return runtime.WithContextSources(src...)
+func WithTurnReminders(r ...TurnReminder) AgentOption {
+	return runtime.WithTurnReminders(r...)
+}
+func WithStepReminders(r ...StepReminder) AgentOption {
+	return runtime.WithStepReminders(r...)
 }
 func WithStopConditions(conds ...StopCondition) AgentOption {
 	return runtime.WithStopConditions(conds...)
@@ -339,8 +347,8 @@ type Config struct {
 	Sink             EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
-	// any low-level AgentOption (e.g. WithContextSources, WithCompactor, WithStopConditions,
-	// WithToolInterceptors) without abandoning axle.Open.
+	// any low-level AgentOption (e.g. WithTurnReminders, WithStepReminders, WithCompactor,
+	// WithStopConditions, WithToolInterceptors) without abandoning axle.Open.
 	AgentOptions []AgentOption
 }
 
@@ -437,9 +445,9 @@ func (h *Harness) Resume(ctx context.Context, in ResumeInput) (*RunResult, error
 }
 
 // SetPermissionMode updates the active restriction level (readonly / supervised /
-// standard / permissive) across both the Agent's PermissionPolicy/prompt hint
-// and the backing agsh engine + OS sandbox network posture (preserving custom
-// rules, session approvals, and PathGuard boundaries).
+// standard / permissive) across both the Agent's PermissionPolicy and the backing
+// agsh engine + OS sandbox network posture (preserving custom rules, session
+// approvals, and PathGuard boundaries).
 func (h *Harness) SetPermissionMode(mode PermissionMode) error {
 	if h == nil || h.Agent == nil {
 		return nil
@@ -454,7 +462,6 @@ func (h *Harness) SetPermissionMode(mode PermissionMode) error {
 				return err
 			}
 			h.Agent.SetPermissionPolicy(permission.NewAgshPolicy(h.agsh.Policy(), h.cwd))
-			h.Agent.SetPermissionModeHint(string(parsed))
 			return nil
 		}
 		if parsed == permission.ModeReadOnly {
@@ -464,7 +471,6 @@ func (h *Harness) SetPermissionMode(mode PermissionMode) error {
 		}
 	}
 	h.Agent.SetPermissionPolicy(permission.NewModePolicy(parsed))
-	h.Agent.SetPermissionModeHint(string(parsed))
 	return nil
 }
 
@@ -617,12 +623,13 @@ func Open(ctx context.Context, cfg Config, openOpts ...Option) (*Harness, error)
 	}
 
 	rwDirs := append([]string(nil), ws.ExtraWritableDirs...)
+	var roDirs []string
 	var tools []runtime.Tool
 	var closeShell func() error
 	var agExecRef *workspace.AgshExec
 
 	if !cfg.DisableWorkspace {
-		roDirs := append([]string(nil), ws.ReadOnlyDirs...)
+		roDirs = append([]string(nil), ws.ReadOnlyDirs...)
 		for _, src := range skills {
 			roDirs = append(roDirs, skillDirsFromSource(ctx, src)...)
 		}
@@ -645,6 +652,9 @@ func Open(ctx context.Context, cfg Config, openOpts ...Option) (*Harness, error)
 			localFS := workspace.NewLocalFS(cwd, rwDirs...)
 			if len(roDirs) > 0 {
 				localFS.WithReadOnlyDirs(roDirs...)
+			}
+			if agExecRef != nil && agExecRef.ArtifactDir() != "" {
+				localFS.WithReadOnlyDirs(agExecRef.ArtifactDir())
 			}
 			// Bind LocalFS to the same agsh.PathGuard so path rules apply identically to file tools and bash.
 			if agExecRef != nil && agExecRef.PathGuard() != nil {
@@ -706,20 +716,12 @@ func Open(ctx context.Context, cfg Config, openOpts ...Option) (*Harness, error)
 		}
 	}
 
-	hasTools := len(tools) > 0 || len(skills) > 0 || len(openCtx.toolSources) > 0
 	if cfg.PermissionPolicy != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(cfg.PermissionPolicy))
-		if cfg.PermissionMode != "" && hasTools {
-			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
-		}
 	} else if delegateShellToAgsh && agExecRef != nil {
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewAgshPolicy(agExecRef.Policy(), cwd)))
-		opts = append(opts, runtime.WithPermissionModeHint(workspace.DescribeAgshMode(agExecRef.PolicyMode(), effectiveShellFC)))
 	} else {
 		opts = append(opts, runtime.WithPermissionPolicy(permission.NewModePolicy(effectiveLevel)))
-		if hasTools {
-			opts = append(opts, runtime.WithPermissionModeHint(string(effectiveLevel)))
-		}
 	}
 
 	if len(skills) > 0 {
@@ -1171,7 +1173,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 	var copiedNames []string
 	var seededNames []string
 	var policy runtime.PermissionPolicy
-	permHint := "subagent-autonomous"
 
 	if !t.cfg.DisableWorkspace {
 		dir, err := os.MkdirTemp("", "axle-sub-*")
@@ -1219,6 +1220,9 @@ func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 		if len(effectiveRO) > 0 {
 			localFS.WithReadOnlyDirs(effectiveRO...)
 		}
+		if agExec.ArtifactDir() != "" {
+			localFS.WithReadOnlyDirs(agExec.ArtifactDir())
+		}
 		if pathGuard != nil {
 			localFS.WithPathGuard(pathGuard)
 		}
@@ -1259,7 +1263,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(tools...),
 		runtime.WithPermissionPolicy(policy),
-		runtime.WithPermissionModeHint(permHint),
 		runtime.WithMaxSteps(maxSteps),
 		runtime.WithSessionStore(session.NewMemoryStore()),
 	}

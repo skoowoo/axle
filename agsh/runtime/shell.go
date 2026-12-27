@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,30 +66,33 @@ func (sw *swapWriter) Write(p []byte) (int, error) {
 // exported/shell variables, and functions, while capturing each run's output
 // and audit events independently.
 type Shell struct {
-	mu sync.Mutex
+	mu         sync.RWMutex
+	subshellMu sync.Mutex
 
 	sessionID string
 	runSeq    atomic.Uint64
 
-	runner    *interp.Runner
-	stdin     io.Reader
-	stdinPr   *os.File
-	jobsCtx   context.Context
-	stopJobs  context.CancelFunc
-	hasBgJobs atomic.Bool
+	runner     *interp.Runner
+	stdin      io.Reader
+	stdinPr    *os.File
+	jobsCtx    context.Context
+	stopJobs   context.CancelFunc
+	hasBgJobs  atomic.Bool
+	hasAliases atomic.Bool
 
-	policy         policy.Engine
-	pathGuard      *policy.PathGuard
-	approver       Approver
-	batchApproval  bool
-	sandbox        sandbox.Sandbox
-	sandboxName    string
-	networkMode    atomic.Uint32
-	denyTempWrite  bool
-	denyCacheWrite bool
-	envFilter      *sandbox.EnvFilter
-	builtins       *builtin.Registry
-	audit          audit.Sink
+	policy            policy.Engine
+	pathGuard         *policy.PathGuard
+	approver          Approver
+	batchApproval     bool
+	sandbox           sandbox.Sandbox
+	sandboxName       string
+	networkMode       atomic.Uint32
+	denyTempWrite     bool
+	denyCacheWrite    bool
+	scrubSensitiveEnv bool
+	envFilter         *sandbox.EnvFilter
+	builtins          *builtin.Registry
+	audit             audit.Sink
 
 	outCfg       output.BudgetConfig
 	streamStdout io.Writer
@@ -179,26 +183,27 @@ func New(cfg Config) (*Shell, error) {
 	jobsCtx, stopJobs := context.WithCancel(context.Background())
 
 	s := &Shell{
-		sessionID:      cfg.SessionID,
-		stdin:          stdin,
-		stdinPr:        stdinPr,
-		jobsCtx:        jobsCtx,
-		stopJobs:       stopJobs,
-		policy:         pol,
-		pathGuard:      pg,
-		approver:       approver,
-		batchApproval:  cfg.BatchApproval,
-		sandbox:        sb,
-		sandboxName:    sbName,
-		denyTempWrite:  cfg.Sandbox.DenyTempWrite,
-		denyCacheWrite: cfg.Sandbox.DenyCacheWrite,
-		envFilter:      egressFilter,
-		builtins:       cfg.Builtins,
-		audit:          aud,
-		outCfg:         cfg.Output,
-		streamStdout:   cfg.StreamStdout,
-		streamStderr:   cfg.StreamStderr,
-		timeout:        cfg.Timeout,
+		sessionID:         cfg.SessionID,
+		stdin:             stdin,
+		stdinPr:           stdinPr,
+		jobsCtx:           jobsCtx,
+		stopJobs:          stopJobs,
+		policy:            pol,
+		pathGuard:         pg,
+		approver:          approver,
+		batchApproval:     cfg.BatchApproval,
+		sandbox:           sb,
+		sandboxName:       sbName,
+		denyTempWrite:     cfg.Sandbox.DenyTempWrite,
+		denyCacheWrite:    cfg.Sandbox.DenyCacheWrite,
+		scrubSensitiveEnv: cfg.Env.DenySensitive,
+		envFilter:         egressFilter,
+		builtins:          cfg.Builtins,
+		audit:             aud,
+		outCfg:            cfg.Output,
+		streamStdout:      cfg.StreamStdout,
+		streamStderr:      cfg.StreamStderr,
+		timeout:           cfg.Timeout,
 	}
 	s.networkMode.Store(uint32(cfg.Sandbox.Network))
 
@@ -228,28 +233,66 @@ func New(cfg Config) (*Shell, error) {
 	return s, nil
 }
 
+// IsReadOnlyScript reports whether script is pure read-only under the shell's
+// current policy and state (no writes, redirections, background jobs, or shell
+// state mutations) and can execute concurrently with other read-only scripts.
+func (s *Shell) IsReadOnlyScript(script string) bool {
+	if strings.TrimSpace(script) == "" {
+		return false
+	}
+	file, err := policy.ParseScript(script)
+	if err != nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.hasAliases.Load() || len(s.runner.Funcs) > 0 {
+		return false
+	}
+	return policy.IsReadOnlyFile(s.policy, file, s.runner.Dir)
+}
+
 // Run parses and executes script inside the Shell, preserving state across calls.
+// Pure read-only scripts execute concurrently on an isolated runner snapshot under
+// a shared read lock; state-mutating or write scripts acquire an exclusive lock
+// acting as a sequential barrier.
 func (s *Shell) Run(ctx context.Context, script string) Result {
+	runID := "r" + strconv.FormatUint(s.runSeq.Add(1), 10)
+	start := time.Now()
+
+	file, parseErr := policy.ParseScript(script)
+	if parseErr != nil {
+		s.mu.RLock()
+		cwd := s.runner.Dir
+		s.mu.RUnlock()
+		return Result{
+			RunID:      runID,
+			ExitCode:   2,
+			Cwd:        cwd,
+			DurationMs: time.Since(start).Milliseconds(),
+			Stderr:     output.Snapshot{Text: fmt.Sprintf("agsh: syntax error: %v\n", parseErr)},
+			Err:        parseErr,
+		}
+	}
+
+	// Fast concurrent path for pure read-only, shell-state-preserving scripts.
+	s.mu.RLock()
+	if !s.hasAliases.Load() && len(s.runner.Funcs) == 0 && policy.IsReadOnlyFile(s.policy, file, s.runner.Dir) {
+		res := s.runReadOnlyRLocked(ctx, script, file, runID, start)
+		s.mu.RUnlock()
+		return res
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	runID := "r" + strconv.FormatUint(s.runSeq.Add(1), 10)
-	start := time.Now()
 	cwdBefore := s.runner.Dir
-
 	res := Result{
 		RunID: runID,
 		Cwd:   cwdBefore,
 	}
 
-	file, parseErr := policy.ParseScript(script)
-	if parseErr != nil {
-		res.ExitCode = 2
-		res.Err = parseErr
-		res.Stderr = output.Snapshot{Text: fmt.Sprintf("agsh: syntax error: %v\n", parseErr)}
-		res.DurationMs = time.Since(start).Milliseconds()
-		return res
-	}
 	if !s.hasBgJobs.Load() && scriptHasBackground(file) {
 		s.hasBgJobs.Store(true)
 	}
@@ -308,9 +351,9 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	})
 
 	runErr := s.runner.Run(runCtx, file)
-	// Detach per-run writers before Finalize so any surviving background job
-	// that did not redirect stdout/stderr cannot race with Finalize or leak
-	// output into subsequent foreground Run calls.
+	// Cancel fgCtx and detach per-run writers immediately once the foreground script
+	// returns, so any surviving background job cannot prompt late or leak output.
+	fgCancel()
 	detachWriters()
 
 	res.Cwd = s.runner.Dir
@@ -318,22 +361,7 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	res.Stdout = outW.Finalize()
 	res.Stderr = errW.Finalize()
 
-	if runErr != nil {
-		res.Err = runErr
-		var polErr *PolicyError
-		if errors.As(runErr, &polErr) {
-			res.ExitCode = 126
-			res.Denied = true
-			res.DenyReason = polErr.Error()
-		} else if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			res.ExitCode = 124
-			res.TimedOut = true
-		} else if code, ok := interp.IsExitStatus(runErr); ok {
-			res.ExitCode = int(code)
-		} else {
-			res.ExitCode = 1
-		}
-	}
+	s.classifyRunError(runCtx, runErr, &res)
 
 	code := res.ExitCode
 	s.logAudit(runCtx, audit.Event{
@@ -349,19 +377,105 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	return res
 }
 
+func (s *Shell) runReadOnlyRLocked(ctx context.Context, script string, file *syntax.File, runID string, start time.Time) Result {
+	cwd := s.runner.Dir
+	res := Result{
+		RunID: runID,
+		Cwd:   cwd,
+	}
+
+	fgCtx, fgCancel := context.WithCancel(ctx)
+	defer fgCancel()
+	if s.timeout > 0 {
+		if _, hasDeadline := fgCtx.Deadline(); !hasDeadline {
+			var timeoutCancel context.CancelFunc
+			fgCtx, timeoutCancel = context.WithTimeout(fgCtx, s.timeout)
+			defer timeoutCancel()
+		}
+	}
+	runCtx := withRunMeta(fgCtx, runMeta{runID: runID, fgCtx: fgCtx})
+
+	outW := output.NewBudgetWriter(s.outCfg)
+	errW := output.NewBudgetWriter(s.outCfg)
+	var stdoutTarget io.Writer = outW
+	if s.streamStdout != nil {
+		stdoutTarget = io.MultiWriter(outW, s.streamStdout)
+	}
+	var stderrTarget io.Writer = errW
+	if s.streamStderr != nil {
+		stderrTarget = io.MultiWriter(errW, s.streamStderr)
+	}
+
+	s.subshellMu.Lock()
+	sub := s.runner.Subshell()
+	s.subshellMu.Unlock()
+	_ = interp.StdIO(s.stdin, stdoutTarget, stderrTarget)(sub)
+
+	s.logAudit(runCtx, audit.Event{
+		Kind:   audit.KindRunStart,
+		Cwd:    cwd,
+		Script: script,
+	})
+
+	runErr := sub.Run(runCtx, file)
+
+	res.DurationMs = time.Since(start).Milliseconds()
+	res.Stdout = outW.Finalize()
+	res.Stderr = errW.Finalize()
+
+	s.classifyRunError(runCtx, runErr, &res)
+
+	code := res.ExitCode
+	s.logAudit(runCtx, audit.Event{
+		Kind:       audit.KindRunEnd,
+		Cwd:        res.Cwd,
+		ExitCode:   &code,
+		DurationMs: res.DurationMs,
+		Truncated:  res.Stdout.Truncated || res.Stderr.Truncated,
+		Artifact:   res.Stdout.ArtifactPath,
+		Reason:     res.DenyReason,
+	})
+
+	return res
+}
+
+func (s *Shell) classifyRunError(runCtx context.Context, runErr error, res *Result) {
+	if runErr == nil {
+		return
+	}
+	res.Err = runErr
+	var polErr *PolicyError
+	if errors.As(runErr, &polErr) {
+		res.ExitCode = 126
+		res.Denied = true
+		res.DenyReason = polErr.Error()
+		return
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		res.ExitCode = 124
+		res.TimedOut = true
+		return
+	}
+	if code, ok := interp.IsExitStatus(runErr); ok {
+		res.ExitCode = int(code)
+	} else {
+		res.ExitCode = 1
+	}
+}
+
 // Explain statically analyzes script against the Shell's policy engine without
 // executing anything.
 func (s *Shell) Explain(script string) policy.Explanation {
-	s.mu.Lock()
+	s.mu.RLock()
 	cwd := s.runner.Dir
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return policy.Explain(s.policy, script, cwd)
 }
 
 // Dir returns the Shell's current working directory.
 func (s *Shell) Dir() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.runner.Dir
 }
 
@@ -381,6 +495,7 @@ func (s *Shell) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.hasBgJobs.Store(false)
+	s.hasAliases.Store(false)
 	s.runner.Reset()
 }
 

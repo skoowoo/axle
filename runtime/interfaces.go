@@ -93,11 +93,11 @@ func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f
 type PromptState struct {
 	Cwd                string
 	ExtraWritableDirs  []string
-	PermissionModeHint string // optional prompt hint: "readonly", "supervised", "standard", "permissive"
 	Instructions       string // static identity/business instructions
 	ProjectContext     string
 	Skills             []SkillMeta
 	Tools              []ToolSpec
+	MaxToolConcurrency int // max concurrent read-only tool calls per step (0 = omitted)
 	Meta               map[string]any
 }
 
@@ -179,6 +179,13 @@ func (f CompactorFunc) Compact(ctx context.Context, state CompactState) (Compact
 type Tool interface {
 	Spec() ToolSpec
 	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
+}
+
+// ReadOnlyClassifier is an optional Tool extension that classifies whether a
+// specific ToolCall is side-effect-free and safe to run concurrently with other
+// read-only calls (for example, a pure read-only bash command).
+type ReadOnlyClassifier interface {
+	IsReadOnlyCall(ctx context.Context, call ToolCall) bool
 }
 
 // Reserved runtime metadata keys injected into step metadata passed to ToolSource.Tools
@@ -372,8 +379,34 @@ type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
 
-// ContextState carries read-only context passed to ContextSource.Provide.
-type ContextState struct {
+// TurnState carries read-only context passed to TurnReminder.Remind once at the
+// start of a turn (Agent.Run).
+type TurnState struct {
+	SessionID string
+	Cwd       string
+	Input     []ContentBlock
+	Records   []Record
+	Meta      map[string]any
+}
+
+// TurnReminder produces an ephemeral per-turn <system-reminder> once at the start
+// of a turn (such as memory/RAG recall or live tenant/ticket context). The returned
+// text is automatically reused across every step of that turn (and preserved across
+// Suspend/Resume), is never persisted to SessionStore, and keeps StaticPrefix and
+// prior conversation history prompt caches hot.
+type TurnReminder interface {
+	Remind(ctx context.Context, state TurnState) (string, error)
+}
+
+type TurnReminderFunc func(ctx context.Context, state TurnState) (string, error)
+
+func (f TurnReminderFunc) Remind(ctx context.Context, state TurnState) (string, error) {
+	return f(ctx, state)
+}
+
+// StepState carries read-only context passed to StepReminder.Remind before each
+// individual model call.
+type StepState struct {
 	SessionID string
 	Step      int
 	Cwd       string
@@ -382,15 +415,17 @@ type ContextState struct {
 	Meta      map[string]any
 }
 
-// ContextSource dynamically injects per-run or per-step context (such as recalled memories,
-// user preferences, or live external state) as an ephemeral <system-reminder> at the tail
-// of the request messages so both StaticPrefix and prior conversation history stay cache-hot.
-type ContextSource interface {
-	Provide(ctx context.Context, state ContextState) (string, error)
+// StepReminder produces a transient single-step <system-reminder> immediately
+// before one model call (such as live status probes or mid-run notices). Its output
+// applies ONLY to that single model call and is not automatically carried over to
+// subsequent steps; return "" when silent. Use RunInput.Reminder or WithTurnReminders
+// for turn-wide reminders, or Agent.Steer to persist new messages into history.
+type StepReminder interface {
+	Remind(ctx context.Context, state StepState) (string, error)
 }
 
-type ContextSourceFunc func(ctx context.Context, state ContextState) (string, error)
+type StepReminderFunc func(ctx context.Context, state StepState) (string, error)
 
-func (f ContextSourceFunc) Provide(ctx context.Context, state ContextState) (string, error) {
+func (f StepReminderFunc) Remind(ctx context.Context, state StepState) (string, error) {
 	return f(ctx, state)
 }

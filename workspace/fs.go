@@ -34,17 +34,33 @@ type ExecRequest struct {
 }
 
 type ExecResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-	Cwd      string // populated when a stateful shell's working directory differs from workspace root
+	Stdout       string
+	Stderr       string
+	ExitCode     int
+	Cwd          string        // populated when a stateful shell's working directory differs from workspace root
+	TimedOut     bool          // true when execution hit its deadline (partial stdout/stderr preserved)
+	Timeout      time.Duration // effective deadline when TimedOut is true
+	Truncated    bool          // true when stdout or stderr exceeded output budget
+	ArtifactPath string        // path to full spilled output artifact when available
 }
 
 type Exec interface {
 	Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 }
 
-const defaultExecOutputLimit = 1 << 20
+// ExecToolDescriber is an optional Exec extension returning a compact, factual
+// tool description of the backing shell runtime (used by BashTool.Spec).
+type ExecToolDescriber interface {
+	ToolDescription() string
+}
+
+// ExecReadOnlyClassifier is an optional Exec extension reporting whether a
+// command string is pure read-only and safe for concurrent execution.
+type ExecReadOnlyClassifier interface {
+	IsReadOnlyCommand(command string) bool
+}
+
+const defaultExecOutputLimit = 32 * 1024
 
 // LocalFS restricts file access to cwd and optional extra allowed roots.
 // When bound to an agsh.PathGuard via WithPathGuard, it also enforces all

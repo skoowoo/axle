@@ -5,6 +5,7 @@ package builtin
 import (
 	"context"
 	"io"
+	"slices"
 )
 
 // IO carries the standard streams and execution context for an in-process builtin.
@@ -45,4 +46,17 @@ func (r *Registry) Lookup(name string) (Func, bool) {
 	}
 	fn, ok := r.handlers[name]
 	return fn, ok
+}
+
+// Names returns a sorted slice of registered builtin command names.
+func (r *Registry) Names() []string {
+	if r == nil || len(r.handlers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(r.handlers))
+	for name := range r.handlers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }

@@ -112,7 +112,7 @@ In long-lived servers (desktop apps, web backends, multi-channel bots), separate
 
 1. **Process-wide (`axle.Router` + `SessionStore`)**: Create one `axle.BuildRouter(cfg)` (shares the HTTP connection pool) and pass it via `Config.Provider` — `axle.Open` automatically inherits `router.DefaultModel()` when `Config.Model` is empty. Call `router.Reload(newCfg)` to hot-swap API keys without tearing down active harnesses.
 2. **Long-lived per workspace/bot (`*axle.Harness`)**: Keep `Cwd`, `Instructions`, `Skills`, and `Tools` stable so prompt caching (`StaticPrefix`) stays byte-stable and `h.Agent.Steer()` / `h.Agent.FollowUp()` work across turns.
-3. **Per invocation (`axle.RunInput` / `axle.ResumeInput`)**: Pass per-request `Sink` (e.g., an HTTP SSE stream), `Approver` (e.g., interactive UI approver for chat, `axle.DenyApprover()` for unattended cron/background jobs, or `axle.SuspendApprover()` for async IM cards), and `Meta`. Inside tools and interceptors, read per-invocation state via `axle.RunInfoFromContext(ctx)` (`RunID`, `SessionID`, `Meta`).
+3. **Per invocation (`axle.RunInput` / `axle.ResumeInput`)**: Pass per-request `Reminder` (turn-wide ephemeral context), `Sink` (e.g., an HTTP SSE stream), `Approver` (e.g., interactive UI approver for chat, `axle.DenyApprover()` for unattended cron/background jobs, or `axle.SuspendApprover()` for async IM cards), and `Meta`. Inside tools and interceptors, read per-invocation state via `axle.RunInfoFromContext(ctx)` (`RunID`, `SessionID`, `Meta`).
 
 > For raw, tool-less, instruction-less single-turn LLM completions (such as welcome messages or classifiers), call `runtime.New(runtime.WithProvider(router), runtime.WithModel(model))` or `router.Stream(...)` directly rather than `axle.Open`.
 
@@ -237,6 +237,41 @@ res, err = hB.Resume(ctx, axle.ResumeInput{
 
 Call `hB.Agent.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspended session. See the runnable example in [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
 
+### 5.5 Dynamic Reminders (Turn vs. Step)
+
+To inject changing context (memory/RAG, live tenant state, mid-run notices) without breaking `StaticPrefix` prompt caching or polluting persisted session history, Axle attaches reminders as an ephemeral `<system-reminder>` tail message:
+
+| Scope | API | Persistence | When to Use |
+| :--- | :--- | :--- | :--- |
+| **Turn-wide** (all steps in one `Run`) | `RunInput.Reminder` or `axle.WithTurnReminders(...)` | Ephemeral (preserved across `Suspend`/`Resume`, never written to `SessionStore`) | Memory/RAG recall, live ticket/user context, per-turn constraints (`WithTurnReminders` runs once per turn) |
+| **Single-step** (one model call only) | `axle.WithStepReminders(...)` | Ephemeral (not carried over to the next step; return `""` when silent) | Live status probes, mid-run mode/state drift notices |
+| **Session history** (persisted) | `h.Agent.Steer(...)` | Written to `SessionStore` | Mid-run user corrections or new facts that should remain in conversation history |
+
+```go
+h, err := axle.Open(ctx, axle.Config{
+	Router: routerCfg,
+	AgentOptions: []axle.AgentOption{
+		// Runs once at the start of each turn; reused across every step of that turn.
+		axle.WithTurnReminders(axle.TurnReminderFunc(func(ctx context.Context, st axle.TurnState) (string, error) {
+			return recallMemories(ctx, st.Meta["user_id"], st.Input), nil
+		})),
+		// Runs before each individual model call; applies only to that single step.
+		axle.WithStepReminders(axle.StepReminderFunc(func(ctx context.Context, st axle.StepState) (string, error) {
+			return liveWarningIfAny(st.SessionID), nil
+		})),
+	},
+})
+
+// Or pass a one-off turn-wide reminder directly on a single call:
+_, err = h.Run(ctx, axle.RunInput{
+	SessionID: sid,
+	Blocks:    []axle.ContentBlock{axle.TextBlock("Review the open ticket")},
+	Reminder:  "<ticket id=\"TK-42\" priority=\"high\" />",
+})
+```
+
+See [Prompt Management](./prompts.md) for cache breakpoints and context inspection (`--dump-context` / `/context`).
+
 ---
 
 ## 6. `axle.Config` Reference
@@ -247,7 +282,7 @@ Call `hB.Agent.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspe
 | **Workspace** | `Cwd`, `DisableWorkspace`, `Workspace` | Empty `Cwd` creates an ephemeral temp workspace. `Workspace` configures `ExtraWritableDirs`, `ReadOnlyDirs`, `FS`, `WrapFS`, `Exec`, `Shell`, `ProjectContext`, `DisableProjectContext` |
 | **Capabilities** | `Instructions`, `Skills`, `Tools` (+ `axle.Option` plugins) | `Instructions` enters the cacheable prefix; `Tools` override built-ins by name; opt into MCP via `mcpclient.WithServers` |
 | **Safety** | `PermissionMode`, `PermissionPolicy`, `Approver`, `QuestionPrompter` | See [Permissions & Security](./permissions.md) |
-| **State & Hooks** | `SessionDir`, `SessionStore`, `Sink`, `AgentOptions` | `AgentOptions` passes through any `runtime.Option` (`WithContextSources`, `WithCompactor`, `WithToolInterceptors`, etc.) |
+| **State & Hooks** | `SessionDir`, `SessionStore`, `Sink`, `AgentOptions` | `AgentOptions` passes through any `runtime.Option` (`WithTurnReminders`, `WithStepReminders`, `WithCompactor`, `WithToolInterceptors`, etc.) |
 
 ### 6.1 Which Package Should I Import? & SDK Stability
 
@@ -264,7 +299,7 @@ Most Go applications only need the root package `github.com/skoowoo/axle`. Impor
 | Fine-grained `agsh` rules, custom `FS`/`Exec`, or `DenyDirs` | `permission` / `workspace` / `agsh` | Start from `permission.FileConfig(mode)` and pass via `Workspace.Shell` |
 | Assemble from scratch without `axle.Open` defaults | `github.com/skoowoo/axle/runtime` | Pure kernel (zero OS/UI deps) |
 
-**Stability commitment**: Core interfaces (`Provider`, `Tool`, `SessionStore`, `Approver`, `EventSink`, `PermissionPolicy`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`BlobReader`, `SessionForker`, `SkillReader`) or additive struct fields/options.
+**Stability commitment**: Core interfaces (`Provider`, `Tool`, `SessionStore`, `Approver`, `EventSink`, `PermissionPolicy`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`ReadOnlyClassifier`, `BlobReader`, `SessionForker`, `SkillReader`) or additive struct fields/options.
 
 ---
 

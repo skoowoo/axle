@@ -13,10 +13,10 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 | `read` | Read-only (concurrent) | Read text files by line range or load images |
 | `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Write (serial) | Create or overwrite a file |
-| `bash` | Execute (serial) | Run stateful shell commands inside `agsh` (listing/searching files, git, builds, tests, scripts, and standard `&`/`jobs`/`wait`/`kill` background jobs cleaned up on `Close()`) |
+| `bash` | Execute (concurrent when pure read-only; serial barrier when mutating/stateful) | Run stateful shell commands inside `agsh` (searching, git, builds, tests, scripts, and `&`/`jobs`/`wait`/`kill` background jobs cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
 | `ask_user` | Read-only (interactive) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
 
-> **Concurrency**: When every tool call in a turn has `ReadOnly: true`, Axle executes the batch concurrently (default limit: 8) and returns results in call order. If any call is non-read-only, the entire batch runs serially in order.
+> **Concurrency**: Axle partitions tool calls in a turn into contiguous **read-only waves** executed in parallel (default limit: 8, configurable via `WithMaxToolConcurrency`), separated by sequential mutating/stateful barrier calls. Tools declare static read-only status via `ToolSpec.ReadOnly` or per-call status via the optional `runtime.ReadOnlyClassifier` interface (implemented by `bash` via `agsh`). Shell dialect, sandbox, and output limits live directly on `bash`'s `ToolSpec.Description`.
 
 ---
 

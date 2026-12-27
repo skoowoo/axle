@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -146,20 +148,21 @@ func hasAgshGuardrails(fc agsh.FileConfig) bool {
 // shell engine (mvdan.cc/sh/v3/interp + post-expansion runtime policy +
 // Approver + PathGuard + OS sandbox + ANSI sanitization & output budgeting).
 type AgshExec struct {
-	cfg            AgshConfig
-	cwd            string
-	mode           agsh.Mode
-	pol            agsh.PolicyEngine
-	pathGuard      *agsh.PathGuard
-	osSandbox      agsh.Sandbox
-	baseNetMode    agsh.NetworkMode
-	netMode        atomic.Uint32
-	denyTempWrite  bool
-	denyCacheWrite bool
-	envCfg         agsh.EnvConfig
-	approver       agsh.Approver
-	auditSink      agsh.AuditSink
-	outCfg         agsh.OutputConfig
+	cfg              AgshConfig
+	cwd              string
+	mode             agsh.Mode
+	pol              agsh.PolicyEngine
+	pathGuard        *agsh.PathGuard
+	osSandbox        agsh.Sandbox
+	baseNetMode      agsh.NetworkMode
+	netMode          atomic.Uint32
+	denyTempWrite    bool
+	denyCacheWrite   bool
+	envCfg           agsh.EnvConfig
+	approver         agsh.Approver
+	auditSink        agsh.AuditSink
+	outCfg           agsh.OutputConfig
+	ownedArtifactDir string
 
 	statefulMu sync.Mutex
 	statefulSh *agsh.Shell
@@ -264,9 +267,16 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	if limit <= 0 {
 		limit = defaultExecOutputLimit
 	}
+	artDir := strings.TrimSpace(cfg.ArtifactDir)
+	var ownedArtDir string
+	if artDir == "" && limit > 0 {
+		ownedArtDir = ephemeralArtifactDirPath()
+		artDir = ownedArtDir
+		pg.AllowRead(ownedArtDir)
+	}
 	outCfg := agsh.OutputConfig{
 		MaxBytes:    limit,
-		ArtifactDir: cfg.ArtifactDir,
+		ArtifactDir: artDir,
 		Sanitize:    true,
 	}
 
@@ -286,9 +296,10 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 			DenySensitive: cfg.ScrubEnv,
 			Allow:         cfg.PassEnv,
 		},
-		approver:  cfg.Approver,
-		auditSink: sink,
-		outCfg:    outCfg,
+		approver:         cfg.Approver,
+		auditSink:        sink,
+		outCfg:           outCfg,
+		ownedArtifactDir: ownedArtDir,
 	}
 	if mode == agsh.ModeReadOnly && strings.TrimSpace(cfg.Network) == "" {
 		exec.baseNetMode = agsh.NetworkAll
@@ -340,6 +351,15 @@ func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error)
 			outCfg.MaxBytes = defaultExecOutputLimit
 		}
 	}
+	if strings.TrimSpace(outCfg.ArtifactDir) == "" && strings.TrimSpace(cfg.ArtifactDir) != "" {
+		outCfg.ArtifactDir = strings.TrimSpace(cfg.ArtifactDir)
+	}
+	var ownedArtDir string
+	if strings.TrimSpace(outCfg.ArtifactDir) == "" && outCfg.MaxBytes > 0 {
+		ownedArtDir = ephemeralArtifactDirPath()
+		outCfg.ArtifactDir = ownedArtDir
+		eng.AllowRead(ownedArtDir)
+	}
 	if !outCfg.Sanitize {
 		outCfg.Sanitize = true
 	}
@@ -349,19 +369,20 @@ func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error)
 		baseNet = agsh.NetworkAll
 	}
 	exec := &AgshExec{
-		cfg:            cfg,
-		cwd:            rtCfg.Dir,
-		mode:           eng.Mode(),
-		pol:            eng,
-		pathGuard:      eng.PathGuard(),
-		osSandbox:      rtCfg.Sandbox.Backend,
-		baseNetMode:    baseNet,
-		denyTempWrite:  rtCfg.Sandbox.DenyTempWrite,
-		denyCacheWrite: rtCfg.Sandbox.DenyCacheWrite,
-		envCfg:         rtCfg.Env,
-		approver:       cfg.Approver,
-		auditSink:      rtCfg.Audit,
-		outCfg:         outCfg,
+		cfg:              cfg,
+		cwd:              rtCfg.Dir,
+		mode:             eng.Mode(),
+		pol:              eng,
+		pathGuard:        eng.PathGuard(),
+		osSandbox:        rtCfg.Sandbox.Backend,
+		baseNetMode:      baseNet,
+		denyTempWrite:    rtCfg.Sandbox.DenyTempWrite,
+		denyCacheWrite:   rtCfg.Sandbox.DenyCacheWrite,
+		envCfg:           rtCfg.Env,
+		approver:         cfg.Approver,
+		auditSink:        rtCfg.Audit,
+		outCfg:           outCfg,
+		ownedArtifactDir: ownedArtDir,
 	}
 	exec.netMode.Store(uint32(rtCfg.Sandbox.Network))
 	return exec, nil
@@ -431,7 +452,57 @@ func (a *AgshExec) SandboxCapabilities() agsh.Capabilities {
 	return a.osSandbox.Capabilities()
 }
 
-// Close stops any persistent shell (and its background jobs) and flushes the audit sink.
+// ArtifactDir returns the directory where oversized command outputs spill (empty if disabled).
+func (a *AgshExec) ArtifactDir() string {
+	if a == nil {
+		return ""
+	}
+	return a.outCfg.ArtifactDir
+}
+
+// IsReadOnlyCommand reports whether command is pure read-only and shell-state-preserving
+// under the current agsh policy, making it safe for concurrent execution.
+func (a *AgshExec) IsReadOnlyCommand(command string) bool {
+	if a == nil || strings.TrimSpace(command) == "" {
+		return false
+	}
+	a.statefulMu.Lock()
+	sh := a.statefulSh
+	a.statefulMu.Unlock()
+	if sh != nil {
+		return sh.IsReadOnlyScript(command)
+	}
+	return agsh.IsReadOnlyScript(a.pol, command, a.cwd)
+}
+
+// ToolDescription returns a compact, factual description of the backing agsh
+// shell runtime for direct use in BashTool.Spec().Description.
+func (a *AgshExec) ToolDescription() string {
+	if a == nil {
+		return ""
+	}
+	info := agsh.EnvironmentInfo{
+		Shell:             "agsh",
+		Dialect:           "POSIX/Bash subset (mvdan.cc/sh/v3)",
+		Stateful:          a.cfg.Stateful,
+		Sandbox:           a.SandboxCapabilities(),
+		Network:           agsh.NetworkMode(a.netMode.Load()).String(),
+		AllowTempWrite:    !a.denyTempWrite,
+		AllowCacheWrite:   !a.denyCacheWrite,
+		ScrubSensitiveEnv: a.envCfg.DenySensitive,
+		DefaultTimeout:    a.cfg.DefaultTimeout,
+		OutputMaxBytes:    a.outCfg.MaxBytes,
+		ArtifactSpill:     strings.TrimSpace(a.outCfg.ArtifactDir) != "",
+	}
+	if a.pathGuard != nil {
+		info.RestrictReads = a.pathGuard.RestrictReads()
+		info.SensitiveProtected = len(a.pathGuard.DeniedReadPaths()) > 0
+	}
+	return info.FormatToolDescription()
+}
+
+// Close stops any persistent shell (and its background jobs), removes any
+// executor-owned ephemeral artifact spill directory, and flushes the audit sink.
 func (a *AgshExec) Close() error {
 	if a == nil {
 		return nil
@@ -441,10 +512,17 @@ func (a *AgshExec) Close() error {
 	a.statefulSh = nil
 	sink := a.auditSink
 	a.auditSink = nil
+	artDir := a.ownedArtifactDir
+	a.ownedArtifactDir = ""
 	a.statefulMu.Unlock()
 	var firstErr error
 	if sh != nil {
 		firstErr = sh.Close()
+	}
+	if artDir != "" {
+		if err := os.RemoveAll(artDir); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if sink != nil {
 		if err := sink.Close(); err != nil && firstErr == nil {
@@ -452,6 +530,12 @@ func (a *AgshExec) Close() error {
 		}
 	}
 	return firstErr
+}
+
+func ephemeralArtifactDirPath() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return filepath.Join(os.TempDir(), "axle-agsh-out-"+hex.EncodeToString(b[:]))
 }
 
 // Run executes req.Command via agsh and translates the structured result to ExecResult.
@@ -510,10 +594,17 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		stderrText += res.DenyReason
 	}
 
+	artPath := res.Stdout.ArtifactPath
+	if artPath == "" {
+		artPath = res.Stderr.ArtifactPath
+	}
 	out := ExecResult{
-		Stdout:   res.Stdout.Text,
-		Stderr:   stderrText,
-		ExitCode: res.ExitCode,
+		Stdout:       res.Stdout.Text,
+		Stderr:       stderrText,
+		ExitCode:     res.ExitCode,
+		TimedOut:     res.TimedOut,
+		Truncated:    res.Stdout.Truncated || res.Stderr.Truncated,
+		ArtifactPath: artPath,
 	}
 	if useStateful && res.Cwd != "" {
 		cleanCwd := filepath.Clean(res.Cwd)
@@ -523,8 +614,9 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	}
 
 	if res.TimedOut {
+		out.Timeout = timeout
 		if out.ExitCode == 0 {
-			out.ExitCode = -1
+			out.ExitCode = 124
 		}
 		return out, context.DeadlineExceeded
 	}

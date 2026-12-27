@@ -98,6 +98,9 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 			}
 		}
 
+	case "alias":
+		s.hasAliases.Store(true)
+
 	case "enable":
 		// Block loading dynamic shared libraries into the shell process.
 		for _, a := range args[1:] {

@@ -373,7 +373,6 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 			}
 		} else if ag != nil {
 			ag.SetPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode))
-			ag.SetPermissionModeHint(string(cfg.PermissionMode))
 		}
 		s.notify("session/update", map[string]any{
 			"sessionId": p.SessionID,
@@ -420,7 +419,6 @@ func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
 	}
 	if ag != nil {
 		ag.SetPermissionPolicy(permission.NewModePolicy(mode))
-		ag.SetPermissionModeHint(string(mode))
 	}
 	return nil
 }

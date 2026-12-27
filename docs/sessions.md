@@ -7,7 +7,7 @@ Axle's session system supports **long-running, continuous single-session convers
 - **Decoupled blob storage**: Externalizes inline images and `>16 KiB` tool outputs into content-addressed `blobs/<sha256>` files; only the active window is hydrated on load.
 - **Three-tier compaction (L1 + L2 + L3)**: Zero-cost tool output pruning first, rolling 6-section checkpoints second, and on-demand `recall_history` retrieval after any pruning or compaction.
 
-> **Scope**: `session` handles within-session persistence, forking, and long-horizon compaction only. Cross-session memory is injected separately by the host via `runtime.WithContextSources` (see [Prompt Management](./prompts.md)).
+> **Scope**: `session` handles within-session persistence, forking, and long-horizon compaction only. Cross-session memory is injected separately by the host via `RunInput.Reminder` or `runtime.WithTurnReminders` (see [Prompt Management](./prompts.md)).
 
 ---
 

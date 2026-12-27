@@ -173,5 +173,5 @@ CLI config template (full schema in [config.example.json](./config.example.json)
 | Type | Key Methods / Fields |
 | :--- | :--- |
 | **`DefaultEngine`** | `Allow`, `Deny`, `Ask`, `AddRule`, `RemoveRule`, `SetMode` · `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `AskRead`, `AskWrite` |
-| **`Shell`** | `Run(ctx, script)`, `Explain(script)`, `Dir()`, `SetNetworkMode(mode)`, `WaitBackground()`, `Reset()`, `Close()` |
+| **`Shell`** | `Run(ctx, script)`, `Explain(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetNetworkMode(mode)`, `WaitBackground()`, `Reset()`, `Close()` |
 | **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `Stdout`/`Stderr` (`Text`, `Truncated`, `ArtifactPath`), `Err` |

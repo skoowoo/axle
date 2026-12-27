@@ -513,3 +513,75 @@ func TestAgshExecBackgroundJobsStatefulAndEphemeral(t *testing.T) {
 		t.Fatalf("ephemeral run 2 failed: res=%+v err=%v", rB, err)
 	}
 }
+
+func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) {
+	ws := t.TempDir()
+	exec, err := NewAgshExec(AgshConfig{
+		DefaultCwd:  ws,
+		Mode:        agsh.ModeBypass,
+		ModeSet:     true,
+		Stateful:    true,
+		OutputLimit: 256,
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec: %v", err)
+	}
+	artDir := exec.ArtifactDir()
+	if artDir == "" {
+		t.Fatalf("expected ephemeral ArtifactDir configured by default")
+	}
+
+	// ToolDescription and IsReadOnlyCommand expose accurate runtime capabilities.
+	desc := exec.ToolDescription()
+	for _, want := range []string{"agsh", "POSIX/Bash subset", "virtual job ID", "overflow spills to readable file"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("ToolDescription missing %q:\n%s", want, desc)
+		}
+	}
+	if !exec.IsReadOnlyCommand("ls -la") {
+		t.Fatalf("expected ls -la classified read-only")
+	}
+	if exec.IsReadOnlyCommand("echo x > file.txt") {
+		t.Fatalf("expected redirect write NOT classified read-only")
+	}
+
+	// Small output triggers zero disk I/O (artifact directory does not exist yet).
+	rSmall, err := exec.Run(context.Background(), ExecRequest{Command: "echo hi"})
+	if err != nil || rSmall.Truncated || rSmall.ArtifactPath != "" {
+		t.Fatalf("small output should not truncate or spill: res=%+v err=%v", rSmall, err)
+	}
+	if _, statErr := os.Stat(artDir); !os.IsNotExist(statErr) {
+		t.Fatalf("artifact dir should be created lazily on overflow, statErr=%v", statErr)
+	}
+
+	// Oversized output spills to a readable artifact file accessible through LocalFS + PathGuard.
+	rBig, err := exec.Run(context.Background(), ExecRequest{Command: `i=0; while [ $i -lt 40 ]; do echo "line-$i-0123456789abcdef"; i=$((i+1)); done`})
+	if err != nil || !rBig.Truncated || rBig.ArtifactPath == "" {
+		t.Fatalf("expected oversized output to truncate and spill: res=%+v err=%v", rBig, err)
+	}
+	localFS := NewLocalFS(ws).WithReadOnlyDirs(artDir).WithPathGuard(exec.PathGuard())
+	spilledData, err := localFS.ReadFile(rBig.ArtifactPath)
+	if err != nil || !strings.Contains(string(spilledData), "line-20-0123456789abcdef") {
+		t.Fatalf("expected spilled artifact readable via LocalFS: err=%v len=%d", err, len(spilledData))
+	}
+
+	// Partial stdout is preserved on timeout.
+	rTimeout, err := exec.Run(context.Background(), ExecRequest{
+		Command: `echo partial-before-timeout; sleep 5`,
+		Timeout: 150 * time.Millisecond,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !rTimeout.TimedOut {
+		t.Fatalf("expected timeout error and flag, got err=%v res=%+v", err, rTimeout)
+	}
+	if !strings.Contains(rTimeout.Stdout, "partial-before-timeout") {
+		t.Fatalf("expected partial stdout preserved on timeout, got %+v", rTimeout)
+	}
+
+	// Close cleans up the executor-owned ephemeral artifact directory.
+	if err := exec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, statErr := os.Stat(artDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected Close to remove ephemeral artifact dir %s, statErr=%v", artDir, statErr)
+	}
+}

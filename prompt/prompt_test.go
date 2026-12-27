@@ -12,43 +12,53 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 	secPure := prompt.DefaultSections(runtime.PromptState{
 		Instructions: "You are a support bot.",
 	})
-	if secPure.Instructions != "You are a support bot." || secPure.Discipline != "" || secPure.Environment != "" {
+	if secPure.Instructions != "You are a support bot." || secPure.Environment != "" || secPure.Tools != "" {
 		t.Fatalf("pure business agent should only emit Instructions: %+v", secPure)
 	}
 
 	secEnvOnly := prompt.DefaultSections(runtime.PromptState{
-		Cwd:          "/repo",
-		Instructions: "You are a custom agent.",
+		Cwd:               "/repo",
+		ExtraWritableDirs: []string{"/extra-rw"},
+		Instructions:      "You are a custom agent.",
 	})
-	if secEnvOnly.Discipline != "" || !strings.Contains(secEnvOnly.Environment, "/repo") {
-		t.Fatalf("expected Environment without Discipline when Cwd set and no workspace tools: %+v", secEnvOnly)
+	if secEnvOnly.Tools != "" || !strings.Contains(secEnvOnly.Environment, "Host:") ||
+		!strings.Contains(secEnvOnly.Environment, "Working directory: /repo") ||
+		!strings.Contains(secEnvOnly.Environment, "Additional writable directories: /extra-rw") {
+		t.Fatalf("expected minimal Environment without Tools when no tools set: %+v", secEnvOnly)
+	}
+	if strings.Contains(secEnvOnly.Environment, "Permission mode:") {
+		t.Fatalf("Environment must not emit Permission mode: %q", secEnvOnly.Environment)
 	}
 
-	secDiscOnly := prompt.DefaultSections(runtime.PromptState{
-		Instructions: "You are a Go reviewer.",
-		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
+	secToolsWithBash := prompt.DefaultSections(runtime.PromptState{
+		Instructions:       "You are a Go reviewer.",
+		Tools:              []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
+		MaxToolConcurrency: 8,
 	})
-	if secDiscOnly.Environment != "" || !strings.Contains(secDiscOnly.Discipline, "Read files with read") || !strings.Contains(secDiscOnly.Discipline, "Use bash") {
-		t.Fatalf("expected Discipline without Environment when workspace tools set and no Cwd: %+v", secDiscOnly)
+	if secToolsWithBash.Environment != "" ||
+		!strings.Contains(secToolsWithBash.Tools, "<tools>") ||
+		!strings.Contains(secToolsWithBash.Tools, "up to 8 consecutive read-only tool calls (including pure read-only bash commands)") {
+		t.Fatalf("expected <tools> concurrency section with bash note: %+v", secToolsWithBash)
+	}
+
+	secToolsNoBash := prompt.DefaultSections(runtime.PromptState{
+		Tools:              []runtime.ToolSpec{{Name: "search"}},
+		MaxToolConcurrency: 4,
+	})
+	if strings.Contains(secToolsNoBash.Tools, "bash") || !strings.Contains(secToolsNoBash.Tools, "up to 4 consecutive read-only tool calls") {
+		t.Fatalf("expected <tools> without bash mention when bash absent: %+v", secToolsNoBash)
 	}
 
 	secBoth := prompt.DefaultSections(runtime.PromptState{
-		Cwd:          "/repo",
-		Instructions: "You are a Go reviewer.",
-		Tools:        []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
+		Cwd:                "/repo",
+		Instructions:       "You are a Go reviewer.",
+		Tools:              []runtime.ToolSpec{{Name: "read"}, {Name: "bash"}},
+		MaxToolConcurrency: 8,
 	})
-	secBoth.Discipline = ""
+	secBoth.Tools = ""
 	joined := secBoth.Join()
-	if strings.Contains(joined, "<workspace_discipline>") || !strings.Contains(joined, "You are a Go reviewer.") || !strings.Contains(joined, "/repo") {
+	if strings.Contains(joined, "<tools>") || !strings.Contains(joined, "You are a Go reviewer.") || !strings.Contains(joined, "/repo") {
 		t.Fatalf("expected clean section override via Join(): %q", joined)
-	}
-
-	secPermOnly := prompt.DefaultSections(runtime.PromptState{
-		Instructions:       "Pure tool agent.",
-		PermissionModeHint: "readonly",
-	})
-	if !strings.Contains(secPermOnly.Environment, "Permission mode: readonly") {
-		t.Fatalf("expected PermissionModeHint emitted even when Cwd is empty: %+v", secPermOnly)
 	}
 
 	// Long skill descriptions are truncated cleanly to keep StaticPrefix compact.
