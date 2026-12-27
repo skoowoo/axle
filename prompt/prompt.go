@@ -22,6 +22,7 @@ Core principles:
 - Keep scope minimal: fulfill the user's request directly without unrequested side effects or scope creep.
 - Narrate briefly: before your first tool call and when shifting between major phases, write one concise sentence telling the user what you are doing next.
 - Work efficiently: avoid repeating already-gathered lookups, focus on high-impact results, and conclude crisply without exhausting output limits.
+- Match the user's language by default unless asked otherwise.
 - Respect rejections immediately: if an action is denied or the user gives corrective feedback, stop that approach and follow their guidance instead of working around it.`
 
 // Sections breaks the default StaticPrefix into individually customizable sections.
@@ -141,12 +142,11 @@ func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
 	}
 	var rules []string
 	if hasRead {
-		line := "- Read files with read"
 		if hasBash {
-			line += " (not bash cat/head/tail/sed)"
+			rules = append(rules, "- Read files with read (not bash cat/head/tail/sed); batch independent read calls (up to 6-8) and independent read-only lookups in parallel in one step instead of chaining sed into bash or issuing 1 call at a time.")
+		} else {
+			rules = append(rules, "- Read files with read; batch up to 6-8 independent read calls in parallel instead of 1-2 at a time.")
 		}
-		line += "; batch up to 6-8 independent read calls in parallel instead of 1-2 at a time."
-		rules = append(rules, line)
 	}
 	if hasEdit && hasWrite {
 		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text; use write only for new files or full rewrites.")
@@ -154,7 +154,7 @@ func workspaceDisciplineForTools(tools []runtime.ToolSpec) string {
 		rules = append(rules, "- Make complete, surgical edits: put all changes to the same file into a single edit call with exact, unique old_text.")
 	}
 	if hasBash {
-		rules = append(rules, "- Use bash for listing/searching files (ls, find, rg, grep), git, builds, tests, and scripts; run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes.")
+		rules = append(rules, "- Use bash for listing/searching files (ls, find, rg, grep), git, builds, tests, and scripts; run commands directly in the working directory without redundant \"cd <cwd> &&\" prefixes, and use subshells (cd subdir && ...) for subdirectory commands.")
 	}
 	if hasAskUser {
 		rules = append(rules, "- Use ask_user to present structured choices when clarification or confirmation is needed.")

@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
-	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,11 +9,11 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 func newSkillsCmd() *cobra.Command {
@@ -32,6 +30,7 @@ func newSkillsListCmd() *cobra.Command {
 	var (
 		cwd        string
 		skillsDirs []string
+		format     string
 		asJSON     bool
 		verbose    bool
 	)
@@ -40,28 +39,30 @@ func newSkillsListCmd() *cobra.Command {
 		Aliases: []string{"ls"},
 		Short:   "List Agent Skills discovered for the current workspace",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if cwd == "" {
-				cwd, _ = os.Getwd()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
+			if err != nil {
+				return err
 			}
-			dirs := axlecfg.DefaultSkillDirs(cwd, skillsDirs...)
+			stdout := cmd.OutOrStdout()
+			stderr := cmd.ErrOrStderr()
+			resolvedCwd, err := resolveSkillsCwd(cwd)
+			if err != nil {
+				return err
+			}
+			dirs := axlecfg.DefaultSkillDirs(resolvedCwd, skillsDirs...)
 			src := skill.NewDirSource(dirs...)
 			list, err := src.List(cmd.Context())
 			if err != nil {
 				return err
 			}
-			if asJSON {
+			if outFormat == FormatJSON {
 				if list == nil {
 					list = []runtime.SkillMeta{}
 				}
-				b, err := json.MarshalIndent(list, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stdout, string(b))
-				return nil
+				return writeJSONDoc(stdout, list)
 			}
 			if len(list) == 0 {
-				fmt.Fprintf(os.Stderr, "No Agent Skills found (searched: %s).\n", formatShortDirList(dirs))
+				fmt.Fprintf(stderr, "No Agent Skills found (searched: %s).\n", formatShortDirList(dirs))
 				return nil
 			}
 
@@ -76,21 +77,21 @@ func newSkillsListCmd() *cobra.Command {
 			}
 
 			opts := skillListRenderOpts{
-				cwd:       cwd,
+				cwd:       resolvedCwd,
 				extraDirs: skillsDirs,
 				dirs:      dirs,
 				verbose:   verbose,
-				styled:    shouldStyleStdout(),
-				width:     cliContentWidth(),
+				styled:    shouldStyleWriter(stdout),
+				width:     writerContentWidth(stdout),
 				resources: resByName,
 			}
-			renderSkillsList(os.Stdout, list, opts)
+			renderSkillsList(stdout, list, opts)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory to scan")
 	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional skill directories")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output skills as JSON")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show full descriptions, paths, metadata, and companion files")
 	return cmd
 }
@@ -100,39 +101,57 @@ func newSkillsShowCmd() *cobra.Command {
 		cwd        string
 		skillsDirs []string
 		raw        bool
+		format     string
+		asJSON     bool
 	)
 	cmd := &cobra.Command{
 		Use:   "show <skill-name> [rel-path]",
 		Short: "Print SKILL.md or a companion resource file of a discovered skill",
 		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cwd == "" {
-				cwd, _ = os.Getwd()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
+			if err != nil {
+				return err
+			}
+			stdout := cmd.OutOrStdout()
+			resolvedCwd, err := resolveSkillsCwd(cwd)
+			if err != nil {
+				return err
 			}
 			relPath := ""
 			if len(args) == 2 {
 				relPath = args[1]
 			}
-			src := skill.NewDirSource(axlecfg.DefaultSkillDirs(cwd, skillsDirs...)...)
+			src := skill.NewDirSource(axlecfg.DefaultSkillDirs(resolvedCwd, skillsDirs...)...)
 			content, err := src.ReadSkill(cmd.Context(), args[0], relPath)
 			if err != nil {
-				return err
+				return usageError(err.Error(), "")
+			}
+			meta, _ := src.LookupSkill(args[0])
+			resources, _ := src.ListSkillResources(cmd.Context(), args[0])
+			if outFormat == FormatJSON {
+				return writeJSONDoc(stdout, map[string]any{
+					"name":      args[0],
+					"path":      meta.Path,
+					"relPath":   relPath,
+					"content":   content,
+					"resources": resources,
+				})
 			}
 			isMainDoc := relPath == "" || relPath == "SKILL.md"
-			if raw || !isMainDoc || !shouldStyleStdout() {
-				_, err = os.Stdout.WriteString(content)
+			if raw || !isMainDoc || !shouldStyleWriter(stdout) {
+				_, err = io.WriteString(stdout, content)
 				return err
 			}
 
-			meta, _ := src.LookupSkill(args[0])
-			resources, _ := src.ListSkillResources(cmd.Context(), args[0])
-			renderSkillShow(os.Stdout, meta, content, resources, cliContentWidth())
+			renderSkillShow(stdout, meta, content, resources, writerContentWidth(stdout))
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory to scan")
 	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional skill directories")
 	cmd.Flags().BoolVar(&raw, "raw", false, "Print raw SKILL.md file content without formatting")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	return cmd
 }
 
@@ -140,16 +159,24 @@ func newSkillsValidateCmd() *cobra.Command {
 	var (
 		cwd        string
 		skillsDirs []string
+		format     string
 		asJSON     bool
 	)
 	cmd := &cobra.Command{
 		Use:   "validate",
 		Short: "Validate discovered Agent Skills against the Agent Skills specification",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if cwd == "" {
-				cwd, _ = os.Getwd()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
+			if err != nil {
+				return err
 			}
-			dirs := axlecfg.DefaultSkillDirs(cwd, skillsDirs...)
+			stdout := cmd.OutOrStdout()
+			stderr := cmd.ErrOrStderr()
+			resolvedCwd, err := resolveSkillsCwd(cwd)
+			if err != nil {
+				return err
+			}
+			dirs := axlecfg.DefaultSkillDirs(resolvedCwd, skillsDirs...)
 			src := skill.NewDirSource(dirs...)
 			results := src.Validate(cmd.Context())
 
@@ -160,30 +187,32 @@ func newSkillsValidateCmd() *cobra.Command {
 				}
 			}
 
-			if asJSON {
+			if outFormat == FormatJSON {
 				if results == nil {
 					results = []skill.ValidationResult{}
 				}
-				b, err := json.MarshalIndent(results, "", "  ")
-				if err != nil {
+				if err := writeJSONDoc(stdout, results); err != nil {
 					return err
 				}
-				fmt.Fprintln(os.Stdout, string(b))
-			} else if len(results) == 0 {
-				fmt.Fprintf(os.Stderr, "No Agent Skills found (searched: %s).\n", formatShortDirList(dirs))
-			} else {
-				renderSkillsValidation(os.Stdout, results, shouldStyleStdout())
+				if invalid > 0 {
+					return reportedError(ExitRuntime, fmt.Errorf("%d of %d skill(s) failed validation", invalid, len(results)))
+				}
+				return nil
 			}
-
+			if len(results) == 0 {
+				fmt.Fprintf(stderr, "No Agent Skills found (searched: %s).\n", formatShortDirList(dirs))
+				return nil
+			}
+			renderSkillsValidation(stdout, results, shouldStyleWriter(stdout))
 			if invalid > 0 {
-				return fmt.Errorf("%d of %d skill(s) failed validation", invalid, len(results))
+				return reportedError(ExitRuntime, fmt.Errorf("%d of %d skill(s) failed validation", invalid, len(results)))
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Working directory to scan")
 	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional skill directories")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output validation results as JSON")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	return cmd
 }
 
@@ -432,6 +461,18 @@ func groupSkillsBySource(list []runtime.SkillMeta, cwd string, extraDirs, allDir
 	return groups
 }
 
+func resolveSkillsCwd(explicitCwd string) (string, error) {
+	if strings.TrimSpace(explicitCwd) != "" {
+		abs, _, err := resolveCLICwd(explicitCwd)
+		if err != nil {
+			return "", usageError(err.Error(), "")
+		}
+		return abs, nil
+	}
+	wd, _ := os.Getwd()
+	return wd, nil
+}
+
 func isSubpath(base, target string) bool {
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
@@ -463,20 +504,6 @@ func formatShortDirList(dirs []string) string {
 		short = append(short, shortenPathForCLI(d))
 	}
 	return strings.Join(short, ", ")
-}
-
-func shouldStyleStdout() bool {
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
-		return false
-	}
-	return isTerminal(os.Stdout)
-}
-
-func cliContentWidth() int {
-	if w, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 {
-		return min(max(w, 56), 96)
-	}
-	return 88
 }
 
 // wrapWords wraps prose on word boundaries to fit maxWidth display cells, optionally

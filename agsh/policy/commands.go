@@ -305,6 +305,9 @@ func destructiveSubcommandReason(name string, args []string) (string, bool) {
 		}
 		return "", false
 	}
+	if name == "docker" {
+		return destructiveDockerReason(args)
+	}
 	if name != "git" {
 		return "", false
 	}
@@ -991,22 +994,216 @@ func isReadOnlyNodePM(_ string, args []string) bool {
 	return false
 }
 
+func destructiveDockerReason(args []string) (string, bool) {
+	sub, rest := dockerSubcommand(args)
+	if sub == "" {
+		return "", false
+	}
+	switch sub {
+	case "rm", "rmi", "kill":
+		return "destructive docker " + sub, true
+	case "system":
+		if action := firstNonFlagToken(rest); action == "prune" {
+			return "destructive docker system prune", true
+		}
+	case "volume":
+		switch firstNonFlagToken(rest) {
+		case "rm", "remove", "prune":
+			return "destructive docker volume " + firstNonFlagToken(rest), true
+		}
+	case "image":
+		switch firstNonFlagToken(rest) {
+		case "rm", "remove", "prune":
+			return "destructive docker image " + firstNonFlagToken(rest), true
+		}
+	case "container":
+		switch firstNonFlagToken(rest) {
+		case "rm", "remove", "prune", "kill":
+			return "destructive docker container " + firstNonFlagToken(rest), true
+		}
+	case "network":
+		switch firstNonFlagToken(rest) {
+		case "rm", "remove", "prune":
+			return "destructive docker network " + firstNonFlagToken(rest), true
+		}
+	case "builder":
+		if action := firstNonFlagToken(rest); action == "prune" {
+			return "destructive docker builder prune", true
+		}
+	case "buildx":
+		switch firstNonFlagToken(rest) {
+		case "prune", "rm":
+			return "destructive docker buildx " + firstNonFlagToken(rest), true
+		}
+	case "compose":
+		action, actionArgs := dockerActionWithArgs(rest)
+		switch action {
+		case "rm":
+			return "destructive docker compose rm", true
+		case "down":
+			for _, a := range actionArgs {
+				if a == "--" {
+					break
+				}
+				if a == "-v" || a == "--volumes" || a == "--rmi" || strings.HasPrefix(a, "--rmi=") {
+					return "destructive docker compose down (" + a + ")", true
+				}
+				if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'v') {
+					return "destructive docker compose down (" + a + ")", true
+				}
+			}
+		}
+	case "swarm":
+		action, actionArgs := dockerActionWithArgs(rest)
+		if action == "leave" {
+			for _, a := range actionArgs {
+				if a == "--" {
+					break
+				}
+				if a == "-f" || a == "--force" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) {
+					return "destructive docker swarm leave (" + a + ")", true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// dockerSubcommand extracts the Docker subcommand and remaining arguments,
+// skipping Docker's global flags (e.g. -H, --context, --config, -D).
+func dockerSubcommand(args []string) (string, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return "", nil
+		}
+		if a == "--version" || a == "-v" {
+			return a, args[i+1:]
+		}
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
+				"--tlscacert", "--tlscert", "--tlskey":
+				i++
+			}
+			continue
+		}
+		return a, args[i+1:]
+	}
+	return "", nil
+}
+
+func firstNonFlagToken(args []string) string {
+	tok, _ := dockerActionWithArgs(args)
+	return tok
+}
+
+func dockerActionWithArgs(args []string) (string, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return "", nil
+		}
+		if strings.HasPrefix(a, "-") {
+			// Skip common value-taking flags on group subcommands (e.g. docker compose -f file.yml -p proj ps).
+			switch a {
+			case "-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile", "--builder":
+				i++
+			}
+			continue
+		}
+		return a, args[i+1:]
+	}
+	return "", nil
+}
+
+func hasFollowFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-f" || a == "--follow" {
+			return true
+		}
+		if v, ok := strings.CutPrefix(a, "--follow="); ok {
+			v = strings.ToLower(strings.TrimSpace(v))
+			if v != "false" && v != "0" {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f') {
+			return true
+		}
+	}
+	return false
+}
+
 func isReadOnlyContainerCLI(name string, args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	sub := args[0]
 	if name == "docker" {
+		sub, rest := dockerSubcommand(args)
 		switch sub {
-		case "ps", "images", "inspect", "logs", "stats", "info", "version", "top", "port", "diff":
-			for _, a := range args[1:] {
-				if a == "-f" || a == "--follow" {
-					return false
-				}
-			}
+		case "--version", "-v", "version", "info", "ps", "images", "inspect", "stats", "top", "port", "diff", "history", "search":
 			return true
+		case "logs":
+			return !hasFollowFlag(rest)
+		case "system":
+			switch firstNonFlagToken(rest) {
+			case "df", "info", "version":
+				return true
+			}
+		case "volume":
+			switch firstNonFlagToken(rest) {
+			case "ls", "list", "inspect":
+				return true
+			}
+		case "image":
+			switch firstNonFlagToken(rest) {
+			case "ls", "list", "inspect", "history":
+				return true
+			}
+		case "container":
+			action, actionArgs := dockerActionWithArgs(rest)
+			switch action {
+			case "ls", "list", "inspect", "top", "port", "diff", "stats":
+				return true
+			case "logs":
+				return !hasFollowFlag(actionArgs)
+			}
+		case "network":
+			switch firstNonFlagToken(rest) {
+			case "ls", "list", "inspect":
+				return true
+			}
+		case "buildx":
+			switch firstNonFlagToken(rest) {
+			case "du", "ls", "inspect", "version":
+				return true
+			}
+		case "builder":
+			if firstNonFlagToken(rest) == "du" {
+				return true
+			}
+		case "context":
+			switch firstNonFlagToken(rest) {
+			case "ls", "list", "inspect", "show":
+				return true
+			}
+		case "compose":
+			action, actionArgs := dockerActionWithArgs(rest)
+			switch action {
+			case "ps", "ls", "images", "config", "version", "top", "port":
+				return true
+			case "logs":
+				return !hasFollowFlag(actionArgs)
+			}
 		}
+		return false
 	}
+	sub := args[0]
 	if name == "kubectl" {
 		switch sub {
 		case "get", "describe", "logs", "version", "cluster-info", "api-resources", "api-versions", "explain", "top":

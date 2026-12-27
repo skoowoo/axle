@@ -45,7 +45,7 @@ Every record carries a unique `id`, monotonic `seq`, `kind`, and `createdAt` tim
 ### 1.3 Index Self-Healing, Locking & Crash Recovery
 
 - **Self-healing `index.json`**: `List` validates each `.jsonl` file's byte size and `mtime` against the index. Missing, corrupted, or stale entries trigger an automatic rescan and atomic write (temp file + `rename`).
-- **Concurrency & repair**: Per-session access is protected by an in-process mutex and a cross-process file lock. If a crash truncates the final JSONL line, `JSONLStore.Repair` (or `axle sessions repair <id>`) atomically strips the broken trailing line and rebuilds the index.
+- **Concurrency & repair**: Per-session access is protected by an in-process mutex and a cross-process file lock. If a crash truncates the final JSONL line, `JSONLStore.Repair` atomically strips the broken trailing line and rebuilds the index.
 
 ---
 
@@ -206,11 +206,10 @@ All host surfaces share the same `JSONLStore` format and L1/L2/L3 compaction pip
 | Capability | CLI Subcommand / Flags | TUI Interaction | ACP Method |
 | :--- | :--- | :--- | :--- |
 | List & Resume | `axle sessions list` / `axle -c` / `--session-id <id>` | `/resume` | `session/list` / `session/load` / `session/resume` |
-| Inspect Details | `axle sessions show <id> [--json]` | — | `session/load` (auto-replays history) |
+| Inspect Details | `axle sessions show <id> [-v] [--json]` | — | `session/load` (auto-replays history) |
 | Independent Fork | `axle sessions fork <id> [--at <rec>]` / `axle --fork <id>` | `/fork [title]` | `_local.axle/session/fork` |
 | Rename | `axle sessions rename <id> <title>` | `/rename <title>` | — |
 | Manual Compact | — | `/compact` | `_local.axle/session/compact` |
-| Repair Corrupt Log | `axle sessions repair <id>` | — | — |
-| Delete Session | `axle sessions delete <id>` | — | `session/delete` |
+| Delete Session | `axle sessions delete <id> [id...]` | — | `session/delete` |
 
 See the [CLI Guide](./cli.md) and [ACP Integration](./acp.md) for surface-specific details.

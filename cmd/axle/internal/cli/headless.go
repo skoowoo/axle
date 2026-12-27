@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -21,12 +22,13 @@ import (
 // headlessPolicyApprover fails closed for any operation that resolves to Ask
 // under the active policy during non-interactive headless runs.
 func headlessPolicyApprover() runtime.Approver {
+	const hint = "pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config"
 	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		detail := strings.TrimSpace(reason)
 		if detail != "" {
-			return false, fmt.Errorf("blocked in headless mode (%s); pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", detail)
+			return false, permissionError(fmt.Sprintf("blocked in headless mode (%s)", detail), hint)
 		}
-		return false, fmt.Errorf("blocked in headless mode for %s; pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config", call.Name)
+		return false, permissionError(fmt.Sprintf("blocked in headless mode for %s", call.Name), hint)
 	})
 }
 
@@ -38,10 +40,57 @@ func headlessRunError(res *runtime.RunResult) error {
 	case "", runtime.StopEndTurn:
 		return nil
 	case runtime.StopMaxTokens:
-		return fmt.Errorf("run truncated: hit max_tokens limit")
+		return &CLIError{
+			Kind:     ErrKindTruncated,
+			Message:  "run truncated: hit max_tokens limit",
+			ExitCode: ExitRuntime,
+		}
+	case runtime.StopMaxDuration:
+		return &CLIError{
+			Kind:        ErrKindTimeout,
+			Message:     "run stopped: max_duration",
+			IsRetryable: true,
+			ExitCode:    ExitTimeout,
+		}
+	case runtime.StopCancelled:
+		return &CLIError{
+			Kind:     ErrKindCancelled,
+			Message:  "run stopped: cancelled",
+			ExitCode: ExitInterrupted,
+		}
+	case runtime.StopError:
+		return &CLIError{
+			Kind:     runtime.ErrKindUnknown,
+			Message:  "run stopped: error",
+			ExitCode: ExitRuntime,
+		}
 	default:
-		return fmt.Errorf("run stopped: %s", res.StopReason)
+		return &CLIError{
+			Kind:     ErrKindStopCondition,
+			Message:  fmt.Sprintf("run stopped: %s", res.StopReason),
+			ExitCode: ExitRuntime,
+		}
 	}
+}
+
+func classifySchemaRunError(typed *runtime.TypedResult[json.RawMessage], err error) *CLIError {
+	if err == nil {
+		if typed != nil {
+			if rerr := headlessRunError(typed.Result); rerr != nil {
+				return classifyCLIError(rerr)
+			}
+		}
+		return nil
+	}
+	if typed != nil && typed.Result != nil && typed.Result.StopReason != "" && typed.Result.StopReason != runtime.StopEndTurn {
+		if rerr := headlessRunError(typed.Result); rerr != nil {
+			return classifyCLIError(rerr)
+		}
+	}
+	if strings.Contains(err.Error(), "structured output failed") {
+		return schemaError(err.Error(), err)
+	}
+	return classifyCLIError(err)
 }
 
 // resolveHeadlessPrompt combines -p / positional args / piped stdin cleanly:
@@ -85,21 +134,21 @@ func loadOutputSchema(raw string) (json.RawMessage, *jsonschema.Resolved, error)
 		path := strings.TrimPrefix(raw, "@")
 		abs, err := normalizeCLIPath(path)
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid --output-schema %q: %w", raw, err)
+			return nil, nil, usageError(fmt.Sprintf("invalid --output-schema %q: %v", raw, err), "")
 		}
 		b, err := os.ReadFile(abs)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read --output-schema %q: %w", raw, err)
+			return nil, nil, usageError(fmt.Sprintf("read --output-schema %q: %v", raw, err), "")
 		}
 		data = bytesTrimSpace(b)
 	}
 	var sch jsonschema.Schema
 	if err := json.Unmarshal(data, &sch); err != nil {
-		return nil, nil, fmt.Errorf("invalid --output-schema JSON: %w", err)
+		return nil, nil, usageError(fmt.Sprintf("invalid --output-schema JSON: %v", err), "")
 	}
 	resolved, err := sch.Resolve(nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid --output-schema: %w", err)
+		return nil, nil, usageError(fmt.Sprintf("invalid --output-schema: %v", err), "")
 	}
 	return json.RawMessage(data), resolved, nil
 }
@@ -154,9 +203,10 @@ func (g *headlessROGroup) reset() {
 }
 
 // headlessTextSink formats non-interactive (-p) output with strict stdout/stderr separation:
-//   - stdout always receives ONLY the final assistant answer (safe for pipes/redirection).
+//   - stdout always receives ONLY the final assistant answer (rendered Markdown on TTY,
+//     pure UTF-8 Markdown with zero ANSI escapes when piped/non-TTY).
 //   - stderr receives tiered diagnostics controlled by verbosity level:
-//     0 (default): silent except errors and truncation warnings
+//     0 (default): silent (errors are reported once by the unified CLI error handler)
 //     1 (-v):      phase narration, grouped read-only summaries, mutating/error tools, thinking summary, usage
 //     2 (-vv):     phase narration, every individual tool call with byte counts, per-step thinking summaries, usage
 //     3 (-vvv):    full raw streamed [thinking], raw JSON tool args, every tool result, usage
@@ -166,6 +216,8 @@ type headlessTextSink struct {
 	stderr          io.Writer
 	level           int
 	cwd             string
+	styledStdout    bool
+	width           int
 	policy          agsh.PolicyEngine
 	stepText        strings.Builder
 	inThought       bool
@@ -179,6 +231,7 @@ type headlessTextSink struct {
 	emittedProgress bool
 	flushedFinal    bool
 	suppressStdout  bool
+	pendingErrors   []string
 }
 
 func newHeadlessTextSink(verbosity int, cwd string) *headlessTextSink {
@@ -190,16 +243,29 @@ func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbosity int, cwd string) 
 		verbosity = 0
 	}
 	return &headlessTextSink{
-		stdout:      stdout,
-		stderr:      stderr,
-		level:       verbosity,
-		cwd:         cwd,
-		activeTools: map[string]headlessActiveTool{},
+		stdout:       stdout,
+		stderr:       stderr,
+		level:        verbosity,
+		cwd:          cwd,
+		styledStdout: shouldStyleWriter(stdout),
+		width:        writerContentWidth(stdout),
+		activeTools:  map[string]headlessActiveTool{},
 	}
 }
 
+// SetStyledStdout overrides TTY Markdown rendering detection (useful for testing).
+func (s *headlessTextSink) SetStyledStdout(styled bool, width int) {
+	s.mu.Lock()
+	s.styledStdout = styled
+	if width > 0 {
+		s.width = width
+	}
+	s.mu.Unlock()
+}
+
 // SetSuppressStdout prevents the sink from writing final text to stdout (used when
-// --output-schema validates and prints the structured JSON payload separately).
+// --output-schema validates and prints the structured JSON payload separately, or
+// when --format json uses stderr-only -v progress).
 func (s *headlessTextSink) SetSuppressStdout(suppress bool) {
 	s.mu.Lock()
 	s.suppressStdout = suppress
@@ -220,14 +286,21 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 
 	switch ev.Type {
 	case runtime.EventStepStart:
+		s.flushPendingErrorsLocked()
 		s.currentStep = ev.Step
 		s.stepStarted = time.Now()
 		s.stepThought = 0
+		if s.level >= 3 && ev.Step > 1 {
+			s.endThoughtLocked()
+			s.flushROLocked()
+			fmt.Fprintf(s.stderr, "[step %d]\n", ev.Step)
+		}
 
 	case runtime.EventThoughtDelta:
 		if ev.Delta == "" {
 			return
 		}
+		s.flushPendingErrorsLocked()
 		if s.stepStarted.IsZero() {
 			s.stepStarted = time.Now()
 		}
@@ -246,10 +319,12 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		if ev.Delta == "" {
 			return
 		}
+		s.flushPendingErrorsLocked()
 		s.endThoughtLocked()
 		s.stepText.WriteString(ev.Delta)
 
 	case runtime.EventToolStart:
+		s.flushPendingErrorsLocked()
 		s.endThoughtLocked()
 		// Any text emitted before a tool call is intermediate narration, never final stdout.
 		if s.stepText.Len() > 0 {
@@ -348,7 +423,11 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 			fmt.Fprintf(s.stderr, "  ✦ compacting context: %s\n", ev.Status)
 		}
 
+	case runtime.EventCompactEnd:
+		s.flushPendingErrorsLocked()
+
 	case runtime.EventStatus:
+		s.flushPendingErrorsLocked()
 		if s.level >= 1 && strings.TrimSpace(ev.Status) != "" {
 			s.endThoughtLocked()
 			s.flushROLocked()
@@ -357,46 +436,75 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 		}
 
 	case runtime.EventError:
+		// Buffer until we know whether this error is terminal (StopError, printed once by
+		// the unified CLI error handler) or non-fatal (e.g. compact failed while the run continues).
 		s.endThoughtLocked()
 		s.flushROLocked()
-		fmt.Fprintf(s.stderr, "✗ %s\n", ev.Error)
+		if msg := strings.TrimSpace(ev.Error); msg != "" {
+			s.pendingErrors = append(s.pendingErrors, msg)
+		}
 
 	case runtime.EventRunEnd:
 		s.endThoughtLocked()
 		s.flushROLocked()
+		if ev.StopReason == runtime.StopError {
+			s.pendingErrors = nil
+		} else {
+			s.flushPendingErrorsLocked()
+		}
 		if s.level >= 1 && s.level < 3 && s.totalThought > 0 {
 			fmt.Fprintf(s.stderr, "· thinking %s (%d chars)\n", formatDurationBrief(s.thoughtMs), s.totalThought)
 			s.emittedProgress = true
 		}
-		hasFinal := s.stepText.Len() > 0 && !s.flushedFinal
+		shouldEmitStdout := ev.StopReason == "" || ev.StopReason == runtime.StopEndTurn || ev.StopReason == runtime.StopMaxTokens
+		hasFinal := shouldEmitStdout && s.stepText.Len() > 0 && !s.flushedFinal && !s.suppressStdout
 		if s.level >= 1 && s.emittedProgress && hasFinal {
 			fmt.Fprintln(s.stderr)
 		}
-		s.flushFinalStdoutLocked()
-		if ev.StopReason == "max_tokens" {
-			fmt.Fprintln(s.stderr, "⚠ output truncated (hit max_tokens limit)")
+		if shouldEmitStdout {
+			s.flushFinalStdoutLocked()
+		} else {
+			// Discard partial narration/text when a run terminates abnormally.
+			s.stepText.Reset()
 		}
 		if s.level >= 1 && ev.Usage != nil && ev.Usage.Total() > 0 {
 			if hasFinal {
 				fmt.Fprintln(s.stderr)
 			}
-			fmt.Fprintf(s.stderr, "· in %d", ev.Usage.InputTokens)
+			fmt.Fprintf(s.stderr, "· in %s", formatHeadlessTokens(ev.Usage.InputTokens))
 			if ev.Usage.CacheReadTokens > 0 {
-				fmt.Fprintf(s.stderr, " (cache %d)", ev.Usage.CacheReadTokens)
+				if ev.Usage.InputTokens >= 10_000 {
+					pct := float64(ev.Usage.CacheReadTokens) * 100 / float64(ev.Usage.InputTokens)
+					fmt.Fprintf(s.stderr, " (cache %s, %.0f%%)", formatHeadlessTokens(ev.Usage.CacheReadTokens), pct)
+				} else {
+					fmt.Fprintf(s.stderr, " (cache %s)", formatHeadlessTokens(ev.Usage.CacheReadTokens))
+				}
 			}
-			fmt.Fprintf(s.stderr, " · out %d · %d step(s) · %.1fs\n",
-				ev.Usage.OutputTokens, ev.Step, float64(ev.DurationMs)/1000)
+			fmt.Fprintf(s.stderr, " · out %s · %d step(s) · %s\n",
+				formatHeadlessTokens(ev.Usage.OutputTokens), ev.Step, formatHeadlessDuration(ev.DurationMs))
 		}
 	}
 }
 
-// Flush ensures any buffered final text or read-only summary is emitted if the run ended abnormally.
+func (s *headlessTextSink) flushPendingErrorsLocked() {
+	if len(s.pendingErrors) == 0 {
+		return
+	}
+	s.endThoughtLocked()
+	s.flushROLocked()
+	for _, msg := range s.pendingErrors {
+		fmt.Fprintf(s.stderr, "warning: %s\n", msg)
+	}
+	s.pendingErrors = nil
+	s.emittedProgress = true
+}
+
+// Flush closes any pending stderr progress lines without leaking incomplete step text to stdout.
 func (s *headlessTextSink) Flush() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.endThoughtLocked()
 	s.flushROLocked()
-	s.flushFinalStdoutLocked()
 }
 
 func (s *headlessTextSink) endThoughtLocked() {
@@ -450,6 +558,14 @@ func (s *headlessTextSink) flushFinalStdoutLocked() {
 	if s.suppressStdout {
 		return
 	}
+	if s.styledStdout {
+		rendered := tui.RenderMarkdown(text, tui.DefaultTheme(), s.width)
+		fmt.Fprint(s.stdout, rendered)
+		if !strings.HasSuffix(rendered, "\n") {
+			fmt.Fprint(s.stdout, "\n")
+		}
+		return
+	}
 	fmt.Fprint(s.stdout, text)
 	if !strings.HasSuffix(text, "\n") {
 		fmt.Fprint(s.stdout, "\n")
@@ -460,7 +576,26 @@ func formatDurationBrief(ms int64) string {
 	if ms < 1000 {
 		return fmt.Sprintf("%dms", ms)
 	}
+	return formatHeadlessDuration(ms)
+}
+
+func formatHeadlessDuration(ms int64) string {
+	if ms >= 60_000 {
+		totalSec := ms / 1000
+		return fmt.Sprintf("%dm%ds", totalSec/60, totalSec%60)
+	}
 	return fmt.Sprintf("%.1fs", float64(ms)/1000)
+}
+
+func formatHeadlessTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 10_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }
 
 func compactHeadlessLabel(name, summary string) string {
@@ -473,60 +608,232 @@ func compactHeadlessLabel(name, summary string) string {
 	return name + " " + truncateInline(summary, 24)
 }
 
-type headlessJSONSink struct {
-	mu          sync.Mutex
-	w           io.Writer
-	omitSession bool
-	pending     *runtime.Event
-	buf         strings.Builder
+// headlessStreamJSONSink writes every runtime.Event immediately as one NDJSON line
+// (no delta coalescing) so callers can stream tokens, thoughts, tools, and errors live.
+type headlessStreamJSONSink struct {
+	mu            sync.Mutex
+	w             io.Writer
+	omitSession   bool
+	runMeta       map[string]any
+	runStarted    bool
+	runEnded      bool
+	errorEmitted  bool
+	lastRunID     string
+	lastSessionID string
 }
 
-func newHeadlessJSONSink(w io.Writer, omitSession bool) *headlessJSONSink {
-	return &headlessJSONSink{w: w, omitSession: omitSession}
+func newHeadlessStreamJSONSink(w io.Writer, omitSession bool, runMeta map[string]any) *headlessStreamJSONSink {
+	var copied map[string]any
+	if len(runMeta) > 0 {
+		copied = make(map[string]any, len(runMeta))
+		maps.Copy(copied, runMeta)
+	}
+	return &headlessStreamJSONSink{
+		w:           w,
+		omitSession: omitSession,
+		runMeta:     copied,
+	}
 }
 
-func (s *headlessJSONSink) Emit(ev runtime.Event) {
+func (s *headlessStreamJSONSink) Emit(ev runtime.Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.omitSession {
 		ev.SessionID = ""
 	}
-	if ev.Type == runtime.EventTextDelta || ev.Type == runtime.EventThoughtDelta {
-		if s.pending != nil && (s.pending.Type != ev.Type || s.pending.Step != ev.Step) {
-			s.flushLocked()
-		}
-		if s.pending == nil {
-			cp := ev
-			s.pending = &cp
-			s.buf.Reset()
-		}
-		s.buf.WriteString(ev.Delta)
-		return
+	if ev.RunID != "" {
+		s.lastRunID = ev.RunID
 	}
-	s.flushLocked()
-	s.writeLocked(ev)
+	if ev.SessionID != "" {
+		s.lastSessionID = ev.SessionID
+	}
+	switch ev.Type {
+	case runtime.EventRunStart:
+		s.runStarted = true
+		s.runEnded = false
+		if len(s.runMeta) > 0 {
+			merged := make(map[string]any, len(s.runMeta)+len(ev.Meta))
+			maps.Copy(merged, s.runMeta)
+			maps.Copy(merged, ev.Meta)
+			ev.Meta = merged
+		}
+	case runtime.EventRunEnd:
+		s.runEnded = true
+	case runtime.EventError:
+		s.errorEmitted = true
+	}
+	writeNDJSONEvent(s.w, ev)
 }
 
-func (s *headlessJSONSink) Flush() {
+// EmitWarning emits a non-fatal startup or environment warning as a structured status event.
+func (s *headlessStreamJSONSink) EmitWarning(component, message string, extra map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.flushLocked()
+	meta := map[string]any{
+		"level": "warning",
+	}
+	if component != "" {
+		meta["component"] = component
+	}
+	maps.Copy(meta, extra)
+	writeNDJSONEvent(s.w, runtime.Event{
+		Type:   runtime.EventStatus,
+		Status: strings.TrimSpace(message),
+		Meta:   meta,
+	})
 }
 
-func (s *headlessJSONSink) flushLocked() {
-	if s.pending == nil {
+// CloseWithError ensures the JSON stream terminates cleanly with a structured error event
+// (and closing run_end if a run was open) without emitting duplicates, marking ce.Reported = true.
+func (s *headlessStreamJSONSink) CloseWithError(ce *CLIError, stopReason string, res *runtime.RunResult) {
+	if ce == nil {
 		return
 	}
-	ev := *s.pending
-	ev.Delta = s.buf.String()
-	s.pending = nil
-	s.buf.Reset()
-	s.writeLocked(ev)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	runID := s.lastRunID
+	sessionID := s.lastSessionID
+	if res != nil {
+		if res.RunID != "" {
+			runID = res.RunID
+		}
+		if res.SessionID != "" {
+			sessionID = res.SessionID
+		}
+	}
+	if s.omitSession {
+		sessionID = ""
+	}
+
+	if !s.errorEmitted {
+		detail := ce.Detail()
+		meta := map[string]any{}
+		if detail.ExitCode != 0 {
+			meta["exitCode"] = detail.ExitCode
+		}
+		if detail.Hint != "" {
+			meta["hint"] = detail.Hint
+		}
+		if len(meta) == 0 {
+			meta = nil
+		}
+		writeNDJSONEvent(s.w, runtime.Event{
+			Type:      runtime.EventError,
+			RunID:     runID,
+			SessionID: sessionID,
+			Error:     detail.Message,
+			ErrorKind: detail.Kind,
+			Retryable: detail.Retryable,
+			Meta:      meta,
+		})
+		s.errorEmitted = true
+	}
+
+	if s.runStarted && !s.runEnded {
+		sr := stopReason
+		if sr == "" {
+			if res != nil && res.StopReason != "" {
+				sr = res.StopReason
+			} else if ce.Kind == ErrKindCancelled {
+				sr = runtime.StopCancelled
+			} else {
+				sr = runtime.StopError
+			}
+		}
+		ev := runtime.Event{
+			Type:       runtime.EventRunEnd,
+			RunID:      runID,
+			SessionID:  sessionID,
+			StopReason: sr,
+		}
+		if res != nil {
+			ev.Step = res.Steps
+			ev.DurationMs = res.Duration.Milliseconds()
+			if res.TotalUsage.Total() > 0 {
+				u := res.TotalUsage
+				ev.Usage = &u
+			}
+		}
+		writeNDJSONEvent(s.w, ev)
+		s.runEnded = true
+	}
+	ce.Reported = true
 }
 
-func (s *headlessJSONSink) writeLocked(ev runtime.Event) {
-	b, _ := json.Marshal(ev)
-	_, _ = s.w.Write(append(b, '\n'))
+// headlessJSONResult is the single JSON document emitted by --format json in headless mode.
+type headlessJSONResult struct {
+	OK         bool             `json:"ok"`
+	RunID      string           `json:"runId,omitempty"`
+	SessionID  string           `json:"sessionId,omitempty"`
+	Model      string           `json:"model,omitempty"`
+	Text       string           `json:"text,omitempty"`
+	Structured json.RawMessage  `json:"structured,omitempty"`
+	StopReason string           `json:"stopReason,omitempty"`
+	Steps      int              `json:"steps,omitempty"`
+	DurationMs int64            `json:"durationMs,omitempty"`
+	Usage      *runtime.Usage   `json:"usage,omitempty"`
+	Warnings   []string         `json:"warnings,omitempty"`
+	Error      *JSONErrorDetail `json:"error,omitempty"`
+}
+
+func writeHeadlessJSONResult(
+	w io.Writer,
+	res *runtime.RunResult,
+	typed *runtime.TypedResult[json.RawMessage],
+	ce *CLIError,
+	fallbackModel string,
+	noSession bool,
+	warnings []string,
+) error {
+	out := headlessJSONResult{
+		OK:       ce == nil,
+		Model:    fallbackModel,
+		Warnings: warnings,
+	}
+	if res != nil {
+		out.RunID = res.RunID
+		if !noSession {
+			out.SessionID = res.SessionID
+		}
+		if res.Message.Model != "" {
+			out.Model = res.Message.Model
+		}
+		out.StopReason = res.StopReason
+		out.Steps = res.Steps
+		out.DurationMs = res.Duration.Milliseconds()
+		if res.TotalUsage.Total() > 0 {
+			u := res.TotalUsage
+			out.Usage = &u
+		}
+	}
+	if typed != nil && ce == nil {
+		raw := strings.TrimSpace(typed.Raw)
+		out.Text = raw
+		if json.Valid([]byte(raw)) {
+			out.Structured = json.RawMessage(raw)
+		}
+	} else if res != nil && (res.StopReason == "" || res.StopReason == runtime.StopEndTurn || res.StopReason == runtime.StopMaxTokens) {
+		out.Text = res.Message.Text()
+	}
+	if ce != nil {
+		out.OK = false
+		out.Error = ce.Detail()
+		if out.StopReason == "" {
+			if ce.Kind == ErrKindCancelled {
+				out.StopReason = runtime.StopCancelled
+			} else {
+				out.StopReason = runtime.StopError
+			}
+		}
+	}
+	if err := writeJSONDoc(w, out); err != nil {
+		return err
+	}
+	if ce != nil {
+		return reportedError(ce.ExitCode, ce)
+	}
+	return nil
 }
 
 func truncateInline(s string, maxCells int) string {

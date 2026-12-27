@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -69,5 +71,64 @@ func TestRenderSessionsListDisambiguatesCollidingShortIDs(t *testing.T) {
 	idxNewest := strings.Index(out, "short accidental")
 	if !(idxOldest >= 0 && idxOldest < idxMiddle && idxMiddle < idxNewest) {
 		t.Fatalf("expected oldest-to-newest display order (newest at bottom), got:\n%s", out)
+	}
+}
+
+func TestSessionsMultiDeleteAndVerboseShow(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("AXLE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("AXLE_DATA_DIR", dataDir)
+
+	store, err := session.NewJSONLStore(filepath.Join(dataDir, "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id1, err := store.OpenOrCreate(ctx, "sess-alpha-1111", runtime.SessionMeta{Model: "mock/m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, id1, runtime.Record{
+		ID:   "r1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleAssistant,
+			Blocks: []runtime.ContentBlock{
+				runtime.ThoughtBlock("internal plan"),
+				runtime.TextBlock("Hello world"),
+				{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "read", Content: "file body"}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id2, err := store.OpenOrCreate(ctx, "sess-beta-2222", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := executeWithIO(ctx, []string{"sessions", "show", "sess-alpha", "-v"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("sessions show -v failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	for _, want := range []string{"mock/m1", "[thought] internal plan", "Hello world", "[tool_result] read (ok): file body"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("sessions show -v missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(ctx, []string{"sessions", "rm", "sess-alpha", "sess-beta", "--json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("sessions rm multiple failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	var delResp struct {
+		OK      bool     `json:"ok"`
+		Deleted []string `json:"deleted"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &delResp); err != nil || !delResp.OK || len(delResp.Deleted) != 2 || delResp.Deleted[0] != id1 || delResp.Deleted[1] != id2 {
+		t.Fatalf("unexpected multi-delete json: %q", out.String())
 	}
 }

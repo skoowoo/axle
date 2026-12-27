@@ -515,6 +515,12 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		Stderr:   stderrText,
 		ExitCode: res.ExitCode,
 	}
+	if useStateful && res.Cwd != "" {
+		cleanCwd := filepath.Clean(res.Cwd)
+		if cleanCwd != a.cwd && cleanCwd != realRoot(a.cwd) {
+			out.Cwd = cleanCwd
+		}
+	}
 
 	if res.TimedOut {
 		if out.ExitCode == 0 {

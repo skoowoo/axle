@@ -468,6 +468,31 @@ func TestAgshExecBackgroundJobsStatefulAndEphemeral(t *testing.T) {
 		t.Fatalf("expected non-empty audit log after Close, err=%v len=%d", err, len(data))
 	}
 
+	// Verify stateful cwd drift populates ExecResult.Cwd only when diverging from workspace root.
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwdExec, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws,
+		Mode:       agsh.ModeBypass,
+		ModeSet:    true,
+		Stateful:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cwdExec.Close()
+	if rHome, err := cwdExec.Run(context.Background(), ExecRequest{Command: `pwd`}); err != nil || rHome.Cwd != "" {
+		t.Fatalf("expected empty ExecResult.Cwd when at workspace root, got %q err=%v", rHome.Cwd, err)
+	}
+	if rSub, err := cwdExec.Run(context.Background(), ExecRequest{Command: `cd sub && pwd`}); err != nil || !strings.HasSuffix(rSub.Cwd, "/sub") {
+		t.Fatalf("expected ExecResult.Cwd ending in /sub after cd sub, got %q err=%v", rSub.Cwd, err)
+	}
+	if rBack, err := cwdExec.Run(context.Background(), ExecRequest{Command: `cd ..`}); err != nil || rBack.Cwd != "" {
+		t.Fatalf("expected empty ExecResult.Cwd after returning to workspace root, got %q err=%v", rBack.Cwd, err)
+	}
+
 	// 2. Non-stateful (ephemeral) AgshExec closes its per-call shell without closing shared auditSink.
 	auditPath2 := filepath.Join(t.TempDir(), "audit2.jsonl")
 	ephem, err := NewAgshExec(AgshConfig{

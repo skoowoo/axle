@@ -838,6 +838,8 @@ func TestPresetContextWindowsAndCompatFallback(t *testing.T) {
 	}{
 		{"openai/gpt-5", 400_000},
 		{"openai/gpt-5-mini", 400_000},
+		{"opencode-go/deepseek-v4.1-flash", 1_000_000},
+		{"opencode-go/muse-ember-1.1", 1_000_000},
 		{"opencode-go/minimax-m3", 1_000_000},
 		{"compat/deepseek-flash", 1_000_000},
 		{"deepseek/deepseek-flash", 1_000_000}, // unregistered provider still falls back statically

@@ -41,15 +41,13 @@ type rpcError struct {
 
 // MCPServerInfo describes the live connection state and tools of one MCP server in a session.
 type MCPServerInfo struct {
-	Name         string   `json:"name"`
-	Transport    string   `json:"transport,omitempty"`
-	Connected    bool     `json:"connected"`
-	ToolCount    int      `json:"toolCount"`
-	HasResources bool     `json:"hasResources,omitempty"`
-	HasPrompts   bool     `json:"hasPrompts,omitempty"`
-	LatencyMs    int64    `json:"latencyMs,omitempty"`
-	Error        string   `json:"error,omitempty"`
-	Tools        []string `json:"tools,omitempty"`
+	Name      string   `json:"name"`
+	Transport string   `json:"transport,omitempty"`
+	Connected bool     `json:"connected"`
+	ToolCount int      `json:"toolCount"`
+	LatencyMs int64    `json:"latencyMs,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Tools     []string `json:"tools,omitempty"`
 }
 
 // SessionFactory creates an Agent for a session given its runtime parameters.

@@ -525,6 +525,9 @@ func stepBudgetReminder(step, maxSteps int) string {
 	if maxSteps >= 4 && step == maxSteps-1 {
 		return fmt.Sprintf("Step budget notice: this is step %d of %d (1 step remaining after this). Finish any final verification now and prepare to present your complete final answer on the next step.", step, maxSteps)
 	}
+	if maxSteps >= 16 && step == maxSteps-4 {
+		return fmt.Sprintf("Step budget notice: this is step %d of %d (4 steps remaining). Start converging: avoid repeating already-verified checks, wrap up remaining verification, and prepare your final answer.", step, maxSteps)
+	}
 	return ""
 }
 

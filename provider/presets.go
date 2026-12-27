@@ -44,6 +44,8 @@ var (
 		{ID: "gemini-2.5-flash", Provider: "google", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 	}
 	openCodeGoPresetModels = []runtime.ModelInfo{
+		{ID: "deepseek-v4.1-flash", Provider: "opencode-go", Label: "DeepSeek V4.1 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
+		{ID: "muse-ember-1.1", Provider: "opencode-go", Label: "Muse Ember 1.1", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 		{ID: "kimi-k3", Provider: "opencode-go", Label: "Kimi K3", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 		{ID: "kimi-k3.1-pro", Provider: "opencode-go", Label: "Kimi K3.1 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 		{ID: "kimi-k3.2-flash", Provider: "opencode-go", Label: "Kimi K3.2 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},

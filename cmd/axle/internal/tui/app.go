@@ -489,12 +489,6 @@ func (a *App) handleMCPSlash(args []string) tea.Cmd {
 			if st.Transport != "" {
 				parts = append([]string{st.Transport}, parts...)
 			}
-			if st.HasResources {
-				parts = append(parts, "resources")
-			}
-			if st.HasPrompts {
-				parts = append(parts, "prompts")
-			}
 			meta = strings.Join(parts, " · ")
 		} else {
 			meta = "offline · " + st.Error
@@ -542,12 +536,6 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 				}
 				sb.WriteString("  " + a.theme.Bold.Render(name) + tag + desc + "\n")
 			}
-		}
-		if st.HasResources {
-			sb.WriteString("  " + a.theme.Muted.Render("capabilities: resources (mcp_list_resources / mcp_read_resource)") + "\n")
-		}
-		if st.HasPrompts {
-			sb.WriteString("  " + a.theme.Muted.Render("capabilities: prompts (mcp_list_prompts / mcp_get_prompt)") + "\n")
 		}
 	} else {
 		sb.WriteString(a.theme.Danger.Render("✗ ") + a.theme.Danger.Bold(true).Render(st.Name) + "  " + a.theme.Muted.Render("offline") + "\n")
@@ -623,7 +611,7 @@ func (a *App) handleContextSlash(args []string) tea.Cmd {
 	}
 	req, step, prevHash, ok := a.cfg.ContextRecorder.Last()
 	if !ok {
-		return a.println(a.theme.Muted.Render("· no model request recorded yet (send a message first, or run `axle prompt` from your shell)"))
+		return a.println(a.theme.Muted.Render("· no model request recorded yet (send a message first)"))
 	}
 
 	if len(args) > 0 {
@@ -694,10 +682,13 @@ func (a *App) handleContextSlash(args []string) tea.Cmd {
 	sb.WriteString(a.theme.Bold.Render(fmt.Sprintf("Last Model Context (step %d)", step)) + "\n")
 	sb.WriteString(a.theme.Muted.Render("  model:    ") + req.Model + "\n")
 	sb.WriteString(a.theme.Muted.Render("  prefix:   ") + stats.PrefixHash + " (" + cacheLabel + ")\n")
-	sb.WriteString(a.theme.Muted.Render("  tokens:   ") + tokenLine +
-		a.theme.Muted.Render(fmt.Sprintf("  [system %s · tools %s · history %s · reminder %s]",
-			formatTokens(stats.SystemTokens), formatTokens(stats.ToolTokens),
-			formatTokens(stats.HistoryTokens), formatTokens(stats.ReminderTokens))) + "\n")
+	breakdown := fmt.Sprintf("  [system %s · tools %s · history %s · reminder %s]",
+		formatTokens(stats.SystemTokens), formatTokens(stats.ToolTokens),
+		formatTokens(stats.HistoryTokens), formatTokens(stats.ReminderTokens))
+	if stats.ThoughtTokens > 0 {
+		breakdown += fmt.Sprintf("  (thought %s)", formatTokens(stats.ThoughtTokens))
+	}
+	sb.WriteString(a.theme.Muted.Render("  tokens:   ") + tokenLine + a.theme.Muted.Render(breakdown) + "\n")
 	sb.WriteString(a.theme.Muted.Render("  messages: ") + fmt.Sprintf("%d", stats.MessageCount))
 	if stats.HasReminder {
 		sb.WriteString(a.theme.Muted.Render(" (includes ephemeral <system-reminder>)"))

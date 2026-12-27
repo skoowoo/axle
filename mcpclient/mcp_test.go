@@ -58,35 +58,6 @@ func startMockMCPServer(t *testing.T) (*mcp.Server, mcp.Transport) {
 		}, nil
 	})
 
-	srv.AddResource(&mcp.Resource{
-		URI:         "note://daily/2026-12-24",
-		Name:        "Daily Note",
-		Description: "Today's notes",
-		MIMEType:    "text/markdown",
-	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{
-				{URI: req.Params.URI, MIMEType: "text/markdown", Text: "# Today\nShip axle P0.\n"},
-			},
-		}, nil
-	})
-
-	srv.AddPrompt(&mcp.Prompt{
-		Name:        "summarize",
-		Description: "Summarize a topic",
-		Arguments: []*mcp.PromptArgument{
-			{Name: "topic", Description: "Topic name", Required: true},
-		},
-	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		topic := req.Params.Arguments["topic"]
-		return &mcp.GetPromptResult{
-			Description: "Summary prompt",
-			Messages: []*mcp.PromptMessage{
-				{Role: "user", Content: &mcp.TextContent{Text: "Summarize: " + topic}},
-			},
-		}, nil
-	})
-
 	ct, st := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -96,7 +67,7 @@ func startMockMCPServer(t *testing.T) (*mcp.Server, mcp.Transport) {
 	return srv, ct
 }
 
-func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
+func TestMCPMultimodalAndStructuredTools(t *testing.T) {
 	ctx := context.Background()
 	_, ct := startMockMCPServer(t)
 
@@ -115,6 +86,9 @@ func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
 	tools, err := mgr.Tools(ctx, 1, nil)
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
+	}
+	if len(tools) != 3 {
+		t.Fatalf("expected only 3 MCP tools (no synthetic resource/prompt tools), got %d", len(tools))
 	}
 	byName := map[string]runtime.Tool{}
 	for _, tl := range tools {
@@ -146,29 +120,6 @@ func TestMCPMultimodalStructuredResourcesAndPrompts(t *testing.T) {
 	if err != nil || !strings.Contains(stRes.Content, `"count":42`) {
 		t.Fatalf("expected structuredContent fallback JSON, got %+v err=%v", stRes, err)
 	}
-
-	// Verify Resources API and opt-in ResourceTools().
-	resources, err := mgr.ListResources(ctx)
-	if err != nil || len(resources) != 1 || resources[0].URI != "note://daily/2026-12-24" {
-		t.Fatalf("ListResources = %+v, err=%v", resources, err)
-	}
-	rc, err := mgr.ReadResource(ctx, "demo", "note://daily/2026-12-24")
-	if err != nil || !strings.Contains(rc.Text, "Ship axle P0.") {
-		t.Fatalf("ReadResource = %+v, err=%v", rc, err)
-	}
-	if len(mgr.ResourceTools()) != 2 || len(mgr.PromptTools()) != 2 {
-		t.Fatalf("expected 2 resource tools and 2 prompt tools")
-	}
-
-	// Verify Prompts API.
-	prompts, err := mgr.ListPrompts(ctx)
-	if err != nil || len(prompts) != 1 || prompts[0].Name != "summarize" {
-		t.Fatalf("ListPrompts = %+v, err=%v", prompts, err)
-	}
-	pMsgs, err := mgr.GetPrompt(ctx, "demo", "summarize", map[string]string{"topic": "MCP"})
-	if err != nil || len(pMsgs) != 1 || pMsgs[0].Content != "Summarize: MCP" {
-		t.Fatalf("GetPrompt = %+v, err=%v", pMsgs, err)
-	}
 }
 
 func TestMCPBestEffortIsolatesFailedServer(t *testing.T) {
@@ -186,7 +137,7 @@ func TestMCPBestEffortIsolatesFailedServer(t *testing.T) {
 	}
 }
 
-func TestMCPProgressTokenAutoAuxToolsTemplatesAndSanitization(t *testing.T) {
+func TestMCPProgressTokenAndSanitization(t *testing.T) {
 	ctx := context.Background()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "rich-srv", Version: "1.0.0"}, nil)
 
@@ -208,17 +159,6 @@ func TestMCPProgressTokenAutoAuxToolsTemplatesAndSanitization(t *testing.T) {
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: "finished"}},
-		}, nil
-	})
-
-	srv.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: "repo://files/{path}",
-		Name:        "Repo File",
-		Description: "Read file by path",
-		MIMEType:    "text/plain",
-	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "ok"}},
 		}, nil
 	})
 
@@ -244,28 +184,17 @@ func TestMCPProgressTokenAutoAuxToolsTemplatesAndSanitization(t *testing.T) {
 		t.Fatalf("ConnectTransport: %v", err)
 	}
 
-	// Verify tool name sanitization (no dot, <= 64 chars) + auto-included resource tools.
+	// Verify tool name sanitization (no dot, <= 64 chars) without synthetic resource/prompt tools.
 	tools, err := mgr.Tools(ctx, 1, nil)
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
-	var longTool runtime.Tool
-	hasResList := false
-	for _, tl := range tools {
-		name := tl.Spec().Name
-		if name == "mcp_list_resources" {
-			hasResList = true
-			continue
-		}
-		if strings.HasPrefix(name, "my_docs__") {
-			longTool = tl
-		}
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 MCP tool, got %d", len(tools))
 	}
-	if !hasResList {
-		t.Fatal("expected mcp_list_resources auto-exposed when server advertises resources")
-	}
-	if longTool == nil {
-		t.Fatalf("expected sanitized my_docs__* tool, got %d tools", len(tools))
+	longTool := tools[0]
+	if !strings.HasPrefix(longTool.Spec().Name, "my_docs__") {
+		t.Fatalf("expected sanitized my_docs__* tool, got %q", longTool.Spec().Name)
 	}
 	if len(longTool.Spec().Name) > 64 || strings.Contains(longTool.Spec().Name, ".") {
 		t.Fatalf("invalid sanitized tool name: %q (len=%d)", longTool.Spec().Name, len(longTool.Spec().Name))
@@ -279,11 +208,6 @@ func TestMCPProgressTokenAutoAuxToolsTemplatesAndSanitization(t *testing.T) {
 	case <-progressCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected OnProgress callback to fire via progressToken")
-	}
-
-	templates, err := mgr.ListResourceTemplates(ctx)
-	if err != nil || len(templates) != 1 || templates[0].URITemplate != "repo://files/{path}" {
-		t.Fatalf("ListResourceTemplates = %+v, err=%v", templates, err)
 	}
 
 	// Verify DisconnectServer removes server cleanly from Statuses().

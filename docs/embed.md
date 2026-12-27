@@ -102,7 +102,7 @@ defer h.Close()
 Key options at a glance:
 - **Workspace**: Use `Workspace.WrapFS` with `workspace.DenyDirs(fs, dirs...)` to hide specific subtrees, or `DisableWorkspace: true` to disable workspace and all built-in tools.
 - **Skills**: Load from disk (`NewDirSource`), `embed.FS` (`NewFSSource`), memory (`NewStaticSource`), or pre-selected paths (`NewPathSource`). Disk skill dirs are automatically mounted read-only.
-- **MCP (opt-in plugin)**: Pass `mcpclient.WithServers(servers, opts, onReady)` to `axle.Open`. `BestEffort: true` keeps starting even if one server is offline (inspect `mcpMgr.Statuses()`). Server Resources and Prompts are auto-exposed as read-only helper tools unless disabled in `ConnectOptions`.
+- **MCP (opt-in plugin)**: Pass `mcpclient.WithServers(servers, opts, onReady)` to `axle.Open`. `BestEffort: true` keeps starting even if one server is offline (inspect `mcpMgr.Statuses()`). Intentionally supports **MCP Tools only** — standalone MCP Resources, Prompts, and Sampling/Roots are not supported (see [Tools & Extensions](./tools.md#remote--local-mcp-tools)).
 - **Sessions**: `SessionDir` uses local JSONL + `blobs/` + automatic L1/L2/L3 compaction; `SessionStore` plugs in a custom backend; omitting both uses memory.
 - **Images**: Convert local image paths with `axle.ImageFileBlocks` / `axle.ImageFileBlock` (supports `Root` confinement and `SkipInvalid: true`).
 

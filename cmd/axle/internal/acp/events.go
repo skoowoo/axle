@@ -335,34 +335,6 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 				title = "Recall session history"
 			}
 		}
-	case "mcp_list_resources":
-		kind = "read"
-		title = "List MCP resources"
-	case "mcp_read_resource":
-		kind = "read"
-		var in struct {
-			Server string `json:"server"`
-			URI    string `json:"uri"`
-		}
-		if json.Unmarshal(call.Input, &in) == nil && in.URI != "" {
-			title = fmt.Sprintf("Read MCP resource: %s", in.URI)
-		} else {
-			title = "Read MCP resource"
-		}
-	case "mcp_list_prompts":
-		kind = "read"
-		title = "List MCP prompts"
-	case "mcp_get_prompt":
-		kind = "read"
-		var in struct {
-			Server string `json:"server"`
-			Name   string `json:"name"`
-		}
-		if json.Unmarshal(call.Input, &in) == nil && in.Name != "" {
-			title = fmt.Sprintf("Get MCP prompt: %s/%s", in.Server, in.Name)
-		} else {
-			title = "Get MCP prompt"
-		}
 	case "read":
 		kind = "read"
 		var in struct {

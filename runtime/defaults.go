@@ -174,7 +174,10 @@ func retryableError(err error) bool {
 	return errors.As(err, &ne) && (ne.Timeout() || ne.Temporary())
 }
 
-const defaultMaxToolOutputChars = 32 * 1024
+// defaultMaxToolOutputChars leaves headroom above agsh's default 32 KiB output budget
+// so agsh-truncated outputs (32 KiB + omission marker + optional [cwd: ...] trailer)
+// are not double-truncated by runtime's fallback truncator.
+const defaultMaxToolOutputChars = 36 * 1024
 
 func DefaultOutputTruncator(_ string, output string) string {
 	if len(output) <= defaultMaxToolOutputChars {

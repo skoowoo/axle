@@ -831,12 +831,11 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 		if cfg.RegisterMCP != nil {
 			cfg.RegisterMCP(func() []acp.MCPServerInfo {
 				return []acp.MCPServerInfo{{
-					Name:         "docs",
-					Transport:    "http",
-					Connected:    true,
-					ToolCount:    1,
-					HasResources: true,
-					Tools:        []string{"docs__search"},
+					Name:      "docs",
+					Transport: "http",
+					Connected: true,
+					ToolCount: 1,
+					Tools:     []string{"docs__search"},
 				}}
 			})
 		}

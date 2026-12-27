@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -76,6 +79,14 @@ func TestHeadlessPolicyApproverFailsClosed(t *testing.T) {
 	if ok || err == nil || !strings.Contains(err.Error(), ".axle/agsh.json") || !strings.Contains(err.Error(), "--shell-config") {
 		t.Fatalf("expected fail-closed agsh policy guidance, ok=%v err=%v", ok, err)
 	}
+	kind, retryable := runtime.ClassifyError(err)
+	if kind != ErrKindPermission || retryable {
+		t.Fatalf("expected permission non-retryable error, got kind=%q retryable=%v", kind, retryable)
+	}
+	ce := classifyCLIError(err)
+	if ce.ExitCode != ExitPermission {
+		t.Fatalf("expected exit code %d, got %d", ExitPermission, ce.ExitCode)
+	}
 }
 
 func TestHeadlessRunError(t *testing.T) {
@@ -87,6 +98,8 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: "max_tokens"}); err == nil {
 		t.Fatal("expected max_tokens truncation to fail the process")
+	} else if ce := classifyCLIError(err); ce.Kind != ErrKindTruncated || ce.ExitCode != ExitRuntime {
+		t.Fatalf("unexpected max_tokens error: %+v", ce)
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: "token_budget"}); err == nil {
 		t.Fatal("expected token_budget to fail the process")
@@ -99,6 +112,13 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopMaxDuration}); err == nil {
 		t.Fatal("expected max_duration to fail the headless process")
+	} else if ce := classifyCLIError(err); ce.Kind != ErrKindTimeout || ce.ExitCode != ExitTimeout {
+		t.Fatalf("unexpected max_duration error: %+v", ce)
+	}
+	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopCancelled}); err == nil {
+		t.Fatal("expected cancelled to fail the headless process")
+	} else if ce := classifyCLIError(err); ce.Kind != ErrKindCancelled || ce.ExitCode != ExitInterrupted {
+		t.Fatalf("unexpected cancelled error: %+v", ce)
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopRefusal}); err == nil {
 		t.Fatal("expected refusal to fail the headless process")
@@ -142,18 +162,6 @@ func TestDumpContextInterceptorValidation(t *testing.T) {
 	}
 	if ic, err := buildDumpContextInterceptor(t.TempDir(), false); err != nil || ic == nil {
 		t.Fatalf("expected directory target allowed in TUI mode, err=%v", err)
-	}
-}
-
-func TestPromptSubcommandOfflinePreview(t *testing.T) {
-	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("Rule: keep it simple.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := newPromptCmd()
-	cmd.SetArgs([]string{"--cwd", ws})
-	if err := cmd.ExecuteContext(context.Background()); err != nil {
-		t.Fatalf("axle prompt failed offline: %v", err)
 	}
 }
 
@@ -260,50 +268,418 @@ func TestHeadlessTextSinkLevel3RawDiagnostic(t *testing.T) {
 	}
 }
 
-func TestHeadlessTextSinkWarnsOnMaxTokens(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	sink := newHeadlessTextSinkTo(&stdout, &stderr, 0, "/repo")
-	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Partial answer"})
-	sink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: "max_tokens"})
+func TestHeadlessTextSinkMarkdownTTYvsPipe(t *testing.T) {
+	md := "# Title\n\n- **bold** item with `code`\n"
 
-	if !strings.Contains(stderr.String(), "output truncated") {
-		t.Fatalf("expected max_tokens truncation warning on stderr, got %q", stderr.String())
+	// Non-TTY pipe: pure Markdown, zero ANSI escapes.
+	var pipeOut, pipeErr bytes.Buffer
+	pipeSink := newHeadlessTextSinkTo(&pipeOut, &pipeErr, 0, "/repo")
+	pipeSink.SetStyledStdout(false, 80)
+	pipeSink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: md})
+	pipeSink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: runtime.StopEndTurn})
+	if got := pipeOut.String(); got != md {
+		t.Fatalf("pipe stdout should preserve raw Markdown verbatim, got %q", got)
+	}
+	if ansi.Strip(pipeOut.String()) != pipeOut.String() {
+		t.Fatalf("pipe stdout must not contain ANSI sequences: %q", pipeOut.String())
+	}
+
+	// TTY: rendered Markdown with clean bullet/heading formatting.
+	var ttyOut, ttyErr bytes.Buffer
+	ttySink := newHeadlessTextSinkTo(&ttyOut, &ttyErr, 0, "/repo")
+	ttySink.SetStyledStdout(true, 80)
+	ttySink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: md})
+	ttySink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: runtime.StopEndTurn})
+	stripped := ansi.Strip(ttyOut.String())
+	if !strings.Contains(stripped, "Title") || !strings.Contains(stripped, "• bold item with") || !strings.Contains(stripped, "code") {
+		t.Fatalf("expected rendered Markdown on TTY, got %q", stripped)
+	}
+	if strings.Contains(stripped, "# Title") || strings.Contains(stripped, "**bold**") {
+		t.Fatalf("expected raw Markdown syntax to be rendered on TTY, got %q", stripped)
 	}
 }
 
-func TestHeadlessJSONSinkCoalescesDeltas(t *testing.T) {
+func TestHeadlessTextSinkPreservesPartialOnMaxTokensAndSuppressesOnError(t *testing.T) {
+	// max_tokens keeps partial answer on stdout; error reporting is delegated to unified handler (no duplicate stderr).
+	var stdout, stderr bytes.Buffer
+	sink := newHeadlessTextSinkTo(&stdout, &stderr, 0, "/repo")
+	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Partial answer"})
+	sink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: runtime.StopMaxTokens})
+	if got := stdout.String(); got != "Partial answer\n" {
+		t.Fatalf("expected partial answer on stdout for max_tokens, got %q", got)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected no duplicate stderr warning from sink itself, got %q", stderr.String())
+	}
+
+	// Aborted/errored run must NOT flush incomplete stepText to stdout or duplicate EventError on stderr.
+	var errOut, errStderr bytes.Buffer
+	errSink := newHeadlessTextSinkTo(&errOut, &errStderr, 0, "/repo")
+	errSink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Incomplete narration"})
+	errSink.Emit(runtime.Event{Type: runtime.EventError, Error: "boom"})
+	errSink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: runtime.StopError})
+	errSink.Flush()
+	if errOut.Len() != 0 {
+		t.Fatalf("errored run must not flush incomplete text to stdout, got %q", errOut.String())
+	}
+	if errStderr.Len() != 0 {
+		t.Fatalf("EventError should not print duplicate stderr from sink on fatal StopError, got %q", errStderr.String())
+	}
+
+	// Non-fatal EventError (e.g. compact failed while run continues to end_turn) MUST surface on stderr.
+	var nfOut, nfErr bytes.Buffer
+	nfSink := newHeadlessTextSinkTo(&nfOut, &nfErr, 0, "/repo")
+	nfSink.Emit(runtime.Event{Type: runtime.EventCompactStart, Status: "budget"})
+	nfSink.Emit(runtime.Event{Type: runtime.EventError, Error: "compact failed: timeout"})
+	nfSink.Emit(runtime.Event{Type: runtime.EventCompactEnd, Status: "failed"})
+	nfSink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Recovered answer"})
+	nfSink.Emit(runtime.Event{Type: runtime.EventRunEnd, Step: 1, StopReason: runtime.StopEndTurn})
+	if got := nfOut.String(); got != "Recovered answer\n" {
+		t.Fatalf("expected final answer on stdout, got %q", got)
+	}
+	if !strings.Contains(nfErr.String(), "warning: compact failed: timeout") {
+		t.Fatalf("expected non-fatal EventError warning on stderr, got %q", nfErr.String())
+	}
+}
+
+func TestHeadlessStreamJSONSinkStreamsImmediatelyAndClosesErrors(t *testing.T) {
 	var buf bytes.Buffer
-	sink := newHeadlessJSONSink(&buf, true)
-	sink.Emit(runtime.Event{Type: runtime.EventRunStart, SessionID: "sess-1", Status: "working"})
-	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, SessionID: "sess-1", Step: 1, Delta: "The"})
-	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, SessionID: "sess-1", Step: 1, Delta: " user"})
-	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, SessionID: "sess-1", Step: 1, Delta: "AX"})
-	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, SessionID: "sess-1", Step: 1, Delta: "LE"})
-	sink.Emit(runtime.Event{Type: runtime.EventRunEnd, SessionID: "sess-1", Step: 1, StopReason: "end_turn"})
-	sink.Flush()
+	sink := newHeadlessStreamJSONSink(&buf, true, map[string]any{
+		"model":          "mock/test",
+		"reasoning":      "medium",
+		"permissionMode": "standard",
+	})
+	sink.EmitWarning("mcp", "MCP docs offline: refused", map[string]any{"server": "docs"})
+	sink.Emit(runtime.Event{Type: runtime.EventRunStart, RunID: "r1", SessionID: "sess-1", Status: "working"})
+	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, RunID: "r1", SessionID: "sess-1", Step: 1, Delta: "The"})
+	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, RunID: "r1", SessionID: "sess-1", Step: 1, Delta: " user"})
+	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, RunID: "r1", SessionID: "sess-1", Step: 1, Delta: "AX"})
+	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, RunID: "r1", SessionID: "sess-1", Step: 1, Delta: "LE"})
+	sink.Emit(runtime.Event{Type: runtime.EventRunEnd, RunID: "r1", SessionID: "sess-1", Step: 1, StopReason: runtime.StopEndTurn})
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 coalesced events, got %d:\n%s", len(lines), buf.String())
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 real-time NDJSON events (warning + start + 4 deltas + end), got %d:\n%s", len(lines), buf.String())
 	}
-	var thought, text, start runtime.Event
-	if err := json.Unmarshal([]byte(lines[0]), &start); err != nil {
-		t.Fatal(err)
+	var warnEv, startEv, t1, t2, x1, x2 runtime.Event
+	for i, dst := range []*runtime.Event{&warnEv, &startEv, &t1, &t2, &x1, &x2} {
+		if err := json.Unmarshal([]byte(lines[i]), dst); err != nil {
+			t.Fatalf("line %d invalid JSON: %v", i, err)
+		}
 	}
-	if start.SessionID != "" {
-		t.Fatalf("expected omitted sessionId, got %q", start.SessionID)
+	if warnEv.Type != runtime.EventStatus || warnEv.Meta["level"] != "warning" || warnEv.Meta["component"] != "mcp" {
+		t.Fatalf("unexpected warning event: %+v", warnEv)
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &thought); err != nil {
-		t.Fatal(err)
+	if startEv.SessionID != "" || startEv.Meta["model"] != "mock/test" {
+		t.Fatalf("unexpected run_start event: %+v", startEv)
 	}
-	if thought.Type != runtime.EventThoughtDelta || thought.Delta != "The user" {
-		t.Fatalf("unexpected thought event: %+v", thought)
+	if t1.Delta != "The" || t2.Delta != " user" || x1.Delta != "AX" || x2.Delta != "LE" {
+		t.Fatalf("expected uncoalesced real-time deltas, got %q %q %q %q", t1.Delta, t2.Delta, x1.Delta, x2.Delta)
 	}
-	if err := json.Unmarshal([]byte(lines[2]), &text); err != nil {
-		t.Fatal(err)
+
+	// Verify CloseWithError closes open runs with error + run_end and avoids duplicates.
+	var errBuf bytes.Buffer
+	errSink := newHeadlessStreamJSONSink(&errBuf, false, nil)
+	errSink.Emit(runtime.Event{Type: runtime.EventRunStart, RunID: "r2", SessionID: "s2", Status: "working"})
+	ce := permissionError("blocked in headless mode", "use --permission-mode permissive")
+	errSink.CloseWithError(ce, runtime.StopError, &runtime.RunResult{RunID: "r2", SessionID: "s2", Steps: 1, Duration: 50 * time.Millisecond})
+	if !ce.Reported {
+		t.Fatal("expected ce.Reported = true after CloseWithError")
 	}
-	if text.Type != runtime.EventTextDelta || text.Delta != "AXLE" {
-		t.Fatalf("unexpected text event: %+v", text)
+	errLines := strings.Split(strings.TrimSpace(errBuf.String()), "\n")
+	if len(errLines) != 3 {
+		t.Fatalf("expected 3 events (run_start, error, run_end), got %d:\n%s", len(errLines), errBuf.String())
+	}
+	var evErr, evEnd runtime.Event
+	_ = json.Unmarshal([]byte(errLines[1]), &evErr)
+	_ = json.Unmarshal([]byte(errLines[2]), &evEnd)
+	if evErr.Type != runtime.EventError || evErr.ErrorKind != ErrKindPermission || evErr.Meta["hint"] != "use --permission-mode permissive" {
+		t.Fatalf("unexpected error event: %+v", evErr)
+	}
+	if evEnd.Type != runtime.EventRunEnd || evEnd.StopReason != runtime.StopError {
+		t.Fatalf("unexpected closing run_end event: %+v", evEnd)
+	}
+}
+
+func TestWriteHeadlessJSONResultSuccessAndFailure(t *testing.T) {
+	// Success with structured output.
+	var okBuf bytes.Buffer
+	res := &runtime.RunResult{
+		RunID:      "run-1",
+		SessionID:  "sess-1",
+		Message:    runtime.Message{Role: runtime.RoleAssistant, Model: "mock/m1", Blocks: []runtime.ContentBlock{runtime.TextBlock(`{"status":"ok"}`)}},
+		Steps:      2,
+		TotalUsage: runtime.Usage{InputTokens: 100, OutputTokens: 20},
+		StopReason: runtime.StopEndTurn,
+		Duration:   350 * time.Millisecond,
+	}
+	typed := &runtime.TypedResult[json.RawMessage]{Raw: `{"status":"ok"}`, Result: res}
+	if err := writeHeadlessJSONResult(&okBuf, res, typed, nil, "mock/m1", false, []string{"MCP docs offline"}); err != nil {
+		t.Fatalf("writeHeadlessJSONResult ok: %v", err)
+	}
+	var doc headlessJSONResult
+	if err := json.Unmarshal(okBuf.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal ok json: %v\n%s", err, okBuf.String())
+	}
+	var structured map[string]string
+	if err := json.Unmarshal(doc.Structured, &structured); err != nil {
+		t.Fatalf("unmarshal structured field: %v", err)
+	}
+	if !doc.OK || doc.SessionID != "sess-1" || structured["status"] != "ok" || len(doc.Warnings) != 1 {
+		t.Fatalf("unexpected ok json result: %+v", doc)
+	}
+
+	// Failure returns reportedError and single valid JSON document.
+	var failBuf bytes.Buffer
+	ce := schemaError("axle: structured output failed after 2 repair attempt(s): invalid JSON", errors.New("bad"))
+	err := writeHeadlessJSONResult(&failBuf, res, nil, ce, "mock/m1", true, nil)
+	if err == nil {
+		t.Fatal("expected reported error")
+	}
+	var outCE *CLIError
+	if !errors.As(err, &outCE) || !outCE.Reported || outCE.ExitCode != ExitRuntime {
+		t.Fatalf("expected reported CLIError, got %+v", err)
+	}
+	var failDoc headlessJSONResult
+	if uerr := json.Unmarshal(failBuf.Bytes(), &failDoc); uerr != nil {
+		t.Fatalf("unmarshal fail json: %v\n%s", uerr, failBuf.String())
+	}
+	if failDoc.OK || failDoc.SessionID != "" || failDoc.Error == nil || failDoc.Error.Kind != ErrKindSchemaValidation {
+		t.Fatalf("unexpected fail json result: %+v", failDoc)
+	}
+}
+
+func TestExecuteUnifiedErrorFormatsAndExitCodes(t *testing.T) {
+	emptyCfg := filepath.Join(t.TempDir(), "config.toml")
+	t.Setenv("AXLE_CONFIG", emptyCfg)
+	t.Setenv("AXLE_DATA_DIR", t.TempDir())
+	for _, env := range []string{"DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "AXLE_COMPAT_BASE_URL", "AXLE_COMPAT_API_KEY"} {
+		t.Setenv(env, "")
+	}
+
+	// 1. Missing provider in --format text -> single clean stderr error, empty stdout, exit 2.
+	var out, errBuf bytes.Buffer
+	code := executeWithIO(context.Background(), []string{"-p", "hi", "--format", "text"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("text missing provider exit code = %d, want %d (stderr=%q)", code, ExitUsage, errBuf.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", out.String())
+	}
+	if strings.Count(errBuf.String(), "no model provider configured") != 1 || !strings.Contains(errBuf.String(), "error [auth]:") {
+		t.Fatalf("expected single formatted auth error on stderr, got %q", errBuf.String())
+	}
+
+	// 2. Missing provider in --format json -> single JSON error envelope on stdout, empty stderr, exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"-p", "hi", "--format", "json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("json missing provider exit code = %d, want %d", code, ExitUsage)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("json mode must not duplicate error on stderr, got %q", errBuf.String())
+	}
+	var env JSONErrorEnvelope
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("expected valid JSON error envelope on stdout, err=%v out=%q", err, out.String())
+	}
+	if env.OK || env.Error.Kind != runtime.ErrKindAuth || env.Error.ExitCode != ExitUsage {
+		t.Fatalf("unexpected json error envelope: %+v", env)
+	}
+
+	// 3. Missing provider in --format stream-json -> NDJSON error event on stdout, empty stderr, exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"-p", "hi", "--format", "stream-json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("stream-json missing provider exit code = %d, want %d", code, ExitUsage)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("stream-json mode must not duplicate error on stderr, got %q", errBuf.String())
+	}
+	var ev runtime.Event
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &ev); err != nil {
+		t.Fatalf("expected valid NDJSON error event on stdout, err=%v out=%q", err, out.String())
+	}
+	if ev.Type != runtime.EventError || ev.ErrorKind != runtime.ErrKindAuth {
+		t.Fatalf("unexpected stream-json error event: %+v", ev)
+	}
+
+	// 4. Unknown flag before RunE still honors --format stream-json and --format json.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"-p", "hi", "--format", "stream-json", "--no-such-flag"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage || errBuf.Len() != 0 {
+		t.Fatalf("unknown flag stream-json: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
+	}
+	var flagEv runtime.Event
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &flagEv); err != nil || flagEv.Type != runtime.EventError || flagEv.ErrorKind != ErrKindInvalidInput {
+		t.Fatalf("expected invalid_input stream-json event, got %+v (raw=%q)", flagEv, out.String())
+	}
+
+	// 5. Root --version supports text and --format json; management subcommands reject stream-json and emit JSON errors.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"--version", "--format", "json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("--version --format json: code=%d stderr=%q", code, errBuf.String())
+	}
+	var ver map[string]string
+	if err := json.Unmarshal(out.Bytes(), &ver); err != nil || ver["version"] != Version {
+		t.Fatalf("unexpected version json: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"-V"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || strings.TrimSpace(out.String()) != Version {
+		t.Fatalf("-V: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"models", "--format", "stream-json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "stream-json") {
+		t.Fatalf("expected management subcommand to reject stream-json, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"sessions", "show", "nonexistent-session", "--format", "json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage || errBuf.Len() != 0 {
+		t.Fatalf("sessions show missing --format json: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
+	}
+	var sessErr JSONErrorEnvelope
+	if err := json.Unmarshal(out.Bytes(), &sessErr); err != nil || sessErr.OK || sessErr.Error.Kind != ErrKindSession {
+		t.Fatalf("expected session JSON error envelope, got %+v (raw=%q)", sessErr, out.String())
+	}
+}
+
+func TestCLISubcommandTrimmingAndValidations(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	dataDir := t.TempDir()
+	t.Setenv("AXLE_CONFIG", cfgPath)
+	t.Setenv("AXLE_DATA_DIR", dataDir)
+	for _, env := range []string{"DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "AXLE_COMPAT_API_KEY"} {
+		t.Setenv(env, "")
+	}
+	t.Setenv("AXLE_COMPAT_BASE_URL", "http://localhost:11434/v1")
+
+	// 1. `axle config` defaults to show and recognizes key-less local compat endpoints.
+	var out, errBuf bytes.Buffer
+	code := executeWithIO(context.Background(), []string{"config", "--json"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("axle config --json failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	var view configShowView
+	if err := json.Unmarshal(out.Bytes(), &view); err != nil {
+		t.Fatalf("unmarshal config view: %v\n%s", err, out.String())
+	}
+	if view.ConfigFileExists {
+		t.Fatalf("expected configFileExists=false for absent file")
+	}
+	foundCompat := false
+	for _, pv := range view.Providers {
+		if pv.ID == "compat" {
+			foundCompat = true
+			if !pv.Configured || pv.BaseURL != "http://localhost:11434/v1" {
+				t.Fatalf("expected key-less compat provider configured=true, got %+v", pv)
+			}
+		}
+	}
+	if !foundCompat {
+		t.Fatalf("expected compat provider in config show view: %+v", view.Providers)
+	}
+
+	// 2. `axle config bogusword` rejects unknown subcommands instead of silently running show.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"config", "bogusword"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for axle config bogusword, code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	// 2b. `axle -p hi extra` rejects conflicting positional args with -p.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"-p", "hi", "extra"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for -p combined with positional args, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 2c. Positional prompt arguments activate headless mode instead of failing with Cobra unknown command.
+	t.Setenv("AXLE_COMPAT_BASE_URL", "")
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"hello", "world"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "no model provider configured") {
+		t.Fatalf("expected positional prompt to enter headless mode (missing provider error), code=%d stderr=%q", code, errBuf.String())
+	}
+	t.Setenv("AXLE_COMPAT_BASE_URL", "http://localhost:11434/v1")
+
+	// 2d. `axle config set-model` rejects malformed model IDs without provider/model slash.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"config", "set-model", "just-a-name"}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "provider/model") {
+		t.Fatalf("expected provider/model validation error, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 3. `axle mcp add` rejects malformed --header / --env and conflicting --url + stdio command.
+	for _, args := range [][]string{
+		{"mcp", "add", "docs", "--url", "https://mcp.example.com", "--header", "Authorization: Bearer tok"},
+		{"mcp", "add", "fs", "--env", "NO_EQUALS", "--", "npx", "server"},
+		{"mcp", "add", "both", "--url", "https://mcp.example.com", "--", "npx", "server"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if c := executeWithIO(context.Background(), args, strings.NewReader(""), &out, &errBuf); c != ExitUsage {
+			t.Fatalf("expected ExitUsage for %v, got code=%d stderr=%q", args, c, errBuf.String())
+		}
+	}
+
+	// 4. `axle skills list --cwd /nonexistent` fails fast instead of silently returning empty.
+	out.Reset()
+	errBuf.Reset()
+	code = executeWithIO(context.Background(), []string{"skills", "list", "--cwd", filepath.Join(t.TempDir(), "missing")}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for missing --cwd on skills list, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// 5. Conflicting root session flags fail fast.
+	for _, args := range [][]string{
+		{"-p", "hi", "--no-session", "-c"},
+		{"-p", "hi", "--no-session", "--session-id", "abc"},
+		{"-p", "hi", "-c", "--fork", "abc"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if c := executeWithIO(context.Background(), args, strings.NewReader(""), &out, &errBuf); c != ExitUsage {
+			t.Fatalf("expected ExitUsage for conflicting session flags %v, got code=%d stderr=%q", args, c, errBuf.String())
+		}
+	}
+
+	// 6. Removed subcommands are no longer registered.
+	root := NewRootCmd()
+	for _, removed := range []string{"prompt", "version"} {
+		for _, sub := range root.Commands() {
+			if sub.Name() == removed {
+				t.Fatalf("removed top-level command %q should not be registered", removed)
+			}
+		}
+	}
+	for _, sub := range root.Commands() {
+		if sub.Name() == "mcp" && len(sub.Commands()) != 4 {
+			t.Fatalf("expected exactly 4 mcp subcommands (list/add/remove/status), got %d", len(sub.Commands()))
+		}
+		if sub.Name() == "sessions" {
+			for _, ss := range sub.Commands() {
+				if ss.Name() == "repair" {
+					t.Fatalf("sessions repair should be removed")
+				}
+			}
+		}
 	}
 }
 

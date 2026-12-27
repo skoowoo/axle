@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -65,43 +66,68 @@ func NewRootCmd() *cobra.Command {
 		timeout          time.Duration
 		dumpContext      string
 		verbosity        int
+		showVersion      bool
 	)
 
 	cmd := &cobra.Command{
-		Use:           "axle",
+		Use:           "axle [flags] [prompt...]",
 		Short:         "Lightweight, integrable, code-extensible AI agent harness",
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
+			stdout := cmd.OutOrStdout()
+			stderr := cmd.ErrOrStderr()
+			stdin := cmd.InOrStdin()
+
+			if showVersion {
+				outFormat, err := parseOutputFormat(format, false)
+				if err != nil {
+					return err
+				}
+				if outFormat == FormatJSON {
+					return writeJSONDoc(stdout, map[string]string{"version": Version})
+				}
+				fmt.Fprintln(stdout, Version)
+				return nil
+			}
+
+			outFormat, err := parseOutputFormat(format, true)
 			if err != nil {
 				return err
 			}
+
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
+			}
 			if model == "" {
 				model = cfg.DefaultModel
-			}
-			format = strings.ToLower(strings.TrimSpace(format))
-			if format != "text" && format != "json" {
-				return fmt.Errorf("invalid --format %q (want text or json)", format)
 			}
 
 			var parsedPermMode permission.Mode
 			if strings.TrimSpace(permissionMode) != "" {
 				pm, ok := permission.ParseMode(permissionMode)
 				if !ok {
-					return fmt.Errorf("invalid --permission-mode %q (want readonly|supervised|standard|permissive)", permissionMode)
+					return usageError(fmt.Sprintf("invalid --permission-mode %q (want readonly|supervised|standard|permissive)", permissionMode), "")
 				}
 				parsedPermMode = pm
 			}
 			parsedReasoning, ok := runtime.ParseReasoningEffort(reasoning)
 			if !ok {
-				return fmt.Errorf("invalid --reasoning %q (want none|low|medium|high|max)", reasoning)
+				return usageError(fmt.Sprintf("invalid --reasoning %q (want none|low|medium|high|max)", reasoning), "")
 			}
 			if noWorkspace && strings.TrimSpace(cwd) != "" {
-				return errors.New("--cwd and --no-workspace cannot be used together")
+				return usageError("--cwd and --no-workspace cannot be used together", "")
 			}
 			if strings.TrimSpace(systemPrompt) != "" && strings.TrimSpace(systemPromptFile) != "" {
-				return errors.New("--system-prompt and --system-prompt-file cannot be used together")
+				return usageError("--system-prompt and --system-prompt-file cannot be used together", "")
+			}
+			if noSession && (continueLast || strings.TrimSpace(forkFrom) != "" || strings.TrimSpace(sessionID) != "") {
+				return usageError("--no-session cannot be used with --session-id, --continue, or --fork", "")
+			}
+			if continueLast && (strings.TrimSpace(forkFrom) != "" || strings.TrimSpace(sessionID) != "") {
+				return usageError("--continue cannot be used with --session-id or --fork", "")
 			}
 
 			var instructions string
@@ -110,7 +136,7 @@ func NewRootCmd() *cobra.Command {
 			} else if systemPromptFile != "" {
 				b, err := os.ReadFile(systemPromptFile)
 				if err != nil {
-					return err
+					return usageError(fmt.Sprintf("read --system-prompt-file %q: %v", systemPromptFile, err), "")
 				}
 				instructions = strings.TrimSpace(string(b))
 			}
@@ -122,27 +148,38 @@ func NewRootCmd() *cobra.Command {
 
 			mcpServers, err := axlecfg.ParseMCPConfigJSON(mcpConfigJSON)
 			if err != nil {
-				return fmt.Errorf("invalid --mcp-config: %w", err)
+				return usageError(fmt.Sprintf("invalid --mcp-config: %v", err), "")
 			}
 
-			stdinIsTTY := isTerminal(os.Stdin)
+			stdinIsTTY := false
+			if f, ok := stdin.(*os.File); ok {
+				stdinIsTTY = isTerminal(f)
+			}
+			if cmd.Flags().Changed("prompt") && len(args) > 0 {
+				return usageError("cannot pass positional prompt arguments together with -p/--prompt", "")
+			}
 			isOneShot := cmd.Flags().Changed("prompt") || len(args) > 0 || !stdinIsTTY
 			if isOneShot {
-				promptText, err = resolveHeadlessPrompt(promptText, cmd.Flags().Changed("prompt"), args, os.Stdin, stdinIsTTY)
+				promptText, err = resolveHeadlessPrompt(promptText, cmd.Flags().Changed("prompt"), args, stdin, stdinIsTTY)
 				if err != nil {
-					return err
+					return usageError(fmt.Sprintf("read stdin prompt: %v", err), "")
 				}
-			} else if len(schemaBytes) > 0 {
-				return errors.New("--output-schema is only supported in headless (-p) mode")
+			} else {
+				if outFormat != FormatText {
+					return usageError(fmt.Sprintf("--format %s is only supported in headless (-p) mode", outFormat), "pass -p <prompt> or pipe input via stdin")
+				}
+				if len(schemaBytes) > 0 {
+					return usageError("--output-schema is only supported in headless (-p) mode", "")
+				}
 			}
 
 			var startupNotices []string
+			var jsonWarnings []string
 			if !cfg.HasProvider() {
-				hint := missingProviderMessage()
 				if isOneShot {
-					return errors.New(hint)
+					return authError("no model provider configured", missingProviderHint())
 				}
-				startupNotices = append(startupNotices, hint)
+				startupNotices = append(startupNotices, missingProviderMessage())
 			}
 
 			var (
@@ -161,19 +198,26 @@ func NewRootCmd() *cobra.Command {
 			} else {
 				resolvedCwd, wsNotice, err = resolveCLICwd(cwd)
 				if err != nil {
-					return err
+					return usageError(err.Error(), "")
 				}
 				if wsNotice != "" {
 					startupNotices = append(startupNotices, wsNotice)
-					if isOneShot && verbosity >= 1 {
-						fmt.Fprintf(os.Stderr, "· %s\n", wsNotice)
+					if isOneShot {
+						switch outFormat {
+						case FormatText:
+							if verbosity >= 1 {
+								fmt.Fprintf(stderr, "· %s\n", wsNotice)
+							}
+						case FormatJSON:
+							jsonWarnings = append(jsonWarnings, wsNotice)
+						}
 					}
 				}
 
 				var shellFC agsh.FileConfig
 				shellFC, modeLabel, loadedShellPath, err = resolveShellConfig(shellConfigPath, resolvedCwd)
 				if err != nil {
-					return err
+					return configError(fmt.Sprintf("invalid shell config: %v", err), "", err)
 				}
 				if loadedShellPath == "" && parsedPermMode != "" {
 					if preset, ok := permission.FileConfig(parsedPermMode); ok {
@@ -200,6 +244,7 @@ func NewRootCmd() *cobra.Command {
 			var prompter tool.QuestionPrompter
 			var bridge *tui.Bridge
 			var textSink *headlessTextSink
+			var streamSink *headlessStreamJSONSink
 			var ctxRecorder *prompt.ContextRecorder
 			var modelInterceptors []runtime.ModelInterceptor
 
@@ -208,9 +253,9 @@ func NewRootCmd() *cobra.Command {
 				dumpTarget = strings.TrimSpace(os.Getenv("AXLE_DUMP_CONTEXT"))
 			}
 			if dumpTarget != "" {
-				ic, derr := buildDumpContextInterceptor(dumpTarget, isOneShot)
+				ic, derr := buildDumpContextInterceptorTo(dumpTarget, isOneShot, stderr)
 				if derr != nil {
-					return derr
+					return usageError(derr.Error(), "")
 				}
 				modelInterceptors = append(modelInterceptors, ic)
 			}
@@ -222,31 +267,49 @@ func NewRootCmd() *cobra.Command {
 				approver = bridge.Approver()
 				ctxRecorder = prompt.NewContextRecorder()
 				modelInterceptors = append(modelInterceptors, ctxRecorder.Interceptor())
-			} else if format == "json" {
-				js := newHeadlessJSONSink(os.Stdout, noSession)
-				sink = js
-				flush = js.Flush
 			} else {
-				textSink = newHeadlessTextSink(verbosity, resolvedCwd)
-				if len(schemaBytes) > 0 {
-					textSink.SetSuppressStdout(true)
+				switch outFormat {
+				case FormatStreamJSON:
+					runMeta := map[string]any{
+						"model":          model,
+						"reasoning":      string(parsedReasoning),
+						"permissionMode": modeLabel,
+					}
+					if resolvedCwd != "" {
+						runMeta["cwd"] = resolvedCwd
+					}
+					streamSink = newHeadlessStreamJSONSink(stdout, noSession, runMeta)
+					sink = streamSink
+					if wsNotice != "" {
+						streamSink.EmitWarning("workspace", wsNotice, nil)
+					}
+				case FormatJSON:
+					if verbosity >= 1 {
+						textSink = newHeadlessTextSinkTo(stdout, stderr, verbosity, resolvedCwd)
+						textSink.SetSuppressStdout(true)
+						sink = textSink
+						flush = textSink.Flush
+					}
+				default:
+					textSink = newHeadlessTextSinkTo(stdout, stderr, verbosity, resolvedCwd)
+					if len(schemaBytes) > 0 {
+						textSink.SetSuppressStdout(true)
+					}
+					sink = textSink
+					flush = textSink.Flush
 				}
-				sink = textSink
-				flush = textSink.Flush
-			}
-			if isOneShot {
 				approver = headlessPolicyApprover()
 			}
 
 			if !noSession && (forkFrom != "" || sessionID != "" || continueLast) {
 				st, serr := axlecfg.OpenSessionStore(cfg)
 				if serr != nil {
-					return serr
+					return configError(fmt.Sprintf("open session store: %v", serr), "", serr)
 				}
 				if st != nil {
 					resolved, rerr := resolveCLISessionID(cmd.Context(), st, sessionID, forkFrom, continueLast)
 					if rerr != nil {
-						return rerr
+						return sessionError(rerr.Error(), rerr)
 					}
 					sessionID = resolved
 				}
@@ -334,16 +397,24 @@ func NewRootCmd() *cobra.Command {
 
 			if rt.MCP != nil {
 				for _, st := range rt.MCP.FailedStatuses() {
-					fmt.Fprintf(os.Stderr, "warning: MCP %s offline: %s\n", st.Name, st.Error)
+					msg := fmt.Sprintf("MCP %s offline: %s", st.Name, st.Error)
+					switch outFormat {
+					case FormatStreamJSON:
+						streamSink.EmitWarning("mcp", msg, map[string]any{"server": st.Name, "error": st.Error})
+					case FormatJSON:
+						jsonWarnings = append(jsonWarnings, msg)
+					default:
+						fmt.Fprintf(stderr, "warning: %s\n", msg)
+					}
 				}
 			}
 
 			blocks, err := buildInputBlocks(promptText, imagePaths)
 			if err != nil {
-				return err
+				return usageError(err.Error(), "")
 			}
 			if len(blocks) == 0 {
-				return fmt.Errorf("empty prompt")
+				return usageError("empty prompt", "pass -p <prompt> or pipe input via stdin")
 			}
 			runCtx := cmd.Context()
 			var cancelRun context.CancelFunc
@@ -358,34 +429,75 @@ func NewRootCmd() *cobra.Command {
 				Reasoning: parsedReasoning,
 				NoPersist: noSession,
 			}
+
 			if len(schemaBytes) > 0 {
-				typedRes, err := runHeadlessWithSchema(runCtx, rt.Agent, runIn, schemaBytes, resolvedSchema)
+				typedRes, runErr := runHeadlessWithSchema(runCtx, rt.Agent, runIn, schemaBytes, resolvedSchema)
 				if flush != nil {
 					flush()
 				}
-				if err != nil {
-					return err
+				var res *runtime.RunResult
+				if typedRes != nil {
+					res = typedRes.Result
 				}
-				if format == "text" {
-					out := strings.TrimSpace(typedRes.Raw)
-					fmt.Fprintln(os.Stdout, out)
+				ce := classifySchemaRunError(typedRes, runErr)
+				switch outFormat {
+				case FormatJSON:
+					return writeHeadlessJSONResult(stdout, res, typedRes, ce, model, noSession, jsonWarnings)
+				case FormatStreamJSON:
+					if ce != nil {
+						sr := ""
+						if res != nil {
+							sr = res.StopReason
+						}
+						streamSink.CloseWithError(ce, sr, res)
+						return ce
+					}
+					return nil
+				default:
+					if ce != nil {
+						return ce
+					}
+					fmt.Fprintln(stdout, strings.TrimSpace(typedRes.Raw))
+					return nil
 				}
-				return headlessRunError(typedRes.Result)
 			}
-			res, err := rt.Agent.Run(runCtx, runIn)
+
+			res, runErr := rt.Agent.Run(runCtx, runIn)
 			if flush != nil {
 				flush()
 			}
-			if err != nil {
-				return err
+			var ce *CLIError
+			if runErr != nil {
+				ce = classifyCLIError(runErr)
+			} else if rerr := headlessRunError(res); rerr != nil {
+				ce = classifyCLIError(rerr)
 			}
-			return headlessRunError(res)
+
+			switch outFormat {
+			case FormatJSON:
+				return writeHeadlessJSONResult(stdout, res, nil, ce, model, noSession, jsonWarnings)
+			case FormatStreamJSON:
+				if ce != nil {
+					sr := ""
+					if res != nil {
+						sr = res.StopReason
+					}
+					streamSink.CloseWithError(ce, sr, res)
+					return ce
+				}
+				return nil
+			default:
+				if ce != nil {
+					return ce
+				}
+				return nil
+			}
 		},
 	}
 
 	f := cmd.Flags()
 	f.StringVarP(&promptText, "prompt", "p", "", "Run a single non-interactive prompt (use '-' for stdin)")
-	f.StringVar(&format, "format", "text", "Output format for -p mode: text or json (JSONL events)")
+	f.StringVar(&format, "format", "text", "Output format for -p mode: text, json, or stream-json")
 	f.StringVarP(&model, "model", "m", "", "Model in provider/model format")
 	f.StringVar(&reasoning, "reasoning", string(runtime.DefaultReasoning), "Reasoning effort: none|low|medium|high|max")
 	f.StringVar(&cwd, "cwd", "", "Working directory")
@@ -408,16 +520,15 @@ func NewRootCmd() *cobra.Command {
 	f.DurationVar(&timeout, "timeout", 0, "Wall-clock timeout for headless runs, e.g. 2m or 30s (0 disables)")
 	f.StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr in -p mode; also AXLE_DUMP_CONTEXT)")
 	f.CountVarP(&verbosity, "verbose", "v", "Headless verbosity to stderr: -v progress, -vv detailed tools, -vvv raw thinking & args")
+	f.BoolVarP(&showVersion, "version", "V", false, "Print axle version and exit")
 
 	cmd.AddCommand(
 		newACPCmd(),
-		newPromptCmd(),
 		newModelsCmd(),
 		newSessionsCmd(),
 		newSkillsCmd(),
 		newMCPCmd(),
 		newConfigCmd(),
-		newVersionCmd(),
 	)
 	return cmd
 }
@@ -527,15 +638,13 @@ func newACPCmd() *cobra.Command {
 								toolNames = append(toolNames, tl.Spec().Name)
 							}
 							out = append(out, acp.MCPServerInfo{
-								Name:         st.Name,
-								Transport:    st.Transport,
-								Connected:    st.Connected,
-								ToolCount:    st.ToolCount,
-								HasResources: st.HasResources,
-								HasPrompts:   st.HasPrompts,
-								LatencyMs:    st.LatencyMs,
-								Error:        st.Error,
-								Tools:        toolNames,
+								Name:      st.Name,
+								Transport: st.Transport,
+								Connected: st.Connected,
+								ToolCount: st.ToolCount,
+								LatencyMs: st.LatencyMs,
+								Error:     st.Error,
+								Tools:     toolNames,
 							})
 						}
 						return out
@@ -560,12 +669,16 @@ func newACPCmd() *cobra.Command {
 }
 
 func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.ModelInterceptor, error) {
+	return buildDumpContextInterceptorTo(target, allowStderr, os.Stderr)
+}
+
+func buildDumpContextInterceptorTo(target string, allowStderr bool, stderr io.Writer) (runtime.ModelInterceptor, error) {
 	target = strings.TrimSpace(target)
 	if target == "-" {
 		if !allowStderr {
 			return nil, fmt.Errorf("--dump-context - is only supported in headless (-p) or acp mode; pass a directory path for TUI")
 		}
-		return prompt.DumpToWriter(os.Stderr, prompt.DebugOptions{}), nil
+		return prompt.DumpToWriter(stderr, prompt.DebugOptions{}), nil
 	}
 	abs, err := normalizeCLIPath(target)
 	if err != nil {
@@ -575,17 +688,32 @@ func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.Model
 }
 
 func newModelsCmd() *cobra.Command {
-	var asJSON bool
+	var (
+		format string
+		asJSON bool
+	)
 	cmd := &cobra.Command{
 		Use:   "models",
 		Short: "List available models across configured providers",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := axlecfg.LoadStrict()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
 			}
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
+			}
+			stdout := cmd.OutOrStdout()
+			stderr := cmd.ErrOrStderr()
 			router := BuildRouter(cfg)
 			list, fetchErrs := router.ListModelsReport(cmd.Context())
+			if outFormat == FormatJSON {
+				if list == nil {
+					list = []runtime.ModelInfo{}
+				}
+				return writeJSONDoc(stdout, list)
+			}
 			if len(fetchErrs) > 0 {
 				ids := make([]string, 0, len(fetchErrs))
 				for id := range fetchErrs {
@@ -593,42 +721,25 @@ func newModelsCmd() *cobra.Command {
 				}
 				sort.Strings(ids)
 				for _, id := range ids {
-					fmt.Fprintf(os.Stderr, "warning: failed to fetch live models from %s (%v); showing static presets\n", id, fetchErrs[id])
+					fmt.Fprintf(stderr, "warning: failed to fetch live models from %s (%v); showing static presets\n", id, fetchErrs[id])
 				}
-			}
-			if asJSON {
-				if list == nil {
-					list = []runtime.ModelInfo{}
-				}
-				b, err := json.MarshalIndent(list, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stdout, string(b))
-				return nil
 			}
 			if len(list) == 0 {
-				fmt.Fprintf(os.Stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(provider.APIKeyEnvNames(), ", "))
+				fmt.Fprintf(stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(provider.APIKeyEnvNames(), ", "))
 				return nil
 			}
 			for _, m := range list {
-				fmt.Fprintf(os.Stdout, "%-36s %s\n", m.ID, m.Label)
+				marker := ""
+				if m.ID == cfg.DefaultModel {
+					marker = " (default)"
+				}
+				fmt.Fprintf(stdout, "%-36s %s%s\n", m.ID, m.Label, marker)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output models as JSON")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	return cmd
-}
-
-func newVersionCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "version",
-		Short: "Print axle version",
-		Run: func(_ *cobra.Command, _ []string) {
-			fmt.Fprintln(os.Stdout, Version)
-		},
-	}
 }
 
 func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock, error) {
@@ -734,12 +845,16 @@ func normalizeCLIPath(p string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-func missingProviderMessage() string {
+func missingProviderHint() string {
 	cfgPath := "~/.config/axle/config.toml"
 	if p, err := axlecfg.ConfigPath(); err == nil && p != "" {
 		cfgPath = shortenPathForCLI(p)
 	}
-	return fmt.Sprintf("no model provider configured; set %s or edit %s", strings.Join(provider.APIKeyEnvNames(), " / "), cfgPath)
+	return fmt.Sprintf("set %s or edit %s", strings.Join(provider.APIKeyEnvNames(), " / "), cfgPath)
+}
+
+func missingProviderMessage() string {
+	return "no model provider configured; " + missingProviderHint()
 }
 
 func isTerminal(f *os.File) bool {

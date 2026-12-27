@@ -161,3 +161,40 @@ func TestDumpToDirAndContextRecorder(t *testing.T) {
 		t.Fatal("expected ContextRecorder.Reset to clear state")
 	}
 }
+
+func TestAnalyzeAndFormatRequestSeparatesThoughtTokens(t *testing.T) {
+	req := sampleModelRequest()
+	req.Messages = []runtime.Message{
+		{
+			Role:   runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{runtime.TextBlock("检查代码")},
+		},
+		{
+			Role: runtime.RoleAssistant,
+			Blocks: []runtime.ContentBlock{
+				runtime.ThoughtBlock(strings.Repeat("internal chain of thought ", 40)),
+				runtime.TextBlock("我先检查仓库状态。"),
+			},
+		},
+	}
+
+	st := AnalyzeRequest(req)
+	if st.ThoughtChars == 0 || st.ThoughtTokens == 0 {
+		t.Fatalf("expected non-zero ThoughtChars/ThoughtTokens, got %+v", st)
+	}
+	if st.TotalTokens != st.SystemTokens+st.ToolTokens+st.HistoryTokens+st.ReminderTokens {
+		t.Fatalf("expected TotalTokens to exclude stored ThoughtTokens: %+v", st)
+	}
+
+	out := FormatRequest(req, DebugOptions{Step: 2})
+	for _, want := range []string{
+		"· thought≈",
+		"    [thought · ",
+		"    │ internal chain of thought",
+		"\n    我先检查仓库状态。\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("formatted output missing %q:\n%s", want, out)
+		}
+	}
+}

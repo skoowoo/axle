@@ -43,6 +43,46 @@ func TestModePolicyAndDenyOnAsk(t *testing.T) {
 	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
 		t.Fatalf("standard mode should ask on destructive bash, got %+v", v)
 	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"docker system df -v"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
+		t.Fatalf("standard mode should allow read-only docker system df, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"docker system prune -a --volumes -f"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on destructive docker system prune, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"docker volume prune -a -f"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on destructive docker volume prune, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"docker run --rm -v /:/host alpine ls"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on docker run, got %+v", v)
+	}
+	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"docker exec web sh"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+		t.Fatalf("standard mode should ask on docker exec, got %+v", v)
+	}
+	// Global and group flags before subcommands must not bypass standard Ask prefix rules.
+	for _, cmd := range []string{
+		`docker --context default exec web sh`,
+		`docker -H unix:///var/run/docker.sock run --rm alpine sh`,
+		`docker compose -f a.yml exec web sh`,
+		`docker --context prod container run alpine ls`,
+		`git -C repo push origin main`,
+		`git --no-pager push`,
+		`npm --prefix pkg publish`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: raw}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAsk {
+			t.Fatalf("standard mode should ask on %q despite leading flags, got %+v", cmd, v)
+		}
+	}
+	// Read-only commands with global flags remain allowed.
+	for _, cmd := range []string{
+		`docker --context default ps`,
+		`git -C repo status`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: raw}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionAllow {
+			t.Fatalf("standard mode should allow read-only %q, got %+v", cmd, v)
+		}
+	}
 	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"sudo ls"}`)}, runtime.ToolSpec{Name: "bash"}); v.Action != runtime.PermissionDeny {
 		t.Fatalf("standard mode should hard-deny sudo, got %+v", v)
 	}
@@ -123,6 +163,10 @@ func TestPermissionInspectHelpers(t *testing.T) {
 		{"bash", `cd /Users/demo/repo && sed -n 1,40p main.go`, true},
 		{"bash", `grep -rn "EnvConfig" agsh/*.go agsh/runtime/*.go | head -20`, true},
 		{"bash", `gofmt -l . ; cd agsh && gofmt -l .`, true},
+		{"bash", `docker system df -v`, true},
+		{"bash", `docker buildx du --verbose`, true},
+		{"bash", `docker volume ls`, true},
+		{"bash", `docker volume prune -a -f`, false},
 		{"bash", `gofmt -d tui/app.go | head -30`, true},
 		{"bash", `gofmt -w tui/app.go`, false},
 		{"bash", `git commit -m "hi"`, false},

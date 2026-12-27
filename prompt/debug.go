@@ -37,10 +37,12 @@ type RequestStats struct {
 	SystemChars    int    `json:"systemChars"`
 	ToolChars      int    `json:"toolChars"`
 	HistoryChars   int    `json:"historyChars"`
+	ThoughtChars   int    `json:"thoughtChars,omitempty"`
 	ReminderChars  int    `json:"reminderChars"`
 	SystemTokens   int    `json:"systemTokens"`
 	ToolTokens     int    `json:"toolTokens"`
 	HistoryTokens  int    `json:"historyTokens"`
+	ThoughtTokens  int    `json:"thoughtTokens,omitempty"`
 	ReminderTokens int    `json:"reminderTokens"`
 	TotalTokens    int    `json:"totalTokens"`
 	ToolCount      int    `json:"toolCount"`
@@ -50,29 +52,33 @@ type RequestStats struct {
 
 // AnalyzeRequest computes size/token breakdowns and a byte-stable PrefixHash
 // over StaticPrefix and Tools so developers can verify prompt-cache stability across steps.
+// Stored BlockThought tokens are tracked separately in ThoughtChars/ThoughtTokens because
+// many providers strip historical reasoning on the wire.
 func AnalyzeRequest(req runtime.ModelRequest) RequestStats {
 	st := RequestStats{
 		PrefixHash:   prefixHash(req),
 		SystemChars:  len(req.System.StaticPrefix) + len(req.System.DynamicSuffix),
+		SystemTokens: estimateTextTokens(req.System.StaticPrefix) + estimateTextTokens(req.System.DynamicSuffix),
 		ToolCount:    len(req.Tools),
 		MessageCount: len(req.Messages),
 	}
 	for _, t := range req.Tools {
 		st.ToolChars += len(t.Name) + len(t.Description) + len(t.InputSchema)
+		st.ToolTokens += estimateTextTokens(t.Name) + estimateTextTokens(t.Description) + len(t.InputSchema)/4
 	}
 	for i, m := range req.Messages {
-		chars := messageTextChars(m)
+		chars, toks, thoughtChars, thoughtToks := analyzeMessage(m)
 		if i == len(req.Messages)-1 && isEphemeralReminderMessage(m) {
 			st.HasReminder = true
 			st.ReminderChars += chars
+			st.ReminderTokens += toks
 			continue
 		}
 		st.HistoryChars += chars
+		st.HistoryTokens += toks
+		st.ThoughtChars += thoughtChars
+		st.ThoughtTokens += thoughtToks
 	}
-	st.SystemTokens = estimateCharsTokens(st.SystemChars)
-	st.ToolTokens = estimateCharsTokens(st.ToolChars)
-	st.HistoryTokens = estimateCharsTokens(st.HistoryChars)
-	st.ReminderTokens = estimateCharsTokens(st.ReminderChars)
 	st.TotalTokens = st.SystemTokens + st.ToolTokens + st.HistoryTokens + st.ReminderTokens
 	return st
 }
@@ -103,8 +109,13 @@ func FormatRequest(req runtime.ModelRequest, opts DebugOptions) string {
 	}
 	sb.WriteString(header + "\n")
 
-	fmt.Fprintf(&sb, "tokens≈%d (system=%d · tools=%d · history=%d · reminder=%d)\n",
-		stats.TotalTokens, stats.SystemTokens, stats.ToolTokens, stats.HistoryTokens, stats.ReminderTokens)
+	if stats.ThoughtTokens > 0 {
+		fmt.Fprintf(&sb, "tokens≈%d (system=%d · tools=%d · history=%d · reminder=%d) · thought≈%d\n",
+			stats.TotalTokens, stats.SystemTokens, stats.ToolTokens, stats.HistoryTokens, stats.ReminderTokens, stats.ThoughtTokens)
+	} else {
+		fmt.Fprintf(&sb, "tokens≈%d (system=%d · tools=%d · history=%d · reminder=%d)\n",
+			stats.TotalTokens, stats.SystemTokens, stats.ToolTokens, stats.HistoryTokens, stats.ReminderTokens)
+	}
 
 	cacheNote := "initial"
 	prefixUnchanged := false
@@ -419,7 +430,7 @@ func formatBlock(sb *strings.Builder, b runtime.ContentBlock) {
 		writeIndented(sb, b.Text, "    ")
 	case runtime.BlockThought:
 		fmt.Fprintf(sb, "    [thought · %d chars]\n", len(b.Thought))
-		writeIndented(sb, b.Thought, "    ")
+		writeIndented(sb, b.Thought, "    │ ")
 	case runtime.BlockImage:
 		fmt.Fprintf(sb, "    [%s]\n", imageSummary(b))
 	case runtime.BlockToolCall:
@@ -510,28 +521,67 @@ func isEphemeralReminderMessage(m runtime.Message) bool {
 	return strings.HasPrefix(txt, "<system-reminder>") && strings.HasSuffix(txt, "</system-reminder>")
 }
 
-func messageTextChars(m runtime.Message) int {
-	n := 0
+func analyzeMessage(m runtime.Message) (chars, tokens, thoughtChars, thoughtTokens int) {
 	for _, b := range m.Blocks {
-		n += len(b.Text) + len(b.Thought)
+		if b.Text != "" {
+			chars += len(b.Text)
+			tokens += estimateTextTokens(b.Text)
+		}
+		if b.Thought != "" {
+			thoughtChars += len(b.Thought)
+			thoughtTokens += estimateTextTokens(b.Thought)
+		}
 		if b.ToolCall != nil {
-			n += len(b.ToolCall.Name) + len(b.ToolCall.Input)
+			chars += len(b.ToolCall.Name) + len(b.ToolCall.Input)
+			tokens += estimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4
 		}
 		if b.ToolResult != nil {
-			n += len(b.ToolResult.Name) + len(b.ToolResult.Content)
+			chars += len(b.ToolResult.Name)
+			tokens += estimateTextTokens(b.ToolResult.Name)
+			if len(b.ToolResult.Blocks) > 0 {
+				for _, tb := range b.ToolResult.Blocks {
+					if tb.Text != "" {
+						chars += len(tb.Text)
+						tokens += estimateTextTokens(tb.Text)
+					}
+					if tb.Type == runtime.BlockImage {
+						chars += 1024
+						tokens += 1000
+					}
+				}
+			} else if b.ToolResult.Content != "" {
+				chars += len(b.ToolResult.Content)
+				tokens += estimateTextTokens(b.ToolResult.Content)
+			}
 		}
 		if b.Type == runtime.BlockImage {
-			n += 1024 // rough token-equivalent proxy (~256 tokens)
+			chars += 1024 // rough display proxy
+			tokens += 1000
 		}
 	}
-	return n
+	return chars, tokens, thoughtChars, thoughtTokens
 }
 
-func estimateCharsTokens(chars int) int {
-	if chars <= 0 {
+// estimateTextTokens mirrors runtime's ASCII/CJK token heuristic (~4 ASCII chars/token,
+// ~1.5 tokens per non-ASCII rune) so context dumps match runtime token accounting.
+func estimateTextTokens(s string) int {
+	if s == "" {
 		return 0
 	}
-	return (chars + 3) / 4
+	ascii := 0
+	nonASCII := 0
+	for _, r := range s {
+		if r < 128 {
+			ascii++
+		} else {
+			nonASCII++
+		}
+	}
+	tok := ascii/4 + (nonASCII*3+1)/2
+	if tok == 0 {
+		return 1
+	}
+	return tok
 }
 
 func firstLine(s string) string {

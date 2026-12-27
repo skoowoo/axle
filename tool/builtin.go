@@ -357,7 +357,7 @@ type BashTool struct {
 func (t *BashTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "bash",
-		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Supports standard shell background jobs (redirect output to a file with '&' and manage with jobs/wait/kill). Use read for reading files and edit/write for modifying files.",
+		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Shell state (working directory, exported env vars, and '&' background jobs managed via jobs/wait/kill) persists across calls — use subshells (cd dir && ...) or inline VAR=1 cmd for temporary overrides. Use read for reading files and edit/write for modifying files.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -400,6 +400,12 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	}
 	if sb.Len() == 0 {
 		fmt.Fprintf(&sb, "(exit code %d)", res.ExitCode)
+	}
+	if res.Cwd != "" {
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+		fmt.Fprintf(&sb, "[cwd: %s]", res.Cwd)
 	}
 	return runtime.ToolResult{
 		ToolCallID: call.ID,

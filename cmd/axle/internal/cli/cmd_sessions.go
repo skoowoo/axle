@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -27,7 +25,6 @@ func newSessionsCmd() *cobra.Command {
 		newSessionsShowCmd(),
 		newSessionsForkCmd(),
 		newSessionsRenameCmd(),
-		newSessionsRepairCmd(),
 		newSessionsDeleteCmd(),
 	)
 	return cmd
@@ -35,6 +32,7 @@ func newSessionsCmd() *cobra.Command {
 
 func newSessionsListCmd() *cobra.Command {
 	var (
+		format    string
 		asJSON    bool
 		limit     int
 		cwdFilter string
@@ -43,16 +41,25 @@ func newSessionsListCmd() *cobra.Command {
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List saved sessions (oldest first, most recent at bottom)",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg, err := axlecfg.LoadStrict()
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
+			}
+			stdout := cmd.OutOrStdout()
+			stderr := cmd.ErrOrStderr()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
 			}
 			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
-				return err
+				return configError("open session store", "", err)
 			}
 			if store == nil {
+				if outFormat == FormatJSON {
+					return writeJSONDoc(stdout, []session.Summary{})
+				}
 				return nil
 			}
 			list, err := store.List()
@@ -75,209 +82,313 @@ func newSessionsListCmd() *cobra.Command {
 			if limit > 0 && len(list) > limit {
 				list = list[:limit]
 			}
-			if asJSON {
+			if outFormat == FormatJSON {
 				if list == nil {
 					list = []session.Summary{}
 				}
-				b, err := json.MarshalIndent(list, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stdout, string(b))
-				return nil
+				return writeJSONDoc(stdout, list)
 			}
 			if len(list) == 0 {
-				fmt.Fprintln(os.Stderr, "No saved sessions.")
+				fmt.Fprintln(stderr, "No saved sessions.")
 				return nil
 			}
-			renderSessionsList(os.Stdout, list, shouldStyleStdout(), cliContentWidth())
+			renderSessionsList(stdout, list, shouldStyleWriter(stdout), writerContentWidth(stdout))
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sessions as JSON")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	cmd.Flags().IntVarP(&limit, "limit", "n", 30, "Maximum number of sessions to list (0 for all)")
 	cmd.Flags().StringVar(&cwdFilter, "cwd", "", "Filter sessions by working directory")
 	return cmd
 }
 
 func newSessionsShowCmd() *cobra.Command {
-	var asJSON bool
+	var (
+		format  string
+		asJSON  bool
+		verbose bool
+	)
 	cmd := &cobra.Command{
 		Use:   "show <session-id>",
 		Short: "Print records of a saved session (supports unique ID prefix)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
+			}
+			stdout := cmd.OutOrStdout()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
 			}
 			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
-				return err
+				return configError("open session store", "", err)
 			}
 			id, err := store.ResolveID(args[0])
 			if err != nil {
-				return err
+				return sessionError(err.Error(), err)
 			}
 			recs, err := store.Load(cmd.Context(), id)
 			if err != nil {
 				return err
 			}
 			if len(recs) == 0 {
-				return fmt.Errorf("session %q not found", args[0])
+				return sessionError(fmt.Sprintf("session %q not found", args[0]), session.ErrSessionNotFound)
 			}
-			if asJSON {
-				b, err := json.MarshalIndent(recs, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(os.Stdout, string(b))
-				return nil
+			if outFormat == FormatJSON {
+				return writeJSONDoc(stdout, recs)
 			}
-			for _, r := range recs {
-				switch r.Kind {
-				case runtime.RecordMeta:
-					if r.ForkedFrom != nil {
-						fmt.Fprintf(os.Stdout, "[forked from %s @ %s]\n\n", shortID(r.ForkedFrom.SessionID), shortID(r.ForkedFrom.RecordID))
-					}
-					if title, _ := r.Meta["title"].(string); title != "" {
-						fmt.Fprintf(os.Stdout, "[title] %s\n\n", title)
-					}
-				case runtime.RecordCompact:
-					fmt.Fprintf(os.Stdout, "[checkpoint seq=%d id=%s]\n%s\n\n", r.Seq, shortID(r.ID), strings.TrimSpace(r.Summary))
-				case runtime.RecordPrune:
-					fmt.Fprintf(os.Stdout, "[prune seq=%d up_to=%s]\n\n", r.Seq, shortID(r.PruneUpTo))
-				case runtime.RecordMessage:
-					if r.Message == nil {
-						continue
-					}
-					if txt := strings.TrimSpace(r.Message.Text()); txt != "" {
-						fmt.Fprintf(os.Stdout, "[%s seq=%d id=%s]\n%s\n\n", r.Message.Role, r.Seq, shortID(r.ID), txt)
-					}
-					for _, tc := range r.Message.ToolCalls() {
-						fmt.Fprintf(os.Stdout, "[tool_call] %s %s\n", tc.Name, truncateInline(string(tc.Input), 120))
-					}
-				}
-			}
+			renderSessionShow(stdout, id, recs, verbose, shouldStyleWriter(stdout), writerContentWidth(stdout))
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output raw session records as JSON")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Include tool results and thinking blocks")
 	return cmd
 }
 
 func newSessionsForkCmd() *cobra.Command {
-	var atRecord string
+	var (
+		atRecord string
+		format   string
+		asJSON   bool
+	)
 	cmd := &cobra.Command{
 		Use:   "fork <session-id>",
 		Short: "Fork a session into a new independent linear session",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
+			}
+			stdout := cmd.OutOrStdout()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
 			}
 			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
-				return err
+				return configError("open session store", "", err)
 			}
 			srcID, err := store.ResolveID(args[0])
 			if err != nil {
-				return err
+				return sessionError(err.Error(), err)
 			}
 			newID, err := store.Fork(cmd.Context(), srcID, atRecord, "")
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stdout, "forked %s -> %s\n", srcID, newID)
+			if outFormat == FormatJSON {
+				return writeJSONDoc(stdout, map[string]any{
+					"ok":              true,
+					"sourceSessionId": srcID,
+					"sessionId":       newID,
+				})
+			}
+			fmt.Fprintf(stdout, "forked %s -> %s\n", srcID, newID)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&atRecord, "at", "", "Optional record ID to fork at (defaults to latest active record)")
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
 	return cmd
 }
 
 func newSessionsRenameCmd() *cobra.Command {
-	return &cobra.Command{
+	var (
+		format string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
 		Use:   "rename <session-id> <title>",
 		Short: "Set a human-friendly title for a saved session",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
+			}
+			stdout := cmd.OutOrStdout()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
 			}
 			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
-				return err
+				return configError("open session store", "", err)
 			}
 			id, err := store.ResolveID(args[0])
 			if err != nil {
-				return err
+				return sessionError(err.Error(), err)
 			}
 			title := strings.TrimSpace(strings.Join(args[1:], " "))
 			if err := store.Rename(cmd.Context(), id, title); err != nil {
 				return err
 			}
-			fmt.Fprintf(os.Stdout, "renamed %s -> %s\n", shortID(id), title)
+			if outFormat == FormatJSON {
+				return writeJSONDoc(stdout, map[string]any{
+					"ok":        true,
+					"sessionId": id,
+					"title":     title,
+				})
+			}
+			fmt.Fprintf(stdout, "renamed %s -> %s\n", shortID(id), title)
 			return nil
 		},
 	}
-}
-
-func newSessionsRepairCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "repair <session-id>",
-		Short: "Drop corrupted JSONL lines from a saved session file",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
-			if err != nil {
-				return err
-			}
-			store, err := axlecfg.OpenSessionStore(cfg)
-			if err != nil {
-				return err
-			}
-			id, err := store.ResolveID(args[0])
-			if err != nil {
-				return err
-			}
-			dropped, err := store.Repair(id)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(os.Stdout, "repaired %s (dropped %d corrupt line(s))\n", shortID(id), dropped)
-			return nil
-		},
-	}
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
+	return cmd
 }
 
 func newSessionsDeleteCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:     "delete <session-id>",
+	var (
+		format string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:     "delete <session-id> [session-id...]",
 		Aliases: []string{"rm"},
-		Short:   "Delete a saved session (supports unique ID prefix)",
-		Args:    cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			cfg, err := axlecfg.LoadStrict()
+		Short:   "Delete one or more saved sessions (supports unique ID prefixes)",
+		Args:    cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
 			if err != nil {
 				return err
+			}
+			stdout := cmd.OutOrStdout()
+			cfg, err := axlecfg.LoadStrict()
+			if err != nil {
+				return configError("failed to load config", "", err)
 			}
 			store, err := axlecfg.OpenSessionStore(cfg)
 			if err != nil {
-				return err
+				return configError("open session store", "", err)
 			}
-			id, err := store.ResolveID(args[0])
-			if err != nil {
-				return err
+			// Resolve all IDs up front so invalid/ambiguous arguments fail cleanly before deleting.
+			ids := make([]string, 0, len(args))
+			seen := make(map[string]struct{}, len(args))
+			for _, raw := range args {
+				id, err := store.ResolveID(raw)
+				if err != nil {
+					return sessionError(err.Error(), err)
+				}
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				ids = append(ids, id)
 			}
-			if err := store.Delete(id); err != nil {
-				return err
+			for _, id := range ids {
+				if err := store.Delete(id); err != nil {
+					return err
+				}
 			}
-			fmt.Fprintf(os.Stdout, "deleted session %s\n", id)
+			if outFormat == FormatJSON {
+				payload := map[string]any{
+					"ok":      true,
+					"deleted": ids,
+				}
+				if len(ids) == 1 {
+					payload["sessionId"] = ids[0]
+				}
+				return writeJSONDoc(stdout, payload)
+			}
+			for _, id := range ids {
+				fmt.Fprintf(stdout, "deleted session %s\n", id)
+			}
 			return nil
 		},
+	}
+	bindSubcommandFormatFlags(cmd, &format, &asJSON)
+	return cmd
+}
+
+func renderSessionShow(w io.Writer, id string, recs []runtime.Record, verbose, styled bool, width int) {
+	var th tui.Theme
+	if styled {
+		th = tui.DefaultTheme()
+	}
+	render := func(st lipgloss.Style, s string) string {
+		if !styled {
+			return s
+		}
+		return st.Render(s)
+	}
+	if width <= 0 {
+		width = 88
+	}
+
+	var metaParts []string
+	metaParts = append(metaParts, shortID(id))
+	for _, r := range recs {
+		if r.Kind == runtime.RecordMeta {
+			if m, _ := r.Meta["model"].(string); m != "" {
+				metaParts = append(metaParts, m)
+			}
+			if c, _ := r.Meta["cwd"].(string); c != "" {
+				metaParts = append(metaParts, shortenPathForCLI(c))
+			}
+			break
+		}
+	}
+	fmt.Fprintln(w, render(th.Muted.Bold(true), "Session · "+strings.Join(metaParts, " · ")))
+	fmt.Fprintln(w)
+
+	for _, r := range recs {
+		switch r.Kind {
+		case runtime.RecordMeta:
+			if r.ForkedFrom != nil {
+				fmt.Fprintf(w, "%s\n\n", render(th.Muted, fmt.Sprintf("[forked from %s @ %s]", shortID(r.ForkedFrom.SessionID), shortID(r.ForkedFrom.RecordID))))
+			}
+			if title, _ := r.Meta["title"].(string); title != "" {
+				fmt.Fprintf(w, "%s %s\n\n", render(th.Muted, "[title]"), render(th.Bold, title))
+			}
+		case runtime.RecordCompact:
+			fmt.Fprintf(w, "%s\n%s\n\n", render(th.Muted, fmt.Sprintf("[checkpoint seq=%d id=%s]", r.Seq, shortID(r.ID))), strings.TrimSpace(r.Summary))
+		case runtime.RecordPrune:
+			if verbose {
+				fmt.Fprintf(w, "%s\n\n", render(th.Muted, fmt.Sprintf("[prune seq=%d up_to=%s]", r.Seq, shortID(r.PruneUpTo))))
+			}
+		case runtime.RecordMessage:
+			if r.Message == nil {
+				continue
+			}
+			if verbose {
+				for _, b := range r.Message.Blocks {
+					if b.Type == runtime.BlockThought && strings.TrimSpace(b.Thought) != "" {
+						fmt.Fprintf(w, "%s %s\n", render(th.Muted, "[thought]"), truncateInline(b.Thought, 240))
+					}
+				}
+			}
+			if txt := strings.TrimSpace(r.Message.Text()); txt != "" {
+				header := fmt.Sprintf("[%s seq=%d id=%s]", r.Message.Role, r.Seq, shortID(r.ID))
+				fmt.Fprintln(w, render(th.Accent.Bold(true), header))
+				if styled && r.Message.Role == runtime.RoleAssistant {
+					fmt.Fprintln(w, tui.RenderMarkdown(txt, th, width))
+				} else {
+					fmt.Fprintln(w, txt)
+				}
+				fmt.Fprintln(w)
+			}
+			for _, tc := range r.Message.ToolCalls() {
+				fmt.Fprintf(w, "%s %s %s\n", render(th.Muted, "[tool_call]"), tc.Name, truncateInline(string(tc.Input), 120))
+			}
+			if verbose {
+				for _, b := range r.Message.Blocks {
+					if b.Type == runtime.BlockToolResult && b.ToolResult != nil {
+						tr := b.ToolResult
+						status := "ok"
+						if tr.IsError {
+							status = "error"
+						}
+						fmt.Fprintf(w, "%s %s (%s): %s\n", render(th.Muted, "[tool_result]"), tr.Name, status, truncateInline(tr.TextContent(), 180))
+					}
+				}
+			}
+		}
 	}
 }
 

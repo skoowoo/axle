@@ -180,3 +180,81 @@ func TestIsCatastrophicRM(t *testing.T) {
 		}
 	}
 }
+
+func TestDockerCommandClassification(t *testing.T) {
+	readOnly := [][]string{
+		{"docker", "--version"},
+		{"docker", "version"},
+		{"docker", "ps", "-a"},
+		{"docker", "inspect", "-f", "{{.Id}}", "web"},
+		{"docker", "images"},
+		{"docker", "logs", "--follow=false", "web"},
+		{"docker", "system", "df", "-v"},
+		{"docker", "--context", "default", "system", "df"},
+		{"docker", "buildx", "du", "--verbose"},
+		{"docker", "builder", "du"},
+		{"docker", "volume", "ls"},
+		{"docker", "volume", "inspect", "hylo-data"},
+		{"docker", "image", "ls"},
+		{"docker", "container", "ls"},
+		{"docker", "network", "ls"},
+		{"docker", "context", "show"},
+		{"docker", "compose", "-f", "compose.yml", "ps"},
+		{"docker", "compose", "logs", "--tail", "50"},
+	}
+	for _, argv := range readOnly {
+		cat, reason := ClassifyCommand(argv)
+		if cat != CategoryReadOnly {
+			t.Errorf("%v: expected CategoryReadOnly, got %s (%s)", argv, cat, reason)
+		}
+	}
+
+	destructive := [][]string{
+		{"docker", "system", "prune", "-a", "--volumes", "-f"},
+		{"docker", "-H", "unix:///var/run/docker.sock", "system", "prune", "-f"},
+		{"docker", "volume", "prune", "-a", "-f"},
+		{"docker", "volume", "rm", "hylo-data"},
+		{"docker", "image", "prune", "-af"},
+		{"docker", "image", "rm", "alpine"},
+		{"docker", "container", "prune", "-f"},
+		{"docker", "container", "rm", "-f", "web"},
+		{"docker", "network", "prune", "-f"},
+		{"docker", "builder", "prune", "-af"},
+		{"docker", "buildx", "prune", "-af"},
+		{"docker", "rm", "-f", "web"},
+		{"docker", "rmi", "alpine"},
+		{"docker", "kill", "web"},
+		{"docker", "compose", "rm", "-f"},
+		{"docker", "compose", "down", "-v"},
+		{"docker", "compose", "down", "--volumes"},
+		{"docker", "compose", "down", "--rmi", "all"},
+		{"docker", "swarm", "leave", "--force"},
+	}
+	for _, argv := range destructive {
+		cat, reason := ClassifyCommand(argv)
+		if cat != CategoryDestructive {
+			t.Errorf("%v: expected CategoryDestructive, got %s (%s)", argv, cat, reason)
+		}
+		if scope := ApprovalScope(argv); scope != "" {
+			t.Errorf("%v: expected empty ApprovalScope for destructive docker command, got %q", argv, scope)
+		}
+	}
+
+	nonDestructiveMutating := [][]string{
+		{"docker", "logs", "-f", "web"},
+		{"docker", "logs", "-ft", "web"},
+		{"docker", "logs", "--follow=true", "web"},
+		{"docker", "compose", "logs", "-f"},
+		{"docker", "compose", "logs", "-tf"},
+		{"docker", "compose", "down"},
+		{"docker", "run", "--rm", "alpine", "ls"},
+		{"docker", "exec", "web", "ps"},
+		{"docker", "pull", "alpine"},
+	}
+	for _, argv := range nonDestructiveMutating {
+		cat, reason := ClassifyCommand(argv)
+		if cat != CategoryMutating {
+			t.Errorf("%v: expected CategoryMutating, got %s (%s)", argv, cat, reason)
+		}
+	}
+}

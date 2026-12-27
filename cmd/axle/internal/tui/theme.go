@@ -66,7 +66,7 @@ func NewTheme(isDark bool) Theme {
 			Border(lipgloss.Border{Left: "▎"}, false, false, false, true).
 			BorderForeground(accent).
 			PaddingLeft(1),
-		CodeInline: lipgloss.NewStyle().Background(codeBg).Foreground(codeFg).Padding(0, 1),
+		CodeInline: lipgloss.NewStyle().Background(codeBg).Foreground(codeFg),
 		CodeBlock: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(border).

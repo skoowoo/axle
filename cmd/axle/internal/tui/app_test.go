@@ -281,9 +281,6 @@ func TestMCPToolSummaryAndSlashMCPCommand(t *testing.T) {
 	if got := FormatToolSummary("docs__search", []byte(`{"query":"auth","limit":3}`), "/repo"); got != `limit=3 query="auth"` {
 		t.Fatalf("MCP tool summary = %q", got)
 	}
-	if got := FormatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://intro"}`), "/repo"); got != "docs doc://intro" {
-		t.Fatalf("mcp_read_resource summary = %q", got)
-	}
 	if !isKnownSlashCommand("/mcp") {
 		t.Fatal("expected /mcp to be registered as a known slash command")
 	}

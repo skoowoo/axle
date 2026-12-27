@@ -40,25 +40,33 @@ axle -p "Draft a changelog entry" --no-workspace --system-prompt "Write concise 
 
 ### 1.2 Output Formats & Structured JSON
 
-- **`--format text` (default)**: `stdout` receives **only the final assistant answer** (safe for pipes and command substitution). Intermediate narration, tool progress, thinking summaries, warnings, and usage go strictly to `stderr`:
+- **`--format text` (default)**: `stdout` receives **only the final assistant answer** (safe for pipes and command substitution). When `stdout` is an interactive TTY (and `NO_COLOR` is unset), Markdown is rendered for terminal readability; when piped/captured by another program, `stdout` emits pure UTF-8 Markdown with zero ANSI escapes. Intermediate narration, tool progress, thinking summaries, warnings, usage, and a single formatted error (`error [<kind>]: ...` + optional `hint: ...`) go strictly to `stderr`:
 
   | Flag | `stderr` Diagnostics |
   | :--- | :--- |
-  | *(default)* | Silent except errors and truncation warnings |
+  | *(default)* | Silent except warnings and errors |
   | `-v` | Phase narration, grouped read-only summaries, mutating/error tools, thinking summary, elapsed time, and usage |
   | `-vv` | Phase narration, every individual tool call with byte counts, per-step thinking summaries, and usage |
   | `-vvv` | Full streamed `[thinking]`, raw JSON tool arguments, every tool result, and usage |
 
-- **`--format json`**: Streams newline-delimited JSON (`runtime.Event` JSONL) to `stdout` (`run_start`, `step_start`, `thought_delta`, `text_delta`, `tool_start`, `tool_end`, `usage`, `step_end`, `error`, `run_end`). The terminal `run_end` event includes `runId`, `sessionId`, `message`, `usage`, `step`, `stopReason`, and `durationMs`:
+- **`--format json`**: Emits a **single self-contained JSON document** to `stdout` (ideal for `json.Unmarshal` / `jq` when you only need the final outcome). Both success (`"ok": true`) and failure at any stage (`"ok": false`, `"error": {kind, message, hint, retryable, exitCode}`) emit valid single-document JSON on `stdout` without duplicating error text to `stderr`:
 
   ```sh
-  # Extract the final text and session ID from the terminal run_end event
+  # Single JSON document with final text, sessionId, usage, and ok flag
   axle -p "List all Go packages" --format json \
+    | jq '{ok, sessionId, stopReason, usage, text}'
+  ```
+
+- **`--format stream-json`**: Streams **real-time newline-delimited JSON** (`runtime.Event` NDJSON) to `stdout` (`run_start`, `step_start`, `thought_delta`, `text_delta`, `tool_start`, `tool_end`, `subagent`, `compact_start`, `compact_end`, `usage`, `step_end`, `status`, `error`, `run_end`). Every `text_delta` and `thought_delta` is flushed immediately without coalescing so host programs can render live output. Startup warnings are emitted as structured `status` events (`meta.level == "warning"`), and any failure (including flag/config/auth/permission/schema errors) emits a structured `error` event on `stdout` without duplicating text on `stderr`:
+
+  ```sh
+  # Stream live events and inspect the final run_end summary
+  axle -p "List all Go packages" --format stream-json \
     | tail -n 1 \
     | jq '{sessionId, stopReason, usage, text: (.message.blocks[] | select(.type=="text") | .text)}'
   ```
 
-- **`--output-schema <json-or-file>`**: Enforces a JSON Schema on the final answer (accepts an inline JSON object or a `.json` file path, with optional `@` prefix). Axle sends the schema to the provider, validates the decoded JSON locally, automatically runs repair turns if validation fails, and writes **only the validated JSON** to `stdout` in text mode:
+- **`--output-schema <json-or-file>`**: Enforces a JSON Schema on the final answer (accepts an inline JSON object or a `.json` file path, with optional `@` prefix). Axle sends the schema to the provider, validates the decoded JSON locally, automatically runs repair turns if validation fails, and writes **only the validated JSON** to `stdout` in `text` mode (or populates `"structured"` in `--format json` mode):
 
   ```sh
   git diff | axle -p "Assess release risk" \
@@ -68,11 +76,16 @@ axle -p "Draft a changelog entry" --no-workspace --system-prompt "Write concise 
 
 ### 1.3 Exit Codes & Error Contract
 
-- **Exit `0`**: Run completed normally (`stopReason == "end_turn"`, and passed `--output-schema` validation when enabled).
-- **Exit `1`** (diagnostic message written to `stderr`; in `--format json`, `error` + `run_end` events are also emitted on `stdout` for runtime failures):
-  - Missing provider credentials, invalid flags, or malformed `config.toml` / `--output-schema` / `--shell-config`
-  - Any operation resolving to `Ask` under the active permission policy (headless always fails closed)
-  - Abnormal stop reasons: `error`, `max_tokens` (truncated output), `max_steps`, `token_budget`, `max_duration`, `doom_loop`, `refusal`, `suspended`, or `cancelled`
+All formats share one consistent exit code and error classification contract (errors are reported **once** — on `stderr` for `text`, or structured on `stdout` for `json` / `stream-json`):
+
+| Exit Code | Meaning | Typical `errorKind` / `error.kind` |
+| :---: | :--- | :--- |
+| `0` | Run completed normally (`stopReason == "end_turn"`, and passed `--output-schema` when enabled) | — |
+| `1` | Runtime, provider, tool, stop-condition, truncation, or schema validation failure | `rate_limit`, `server`, `network`, `context_overflow`, `truncated`, `stop_condition`, `schema_validation`, `unknown` |
+| `2` | Invalid flags/arguments, malformed config/schema, missing provider credentials, or session lookup failure | `invalid_input`, `config`, `auth`, `session` |
+| `3` | Permission policy blocked an action in headless mode (headless always fails closed on `Ask`) | `permission` |
+| `124` | Execution timed out (`--timeout` or `max_duration`) | `timeout` |
+| `130` | Interrupted / cancelled (`SIGINT` / `SIGTERM` / `cancelled`) | `cancelled` |
 
 ### 1.4 Permissions, Workspace & Guardrails
 
@@ -109,7 +122,7 @@ axle -p "One-off classification" --no-session
 # Isolate config and session storage per worker/tenant without touching $HOME
 AXLE_CONFIG=/etc/axle/prod.toml \
 AXLE_DATA_DIR=/var/lib/axle/tenant-a \
-  axle -p "Generate daily report" --format json
+  axle -p "Generate daily report" --format stream-json
 ```
 
 ### 1.6 Headless Flags Reference
@@ -117,7 +130,7 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
 | `-p, --prompt <text>` | — | Single-shot prompt (`-` reads prompt solely from `stdin`; piped `stdin` is appended when `-p` is set) |
-| `--format <text\|json>` | `text` | `text` prints final answer to stdout; `json` streams JSONL `runtime.Event` records |
+| `--format <text\|json\|stream-json>` | `text` | `text` prints formatted Markdown (ANSI on TTY, plain UTF-8 when piped); `json` prints one summary JSON object; `stream-json` streams real-time NDJSON `runtime.Event` records |
 | `--output-schema <json\|file>` | — | Validate final answer against JSON Schema (inline JSON or file/`@file`) with auto-repair |
 | `-m, --model <provider/model>` | `default_model` | Override model for this run |
 | `--reasoning <level>` | `medium` | `none\|low\|medium\|high\|max` |
@@ -140,6 +153,7 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | `--timeout <duration>` | unlimited | Wall-clock timeout (e.g. `30s`, `2m`) |
 | `--dump-context <dir\|->` | — | Dump per-step assembled LLM context to dir or stderr (`-`); also `AXLE_DUMP_CONTEXT` |
 | `-v / -vv / -vvv` | `0` | Headless progress/diagnostic verbosity to `stderr` |
+| `-V, --version` | `false` | Print `axle` version and exit (supports `--format json`) |
 
 ---
 
@@ -174,20 +188,14 @@ axle -m deepseek/deepseek-flash
 
 ## 3. Subcommands
 
-### `axle prompt`
-
-Preview the assembled static system prompt, per-section sizes, and registered tools for a workspace with zero LLM calls or API keys (see [Prompt Management](./prompts.md#4-debugging-and-inspecting-assembled-context)):
-
-```sh
-axle prompt [--cwd <dir>] [--no-workspace] [--permission-mode <mode>] [--system-prompt <text>] [--schemas] [--json]
-```
+All management subcommands (`models`, `sessions`, `skills`, `mcp`, `config`) support `--format text|json` (with `--json` as shorthand for `--format json`). In `json` mode, errors also emit a single structured JSON envelope (`{"ok": false, "error": {...}}`) on `stdout`.
 
 ### `axle models`
 
-Query live models across configured providers (see [Providers & Routing](./providers.md)):
+Query live models across configured providers (marks the active `default_model`; see [Providers & Routing](./providers.md)):
 
 ```sh
-axle models [--json]
+axle models [--format json|--json]
 ```
 
 ### `axle sessions` *(alias: `session`)*
@@ -196,11 +204,10 @@ Manage append-only JSONL sessions in `$AXLE_DATA_DIR/sessions` (default `~/.loca
 
 ```sh
 axle sessions list                   # Recent sessions chronologically (--cwd, -n, --json)
-axle sessions show <id>              # Replay session records (prefix match, --json)
-axle sessions fork <id> [--at <rec>] # Fork a new session (optionally at a specific record)
-axle sessions rename <id> <title>    # Rename a session
-axle sessions repair <id>            # Strip corrupted JSONL lines and rebuild index.json
-axle sessions delete <id>            # Delete a session (prefix match)
+axle sessions show <id>              # Replay session records (prefix match, -v for tool results/thinking, --json)
+axle sessions fork <id> [--at <rec>] # Fork a new session (optionally at a specific record, --json)
+axle sessions rename <id> <title>    # Rename a session (--json)
+axle sessions delete <id> [id...]    # Delete one or more sessions (prefix match, alias: rm, --json)
 ```
 
 ### `axle skills` *(alias: `skill`)*
@@ -217,29 +224,29 @@ axle skills validate               # Validate all SKILL.md files against the spe
 
 Manage `[mcp_servers.*]` entries in `config.toml` (shared across Headless, TUI, and ACP). For one-off runs, override or append servers with `--mcp-config '{...}'`.
 
+> Axle's MCP client intentionally supports **MCP Tools only**; standalone MCP Resources (`resources/*`), Prompts (`prompts/*`), and Sampling/Roots are not supported.
+
 ```sh
-# Add HTTP/SSE server (default --type auto; supports auto/http/sse, --allow-tool, --deny-tool, --timeout)
+# Add HTTP/SSE server (default --type auto; supports auto/http/sse, --allow-tool, --deny-tool, --timeout, --json)
 axle mcp add docs --url https://mcp.example.com --header "Authorization=Bearer xxx"
 
 # Add Stdio server (command and args follow --)
 axle mcp add fs --env "ROOT=/tmp" -- npx -y @modelcontextprotocol/server-filesystem .
 
 axle mcp list                      # List configured servers (-v, --json)
-axle mcp status                    # Probe connectivity, latency, and capabilities (--json)
-axle mcp tools [server]            # Inspect exposed tools (-v, --json)
-axle mcp resources [server]        # Inspect exposed resources (-v, --json)
-axle mcp prompts [server]          # Inspect exposed prompt templates (-v, --json)
-axle mcp remove docs               # Remove a server
+axle mcp status [server]           # Probe connectivity and tool counts (-v expands exposed tools, --json)
+axle mcp remove docs               # Remove a server (--json)
 ```
 
 ### `axle config`
 
-Inspect and update `config.toml` (API keys are masked and tagged with source `env` or `config`):
+Inspect and update `config.toml` (API keys are masked and tagged with source `env` or `config`; running `axle config` with no subcommand defaults to `show`):
 
 ```sh
-axle config path
-axle config show
-axle config set-model deepseek/deepseek-flash
+axle config [--json]
+axle config show [--json]
+axle config path [--json]
+axle config set-model deepseek/deepseek-flash [--json]
 ```
 
 ### `axle acp`

@@ -9,14 +9,10 @@ import (
 )
 
 var knownReadOnlyTools = map[string]bool{
-	"read":               true,
-	"ask_user":           true,
-	"load_skill":         true,
-	"recall_history":     true,
-	"mcp_list_resources": true,
-	"mcp_read_resource":  true,
-	"mcp_list_prompts":   true,
-	"mcp_get_prompt":     true,
+	"read":           true,
+	"ask_user":       true,
+	"load_skill":     true,
+	"recall_history": true,
 }
 
 // ExtractBashCommand extracts the "command" string argument from a bash tool JSON payload.

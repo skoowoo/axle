@@ -159,12 +159,6 @@ func FormatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 			return fmt.Sprintf("%q", q)
 		}
 		return "timeline"
-	case "mcp_read_resource":
-		return fmt.Sprintf("%s %s", str("server"), str("uri"))
-	case "mcp_get_prompt":
-		return fmt.Sprintf("%s/%s", str("server"), str("name"))
-	case "mcp_list_resources", "mcp_list_prompts":
-		return ""
 	default:
 		if strings.Contains(name, "__") {
 			return formatMCPCompactArgs(m)

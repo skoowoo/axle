@@ -11,7 +11,6 @@ import (
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/mcpclient"
-	"github.com/skoowoo/axle/permission"
 )
 
 func TestSaveMCPServerPersistsAllFields(t *testing.T) {
@@ -47,19 +46,13 @@ func TestTruncateInlineIsUTF8SafeAndHeadlessMCPSummary(t *testing.T) {
 	if !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
 		t.Fatalf("invalid truncated UTF-8 string: %q", got)
 	}
-	if !permission.IsReadOnlyToolCall("mcp_list_resources", nil) || !permission.IsReadOnlyToolCall("mcp_read_resource", nil) {
-		t.Fatal("expected MCP resource/prompt helper tools to be read-only")
-	}
 	if sum := tui.FormatToolSummary("docs__search", []byte(`{"query":"mcp spec","limit":5}`), "/repo"); !strings.Contains(sum, `query="mcp spec"`) || !strings.Contains(sum, `limit=5`) {
 		t.Fatalf("unexpected headless MCP summary: %q", sum)
-	}
-	if sum := tui.FormatToolSummary("mcp_read_resource", []byte(`{"server":"docs","uri":"doc://guide"}`), "/repo"); sum != "docs doc://guide" {
-		t.Fatalf("unexpected mcp_read_resource summary: %q", sum)
 	}
 
 	var buf bytes.Buffer
 	renderMCPStatuses(&buf, []mcpclient.ServerStatus{
-		{Name: "docs", Transport: "http", Connected: true, ToolCount: 4, HasResources: true, LatencyMs: 85},
+		{Name: "docs", Transport: "http", Connected: true, ToolCount: 4, LatencyMs: 85},
 		{Name: "broken", Transport: "stdio", Connected: false, Error: "connection refused"},
 	}, false)
 	out := buf.String()

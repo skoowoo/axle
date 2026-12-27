@@ -26,50 +26,13 @@ func normalizeToolSchema(schema any) json.RawMessage {
 	return b
 }
 
-// Tools implements runtime.ToolSource.
-// In addition to every connected server's MCP tools, it automatically exposes read-only
-// resource/prompt helper tools whenever at least one connected server advertises those
-// capabilities (unless disabled via ConnectOptions).
+// Tools implements runtime.ToolSource, returning every discovered MCP tool
+// across connected servers.
 func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]runtime.Tool, error) {
-	all := m.RemoteTools()
-	hasRes, hasPrompts := m.capabilitySummary()
-	if (hasRes && !m.opts.DisableAutoResourceTools) || (hasPrompts && !m.opts.DisableAutoPromptTools) {
-		m.initAuxTools()
-		if hasRes && !m.opts.DisableAutoResourceTools {
-			all = append(all, m.resourceTools...)
-		}
-		if hasPrompts && !m.opts.DisableAutoPromptTools {
-			all = append(all, m.promptTools...)
-		}
-	}
-	return all, nil
+	return m.RemoteTools(), nil
 }
 
-func (m *Manager) initAuxTools() {
-	m.auxOnce.Do(func() {
-		m.resourceTools = m.ResourceTools()
-		m.promptTools = m.PromptTools()
-	})
-}
-
-func (m *Manager) capabilitySummary() (hasResources, hasPrompts bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, name := range m.order {
-		if entry, ok := m.servers[name]; ok && entry.status.Connected {
-			if entry.status.HasResources {
-				hasResources = true
-			}
-			if entry.status.HasPrompts {
-				hasPrompts = true
-			}
-		}
-	}
-	return hasResources, hasPrompts
-}
-
-// RemoteTools returns every discovered MCP tool across connected servers
-// (excluding auto-generated resource/prompt helper tools).
+// RemoteTools returns every discovered MCP tool across connected servers.
 func (m *Manager) RemoteTools() []runtime.Tool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

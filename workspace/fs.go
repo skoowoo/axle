@@ -37,6 +37,7 @@ type ExecResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	Cwd      string // populated when a stateful shell's working directory differs from workspace root
 }
 
 type Exec interface {

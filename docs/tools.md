@@ -100,6 +100,8 @@ func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]r
 
 `mcpclient.WithServers` attaches Streamable HTTP, SSE (with custom headers and OAuth2), and Stdio MCP servers directly to `axle.Open` with automatic cleanup on `h.Close()`, or call `mcpclient.Connect` directly with `runtime.New`:
 
+> **Protocol scope**: Axle's MCP client intentionally supports **MCP Tools only** (`tools/list`, `tools/call`, tool annotations such as `readOnlyHint`/`destructiveHint`, `allow_tools`/`deny_tools` filtering, multimodal tool results including embedded resources/links returned by tool calls, progress notifications, and `tools/list_changed` refresh). Standalone **MCP Resources** (`resources/*`), **MCP Prompts** (`prompts/*`), and **MCP Sampling/Roots** are intentionally **not supported** — use Agent Skills (`SKILL.md`) for reusable prompt workflows and tools for data access.
+
 ```go
 // With axle.Open (recommended):
 h, err := axle.Open(ctx, axle.Config{Router: routerCfg},
@@ -120,9 +122,6 @@ defer mgr.Close()
 ag, _ := runtime.New(
     runtime.WithProvider(router),
     runtime.WithToolSources(mgr),
-    // Optional: expose MCP resources or prompt templates as tools
-    // runtime.WithTools(mgr.ResourceTools()...),
-    // runtime.WithTools(mgr.PromptTools()...),
 )
 ```
 

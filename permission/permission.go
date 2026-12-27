@@ -41,14 +41,13 @@ var (
 		"git push",
 		"npm publish",
 		"docker push",
+		"docker run",
+		"docker exec",
+		"docker container run",
+		"docker container exec",
+		"docker compose run",
+		"docker compose exec",
 		"cargo publish",
-	}
-	standardAskRuleNames = []string{
-		"ask:category:destructive",
-		"ask:git push",
-		"ask:npm publish",
-		"ask:docker push",
-		"ask:cargo publish",
 	}
 
 	agshReadOnlyEngine   = mustBuildModeEngine(ModeReadOnly)
@@ -130,8 +129,9 @@ func ApplyModeToEngine(eng *agsh.DefaultEngine, mode Mode) error {
 	if _, ok := ParseMode(string(mode)); !ok {
 		return fmt.Errorf("unknown permission mode: %q", mode)
 	}
-	for _, name := range standardAskRuleNames {
-		eng.RemoveRule(name)
+	eng.RemoveRule("ask:category:destructive")
+	for _, p := range standardAskCmds {
+		eng.RemoveRule("ask:" + p)
 	}
 	switch mode {
 	case ModeReadOnly:

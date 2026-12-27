@@ -403,27 +403,25 @@ func matchRules(rules []compiledRule, req CommandRequest, cat CommandCategory) (
 	}
 	argv := req.Argv
 	base0 := commandBaseName(argv[0])
+	var normArgv []string
+	normReady := false
 	for i := range rules {
 		r := &rules[i]
 		if r.hasCategory && r.category != cat {
 			continue
 		}
 		if len(r.tokens) > 0 {
-			if len(argv) < len(r.tokens) {
-				continue
-			}
-			if !matchToken(r.tokens[0], argv[0], base0) {
-				continue
-			}
-			matched := true
-			for j := 1; j < len(r.tokens); j++ {
-				if !matchArgToken(r.tokens[j], argv[j]) {
-					matched = false
-					break
+			if !matchPrefixTokens(r.tokens, argv, base0) {
+				if len(r.tokens) < 2 {
+					continue
 				}
-			}
-			if !matched {
-				continue
+				if !normReady {
+					normArgv = normalizePrefixArgv(base0, argv)
+					normReady = true
+				}
+				if len(normArgv) == 0 || !matchPrefixTokens(r.tokens, normArgv, base0) {
+					continue
+				}
 			}
 		}
 		if r.match != nil && !r.match(req) {
@@ -432,6 +430,105 @@ func matchRules(rules []compiledRule, req CommandRequest, cat CommandCategory) (
 		return *r, true
 	}
 	return compiledRule{}, false
+}
+
+func matchPrefixTokens(tokens, argv []string, base0 string) bool {
+	if len(argv) < len(tokens) {
+		return false
+	}
+	if !matchToken(tokens[0], argv[0], base0) {
+		return false
+	}
+	for j := 1; j < len(tokens); j++ {
+		if !matchArgToken(tokens[j], argv[j]) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePrefixArgv strips leading global/group flags before subcommands for
+// well-known multi-subcommand CLIs (docker, git, npm) so prefix rules like
+// "docker run", "docker compose exec", "git push", or "npm publish" cannot be
+// bypassed by inserting global flags (e.g. "docker --context prod exec ...",
+// "docker compose -f a.yml exec ...", "git -C repo push", "npm --prefix p publish").
+// Returns nil on the fast path when no normalization is needed.
+func normalizePrefixArgv(base0 string, argv []string) []string {
+	if len(argv) < 3 {
+		return nil
+	}
+	args := argv[1:]
+	switch base0 {
+	case "docker":
+		sub, rest := dockerSubcommand(args)
+		if sub == "" {
+			return nil
+		}
+		switch sub {
+		case "compose", "container", "image", "volume", "network", "system", "buildx", "builder", "context", "swarm":
+			action, actionArgs := dockerActionWithArgs(rest)
+			if action != "" && (len(args) != 1+len(rest) || len(rest) != 1+len(actionArgs)) {
+				out := make([]string, 0, 3+len(actionArgs))
+				out = append(out, argv[0], sub, action)
+				out = append(out, actionArgs...)
+				return out
+			}
+		}
+		if len(args) != 1+len(rest) {
+			out := make([]string, 0, 2+len(rest))
+			out = append(out, argv[0], sub)
+			out = append(out, rest...)
+			return out
+		}
+		return nil
+
+	case "git":
+		if !strings.HasPrefix(args[0], "-") {
+			return nil
+		}
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				return nil
+			}
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "-C", "--git-dir", "--work-tree", "-c", "--config-env", "--exec-path", "--namespace", "--super-prefix":
+					i++
+				}
+				continue
+			}
+			out := make([]string, 0, 1+len(args)-i)
+			out = append(out, argv[0])
+			out = append(out, args[i:]...)
+			return out
+		}
+		return nil
+
+	case "npm":
+		if !strings.HasPrefix(args[0], "-") {
+			return nil
+		}
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				return nil
+			}
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "--prefix", "-C", "--workspace", "-w", "--registry", "--userconfig", "--cache", "--loglevel":
+					i++
+				}
+				continue
+			}
+			out := make([]string, 0, 1+len(args)-i)
+			out = append(out, argv[0])
+			out = append(out, args[i:]...)
+			return out
+		}
+		return nil
+	}
+	return nil
 }
 
 func matchToken(pattern, raw, base string) bool {

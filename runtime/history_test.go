@@ -47,6 +47,15 @@ func TestPruneAndHistoryProjection(t *testing.T) {
 	if !strings.Contains(trunc, "bytes truncated") {
 		t.Fatalf("expected truncation marker")
 	}
+
+	// agsh-truncated 32 KiB output with marker and [cwd: ...] trailer must not be double-truncated.
+	agshClipped := strings.Repeat("a", 24*1024) +
+		"\n... [agsh: omitted 15955 bytes (total 48723 bytes, 1410 lines)] ...\n" +
+		strings.Repeat("b", 8*1024) +
+		"\n[cwd: /Users/example/project]"
+	if got := runtime.DefaultOutputTruncator("bash", agshClipped); got != agshClipped {
+		t.Fatalf("expected 32 KiB agsh-clipped output to pass through without double truncation (len=%d -> %d)", len(agshClipped), len(got))
+	}
 }
 
 type recallScriptProvider struct {

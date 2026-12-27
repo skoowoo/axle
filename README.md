@@ -103,8 +103,9 @@ axle -p "Summarize this repo" --permission-mode readonly
 # Unix pipes + structured JSON output validated against a JSON Schema
 git diff | axle -p "Review this diff" --output-schema '{"type":"object","properties":{"risk":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}}},"required":["risk","issues"]}'
 
-# Streaming JSONL events for subprocess integration (with budget & timeout guardrails)
+# Single JSON summary or real-time NDJSON event stream for subprocess integration
 axle -p "List all Go packages" --format json --max-steps 8 --timeout 2m
+axle -p "List all Go packages" --format stream-json --max-steps 8 --timeout 2m
 
 # Multi-turn session continuity or stateless tool-less runs
 axle -p "Analyze runtime/loop.go" --session-id review-42

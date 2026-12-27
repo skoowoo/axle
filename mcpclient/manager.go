@@ -56,19 +56,17 @@ func (c ServerConfig) effectiveTimeout(fallback time.Duration) time.Duration {
 	return fallback
 }
 
-// ServerStatus reports the connection state and capabilities of one configured MCP server.
+// ServerStatus reports the connection state and tool count of one configured MCP server.
 type ServerStatus struct {
-	Name         string `json:"name"`
-	Transport    string `json:"transport,omitempty"`
-	Connected    bool   `json:"connected"`
-	ToolCount    int    `json:"toolCount"`
-	HasResources bool   `json:"hasResources,omitempty"`
-	HasPrompts   bool   `json:"hasPrompts,omitempty"`
-	LatencyMs    int64  `json:"latencyMs,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Name      string `json:"name"`
+	Transport string `json:"transport,omitempty"`
+	Connected bool   `json:"connected"`
+	ToolCount int    `json:"toolCount"`
+	LatencyMs int64  `json:"latencyMs,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
-// ConnectOptions configures MCP Manager fault isolation, progress, and resource/prompt exposure.
+// ConnectOptions configures MCP Manager fault isolation and progress reporting.
 type ConnectOptions struct {
 	// ClientVersion optionally sets the MCP client version reported during initialize
 	// when Connect is called with an empty version string.
@@ -76,12 +74,6 @@ type ConnectOptions struct {
 	// BestEffort isolates single-server connection failures so remaining servers still work.
 	// Inspect failed servers via Manager.Statuses().
 	BestEffort bool
-	// DisableAutoResourceTools prevents Tools() from automatically adding mcp_list_resources /
-	// mcp_read_resource when a connected server advertises resource capabilities.
-	DisableAutoResourceTools bool
-	// DisableAutoPromptTools prevents Tools() from automatically adding mcp_list_prompts /
-	// mcp_get_prompt when a connected server advertises prompt capabilities.
-	DisableAutoPromptTools bool
 	// OnProgress receives MCP notifications/progress events when servers emit progress.
 	OnProgress func(serverName string, progress, total float64, message string)
 }
@@ -95,16 +87,16 @@ type serverEntry struct {
 }
 
 // Manager connects to configured MCP servers in-memory (no project disk files)
-// and exposes their tools via runtime.ToolSource alongside Resources/Prompts APIs.
+// and exposes their tools via runtime.ToolSource.
+//
+// Axle's MCP client intentionally focuses on MCP Tools (discovery, execution,
+// annotations, allow/deny filtering, multimodal tool results, and tool-list refresh)
+// and does not expose standalone MCP Resources or MCP Prompts.
 type Manager struct {
 	mu      sync.RWMutex
 	opts    ConnectOptions
 	order   []string
 	servers map[string]*serverEntry
-
-	auxOnce       sync.Once
-	resourceTools []runtime.Tool
-	promptTools   []runtime.Tool
 }
 
 func NewManager(opts ...ConnectOptions) *Manager {
@@ -442,12 +434,6 @@ func (m *Manager) attachClient(ctx context.Context, client *mcp.Client, cfg Serv
 		return err
 	}
 
-	var hasResources, hasPrompts bool
-	if init := cs.InitializeResult(); init != nil && init.Capabilities != nil {
-		hasResources = init.Capabilities.Resources != nil
-		hasPrompts = init.Capabilities.Prompts != nil
-	}
-
 	m.mu.Lock()
 	var prevSession *mcp.ClientSession
 	if prev, exists := m.servers[cfg.Name]; exists {
@@ -462,13 +448,11 @@ func (m *Manager) attachClient(ctx context.Context, client *mcp.Client, cfg Serv
 		session: cs,
 		tools:   tools,
 		status: ServerStatus{
-			Name:         cfg.Name,
-			Transport:    transportName,
-			Connected:    true,
-			ToolCount:    len(tools),
-			HasResources: hasResources,
-			HasPrompts:   hasPrompts,
-			LatencyMs:    time.Since(started).Milliseconds(),
+			Name:      cfg.Name,
+			Transport: transportName,
+			Connected: true,
+			ToolCount: len(tools),
+			LatencyMs: time.Since(started).Milliseconds(),
 		},
 	}
 	m.mu.Unlock()

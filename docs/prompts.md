@@ -116,21 +116,11 @@ Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS
 To see the **exact** context sent to the LLM at every loop step—after prompt composition, L1/L2 compaction, dynamic tool resolution (`load_skill`, `recall_history`, MCP), and ephemeral `<system-reminder>` injection—Axle provides built-in inspection tools with zero overhead when unused.
 
 Every diagnostic view includes:
-- **Token breakdown**: Estimated tokens across `system`, `tools`, `history`, and `reminder`.
+- **Token breakdown**: Estimated wire prompt tokens across `system`, `tools`, `history`, and `reminder` (with stored `thought` tokens reported separately when present).
 - **Prompt cache health (`prefix_hash`)**: Short SHA-256 hash over `StaticPrefix + Tools`, flagging `unchanged — cache-hot` vs. `CHANGED — cache miss` across steps.
 - **Cross-step folding & image sanitization**: Unchanged `StaticPrefix` and `Tools` collapse on subsequent steps by default, and base64 images render as `[image <mime> · ~size]`.
 
-### 4.1 Zero-Cost Dry-Run Preview (`axle prompt`)
-
-Inspect the assembled static system prompt, section sizes, and registered tools for any directory **without an API key or LLM call**:
-
-```sh
-axle prompt                          # Section breakdown + full StaticPrefix + tools
-axle prompt --schemas                # Include full JSON tool schemas
-axle prompt --json                   # Machine-readable JSON output
-```
-
-### 4.2 Per-Step Context Dumps (`--dump-context` / `AXLE_DUMP_CONTEXT`)
+### 4.1 Per-Step Context Dumps (`--dump-context` / `AXLE_DUMP_CONTEXT`)
 
 Works across **TUI**, **Headless (`-p`)**, and **ACP** without disturbing interactive UIs or protocol streams:
 
@@ -147,13 +137,13 @@ axle -p "Review runtime/loop.go" --dump-context -
 export AXLE_DUMP_CONTEXT=./tmp/ctx
 ```
 
-### 4.3 Interactive TUI Inspection (`/context`)
+### 4.2 Interactive TUI Inspection (`/context`)
 
 Inside the TUI (even mid-run):
 - `/context` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
 - `/context dump [path]` — Writes the full assembled `ModelRequest` to `path` (or a temp `.md` file if omitted) for reading in your editor.
 
-### 4.4 Go SDK Interceptors (`prompt` package)
+### 4.3 Go SDK Interceptors (`prompt` package)
 
 Context dumping plugs directly into `runtime.WithModelInterceptors` (keeping `runtime/` pure and I/O-free):
 
