@@ -1470,3 +1470,66 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	}
 	return b
 }
+
+func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
+	ws := t.TempDir()
+	var turn int
+	prov := &concurrentMockProvider{fn: func(_ int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		turn++
+		switch turn {
+		case 1:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "c1",
+					Name:  "bash",
+					Input: mustJSON(t, map[string]any{"command": `sh -c 'echo booted; sleep 30' > srv.log 2>&1 &`}),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		case 2:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID:    "c2",
+					Name:  "bash",
+					Input: mustJSON(t, map[string]any{"command": `sleep 0.1; jobs && cat srv.log`}),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		default:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "server checked"},
+				{Type: runtime.ModelEventDone, StopReason: runtime.StopEndTurn},
+			}
+		}
+	}}
+
+	var jobCheckOutput string
+	h, err := Open(context.Background(), Config{
+		Provider:       prov,
+		Cwd:            ws,
+		PermissionMode: ModeStandard,
+		Sink: EventSinkFunc(func(ev Event) {
+			if ev.Type == EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "c2" {
+				jobCheckOutput = ev.ToolResult.Content
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	res, err := h.Run(context.Background(), RunInput{
+		Blocks: []ContentBlock{TextBlock("start server and check jobs")},
+	})
+	if err != nil || res.StopReason != StopEndTurn {
+		t.Fatalf("Run failed: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(jobCheckOutput, "Running") || !strings.Contains(jobCheckOutput, "booted") {
+		t.Fatalf("expected running background job and log across bash tool calls, got:\n%s", jobCheckOutput)
+	}
+
+	// Harness.Close must stop the surviving background job cleanly.
+	if err := h.Close(); err != nil {
+		t.Fatalf("Harness.Close: %v", err)
+	}
+}

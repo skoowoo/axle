@@ -26,6 +26,7 @@ type runMetaKey struct{}
 
 type runMeta struct {
 	runID string
+	fgCtx context.Context
 }
 
 func withRunMeta(ctx context.Context, meta runMeta) context.Context {
@@ -37,6 +38,32 @@ func getRunID(ctx context.Context) string {
 		return m.runID
 	}
 	return ""
+}
+
+func getFgCtx(ctx context.Context) context.Context {
+	if m, ok := ctx.Value(runMetaKey{}).(runMeta); ok {
+		return m.fgCtx
+	}
+	return nil
+}
+
+// boundApprovalContext bounds an interactive approval to the originating
+// foreground Run context. If the foreground Run has already finished, it
+// returns ok=false so background jobs fail closed instead of prompting late.
+func boundApprovalContext(ctx context.Context) (context.Context, func(), bool) {
+	fgCtx := getFgCtx(ctx)
+	if fgCtx == nil {
+		return ctx, func() {}, true
+	}
+	if fgCtx.Err() != nil {
+		return nil, func() {}, false
+	}
+	approveCtx, cancelApprove := context.WithCancel(ctx)
+	stop := context.AfterFunc(fgCtx, cancelApprove)
+	return approveCtx, func() {
+		stop()
+		cancelApprove()
+	}, true
 }
 
 // callGuard inspects every simple command (including builtins and shell functions)
@@ -134,13 +161,18 @@ func (s *Shell) policyExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHan
 		if dec.Action == policy.Ask {
 			if isPreApprovedCommand(ctx, hc.Dir, args) {
 				finalAction = policy.Allow
+			} else if approveCtx, releaseApprove, ok := boundApprovalContext(ctx); !ok {
+				finalAction = policy.Deny
+				dec.Action = policy.Deny
+				dec.Reason = "background job requires approval after foreground command finished"
 			} else {
-				approved, err := s.approver.Approve(ctx, ApprovalRequest{
+				approved, err := s.approver.Approve(approveCtx, ApprovalRequest{
 					Kind:     "command",
 					Argv:     args,
 					Cwd:      hc.Dir,
 					Decision: dec,
 				})
+				releaseApprove()
 				s.logAudit(ctx, audit.Event{
 					Kind:     audit.KindApproval,
 					Cwd:      hc.Dir,
@@ -254,8 +286,6 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	cmd.Stdout = hc.Stdout
 	cmd.Stderr = hc.Stderr
 
-	configureProcessGroup(cmd, defaultKillGrace)
-
 	if s.sandbox != nil {
 		prof := s.buildSandboxProfile(hc.Dir, envList)
 		cmd, err = s.sandbox.WrapCommand(ctx, cmd, prof)
@@ -264,12 +294,21 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 		}
 	}
 
+	// Configure process-group isolation on the final wrapped command so Cancel
+	// signals the actual running sandbox/child process group (-pgid).
+	cleanupPG := configureProcessGroup(ctx, cmd, defaultKillGrace)
 	err = cmd.Run()
+	cleanupPG()
 	if err == nil {
 		return nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
+		if s.hasBgJobs.Load() && len(args) > 1 {
+			if jobID, ok := findVirtualJobIDArg(args[1:]); ok {
+				fmt.Fprintf(hc.Stderr, "agsh: hint: %q is an agsh shell job ID from $!, not an OS PID; use shell builtins (jobs, wait, kill %%1, kill $!) or capture $$ inside the background command (e.g. sh -c 'echo $$ > app.pid; ...' &)\n", jobID)
+			}
+		}
 		code := exitErr.ExitCode()
 		if code < 0 {
 			code = 128
@@ -281,6 +320,37 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintf(hc.Stderr, "agsh: %v\n", err)
 	return interp.ExitStatus(126)
+}
+
+// findVirtualJobIDArg scans external command arguments for a mvdan/sh virtual
+// background job ID (e.g. "g1", "-pg1", "--pid=g1", or comma-separated lists).
+func findVirtualJobIDArg(args []string) (string, bool) {
+	for _, a := range args {
+		cand := a
+		if _, val, ok := strings.Cut(a, "="); ok {
+			cand = val
+		} else if strings.HasPrefix(a, "-p") && len(a) > 2 {
+			cand = a[2:]
+		}
+		for part := range strings.SplitSeq(cand, ",") {
+			if isVirtualJobID(part) {
+				return part, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isVirtualJobID(s string) bool {
+	if len(s) < 2 || s[0] != 'g' || s[1] < '1' || s[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Shell) currentPathGuard() *policy.PathGuard {
@@ -298,7 +368,7 @@ func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
 		Env:            env,
 		DenyTempWrite:  s.denyTempWrite,
 		DenyCacheWrite: s.denyCacheWrite,
-		Network:        s.networkMode,
+		Network:        sandbox.NetworkMode(s.networkMode.Load()),
 	}
 	if pg := s.currentPathGuard(); pg != nil {
 		prof.WorkspaceRoot = pg.Root()
@@ -340,14 +410,19 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 	if dec.Action == policy.Ask {
 		if isPreApprovedFile(ctx, abs, op) {
 			finalAction = policy.Allow
+		} else if approveCtx, releaseApprove, ok := boundApprovalContext(ctx); !ok {
+			finalAction = policy.Deny
+			dec.Action = policy.Deny
+			dec.Reason = "background job requires approval after foreground command finished"
 		} else {
-			approved, err := s.approver.Approve(ctx, ApprovalRequest{
+			approved, err := s.approver.Approve(approveCtx, ApprovalRequest{
 				Kind:     "file",
 				Path:     abs,
 				Op:       op,
 				Cwd:      hc.Dir,
 				Decision: dec,
 			})
+			releaseApprove()
 			s.logAudit(ctx, audit.Event{
 				Kind:   audit.KindApproval,
 				Cwd:    hc.Dir,

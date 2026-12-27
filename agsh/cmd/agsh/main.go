@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -58,6 +59,14 @@ func bindCommonFlags(fs *flag.FlagSet, f *cliFlags) {
 	fs.BoolVar(&f.jsonOut, "json", false, "emit structured JSON output")
 }
 
+func defaultCLIConfigPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "agsh", "config.json")
+}
+
 func loadCLIConfig(path string) (agsh.FileConfig, error) {
 	if path == "-" {
 		return agsh.FileConfig{}, nil
@@ -65,7 +74,7 @@ func loadCLIConfig(path string) (agsh.FileConfig, error) {
 	if path != "" {
 		return agsh.LoadConfigFile(path)
 	}
-	defPath := agsh.DefaultConfigPath()
+	defPath := defaultCLIConfigPath()
 	if defPath == "" {
 		return agsh.FileConfig{}, nil
 	}

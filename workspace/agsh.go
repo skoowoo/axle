@@ -376,10 +376,16 @@ func (a *AgshExec) ApplyMode(mode permission.Mode) error {
 	if err := permission.ApplyModeToEngine(a.Engine(), mode); err != nil {
 		return err
 	}
+	nextNet := a.baseNetMode
 	if mode == permission.ModeReadOnly {
-		a.netMode.Store(uint32(agsh.NetworkNone))
-	} else {
-		a.netMode.Store(uint32(a.baseNetMode))
+		nextNet = agsh.NetworkNone
+	}
+	a.netMode.Store(uint32(nextNet))
+	a.statefulMu.Lock()
+	sh := a.statefulSh
+	a.statefulMu.Unlock()
+	if sh != nil {
+		sh.SetNetworkMode(nextNet)
 	}
 	return nil
 }
@@ -425,7 +431,7 @@ func (a *AgshExec) SandboxCapabilities() agsh.Capabilities {
 	return a.osSandbox.Capabilities()
 }
 
-// Close releases any persistent shell and flushes the audit sink.
+// Close stops any persistent shell (and its background jobs) and flushes the audit sink.
 func (a *AgshExec) Close() error {
 	if a == nil {
 		return nil
@@ -436,14 +442,16 @@ func (a *AgshExec) Close() error {
 	sink := a.auditSink
 	a.auditSink = nil
 	a.statefulMu.Unlock()
+	var firstErr error
 	if sh != nil {
-		// Shell.Close already closes the shared audit sink.
-		return sh.Close()
+		firstErr = sh.Close()
 	}
 	if sink != nil {
-		return sink.Close()
+		if err := sink.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 // Run executes req.Command via agsh and translates the structured result to ExecResult.
@@ -477,7 +485,7 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if useStateful {
 		a.statefulMu.Lock()
 		if a.statefulSh == nil {
-			a.statefulSh, err = a.newShell(a.cwd, nil, timeout)
+			a.statefulSh, err = a.newShell(a.cwd, nil, 0)
 		}
 		sh = a.statefulSh
 		a.statefulMu.Unlock()
@@ -489,6 +497,7 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		if err != nil {
 			return ExecResult{}, err
 		}
+		defer sh.Close()
 	}
 
 	res := sh.Run(runCtx, req.Command)
@@ -540,6 +549,11 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 		envCfg.Set = merged
 	}
 
+	var sink agsh.AuditSink
+	if a.auditSink != nil {
+		sink = borrowedAuditSink{a.auditSink}
+	}
+
 	return agsh.New(agsh.Config{
 		Dir:           dir,
 		Policy:        a.pol,
@@ -552,11 +566,20 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 			DenyTempWrite:  a.denyTempWrite,
 			DenyCacheWrite: a.denyCacheWrite,
 		},
-		Audit:   a.auditSink,
+		Audit:   sink,
 		Output:  a.outCfg,
 		Timeout: timeout,
 	})
 }
+
+// borrowedAuditSink delegates Log calls to the AgshExec-owned AuditSink while
+// keeping Close a no-op so ephemeral or persistent Shell.Close never closes
+// the shared sink prematurely or twice.
+type borrowedAuditSink struct {
+	agsh.AuditSink
+}
+
+func (borrowedAuditSink) Close() error { return nil }
 
 func (a *AgshExec) policyMode() agsh.Mode {
 	if m, ok := a.pol.(interface{ Mode() agsh.Mode }); ok {

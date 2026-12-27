@@ -13,7 +13,7 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 | `read` | Read-only (concurrent) | Read text files by line range or load images |
 | `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Write (serial) | Create or overwrite a file |
-| `bash` | Execute (serial) | Run shell commands inside `agsh` (listing/searching files, git, builds, tests, scripts) |
+| `bash` | Execute (serial) | Run stateful shell commands inside `agsh` (listing/searching files, git, builds, tests, scripts, and standard `&`/`jobs`/`wait`/`kill` background jobs cleaned up on `Close()`) |
 | `ask_user` | Read-only (interactive) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
 
 > **Concurrency**: When every tool call in a turn has `ReadOnly: true`, Axle executes the batch concurrently (default limit: 8) and returns results in call order. If any call is non-read-only, the entire batch runs serially in order.

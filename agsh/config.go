@@ -13,8 +13,9 @@ import (
 	"github.com/skoowoo/axle/agsh/policy"
 )
 
-// FileConfig is the unified JSON configuration schema shared by the agsh CLI
-// (~/.config/agsh/config.json / --config) and Go SDK hosts.
+// FileConfig is the declarative JSON policy schema used by the agsh CLI
+// and optionally by hosts that explicitly choose to parse or construct a
+// declarative policy in Go. agsh.New never reads config files automatically.
 type FileConfig struct {
 	Mode     string            `json:"mode"`
 	Cwd      string            `json:"cwd"`
@@ -74,15 +75,6 @@ type OutputFileConfig struct {
 	DisableMarker bool   `json:"disable_marker"`
 }
 
-// DefaultConfigPath returns ~/.config/agsh/config.json (or "" if the home dir cannot be resolved).
-func DefaultConfigPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".config", "agsh", "config.json")
-}
-
 // ParseConfig strictly decodes JSON config bytes into a FileConfig (rejecting unknown fields).
 func ParseConfig(data []byte) (FileConfig, error) {
 	var cfg FileConfig
@@ -94,7 +86,8 @@ func ParseConfig(data []byte) (FileConfig, error) {
 	return cfg, nil
 }
 
-// LoadConfigFile reads and parses a JSON config file from path.
+// LoadConfigFile explicitly reads and parses a JSON config file from path.
+// SDK callers are never required to use disk config files; agsh.New never calls this automatically.
 func LoadConfigFile(path string) (FileConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

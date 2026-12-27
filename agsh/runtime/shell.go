@@ -14,6 +14,7 @@ import (
 
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/interp"
+	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/agsh/builtin"
@@ -69,7 +70,12 @@ type Shell struct {
 	sessionID string
 	runSeq    atomic.Uint64
 
-	runner *interp.Runner
+	runner    *interp.Runner
+	stdin     io.Reader
+	stdinPr   *os.File
+	jobsCtx   context.Context
+	stopJobs  context.CancelFunc
+	hasBgJobs atomic.Bool
 
 	policy         policy.Engine
 	pathGuard      *policy.PathGuard
@@ -77,7 +83,7 @@ type Shell struct {
 	batchApproval  bool
 	sandbox        sandbox.Sandbox
 	sandboxName    string
-	networkMode    sandbox.NetworkMode
+	networkMode    atomic.Uint32
 	denyTempWrite  bool
 	denyCacheWrite bool
 	envFilter      *sandbox.EnvFilter
@@ -146,18 +152,44 @@ func New(cfg Config) (*Shell, error) {
 	}
 
 	// When Stdin is nil, interp uses nil (which os/exec maps to os.DevNull)
-	// with zero extra pipe or goroutine overhead.
-	stdin := cfg.Stdin
+	// with zero extra pipe or goroutine overhead. When Stdin is a non-file
+	// io.Reader, bridge it once into an *os.File pipe so per-Run StdIO updates
+	// never spawn additional pipes or goroutines.
+	var (
+		stdin   io.Reader
+		stdinPr *os.File
+	)
+	switch r := cfg.Stdin.(type) {
+	case nil:
+	case *os.File:
+		stdin = r
+	default:
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			return nil, fmt.Errorf("agsh: init stdin pipe: %w", err)
+		}
+		go func() {
+			_, _ = io.Copy(pw, r)
+			_ = pw.Close()
+		}()
+		stdin = pr
+		stdinPr = pr
+	}
+
+	jobsCtx, stopJobs := context.WithCancel(context.Background())
 
 	s := &Shell{
 		sessionID:      cfg.SessionID,
+		stdin:          stdin,
+		stdinPr:        stdinPr,
+		jobsCtx:        jobsCtx,
+		stopJobs:       stopJobs,
 		policy:         pol,
 		pathGuard:      pg,
 		approver:       approver,
 		batchApproval:  cfg.BatchApproval,
 		sandbox:        sb,
 		sandboxName:    sbName,
-		networkMode:    cfg.Sandbox.Network,
 		denyTempWrite:  cfg.Sandbox.DenyTempWrite,
 		denyCacheWrite: cfg.Sandbox.DenyCacheWrite,
 		envFilter:      egressFilter,
@@ -168,12 +200,14 @@ func New(cfg Config) (*Shell, error) {
 		streamStderr:   cfg.StreamStderr,
 		timeout:        cfg.Timeout,
 	}
+	s.networkMode.Store(uint32(cfg.Sandbox.Network))
 
 	envList := buildEnviron(cfg.Env, baseFilter)
 	runner, err := interp.New(
 		interp.Dir(absDir),
 		interp.Env(expand.ListEnviron(envList...)),
 		interp.StdIO(stdin, &s.stdoutSw, &s.stderrSw),
+		interp.BackgroundContext(jobsCtx),
 		interp.CallHandler(s.callGuard),
 		interp.ExecHandler(s.policyExecMiddleware(s.builtinExecMiddleware(s.execExternal))),
 		interp.OpenHandler(s.openGuard),
@@ -181,8 +215,15 @@ func New(cfg Config) (*Shell, error) {
 		interp.StatHandler(s.statGuard),
 	)
 	if err != nil {
+		stopJobs()
+		if stdinPr != nil {
+			_ = stdinPr.Close()
+		}
 		return nil, fmt.Errorf("agsh: init interpreter: %w", err)
 	}
+	// Lock origStdout/origStderr to &s.stdoutSw/&s.stderrSw once so per-Run
+	// StdIO isolation never overwrites the runner's baseline process-substitution writers.
+	runner.Reset()
 	s.runner = runner
 	return s, nil
 }
@@ -209,15 +250,20 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		res.DurationMs = time.Since(start).Milliseconds()
 		return res
 	}
+	if !s.hasBgJobs.Load() && scriptHasBackground(file) {
+		s.hasBgJobs.Store(true)
+	}
 
-	runCtx := withRunMeta(ctx, runMeta{runID: runID})
-	var cancel context.CancelFunc
+	fgCtx, fgCancel := context.WithCancel(ctx)
+	defer fgCancel()
 	if s.timeout > 0 {
-		if _, hasDeadline := runCtx.Deadline(); !hasDeadline {
-			runCtx, cancel = context.WithTimeout(runCtx, s.timeout)
-			defer cancel()
+		if _, hasDeadline := fgCtx.Deadline(); !hasDeadline {
+			var timeoutCancel context.CancelFunc
+			fgCtx, timeoutCancel = context.WithTimeout(fgCtx, s.timeout)
+			defer timeoutCancel()
 		}
 	}
+	runCtx := withRunMeta(fgCtx, runMeta{runID: runID, fgCtx: fgCtx})
 
 	if s.batchApproval {
 		preApproved, polErr := s.preflightBatchApproval(runCtx, script, cwdBefore)
@@ -242,12 +288,18 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	if s.streamStderr != nil {
 		stderrTarget = io.MultiWriter(errW, s.streamStderr)
 	}
+	runStdout := &swapWriter{w: stdoutTarget}
+	runStderr := &swapWriter{w: stderrTarget}
+	_ = interp.StdIO(s.stdin, runStdout, runStderr)(s.runner)
 	s.stdoutSw.set(stdoutTarget)
 	s.stderrSw.set(stderrTarget)
-	defer func() {
+	detachWriters := func() {
+		runStdout.set(nil)
+		runStderr.set(nil)
 		s.stdoutSw.set(nil)
 		s.stderrSw.set(nil)
-	}()
+	}
+	defer detachWriters()
 
 	s.logAudit(runCtx, audit.Event{
 		Kind:   audit.KindRunStart,
@@ -256,6 +308,10 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	})
 
 	runErr := s.runner.Run(runCtx, file)
+	// Detach per-run writers before Finalize so any surviving background job
+	// that did not redirect stdout/stderr cannot race with Finalize or leak
+	// output into subsequent foreground Run calls.
+	detachWriters()
 
 	res.Cwd = s.runner.Dir
 	res.DurationMs = time.Since(start).Milliseconds()
@@ -309,17 +365,59 @@ func (s *Shell) Dir() string {
 	return s.runner.Dir
 }
 
+// SetNetworkMode dynamically updates the OS sandbox network posture for future
+// external commands spawned by this Shell.
+func (s *Shell) SetNetworkMode(mode sandbox.NetworkMode) {
+	s.networkMode.Store(uint32(mode))
+}
+
+// WaitBackground waits for all background jobs started by this Shell to finish.
+func (s *Shell) WaitBackground() {
+	s.runner.WaitBackground()
+}
+
 // Reset restores the underlying interpreter to its initial state.
 func (s *Shell) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.hasBgJobs.Store(false)
 	s.runner.Reset()
 }
 
-// Close flushes and closes the audit sink.
+func scriptHasBackground(file *syntax.File) bool {
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		if st, ok := n.(*syntax.Stmt); ok && st.Background {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// Close stops all active background jobs, waits for their process groups to exit,
+// and flushes/closes the audit sink.
 func (s *Shell) Close() error {
-	if s.audit != nil {
-		return s.audit.Close()
+	if s.stopJobs != nil {
+		s.stopJobs()
+	}
+	if s.runner != nil {
+		s.runner.WaitBackground()
+	}
+	s.mu.Lock()
+	stdinPr := s.stdinPr
+	s.stdinPr = nil
+	aud := s.audit
+	s.mu.Unlock()
+	if stdinPr != nil {
+		_ = stdinPr.Close()
+	}
+	if aud != nil {
+		return aud.Close()
 	}
 	return nil
 }

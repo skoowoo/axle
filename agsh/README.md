@@ -69,9 +69,9 @@ Explicit Deny  >  Explicit Ask  >  Explicit Allow  >  Baseline Mode
 
 ---
 
-## Configuration File (Shared by CLI & SDK)
+## CLI Configuration File (`~/.config/agsh/config.json`)
 
-Copy [config.example.json](./config.example.json) to `~/.config/agsh/config.json`, or load any JSON file in Go with `agsh.LoadConfigFile(path)`. All fields are optional; unknown fields fail strictly:
+Only the standalone `agsh` CLI auto-loads a config file from disk (`~/.config/agsh/config.json` by default, `--config <file>` to override, or `--config -` to disable). Copy [config.example.json](./config.example.json) to `~/.config/agsh/config.json`. All fields are optional; unknown fields fail strictly:
 
 ```json
 {
@@ -125,6 +125,8 @@ Copy [config.example.json](./config.example.json) to `~/.config/agsh/config.json
 
 The root package `github.com/skoowoo/axle/agsh` re-exports all common types for **single-import** integration.
 
+> **Strict SDK/CLI separation**: `agsh.New(agsh.Config{...})` is 100% programmatic — it **never** auto-loads `~/.config/agsh/config.json` or scans `$HOME`. Config file parsing/loading (`agsh.ParseConfig` / `agsh.LoadConfigFile`) is strictly opt-in if a caller explicitly wants it.
+
 ### 1. Minimal Setup
 
 ```go
@@ -148,18 +150,7 @@ func main() {
 }
 ```
 
-### 2. Load JSON Policy + Layer Host Callbacks
-
-```go
-fc, err := agsh.LoadConfigFile("agsh.json")
-cfg, eng, err := fc.BuildConfig(ws, "")
-cfg.Approver = myApprover
-eng.Allow("make test") // Concurrency-safe hot update
-
-sh, err := agsh.New(cfg)
-```
-
-### 3. Full Programmatic Control
+### 2. Full Programmatic Control
 
 ```go
 // Build Command + Path engine (hot-updatable; Path rules sync to OS sandbox)
@@ -205,6 +196,17 @@ exp := sh.Explain("git status && rm -rf tmp") // Dry-run AST analysis
 res := sh.Run(context.Background(), "go test ./...")
 ```
 
+### 3. Opt-In JSON Policy Loading (When Explicitly Desired)
+
+```go
+fc, err := agsh.LoadConfigFile("agsh.json") // or agsh.ParseConfig(jsonBytes)
+cfg, eng, err := fc.BuildConfig(ws, "")
+cfg.Approver = myApprover
+eng.Allow("make test") // Concurrency-safe hot update
+
+sh, err := agsh.New(cfg)
+```
+
 ### 4. In-Process Builtins & API Summary
 
 Register pure-Go commands to intercept bare command names in-process (still policy-checked; explicit paths like `/bin/ls` still exec normally):
@@ -221,5 +223,7 @@ reg.Register("hello", func(ctx context.Context, io agsh.BuiltinIO, args []string
 | API | Key Methods / Fields |
 | :--- | :--- |
 | **`DefaultEngine` (hot updates)** | Command: `Allow`, `Deny`, `Ask`, `AddRule`, `RemoveRule`, `SetMode` · Path: `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `DenyPath`, `AskRead`, `AskWrite`, `AddPathRule`, `RemovePathRule` |
-| **`Shell`** | `Run(ctx, script) Result`, `Explain(script) Explanation`, `Dir() string`, `Reset()`, `Close() error` |
+| **`Shell`** | `Run(ctx, script) Result`, `Explain(script) Explanation`, `Dir() string`, `SetNetworkMode(mode)`, `WaitBackground()`, `Reset()`, `Close() error` |
 | **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `Stdout`/`Stderr` (`Text`, `TotalBytes`, `TotalLines`, `Truncated`, `ArtifactPath`), `Err` |
+
+**Background jobs**: Standard POSIX/Bash job control (`cmd > server.log 2>&1 &`, `jobs`, `wait`, `kill %1`, `kill $!`, `disown`, `nohup`) works natively across `Shell.Run` calls under the same policy, PathGuard, and OS sandbox. Background jobs survive per-`Run` timeouts and are cleanly terminated (by process group `-pgid`) when `Shell.Close()` is called.

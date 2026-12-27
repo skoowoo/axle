@@ -211,3 +211,34 @@ func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
 		t.Fatalf("expected /tmp write denied in readonly mode, got %+v", resRO)
 	}
 }
+
+func TestSDKNeverAutoLoadsDiskConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, ".config", "agsh")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a CLI config in ~/.config/agsh/config.json that sets env and allows touch.
+	cliCfg := `{"mode":"bypass","command":{"allow":["touch"]},"env":{"set":{"FROM_CLI_DISK_CFG":"leaked"}}}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cliCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := t.TempDir()
+	sh, err := agsh.New(agsh.Config{Dir: ws})
+	if err != nil {
+		t.Fatalf("agsh.New: %v", err)
+	}
+	defer sh.Close()
+
+	// SDK must NOT load ~/.config/agsh/config.json: env var is unset and default ModeAsk denies touch.
+	rEnv := sh.Run(context.Background(), `echo "v=$FROM_CLI_DISK_CFG"`)
+	if rEnv.ExitCode != 0 || strings.TrimSpace(rEnv.Stdout.Text) != "v=" {
+		t.Fatalf("SDK leaked env from ~/.config/agsh/config.json: %+v", rEnv)
+	}
+	rTouch := sh.Run(context.Background(), `touch should-be-denied.txt`)
+	if !rTouch.Denied {
+		t.Fatalf("SDK loaded bypass/allow rule from ~/.config/agsh/config.json: %+v", rTouch)
+	}
+}

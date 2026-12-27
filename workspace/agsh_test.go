@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/permission"
 )
 
 func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
@@ -418,5 +419,72 @@ func TestLocalFSWithAgshPathGuard(t *testing.T) {
 		if name == "secret.env" {
 			t.Fatalf("Walk must skip deny_read file secret.env, got %v", walked)
 		}
+	}
+}
+
+func TestAgshExecBackgroundJobsStatefulAndEphemeral(t *testing.T) {
+	ws := t.TempDir()
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	// 1. Stateful AgshExec preserves background jobs across Run calls, propagates ApplyMode,
+	//    and cleanly terminates leftover jobs and flushes audit log on Close.
+	exec, err := NewAgshExec(AgshConfig{
+		DefaultCwd:     ws,
+		Mode:           agsh.ModeBypass,
+		ModeSet:        true,
+		Stateful:       true,
+		AuditLog:       auditPath,
+		DefaultTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec stateful: %v", err)
+	}
+
+	r1, err := exec.Run(context.Background(), ExecRequest{
+		Command: `sh -c 'echo srv-up; sleep 30' > srv.log 2>&1 & SRV=$!`,
+	})
+	if err != nil || r1.ExitCode != 0 {
+		t.Fatalf("start bg failed: res=%+v err=%v", r1, err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	r2, err := exec.Run(context.Background(), ExecRequest{Command: `jobs && cat srv.log`})
+	if err != nil || r2.ExitCode != 0 || !strings.Contains(r2.Stdout, "Running") || !strings.Contains(r2.Stdout, "srv-up") {
+		t.Fatalf("expected running background job and log output, got res=%+v err=%v", r2, err)
+	}
+
+	// ApplyMode dynamically updates the live stateful shell's policy/network posture.
+	if err := exec.ApplyMode(permission.ModeReadOnly); err != nil {
+		t.Fatalf("ApplyMode(readonly): %v", err)
+	}
+	if rRO, err := exec.Run(context.Background(), ExecRequest{Command: `echo x > blocked.txt`}); err != nil || rRO.ExitCode != 126 {
+		t.Fatalf("expected readonly mode to block writes on live stateful shell, got res=%+v err=%v", rRO, err)
+	}
+
+	if err := exec.Close(); err != nil {
+		t.Fatalf("stateful Close: %v", err)
+	}
+	if data, err := os.ReadFile(auditPath); err != nil || len(data) == 0 {
+		t.Fatalf("expected non-empty audit log after Close, err=%v len=%d", err, len(data))
+	}
+
+	// 2. Non-stateful (ephemeral) AgshExec closes its per-call shell without closing shared auditSink.
+	auditPath2 := filepath.Join(t.TempDir(), "audit2.jsonl")
+	ephem, err := NewAgshExec(AgshConfig{
+		DefaultCwd: ws,
+		Mode:       agsh.ModeBypass,
+		ModeSet:    true,
+		Stateful:   false,
+		AuditLog:   auditPath2,
+	})
+	if err != nil {
+		t.Fatalf("NewAgshExec ephemeral: %v", err)
+	}
+	defer ephem.Close()
+	if rA, err := ephem.Run(context.Background(), ExecRequest{Command: `sleep 30 & echo one`}); err != nil || rA.ExitCode != 0 {
+		t.Fatalf("ephemeral run 1 failed: res=%+v err=%v", rA, err)
+	}
+	if rB, err := ephem.Run(context.Background(), ExecRequest{Command: `echo two`}); err != nil || rB.ExitCode != 0 || strings.TrimSpace(rB.Stdout) != "two" {
+		t.Fatalf("ephemeral run 2 failed: res=%+v err=%v", rB, err)
 	}
 }

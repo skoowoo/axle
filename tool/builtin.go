@@ -357,7 +357,7 @@ type BashTool struct {
 func (t *BashTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "bash",
-		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Use read for reading files and edit/write for modifying files.",
+		Description: "Run shell commands in the workspace (listing/finding/searching files, git, builds, tests, scripts). Supports standard shell background jobs (redirect output to a file with '&' and manage with jobs/wait/kill). Use read for reading files and edit/write for modifying files.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
