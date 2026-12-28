@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/output"
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
@@ -20,9 +20,9 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 	reg.Register("ztool", func(context.Context, builtin.IO, []string) (uint8, error) { return 0, nil })
 	reg.Register("atool", func(context.Context, builtin.IO, []string) (uint8, error) { return 0, nil })
 
-	pg := policy.NewPathGuard(policy.PathGuardConfig{
+	pg := guard.NewPathGuard(guard.PathGuardConfig{
 		Root:        ws,
-		DeniedPaths: policy.DefaultSensitivePaths(),
+		DeniedPaths: guard.DefaultSensitivePaths(),
 	})
 
 	sh, err := New(Config{
@@ -100,11 +100,11 @@ func TestShellConcurrentReadOnlyExecutionAndWriteBarrier(t *testing.T) {
 		return 0, nil
 	})
 
-	cls := policy.DefaultClassifier().Set("roprobe", policy.CategoryReadOnly)
+	cls := guard.DefaultClassifier().Set("roprobe", guard.CategoryReadOnly)
 
 	sh, err := New(Config{
 		Dir:        ws,
-		PathGuard:  policy.NewPathGuard(policy.PathGuardConfig{Root: ws}),
+		PathGuard:  guard.NewPathGuard(guard.PathGuardConfig{Root: ws}),
 		Classifier: cls,
 		Builtins:   reg,
 		Env: EnvConfig{

@@ -116,7 +116,7 @@ runtime.WithSkillSources(src),
 runtime.WithToolSources(skill.NewToolSource(src)),
 ```
 
-Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS, "skills")`, `skill.NewStaticSource(...)`, and host-filtered `skill.NewPathSource(...)`.
+Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS, "skills")`, `skill.NewStaticSource(...)`, and host-filtered `skill.NewMetaSource(...)`.
 
 ---
 
@@ -152,17 +152,17 @@ Inside the TUI (even mid-run):
 - `/context` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
 - `/context dump [path]` — Writes the full assembled `ModelRequest` to `path` (or a temp `.md` file if omitted) for reading in your editor.
 
-### 4.3 Go SDK Interceptors (`prompt` package)
+### 4.3 Go SDK Interceptors (`observe` package)
 
-Context dumping plugs directly into `runtime.WithModelInterceptors` (keeping `runtime/` pure and I/O-free):
+Context dumping and inspection live in `github.com/skoowoo/axle/observe` and plug directly into `runtime.WithModelInterceptors` (keeping `runtime/` and `prompt/` focused):
 
 ```go
 // Write one readable Markdown (or JSON) file per LLM step
 h, err := axle.Open(ctx, axle.Config{
 	Model: axle.ModelConfig{
 		Router: routerCfg,
-		Interceptors: []axle.ModelInterceptor{
-			prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
+		Interceptors: []runtime.ModelInterceptor{
+			observe.DumpToDir("./debug-ctx", observe.FormatOptions{
 				// Full: true,               // Disable cross-step prefix folding
 				// IncludeToolSchemas: true, // Print tool JSON schemas
 				// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)
@@ -172,11 +172,11 @@ h, err := axle.Open(ctx, axle.Config{
 })
 
 // Or stream to any io.Writer (e.g. os.Stderr or a logger buffer)
-runtime.WithModelInterceptors(prompt.DumpToWriter(os.Stderr, prompt.DebugOptions{}))
+runtime.WithModelInterceptors(observe.DumpToWriter(os.Stderr, observe.FormatOptions{}))
 
 // Or capture the latest request in memory for on-demand inspection
-rec := prompt.NewContextRecorder()
+rec := observe.NewContextRecorder()
 runtime.WithModelInterceptors(rec.Interceptor())
 // Later: req, step, prevHash, ok := rec.Last()
-//        text := prompt.FormatRequest(req, prompt.DebugOptions{Step: step, PrevPrefixHash: prevHash, Full: true})
+//        text := observe.FormatRequest(req, observe.FormatOptions{Step: step, PrevPrefixHash: prevHash, Full: true})
 ```

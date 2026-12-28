@@ -2,27 +2,21 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"sort"
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/agsh"
-	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/workspace"
 	"github.com/spf13/cobra"
@@ -53,7 +47,7 @@ func NewRootCmd() *cobra.Command {
 		forkFrom         string
 		noSession        bool
 		permissionMode   string
-		shellConfigPath  string
+		policyConfigPath string
 		extraDirs        []string
 		skillsDirs       []string
 		imagePaths       []string
@@ -183,11 +177,10 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			var (
-				resolvedCwd     string
-				wsNotice        string
-				shellCfg        *workspace.AgshConfig
-				modeLabel       string
-				loadedShellPath string
+				resolvedCwd string
+				wsNotice    string
+				policy      host.Policy
+				modeLabel   string
 			)
 			if noWorkspace {
 				if parsedPermMode != "" {
@@ -214,10 +207,11 @@ func NewRootCmd() *cobra.Command {
 					}
 				}
 
-				shellCfg, modeLabel, loadedShellPath, err = buildCLIShellConfig(shellConfigPath, resolvedCwd, parsedPermMode)
+				policy, err = host.LoadPolicy(policyConfigPath, resolvedCwd, parsedPermMode)
 				if err != nil {
 					return configError(fmt.Sprintf("invalid shell config: %v", err), "", err)
 				}
+				modeLabel = policy.ModeLabel
 			}
 
 			var sink runtime.EventSink
@@ -227,7 +221,7 @@ func NewRootCmd() *cobra.Command {
 			var bridge *tui.Bridge
 			var textSink *headlessTextSink
 			var streamSink *headlessStreamJSONSink
-			var ctxRecorder *prompt.ContextRecorder
+			var ctxRecorder *observe.ContextRecorder
 			var modelInterceptors []runtime.ModelInterceptor
 
 			dumpTarget := strings.TrimSpace(dumpContext)
@@ -247,7 +241,7 @@ func NewRootCmd() *cobra.Command {
 				sink = bridge.Sink()
 				prompter = bridge.Prompter()
 				approver = bridge.Approver()
-				ctxRecorder = prompt.NewContextRecorder()
+				ctxRecorder = observe.NewContextRecorder()
 				modelInterceptors = append(modelInterceptors, ctxRecorder.Interceptor())
 			} else {
 				switch outFormat {
@@ -288,8 +282,8 @@ func NewRootCmd() *cobra.Command {
 				if serr != nil {
 					return configError(fmt.Sprintf("open session store: %v", serr), "", serr)
 				}
-				if st != nil {
-					resolved, rerr := resolveCLISessionID(cmd.Context(), st, sessionID, forkFrom, continueLast)
+				if svc := host.NewSessionService(st); svc != nil {
+					resolved, rerr := svc.ResolveSessionID(cmd.Context(), sessionID, forkFrom, continueLast)
 					if rerr != nil {
 						return sessionError(rerr.Error(), rerr)
 					}
@@ -297,7 +291,7 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			h, err := BuildHarness(cmd.Context(), HarnessParams{
+			h, err := host.Open(cmd.Context(), host.Config{
 				Version:           Version,
 				Config:            cfg,
 				Cwd:               resolvedCwd,
@@ -308,7 +302,7 @@ func NewRootCmd() *cobra.Command {
 				Model:             model,
 				Reasoning:         parsedReasoning,
 				PermissionMode:    parsedPermMode,
-				Shell:             shellCfg,
+				Policy:            policy,
 				Instructions:      instructions,
 				MCPServers:        mcpServers,
 				Approver:          approver,
@@ -322,52 +316,44 @@ func NewRootCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rt := h
-			defer rt.Close()
+			defer h.Close()
 
 			if bridge != nil {
-				persistPath := loadedShellPath
+				persistPath := policy.LoadedPath
 				if persistPath == "" {
-					persistPath, _ = axlecfg.AgshConfigPath()
+					persistPath, _ = axlecfg.PolicyConfigPath()
 				}
 				var saveFn func(string) error
 				if persistPath != "" {
 					saveFn = func(scopeKey string) error {
-						return axlecfg.SaveAgshAllow(persistPath, scopeKey)
+						return axlecfg.SavePolicyAllow(persistPath, scopeKey)
 					}
 				}
-				eng := rt.PolicyEngine()
+				eng := h.PermissionEngine()
 				bridge.BindPolicy(tui.PolicyHooks{
-					ConfigPath: loadedShellPath,
+					ConfigPath: policy.LoadedPath,
 					AllowSession: func(scopeKey string) {
-						applyScopeToPolicy(eng, scopeKey)
+						host.ApplyScopeToPolicy(eng, scopeKey)
 					},
 					AllowAlways: saveFn,
-					IsReadOnlyTool: func(name string, raw json.RawMessage) bool {
-						return permission.IsReadOnlyToolCallWithEngine(eng, name, raw)
-					},
 				})
 			}
-			if textSink != nil {
-				textSink.SetPolicyEngine(rt.PolicyEngine())
-				if rt.Cwd() != "" {
-					textSink.SetCwd(rt.Cwd())
-				}
+			if textSink != nil && h.Cwd() != "" {
+				textSink.SetCwd(h.Cwd())
 			}
-			if streamSink != nil && rt.Cwd() != "" {
-				streamSink.SetCwd(rt.Cwd())
+			if streamSink != nil && h.Cwd() != "" {
+				streamSink.SetCwd(h.Cwd())
 			}
 
 			if !isOneShot {
-				jsonl, _ := rt.Store.(*session.JSONLStore)
 				return tui.Run(tui.Config{
-					Agent:           rt.Agent,
-					Router:          rt.Router,
-					Store:           jsonl,
-					MCP:             rt.MCP,
+					Agent:           h.Agent,
+					Models:          h.ModelCatalog(),
+					Sessions:        h.SessionCatalog(),
+					MCP:             h.MCPInspector(),
 					Bridge:          bridge,
 					ContextRecorder: ctxRecorder,
-					Cwd:             rt.Cwd(),
+					Cwd:             h.Cwd(),
 					NoWorkspace:     noWorkspace,
 					SessionID:       sessionID,
 					Model:           model,
@@ -378,8 +364,8 @@ func NewRootCmd() *cobra.Command {
 				})
 			}
 
-			if rt.MCP != nil {
-				for _, st := range rt.MCP.FailedStatuses() {
+			if h.MCP != nil {
+				for _, st := range h.MCP.FailedStatuses() {
 					msg := fmt.Sprintf("MCP %s offline: %s", st.Name, st.Error)
 					switch outFormat {
 					case FormatStreamJSON:
@@ -414,7 +400,7 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			if len(schemaBytes) > 0 {
-				typedRes, runErr := runHeadlessWithSchema(runCtx, rt.Agent, runIn, schemaBytes, resolvedSchema)
+				typedRes, runErr := runHeadlessWithSchema(runCtx, h.Agent, runIn, schemaBytes, resolvedSchema)
 				if flush != nil {
 					flush()
 				}
@@ -428,7 +414,7 @@ func NewRootCmd() *cobra.Command {
 					return writeHeadlessJSONResult(stdout, res, typedRes, ce, model, noSession, jsonWarnings)
 				case FormatStreamJSON:
 					if ce != nil {
-						sr := ""
+						var sr runtime.StopReason
 						if res != nil {
 							sr = res.StopReason
 						}
@@ -445,15 +431,15 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			res, runErr := rt.Agent.Run(runCtx, runIn)
+			res, runErr := h.Agent.Run(runCtx, runIn)
 			if flush != nil {
 				flush()
 			}
-			var ce *CLIError
+			var ce *Error
 			if runErr != nil {
-				ce = classifyCLIError(runErr)
+				ce = classifyError(runErr)
 			} else if rerr := headlessRunError(res); rerr != nil {
-				ce = classifyCLIError(rerr)
+				ce = classifyError(rerr)
 			}
 
 			switch outFormat {
@@ -461,7 +447,7 @@ func NewRootCmd() *cobra.Command {
 				return writeHeadlessJSONResult(stdout, res, nil, ce, model, noSession, jsonWarnings)
 			case FormatStreamJSON:
 				if ce != nil {
-					sr := ""
+					var sr runtime.StopReason
 					if res != nil {
 						sr = res.StopReason
 					}
@@ -490,8 +476,8 @@ func NewRootCmd() *cobra.Command {
 	f.StringVar(&forkFrom, "fork", "", "Fork a new independent session from an existing session ID (or unique prefix)")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
 	f.StringVar(&permissionMode, "permission-mode", "", "Permission restriction level: readonly|supervised|standard|permissive")
-	f.StringVar(&shellConfigPath, "shell-config", "", "Path to agsh JSON security config (default: .axle/agsh.json, then ~/.config/axle/agsh.json)")
-	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional allowed directories")
+	f.StringVar(&policyConfigPath, "policy-config", "", "Path to permission policy JSON config (default: .axle/policy.json, then ~/.config/axle/policy.json)")
+	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional writable directories")
 	f.StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional Agent Skills directories")
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
 	f.StringVar(&mcpConfigJSON, "mcp-config", "", "Inline JSON MCP server configuration")
@@ -516,126 +502,6 @@ func NewRootCmd() *cobra.Command {
 	return cmd
 }
 
-func newACPCmd() *cobra.Command {
-	var dumpContext string
-	cmd := &cobra.Command{
-		Use:   "acp",
-		Short: "Run as an ACP (Agent Client Protocol) JSON-RPC 2.0 server over stdio",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := axlecfg.LoadStrict()
-			if err != nil {
-				return err
-			}
-			var acpInterceptors []runtime.ModelInterceptor
-			dumpTarget := strings.TrimSpace(dumpContext)
-			if dumpTarget == "" {
-				dumpTarget = strings.TrimSpace(os.Getenv("AXLE_DUMP_CONTEXT"))
-			}
-			if dumpTarget != "" {
-				ic, derr := buildDumpContextInterceptor(dumpTarget, true)
-				if derr != nil {
-					return derr
-				}
-				acpInterceptors = append(acpInterceptors, ic)
-			}
-			factory := func(ctx context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
-				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
-				for _, ms := range sc.MCPServers {
-					envMap := map[string]string{}
-					for _, kv := range ms.Env {
-						envMap[kv.Name] = kv.Value
-					}
-					mcpList = append(mcpList, mcpclient.ServerConfig{
-						Name:                ms.Name,
-						Type:                ms.Type,
-						URL:                 ms.URL,
-						Headers:             ms.Headers,
-						Command:             ms.Command,
-						Args:                ms.Args,
-						Env:                 envMap,
-						AllowTools:          ms.AllowTools,
-						DenyTools:           ms.DenyTools,
-						EnableNotifications: ms.EnableNotifications,
-						TimeoutSeconds:      ms.TimeoutSeconds,
-					})
-				}
-				approver := sc.Approver
-				if sc.ApprovalMode == "suspend" {
-					approver = runtime.SuspendApprover()
-				}
-				shellCfg, _, _, serr := buildCLIShellConfig("", sc.Cwd, sc.PermissionMode)
-				if serr != nil {
-					return nil, nil, fmt.Errorf("load agsh policy: %w", serr)
-				}
-				model := sc.Model
-				if model == "" {
-					model = cfg.DefaultModel
-				}
-				rt, err := BuildHarness(ctx, HarnessParams{
-					Version:           Version,
-					Config:            cfg,
-					Cwd:               sc.Cwd,
-					ExtraDirs:         sc.ExtraWritableDirs,
-					SkillsDirs:        sc.SkillsDirs,
-					Model:             model,
-					Reasoning:         sc.Reasoning,
-					PermissionMode:    sc.PermissionMode,
-					Shell:             shellCfg,
-					Instructions:      sc.Instructions,
-					MCPServers:        mcpList,
-					Approver:          approver,
-					Sink:              sc.Sink,
-					ModelInterceptors: acpInterceptors,
-				})
-				if err != nil {
-					return nil, nil, err
-				}
-				if sc.RegisterMCP != nil && rt.MCP != nil {
-					mgr := rt.MCP
-					sc.RegisterMCP(func() []acp.MCPServerInfo {
-						statuses := mgr.Statuses()
-						out := make([]acp.MCPServerInfo, 0, len(statuses))
-						for _, st := range statuses {
-							var toolNames []string
-							for _, tl := range mgr.ServerTools(st.Name) {
-								toolNames = append(toolNames, tl.Spec().Name)
-							}
-							out = append(out, acp.MCPServerInfo{
-								Name:      st.Name,
-								Transport: st.Transport,
-								Connected: st.Connected,
-								ToolCount: st.ToolCount,
-								LatencyMs: st.LatencyMs,
-								Error:     st.Error,
-								Tools:     toolNames,
-							})
-						}
-						return out
-					})
-				}
-				if sc.RegisterModeSetter != nil {
-					sc.RegisterModeSetter(rt.SetPermissionMode)
-				}
-				return rt.Agent, func() { _ = rt.Close() }, nil
-			}
-			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
-			srv.SetDefaultModel(cfg.DefaultModel)
-			if store, err := axlecfg.OpenSessionStore(cfg); err == nil {
-				srv.SetSessionAdmin(acpSessionAdmin{store: store})
-			}
-			router := BuildRouter(cfg)
-			srv.SetModelLister(func(ctx context.Context) ([]runtime.ModelInfo, error) {
-				listCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				defer cancel()
-				return router.ListModels(listCtx)
-			})
-			return srv.Serve(cmd.Context())
-		},
-	}
-	cmd.Flags().StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr; also AXLE_DUMP_CONTEXT)")
-	return cmd
-}
-
 func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.ModelInterceptor, error) {
 	return buildDumpContextInterceptorTo(target, allowStderr, os.Stderr)
 }
@@ -646,68 +512,13 @@ func buildDumpContextInterceptorTo(target string, allowStderr bool, stderr io.Wr
 		if !allowStderr {
 			return nil, fmt.Errorf("--dump-context - is only supported in headless (-p) or acp mode; pass a directory path for TUI")
 		}
-		return prompt.DumpToWriter(stderr, prompt.DebugOptions{}), nil
+		return observe.DumpToWriter(stderr, observe.FormatOptions{}), nil
 	}
 	abs, err := normalizeCLIPath(target)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --dump-context %q: %w", target, err)
 	}
-	return prompt.DumpToDir(abs, prompt.DebugOptions{}), nil
-}
-
-func newModelsCmd() *cobra.Command {
-	var (
-		format string
-		asJSON bool
-	)
-	cmd := &cobra.Command{
-		Use:   "models",
-		Short: "List available models across configured providers",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			outFormat, err := resolveSubcommandFormat(cmd, format, asJSON)
-			if err != nil {
-				return err
-			}
-			cfg, err := axlecfg.LoadStrict()
-			if err != nil {
-				return configError("failed to load config", "", err)
-			}
-			stdout := cmd.OutOrStdout()
-			stderr := cmd.ErrOrStderr()
-			router := BuildRouter(cfg)
-			list, fetchErrs := router.ListModelsReport(cmd.Context())
-			if outFormat == FormatJSON {
-				if list == nil {
-					list = []runtime.ModelInfo{}
-				}
-				return writeJSONDoc(stdout, list)
-			}
-			if len(fetchErrs) > 0 {
-				ids := make([]string, 0, len(fetchErrs))
-				for id := range fetchErrs {
-					ids = append(ids, id)
-				}
-				sort.Strings(ids)
-				for _, id := range ids {
-					fmt.Fprintf(stderr, "warning: failed to fetch live models from %s (%v); showing static presets\n", id, fetchErrs[id])
-				}
-			}
-			if len(list) == 0 {
-				fmt.Fprintf(stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(provider.APIKeyEnvNames(), ", "))
-				return nil
-			}
-			for _, m := range list {
-				marker := ""
-				if m.ID == cfg.DefaultModel {
-					marker = " (default)"
-				}
-				fmt.Fprintf(stdout, "%-36s %s%s\n", m.ID, m.Label, marker)
-			}
-			return nil
-		},
-	}
-	bindSubcommandFormatFlags(cmd, &format, &asJSON)
-	return cmd
+	return observe.DumpToDir(abs, observe.FormatOptions{}), nil
 }
 
 func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock, error) {
@@ -720,60 +531,6 @@ func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock,
 		return nil, err
 	}
 	return append(blocks, images...), nil
-}
-
-func resolveCLISessionID(ctx context.Context, st *session.JSONLStore, sessionID, forkFrom string, continueLast bool) (string, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	forkFrom = strings.TrimSpace(forkFrom)
-	if forkFrom != "" {
-		srcID, err := st.ResolveID(forkFrom)
-		if err != nil {
-			return "", err
-		}
-		return st.Fork(ctx, srcID, "", sessionID)
-	}
-	if sessionID != "" {
-		resolved, err := st.ResolveID(sessionID)
-		if err == nil {
-			return resolved, nil
-		}
-		if errors.Is(err, session.ErrSessionNotFound) {
-			return sessionID, nil
-		}
-		return "", err
-	}
-	if continueLast {
-		if latest, err := st.LatestID(); err == nil && latest != "" {
-			return latest, nil
-		}
-	}
-	return "", nil
-}
-
-func buildCLIShellConfig(agshPath, cwd string, permMode permission.Mode) (*workspace.AgshConfig, string, string, error) {
-	shellFC, modeLabel, loadedPath, err := resolveShellConfig(agshPath, cwd)
-	if err != nil {
-		return nil, "", "", err
-	}
-	if permMode != "" {
-		if loadedPath == "" {
-			if preset, ok := permission.Preset(permMode); ok {
-				shellFC = preset
-			}
-		}
-		modeLabel = string(permMode)
-	}
-	var pathRules []permission.PathRule
-	if loadedPath != "" {
-		pathRules = append(pathRules, permission.PathRule{
-			Name:   "deny:write:active-agsh-config",
-			Action: runtime.PermissionDeny,
-			Op:     agsh.FileWrite,
-			Path:   loadedPath,
-			Reason: "modifying active agsh policy config is denied",
-		})
-	}
-	return &workspace.AgshConfig{FileConfig: &shellFC, PathRules: pathRules}, modeLabel, loadedPath, nil
 }
 
 func resolveCLICwd(explicitCwd string) (string, string, error) {
@@ -799,23 +556,10 @@ func resolveCLICwd(explicitCwd string) (string, string, error) {
 	if err == nil {
 		wd = filepath.Clean(abs)
 	}
-	if isBroadWorkspaceRoot(wd) {
+	if host.IsBroadWorkspaceRoot(wd) {
 		return "", "using isolated temp workspace (running in home/root; pass --cwd to mount a directory)", nil
 	}
 	return wd, "", nil
-}
-
-func isBroadWorkspaceRoot(dir string) bool {
-	clean := filepath.Clean(dir)
-	if filepath.Dir(clean) == clean {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if clean == filepath.Clean(home) {
-			return true
-		}
-	}
-	return false
 }
 
 func normalizeCLIPath(p string) (string, error) {
@@ -842,7 +586,7 @@ func normalizeCLIPath(p string) (string, error) {
 func missingProviderHint() string {
 	cfgPath := "~/.config/axle/config.toml"
 	if p, err := axlecfg.ConfigPath(); err == nil && p != "" {
-		cfgPath = shortenPathForCLI(p)
+		cfgPath = tui.ShortenHome(p)
 	}
 	return fmt.Sprintf("set %s or edit %s", strings.Join(provider.APIKeyEnvNames(), " / "), cfgPath)
 }

@@ -1,5 +1,5 @@
 // Package agsh provides a single-import facade over agsh's subpackages
-// (runtime, policy, sandbox, output, audit, builtin) for common Go SDK integrations.
+// (runtime, guard, sandbox, output, audit, builtin) for common Go SDK integrations.
 //
 // agsh is a pure safe shell execution & fact-classification kernel: it provides
 // POSIX/Bash execution, OS sandboxing, workspace PathGuard, AST inspection,
@@ -14,8 +14,8 @@ import (
 
 	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/output"
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/runtime"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
@@ -23,17 +23,17 @@ import (
 // --- Runtime ---
 
 type (
-	Shell             = runtime.Shell
-	Config            = runtime.Config
-	ExecEvent         = runtime.ExecEvent
-	FileEvent         = runtime.FileEvent
-	DirEvent          = runtime.DirEvent
-	EnvConfig         = runtime.EnvConfig
-	SandboxConfig     = runtime.SandboxConfig
-	EnvironmentInfo   = runtime.EnvironmentInfo
-	BackgroundJobInfo = runtime.BackgroundJobInfo
-	Result            = runtime.Result
-	BlockError        = runtime.BlockError
+	Shell           = runtime.Shell
+	Config          = runtime.Config
+	ExecEvent       = runtime.ExecEvent
+	FileEvent       = runtime.FileEvent
+	DirEvent        = runtime.DirEvent
+	EnvConfig       = runtime.EnvConfig
+	SandboxConfig   = runtime.SandboxConfig
+	EnvironmentInfo = runtime.EnvironmentInfo
+	BackgroundJob   = runtime.BackgroundJob
+	Result          = runtime.Result
+	BlockError      = runtime.BlockError
 )
 
 // New constructs a configured Shell ready for stateless per-Run execution
@@ -49,62 +49,62 @@ func ForegroundContext(ctx context.Context) (context.Context, func(), bool) {
 // --- Shell Facts, AST Inspection & PathGuard ---
 
 type (
-	CommandCategory   = policy.CommandCategory
-	CommandRequest    = policy.CommandRequest
-	FileRequest       = policy.FileRequest
-	FileOp            = policy.FileOp
-	PathRule          = policy.PathRule
-	PathPattern       = policy.PathPattern
-	PathMatch         = policy.PathMatch
-	PathMatcher       = policy.PathMatcher
-	PathGuard         = policy.PathGuard
-	PathGuardConfig   = policy.PathGuardConfig
-	PathCheckResult   = policy.CheckResult
-	Classifier        = policy.Classifier
-	ClassifyFunc      = policy.ClassifyFunc
-	Inspection        = policy.Inspection
-	InspectedCommand  = policy.InspectedCommand
-	InspectedRedirect = policy.InspectedRedirect
+	CommandCategory   = guard.CommandCategory
+	CommandRequest    = guard.CommandRequest
+	FileRequest       = guard.FileRequest
+	FileOp            = guard.FileOp
+	BoundaryRule      = guard.BoundaryRule
+	PathPattern       = guard.PathPattern
+	PathMatch         = guard.PathMatch
+	PathMatcher       = guard.PathMatcher
+	PathGuard         = guard.PathGuard
+	PathGuardConfig   = guard.PathGuardConfig
+	PathCheck         = guard.PathCheck
+	Classifier        = guard.Classifier
+	ClassifyFunc      = guard.ClassifyFunc
+	Inspection        = guard.Inspection
+	InspectedCommand  = guard.InspectedCommand
+	InspectedRedirect = guard.InspectedRedirect
 )
 
 const (
-	CategoryUnknown     = policy.CategoryUnknown
-	CategoryReadOnly    = policy.CategoryReadOnly
-	CategoryMutating    = policy.CategoryMutating
-	CategoryDestructive = policy.CategoryDestructive
-	CategoryNetwork     = policy.CategoryNetwork
-	CategoryExecWrapper = policy.CategoryExecWrapper
+	CategoryUnknown     = guard.CategoryUnknown
+	CategoryReadOnly    = guard.CategoryReadOnly
+	CategoryMutating    = guard.CategoryMutating
+	CategoryDestructive = guard.CategoryDestructive
+	CategoryNetwork     = guard.CategoryNetwork
+	CategoryExecWrapper = guard.CategoryExecWrapper
 )
 
 const (
-	FileRead    = policy.FileRead
-	FileWrite   = policy.FileWrite
-	FileReadDir = policy.FileReadDir
-	FileStat    = policy.FileStat
-	FileReadAny = policy.FileReadAny
-	FileAny     = policy.FileAny
+	FileRead    = guard.FileRead
+	FileWrite   = guard.FileWrite
+	FileReadDir = guard.FileReadDir
+	FileStat    = guard.FileStat
+	FileReadAny = guard.FileReadAny
+	FileAny     = guard.FileAny
 )
 
-func ParseCommandCategory(s string) (CommandCategory, bool) { return policy.ParseCommandCategory(s) }
-func CommandBaseName(arg string) string                     { return policy.CommandBaseName(arg) }
-func NormalizeCommandArgv(argv []string) []string           { return policy.NormalizeCommandArgv(argv) }
-func NewPathGuard(cfg PathGuardConfig) *PathGuard           { return policy.NewPathGuard(cfg) }
+func ParseCommandCategory(s string) (CommandCategory, bool) { return guard.ParseCommandCategory(s) }
+func CommandBaseName(arg string) string                     { return guard.CommandBaseName(arg) }
+func NormalizeCommandArgv(argv []string) []string           { return guard.NormalizeCommandArgv(argv) }
+func NewPathGuard(cfg PathGuardConfig) *PathGuard           { return guard.NewPathGuard(cfg) }
 func NewPathMatcher(root string, patterns ...PathPattern) *PathMatcher {
-	return policy.NewPathMatcher(root, patterns...)
+	return guard.NewPathMatcher(root, patterns...)
 }
-func ExpandHome(p string) string         { return policy.ExpandHome(p) }
-func DefaultClassifier() *Classifier     { return policy.DefaultClassifier() }
-func NewClassifier() *Classifier         { return policy.NewClassifier() }
-func DefaultSensitivePaths() []string    { return policy.DefaultSensitivePaths() }
-func ApprovalScope(argv []string) string { return policy.ApprovalScope(argv) }
+func ExpandHome(p string) string        { return guard.ExpandHome(p) }
+func DefaultClassifier() *Classifier    { return guard.DefaultClassifier() }
+func NewClassifier() *Classifier        { return guard.NewClassifier() }
+func DefaultSensitivePaths() []string   { return guard.DefaultSensitivePaths() }
+func CommandScope(argv []string) string { return guard.CommandScope(argv) }
 func ClassifyCommand(argv []string) (CommandCategory, string) {
-	return policy.ClassifyCommand(argv)
+	return guard.ClassifyCommand(argv)
 }
-func IsCatastrophicRM(argv []string) bool               { return policy.IsCatastrophicRM(argv) }
-func Inspect(cls *Classifier, script string) Inspection { return policy.Inspect(cls, script) }
-func FormatInspection(ins Inspection) string            { return policy.FormatInspection(ins) }
+func IsCatastrophicRM(argv []string) bool               { return guard.IsCatastrophicRM(argv) }
+func Inspect(cls *Classifier, script string) Inspection { return guard.Inspect(cls, script) }
+func FormatInspection(ins Inspection) string            { return guard.FormatInspection(ins) }
 func IsReadOnlyScript(cls *Classifier, script string) bool {
-	return policy.IsReadOnlyScript(cls, script)
+	return guard.IsReadOnlyScript(cls, script)
 }
 
 // --- Sandbox ---
@@ -133,8 +133,8 @@ func MaybeRunTrampoline()                           { sandbox.MaybeRunTrampoline
 // --- Output ---
 
 type (
-	OutputConfig = output.BudgetConfig
-	Snapshot     = output.Snapshot
+	OutputConfig   = output.BudgetConfig
+	OutputSnapshot = output.Snapshot
 )
 
 // --- Audit ---

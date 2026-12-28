@@ -13,10 +13,10 @@ import (
 	"github.com/google/uuid"
 )
 
-// DefaultPromptComposer is a minimal, tool-agnostic fallback assembling StaticPrefix
+// MinimalPromptComposer is a minimal, tool-agnostic fallback assembling StaticPrefix
 // from Instructions and ProjectContext. Use prompt.NewComposer() (wired automatically
 // by axle.Open) for the full 5-section workspace/skills prompt template.
-func DefaultPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
+func MinimalPromptComposer(_ context.Context, s PromptState) (SystemPrompt, error) {
 	var parts []string
 	if trimmed := strings.TrimSpace(s.Instructions); trimmed != "" {
 		parts = append(parts, trimmed)
@@ -185,18 +185,40 @@ func retryableError(err error) bool {
 // are not double-truncated by runtime's fallback truncator.
 const defaultMaxToolOutputChars = 36 * 1024
 
+// AlignUTF8End returns the largest valid UTF-8 boundary <= idx in s.
+func AlignUTF8End(s string, idx int) int {
+	if idx <= 0 {
+		return 0
+	}
+	if idx >= len(s) {
+		return len(s)
+	}
+	for idx > 0 && !utf8.RuneStart(s[idx]) {
+		idx--
+	}
+	return idx
+}
+
+// AlignUTF8Start returns the smallest valid UTF-8 boundary >= idx in s.
+func AlignUTF8Start(s string, idx int) int {
+	if idx <= 0 {
+		return 0
+	}
+	if idx >= len(s) {
+		return len(s)
+	}
+	for idx < len(s) && !utf8.RuneStart(s[idx]) {
+		idx++
+	}
+	return idx
+}
+
 func DefaultOutputTruncator(_ string, output string) string {
 	if len(output) <= defaultMaxToolOutputChars {
 		return output
 	}
-	head := defaultMaxToolOutputChars * 2 / 3
-	for head > 0 && !utf8.RuneStart(output[head]) {
-		head--
-	}
-	tailStart := len(output) - defaultMaxToolOutputChars/3
-	for tailStart < len(output) && !utf8.RuneStart(output[tailStart]) {
-		tailStart++
-	}
+	head := AlignUTF8End(output, defaultMaxToolOutputChars*2/3)
+	tailStart := AlignUTF8Start(output, len(output)-defaultMaxToolOutputChars/3)
 	dropped := tailStart - head
 	if dropped <= 0 {
 		return output
@@ -204,18 +226,19 @@ func DefaultOutputTruncator(_ string, output string) string {
 	return output[:head] + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", dropped) + output[tailStart:]
 }
 
-// MemorySessionStore is a thread-safe in-memory SessionStore.
-type MemorySessionStore struct {
+// memorySessionStore is runtime's internal fallback SessionStore used when no
+// external SessionStore is configured or when a run has NoPersist=true.
+// External callers should use session.NewMemoryStore().
+type memorySessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string][]Record
 }
 
-// NewMemorySessionStore returns an in-memory SessionStore.
-func NewMemorySessionStore() *MemorySessionStore {
-	return &MemorySessionStore{sessions: map[string][]Record{}}
+func newMemorySessionStore() *memorySessionStore {
+	return &memorySessionStore{sessions: map[string][]Record{}}
 }
 
-func (m *MemorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
+func (m *memorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
@@ -227,14 +250,14 @@ func (m *MemorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _
 	return sessionID, nil
 }
 
-func (m *MemorySessionStore) Append(_ context.Context, sessionID string, rec Record) error {
+func (m *memorySessionStore) Append(_ context.Context, sessionID string, rec Record) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sessions[sessionID] = append(m.sessions[sessionID], rec)
 	return nil
 }
 
-func (m *MemorySessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
+func (m *memorySessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	recs := m.sessions[sessionID]

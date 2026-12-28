@@ -12,8 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/mcpclient"
-	"github.com/skoowoo/axle/prompt"
+	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
@@ -21,11 +22,11 @@ import (
 
 type Config struct {
 	Agent           *runtime.Agent
-	Router          *provider.Router
-	Store           *session.JSONLStore
-	MCP             *mcpclient.Manager
+	Models          host.ModelCatalog
+	Sessions        host.SessionCatalog
+	MCP             host.MCPInspector
 	Bridge          *Bridge
-	ContextRecorder *prompt.ContextRecorder
+	ContextRecorder *observe.ContextRecorder
 	Cwd             string
 	NoWorkspace     bool
 	SessionID       string
@@ -236,7 +237,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.lastCacheRead = msg.Event.Usage.CacheReadTokens
 			}
 		}
-		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.cfg.Bridge.IsReadOnlyTool, a.theme, a.width); line != "" {
+		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width); line != "" {
 			return a, a.println(line)
 		}
 		return a, nil
@@ -533,7 +534,7 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 				if sp.ReadOnly {
 					tag += " " + a.theme.Success.Render("[readonly]")
 				}
-				if d, _ := sp.Meta["destructiveHint"].(bool); d {
+				if sp.Annotations.Destructive {
 					tag += " " + a.theme.Danger.Render("[destructive]")
 				}
 				desc := ""
@@ -559,8 +560,8 @@ func (a *App) handleForkSlash(args []string) tea.Cmd {
 		return a.println(a.theme.Warning.Render("· fork failed: " + err.Error()))
 	}
 	title := strings.TrimSpace(strings.Join(args, " "))
-	if title != "" && a.cfg.Store != nil {
-		_ = a.cfg.Store.Rename(context.Background(), newID, title)
+	if title != "" && a.cfg.Sessions != nil {
+		_ = a.cfg.Sessions.Rename(context.Background(), newID, title)
 	}
 	a.cfg.SessionID = newID
 	short := newID
@@ -575,10 +576,10 @@ func (a *App) handleRenameSlash(args []string) tea.Cmd {
 	if title == "" {
 		return a.println(a.theme.Warning.Render("· usage: /rename <title>"))
 	}
-	if a.cfg.Store == nil {
+	if a.cfg.Sessions == nil {
 		return a.println(a.theme.Warning.Render("· session persistence is disabled"))
 	}
-	if err := a.cfg.Store.Rename(context.Background(), a.cfg.SessionID, title); err != nil {
+	if err := a.cfg.Sessions.Rename(context.Background(), a.cfg.SessionID, title); err != nil {
 		return a.println(a.theme.Warning.Render("· rename failed: " + err.Error()))
 	}
 	return a.println(a.theme.Muted.Render("· session renamed → " + title))
@@ -589,7 +590,7 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 		return a.println(a.theme.Muted.Render("· agsh policy bridge is not active"))
 	}
 	if len(args) > 0 {
-		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/agsh.json or ~/.config/axle/agsh.json to customize rules)"))
+		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/policy.json or ~/.config/axle/policy.json to customize rules)"))
 	}
 	cfgPath, saved, sess := a.cfg.Bridge.PermissionSummary()
 	var sb strings.Builder
@@ -597,16 +598,16 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	if cfgPath != "" {
 		sb.WriteString(a.theme.Muted.Render("  config: ") + ShortenHome(cfgPath) + "\n")
 	} else {
-		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/agsh.json or ~/.config/axle/agsh.json to customize)\n")
+		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/policy.json or ~/.config/axle/policy.json to customize)\n")
 	}
 	if len(saved) > 0 {
-		sb.WriteString(a.theme.Muted.Render("  saved to agsh.json: ") + strings.Join(saved, ", ") + "\n")
+		sb.WriteString(a.theme.Muted.Render("  saved to policy.json: ") + strings.Join(saved, ", ") + "\n")
 	}
 	if len(sess) > 0 {
 		sb.WriteString(a.theme.Muted.Render("  session allows: ") + strings.Join(sess, ", ") + "\n")
 	}
 	if len(saved) == 0 && len(sess) == 0 {
-		sb.WriteString(a.theme.Muted.Render("  approve with [a] session or [p] save to agsh.json"))
+		sb.WriteString(a.theme.Muted.Render("  approve with [a] session or [p] save to policy.json"))
 	}
 	return a.println(strings.TrimRight(sb.String(), "\n"))
 }
@@ -649,7 +650,7 @@ func (a *App) handleContextSlash(args []string) tea.Cmd {
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
 		}
-		content := prompt.FormatRequest(req, prompt.DebugOptions{
+		content := observe.FormatRequest(req, observe.FormatOptions{
 			Step:           step,
 			PrevPrefixHash: prevHash,
 			Full:           true,
@@ -660,7 +661,7 @@ func (a *App) handleContextSlash(args []string) tea.Cmd {
 		return a.println(a.theme.Success.Render("· context dumped → ") + ShortenHome(outPath))
 	}
 
-	stats := prompt.AnalyzeRequest(req)
+	stats := observe.AnalyzeRequest(req)
 	cacheLabel := "initial"
 	if prevHash != "" {
 		if prevHash == stats.PrefixHash {
@@ -824,8 +825,8 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 
 func (a *App) switchModel(id string, contextWindow int) tea.Cmd {
 	a.cfg.Model = id
-	if contextWindow <= 0 && a.cfg.Router != nil {
-		if info, ok := a.cfg.Router.LookupModel(context.Background(), id); ok {
+	if contextWindow <= 0 && a.cfg.Models != nil {
+		if info, ok := a.cfg.Models.LookupModel(context.Background(), id); ok {
 			contextWindow = info.ContextWindow
 		}
 	}
@@ -842,20 +843,20 @@ func (a *App) switchModel(id string, contextWindow int) tea.Cmd {
 
 func (a *App) fetchModelsCmd(open bool) tea.Cmd {
 	return func() tea.Msg {
-		if a.cfg.Router == nil {
+		if a.cfg.Models == nil {
 			return modelsLoadedMsg{Open: open}
 		}
-		list, err := a.cfg.Router.ListModels(context.Background())
+		list, err := a.cfg.Models.ListModels(context.Background())
 		return modelsLoadedMsg{Models: list, Err: err, Open: open}
 	}
 }
 
 func (a *App) fetchSessionsCmd(open bool) tea.Cmd {
 	return func() tea.Msg {
-		if a.cfg.Store == nil {
+		if a.cfg.Sessions == nil {
 			return sessionsLoadedMsg{Open: open}
 		}
-		list, err := a.cfg.Store.List()
+		list, err := a.cfg.Sessions.List()
 		return sessionsLoadedMsg{Sessions: list, Err: err, Open: open}
 	}
 }
@@ -865,7 +866,7 @@ func (a *App) loadHistoryCmd(sessionID, announce string) tea.Cmd {
 		if a.cfg.Agent == nil || sessionID == "" {
 			return historyLoadedMsg{SessionID: sessionID, Announce: announce}
 		}
-		recs, err := a.cfg.Agent.LoadSession(context.Background(), sessionID)
+		recs, err := a.cfg.Agent.History(context.Background(), sessionID)
 		return historyLoadedMsg{SessionID: sessionID, Records: recs, Err: err, Announce: announce}
 	}
 }

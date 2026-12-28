@@ -13,25 +13,25 @@ import (
 
 // Run executes the core agent loop:
 // Session -> Context/Compact -> Model Stream -> Tool Dispatch (concurrent read-only, sequential write) -> Repeat.
-func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
-	store := e.sessions
+func (a *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
+	store := a.sessions
 	if in.NoPersist {
-		store = NewMemorySessionStore()
+		store = newMemorySessionStore()
 	}
-	return e.run(ctx, store, in.NoPersist, in)
+	return a.run(ctx, store, in.NoPersist, in)
 }
 
-func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (*RunResult, error) {
+func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (*RunResult, error) {
 	started := time.Now()
-	model := e.resolveModel(in.Model)
-	reasoning := e.resolveReasoning(e.reasoning, in.Reasoning)
+	model := a.resolveModel(in.Model)
+	reasoning := a.resolveReasoning(a.reasoning, in.Reasoning)
 	meta := cloneMeta(in.Meta)
 	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
 
 	var unlock func()
 	if !ephemeral && in.SessionID != "" {
 		var lerr error
-		unlock, lerr = e.lockSession(ctx, in.SessionID)
+		unlock, lerr = a.lockSession(ctx, in.SessionID)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -39,7 +39,7 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	}
 
 	sessionID, err := store.OpenOrCreate(ctx, in.SessionID, SessionMeta{
-		Cwd:   e.cwd,
+		Cwd:   a.cwd,
 		Model: model,
 		Meta:  meta,
 	})
@@ -49,7 +49,7 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	rc.sessionID = sessionID
 	if !ephemeral && unlock == nil {
 		var lerr error
-		unlock, lerr = e.lockSession(ctx, sessionID)
+		unlock, lerr = a.lockSession(ctx, sessionID)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -64,12 +64,12 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		return nil, ErrSessionSuspended
 	}
 
-	runReminder, err := e.collectRunReminder(ctx, sessionID, in.Reminder, in.Blocks, records, meta)
+	runReminder, err := a.collectRunReminder(ctx, sessionID, in.Reminder, in.Blocks, records, meta)
 	if err != nil {
 		return nil, err
 	}
 
-	l := e.newLoop(ctx, loopConfig{
+	l := a.newLoop(ctx, loopConfig{
 		started:        started,
 		store:          store,
 		sessionID:      sessionID,
@@ -110,23 +110,23 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	}
 	l.userRecID = userRecID
 
-	e.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
+	a.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
 	if !ephemeral {
-		l.sq = e.registerActiveRun(sessionID)
-		defer e.unregisterActiveRun(sessionID, l.sq)
+		l.sq = a.registerActiveRun(sessionID)
+		defer a.unregisterActiveRun(sessionID, l.sq)
 	}
 
 	return l.run(ctx)
 }
 
-func (e *Agent) resolveModel(override string) string {
+func (a *Agent) resolveModel(override string) string {
 	if override != "" && override != "default" {
 		return override
 	}
-	return e.model
+	return a.model
 }
 
-func (e *Agent) resolveReasoning(base, override ReasoningEffort) ReasoningEffort {
+func (a *Agent) resolveReasoning(base, override ReasoningEffort) ReasoningEffort {
 	r := NormalizeReasoningEffort(base)
 	if parsed, ok := ParseReasoningEffort(string(override)); ok {
 		return parsed
@@ -134,7 +134,7 @@ func (e *Agent) resolveReasoning(base, override ReasoningEffort) ReasoningEffort
 	return r
 }
 
-func (e *Agent) collectRunReminder(
+func (a *Agent) collectRunReminder(
 	ctx context.Context,
 	sessionID string,
 	inline string,
@@ -143,7 +143,7 @@ func (e *Agent) collectRunReminder(
 	meta map[string]any,
 ) (string, error) {
 	runReminder := strings.TrimSpace(inline)
-	if len(e.runReminders) == 0 {
+	if len(a.runReminders) == 0 {
 		return runReminder, nil
 	}
 	var parts []string
@@ -152,12 +152,12 @@ func (e *Agent) collectRunReminder(
 	}
 	rState := RunState{
 		SessionID: sessionID,
-		Cwd:       e.cwd,
+		Cwd:       a.cwd,
 		Input:     input,
 		Records:   records,
 		Meta:      meta,
 	}
-	for _, rr := range e.runReminders {
+	for _, rr := range a.runReminders {
 		chunk, err := rr.Remind(ctx, rState)
 		if err != nil {
 			return "", err
@@ -206,7 +206,7 @@ type loop struct {
 	lastUsage             Usage
 	lastAssistant         Message
 	steps                 int
-	stopReason            string
+	stopReason            StopReason
 	consecutiveToolErrors int
 	lastFailSig           string
 	repeatFailCount       int
@@ -217,17 +217,17 @@ type loop struct {
 	usageAcc *usageAccumulator
 }
 
-func (e *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
+func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 	// Snapshot skills and project context once per Run to avoid repeated disk IO
 	// and keep StaticPrefix stable across steps for prompt caching.
-	runSkills := e.collectSkills(ctx)
+	runSkills := a.collectSkills(ctx)
 	var projectCtx string
-	if e.projectContext != nil {
-		projectCtx = e.projectContext.Load(ctx, e.cwd)
+	if a.projectContext != nil {
+		projectCtx = a.projectContext.Load(ctx, a.cwd)
 	}
 
 	return &loop{
-		agent:          e,
+		agent:          a,
 		store:          cfg.store,
 		sessionID:      cfg.sessionID,
 		started:        cfg.started,
@@ -245,7 +245,7 @@ func (e *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 		hasCompacted:   HasCompactedOrPrunedHistory(cfg.records),
 		sq:             cfg.sq,
 		subScope:       subAgentScopeFromContext(ctx),
-		usageAcc:       newUsageAccumulator(e.maxTotalTokens),
+		usageAcc:       newUsageAccumulator(a.maxTotalTokens),
 	}
 }
 
@@ -557,8 +557,8 @@ func (l *loop) applySteerMessages(ctx context.Context, steered []steerMessage) e
 			ID:        recID,
 			Kind:      RecordMessage,
 			Message:   &msg,
+			SteerMode: sm.Mode,
 			CreatedAt: time.Now(),
-			Meta:      map[string]any{"steerMode": string(sm.Mode)},
 		}); err != nil {
 			return err
 		}
@@ -658,7 +658,7 @@ func (l *loop) forceCompact(ctx context.Context, sysPrompt SystemPrompt, tools [
 // finish is the single terminal exit for a loop (normal completion, cancellation,
 // or fatal error), emitting EventError (when non-cancelled) and EventRunEnd and
 // assembling the final RunResult.
-func (l *loop) finish(ctx context.Context, stopReason string, err error) (*RunResult, error) {
+func (l *loop) finish(ctx context.Context, stopReason StopReason, err error) (*RunResult, error) {
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			stopReason = StopCancelled
@@ -742,9 +742,9 @@ func appendEphemeralReminder(msgs []Message, reminder string) []Message {
 	out := make([]Message, len(msgs), len(msgs)+1)
 	copy(out, msgs)
 	out = append(out, Message{
-		Role:   RoleUser,
-		Blocks: []ContentBlock{TextBlock(reminder)},
-		Meta:   map[string]any{"ephemeral": true},
+		Role:      RoleUser,
+		Blocks:    []ContentBlock{TextBlock(reminder)},
+		Ephemeral: true,
 	})
 	return out
 }

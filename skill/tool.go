@@ -36,7 +36,7 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 		Name string `json:"name" jsonschema:"Name of the skill to load"`
 		Path string `json:"path,omitempty" jsonschema:"Optional relative path inside the skill directory (defaults to SKILL.md)"`
 	}
-	return tool.NewFuncTool(
+	return tool.NewFunc(
 		"load_skill",
 		"Load a skill's SKILL.md instructions or one of its companion resource files by name.",
 		func(ctx context.Context, in loadSkillIn) (string, error) {
@@ -58,7 +58,7 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 			}
 			return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
 		},
-		tool.FuncToolReadOnly(),
+		tool.WithReadOnly(),
 	)
 }
 
@@ -83,15 +83,16 @@ type skillToolSource struct {
 	tool    runtime.Tool
 }
 
-func (s *skillToolSource) Tools(ctx context.Context, _ int, meta map[string]any) ([]runtime.Tool, error) {
+func (s *skillToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
 	if s.tool == nil {
 		return nil, nil
 	}
-	if has, ok := meta[runtime.MetaKeyHasSkills].(bool); ok {
-		if !has {
-			return nil, nil
-		}
+	if sc.HasSkills {
 		return []runtime.Tool{s.tool}, nil
+	}
+	if sc.Step > 0 {
+		// Inside the runtime loop, ToolSourceState.HasSkills is precomputed once per step.
+		return nil, nil
 	}
 	for _, src := range s.sources {
 		list, err := src.List(ctx)

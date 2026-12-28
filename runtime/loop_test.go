@@ -16,14 +16,14 @@ import (
 )
 
 func TestToolPanicRecoveryAndTimeout(t *testing.T) {
-	panicTool := tool.NewFuncTool("boom", "panics", func(context.Context, struct{}) (string, error) {
+	panicTool := tool.NewFunc("boom", "panics", func(context.Context, struct{}) (string, error) {
 		panic("kaboom")
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
-	slowTool := tool.NewFuncTool("slow", "hangs", func(ctx context.Context, _ struct{}) (string, error) {
+	slowTool := tool.NewFunc("slow", "hangs", func(ctx context.Context, _ struct{}) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -74,9 +74,9 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 }
 
 func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
-	failTool := tool.NewFuncTool("broken", "always fails", func(context.Context, struct{}) (string, error) {
+	failTool := tool.NewFunc("broken", "always fails", func(context.Context, struct{}) (string, error) {
 		return "", errors.New("connection refused")
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
 	makeCall := func(id string) []runtime.ModelEvent {
 		return []runtime.ModelEvent{
@@ -286,9 +286,9 @@ func TestSameSessionRunsSerialize(t *testing.T) {
 }
 
 func TestMaxStepsWrapUpReminder(t *testing.T) {
-	noopTool := tool.NewFuncTool("noop", "no-op", func(context.Context, struct{}) (string, error) {
+	noopTool := tool.NewFunc("noop", "no-op", func(context.Context, struct{}) (string, error) {
 		return "ok", nil
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
 			{{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "1", Name: "noop", Input: json.RawMessage(`{}`)}}, {Type: runtime.ModelEventDone, StopReason: "tool_use"}},

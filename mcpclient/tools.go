@@ -28,7 +28,7 @@ func normalizeToolSchema(schema any) json.RawMessage {
 
 // Tools implements runtime.ToolSource, returning every discovered MCP tool
 // across connected servers.
-func (m *Manager) Tools(_ context.Context, _ int, _ map[string]any) ([]runtime.Tool, error) {
+func (m *Manager) Tools(_ context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
 	return m.RemoteTools(), nil
 }
 
@@ -82,13 +82,14 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 			// Never mark a destructive tool as read-only even if a server sets both hints.
 			readOnly := explicitReadOnly && !explicitDestructiveTrue
 			meta := map[string]any{
-				"mcp_server":      cfg.Name,
-				"mcp_tool":        t.Name,
-				"destructiveHint": destructive,
+				"mcp_server": cfg.Name,
+				"mcp_tool":   t.Name,
 			}
+			var title string
 			if t.Annotations != nil {
 				if t.Annotations.Title != "" {
-					meta["title"] = t.Annotations.Title
+					title = t.Annotations.Title
+					meta["title"] = title
 				}
 				if t.Annotations.OpenWorldHint != nil {
 					meta["openWorldHint"] = *t.Annotations.OpenWorldHint
@@ -101,9 +102,11 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 				session:           cs,
 				remoteName:        t.Name,
 				exposedName:       exposedName,
+				title:             title,
 				description:       t.Description,
 				schema:            schemaBytes,
 				readOnly:          readOnly,
+				destructive:       destructive,
 				meta:              meta,
 				timeout:           callTimeout,
 				sendProgressToken: sendProgressToken,
@@ -198,9 +201,11 @@ type remoteTool struct {
 	session           *mcp.ClientSession
 	remoteName        string
 	exposedName       string
+	title             string
 	description       string
 	schema            json.RawMessage
 	readOnly          bool
+	destructive       bool
 	meta              map[string]any
 	timeout           time.Duration
 	sendProgressToken bool
@@ -212,7 +217,11 @@ func (r *remoteTool) Spec() runtime.ToolSpec {
 		Description: r.description,
 		InputSchema: r.schema,
 		ReadOnly:    r.readOnly,
-		Meta:        r.meta,
+		Annotations: runtime.ToolAnnotations{
+			Title:       r.title,
+			Destructive: r.destructive,
+		},
+		Meta: r.meta,
 	}
 }
 

@@ -89,12 +89,12 @@ All formats share one consistent exit code and error classification contract (er
 
 ### 1.4 Permissions, Workspace & Guardrails
 
-- **Restriction levels (`--permission-mode`)**: Choose `readonly`, `supervised`, `standard` *(default)*, or `permissive` directly on the CLI without creating an `agsh.json` file:
+- **Restriction levels (`--permission-mode`)**: Choose `readonly`, `supervised`, `standard` *(default)*, or `permissive` directly on the CLI without creating a `policy.json` file:
   ```sh
   axle -p "Audit auth middleware" --permission-mode readonly
   axle -p "Clean artifacts and rebuild" --permission-mode permissive
   ```
-- **Policy precedence**: `--shell-config <path>` > `<cwd>/.axle/agsh.json` > `~/.config/axle/agsh.json` > built-in `standard` 8/10 baseline (with the active `agsh.json` write-protected). Passing `--permission-mode` alongside an `agsh.json` updates the restriction level and OS sandbox network posture while preserving custom rules. See [Permissions & Security](./permissions.md).
+- **Policy precedence**: `--policy-config <path>` > `<cwd>/.axle/policy.json` > `~/.config/axle/policy.json` > built-in `standard` 8/10 baseline (with the active `policy.json` write-protected). Passing `--permission-mode` alongside a `policy.json` updates the restriction level and OS sandbox network posture while preserving custom rules. See [Permissions & Security](./permissions.md).
 - **Workspace safety**:
   - Launching without `--cwd` from `$HOME` or `/` automatically creates an isolated ephemeral temp workspace (cleaned up on exit) instead of mounting `$HOME` or `/`.
   - Pass `--cwd <dir>` to mount a specific directory (`--add-dir <dir>` for extra writable dirs), or `--no-workspace` to disable built-in file/shell tools and project context completely.
@@ -135,7 +135,7 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | `-m, --model <provider/model>` | `default_model` | Override model for this run |
 | `--reasoning <level>` | `medium` | `none\|low\|medium\|high\|max` |
 | `--permission-mode <mode>` | `standard` | `readonly\|supervised\|standard\|permissive` |
-| `--shell-config <path>` | auto | Explicit `agsh` JSON policy file |
+| `--policy-config <path>` | auto | Explicit permission policy JSON file |
 | `--cwd <dir>` | auto | Workspace root directory |
 | `--no-workspace` | `false` | Disable workspace tools (`read`/`edit`/`write`/`bash`), project context, and temp dir |
 | `--add-dir <dir>` | — | Additional writable workspace directory (repeatable) |
@@ -182,7 +182,7 @@ axle -m deepseek/deepseek-flash
 | `/compact` | Compact the current session context |
 | `/reasoning` | Switch reasoning effort (`none`, `low`, `medium`, `high`, `max`; default `medium`) |
 
-**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `agsh.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
+**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `policy.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
 
 ---
 

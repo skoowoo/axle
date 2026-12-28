@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/tool"
@@ -449,7 +450,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	ag, err := runtime.New(
 		runtime.WithProvider(prov),
 		runtime.WithCwd(dir),
-		runtime.WithProjectContext(workspace.ProjectContextSource()),
+		runtime.WithProjectContext(prompt.ProjectContextSource()),
 	)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -611,7 +612,7 @@ func (p failingProvider) Stream(context.Context, runtime.ModelRequest) (runtime.
 func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
 	var seenInfo runtime.RunInfo
 	var seenOK bool
-	inspectTool := tool.NewFuncTool("inspect_ctx", "Inspect RunInfo", func(ctx context.Context, _ struct{}) (string, error) {
+	inspectTool := tool.NewFunc("inspect_ctx", "Inspect RunInfo", func(ctx context.Context, _ struct{}) (string, error) {
 		seenInfo, seenOK = runtime.RunInfoFromContext(ctx)
 		return "ok", nil
 	})
@@ -793,7 +794,7 @@ func TestPermissionFailClosedOnPassAndUnknownAction(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			executed := false
-			customTool := tool.NewFuncTool("danger", "test danger tool", func(context.Context, struct{}) (string, error) {
+			customTool := tool.NewFunc("danger", "test danger tool", func(context.Context, struct{}) (string, error) {
 				executed = true
 				return "ran", nil
 			})

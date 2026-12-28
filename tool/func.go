@@ -10,7 +10,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type FuncToolOption func(*funcToolCfg)
+type Option func(*funcToolCfg)
 
 type funcToolCfg struct {
 	readOnly    bool
@@ -18,19 +18,19 @@ type funcToolCfg struct {
 	meta        map[string]any
 }
 
-// FuncToolReadOnly marks a function tool as safe for concurrent execution and read-only policies.
-func FuncToolReadOnly() FuncToolOption {
+// WithReadOnly marks a function tool as safe for concurrent execution and read-only policies.
+func WithReadOnly() Option {
 	return func(c *funcToolCfg) { c.readOnly = true }
 }
 
-// FuncToolDestructive annotates a function tool with destructiveHint=true so standard
+// WithDestructive sets ToolSpec.Annotations.Destructive=true so standard
 // permission policies require approval and sub-agents reject it structurally.
-func FuncToolDestructive() FuncToolOption {
+func WithDestructive() Option {
 	return func(c *funcToolCfg) { c.destructive = true }
 }
 
-// FuncToolMeta merges custom metadata into the tool's ToolSpec.Meta.
-func FuncToolMeta(meta map[string]any) FuncToolOption {
+// WithMeta merges custom metadata into the tool's ToolSpec.Meta.
+func WithMeta(meta map[string]any) Option {
 	return func(c *funcToolCfg) {
 		if len(meta) == 0 {
 			return
@@ -47,10 +47,10 @@ type typedTool[In any] struct {
 	fn   func(ctx context.Context, in In) (runtime.ToolResult, error)
 }
 
-// NewTypedTool creates a strongly-typed runtime.Tool returning a full runtime.ToolResult
+// NewResultFunc creates a strongly-typed runtime.Tool returning a full runtime.ToolResult
 // (supporting multimodal Blocks, file Locations, and Meta) with automatic JSON Schema
 // generation from In and automatic ToolCallID/Name population.
-func NewTypedTool[In any](name, description string, fn func(ctx context.Context, in In) (runtime.ToolResult, error), opts ...FuncToolOption) runtime.Tool {
+func NewResultFunc[In any](name, description string, fn func(ctx context.Context, in In) (runtime.ToolResult, error), opts ...Option) runtime.Tool {
 	var cfg funcToolCfg
 	for _, opt := range opts {
 		if opt != nil {
@@ -64,12 +64,9 @@ func NewTypedTool[In any](name, description string, fn func(ctx context.Context,
 		}
 	}
 	var meta map[string]any
-	if len(cfg.meta) > 0 || cfg.destructive {
-		meta = make(map[string]any, len(cfg.meta)+1)
+	if len(cfg.meta) > 0 {
+		meta = make(map[string]any, len(cfg.meta))
 		maps.Copy(meta, cfg.meta)
-		if cfg.destructive {
-			meta["destructiveHint"] = true
-		}
 	}
 	return &typedTool[In]{
 		spec: runtime.ToolSpec{
@@ -77,17 +74,18 @@ func NewTypedTool[In any](name, description string, fn func(ctx context.Context,
 			Description: description,
 			InputSchema: schemaBytes,
 			ReadOnly:    cfg.readOnly,
+			Annotations: runtime.ToolAnnotations{Destructive: cfg.destructive},
 			Meta:        meta,
 		},
 		fn: fn,
 	}
 }
 
-// NewFuncTool is a text-output shorthand over NewTypedTool whose JSON Schema is derived
+// NewFunc is a text-output shorthand over NewResultFunc whose JSON Schema is derived
 // automatically from In. Use struct tags `json:"..."` and `jsonschema:"description"`
 // to document parameters.
-func NewFuncTool[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...FuncToolOption) runtime.Tool {
-	return NewTypedTool(name, description, func(ctx context.Context, in In) (runtime.ToolResult, error) {
+func NewFunc[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...Option) runtime.Tool {
+	return NewResultFunc(name, description, func(ctx context.Context, in In) (runtime.ToolResult, error) {
 		out, err := fn(ctx, in)
 		if err != nil {
 			return runtime.ToolResult{}, err

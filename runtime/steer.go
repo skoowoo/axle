@@ -99,46 +99,64 @@ func (q *steerQueue) close() {
 	q.mu.Unlock()
 }
 
-func (e *Agent) registerActiveRun(sessionID string) *steerQueue {
+type activeRunTable struct {
+	mu   sync.Mutex
+	runs map[string]*steerQueue
+}
+
+func (t *activeRunTable) register(sessionID string) *steerQueue {
 	sq := &steerQueue{}
-	e.activeMu.Lock()
-	if e.activeRuns == nil {
-		e.activeRuns = map[string]*steerQueue{}
+	t.mu.Lock()
+	if t.runs == nil {
+		t.runs = map[string]*steerQueue{}
 	}
-	e.activeRuns[sessionID] = sq
-	e.activeMu.Unlock()
+	t.runs[sessionID] = sq
+	t.mu.Unlock()
 	return sq
 }
 
-func (e *Agent) unregisterActiveRun(sessionID string, sq *steerQueue) {
+func (t *activeRunTable) unregister(sessionID string, sq *steerQueue) {
 	sq.close()
-	e.activeMu.Lock()
-	if cur, ok := e.activeRuns[sessionID]; ok && cur == sq {
-		delete(e.activeRuns, sessionID)
+	t.mu.Lock()
+	if cur, ok := t.runs[sessionID]; ok && cur == sq {
+		delete(t.runs, sessionID)
 	}
-	e.activeMu.Unlock()
+	t.mu.Unlock()
+}
+
+func (t *activeRunTable) get(sessionID string) *steerQueue {
+	t.mu.Lock()
+	sq := t.runs[sessionID]
+	t.mu.Unlock()
+	return sq
+}
+
+func (a *Agent) registerActiveRun(sessionID string) *steerQueue {
+	return a.active.register(sessionID)
+}
+
+func (a *Agent) unregisterActiveRun(sessionID string, sq *steerQueue) {
+	a.active.unregister(sessionID, sq)
 }
 
 // Steer injects an immediate steering message (SteerInterrupt) into a currently
 // running session. Returns true if the session was active and accepted the message;
 // returns false if no run is active (caller can start a new Run instead).
-func (e *Agent) Steer(sessionID string, blocks ...ContentBlock) bool {
-	return e.steerWithMode(sessionID, SteerInterrupt, blocks...)
+func (a *Agent) Steer(sessionID string, blocks ...ContentBlock) bool {
+	return a.steerWithMode(sessionID, SteerInterrupt, blocks...)
 }
 
 // FollowUp queues a follow-up message (SteerFollowUp) to be processed immediately
 // after the active assistant turn finishes. Returns false if no run is active.
-func (e *Agent) FollowUp(sessionID string, blocks ...ContentBlock) bool {
-	return e.steerWithMode(sessionID, SteerFollowUp, blocks...)
+func (a *Agent) FollowUp(sessionID string, blocks ...ContentBlock) bool {
+	return a.steerWithMode(sessionID, SteerFollowUp, blocks...)
 }
 
-func (e *Agent) steerWithMode(sessionID string, mode SteerMode, blocks ...ContentBlock) bool {
+func (a *Agent) steerWithMode(sessionID string, mode SteerMode, blocks ...ContentBlock) bool {
 	if sessionID == "" || len(blocks) == 0 {
 		return false
 	}
-	e.activeMu.Lock()
-	sq := e.activeRuns[sessionID]
-	e.activeMu.Unlock()
+	sq := a.active.get(sessionID)
 	if sq == nil {
 		return false
 	}
@@ -146,13 +164,11 @@ func (e *Agent) steerWithMode(sessionID string, mode SteerMode, blocks ...Conten
 }
 
 // IsRunning reports whether sessionID currently has an active Run accepting steering.
-func (e *Agent) IsRunning(sessionID string) bool {
+func (a *Agent) IsRunning(sessionID string) bool {
 	if sessionID == "" {
 		return false
 	}
-	e.activeMu.Lock()
-	sq := e.activeRuns[sessionID]
-	e.activeMu.Unlock()
+	sq := a.active.get(sessionID)
 	if sq == nil {
 		return false
 	}

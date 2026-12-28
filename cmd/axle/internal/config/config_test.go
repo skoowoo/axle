@@ -9,33 +9,41 @@ import (
 	"github.com/skoowoo/axle/provider"
 )
 
-func TestSaveAgshAllowRoundTrip(t *testing.T) {
+func TestSavePolicyAllowRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	agshPath := filepath.Join(dir, "agsh.json")
+	agshPath := filepath.Join(dir, "policy.json")
 
-	if err := SaveAgshAllow(agshPath, "bash:go test"); err != nil {
-		t.Fatalf("SaveAgshAllow: %v", err)
+	if err := SavePolicyAllow(agshPath, "bash:go test"); err != nil {
+		t.Fatalf("SavePolicyAllow: %v", err)
 	}
-	if err := SaveAgshAllow(agshPath, "bash:go build"); err != nil {
-		t.Fatalf("SaveAgshAllow 2: %v", err)
+	if err := SavePolicyAllow(agshPath, "bash:go build"); err != nil {
+		t.Fatalf("SavePolicyAllow 2: %v", err)
 	}
 	// Duplicate should be idempotent.
-	if err := SaveAgshAllow(agshPath, "bash:go test"); err != nil {
-		t.Fatalf("SaveAgshAllow dup: %v", err)
+	if err := SavePolicyAllow(agshPath, "bash:go test"); err != nil {
+		t.Fatalf("SavePolicyAllow dup: %v", err)
 	}
-	if err := SaveAgshAllow(agshPath, "edit"); err != nil {
-		t.Fatalf("SaveAgshAllow edit: %v", err)
+	if err := SavePolicyAllow(agshPath, "edit"); err != nil {
+		t.Fatalf("SavePolicyAllow edit: %v", err)
+	}
+	if err := SavePolicyAllow(agshPath, "bash:git push"); err != nil {
+		t.Fatalf("SavePolicyAllow git push: %v", err)
 	}
 
-	fc, err := permission.LoadConfigFile(agshPath)
+	fc, err := permission.LoadPolicyFile(agshPath)
 	if err != nil {
-		t.Fatalf("LoadConfigFile: %v", err)
+		t.Fatalf("LoadPolicyFile: %v", err)
 	}
 	if fc.Command.Default != "allow" || fc.Path.DefaultWrite != "allow" || fc.Path.Root != "." || !fc.Command.DenyCatastrophicRM || !fc.Path.DenySensitivePaths {
 		t.Fatalf("expected standard baseline preserved: cmdDefault=%q writeDefault=%q root=%q catRM=%v sensitive=%v", fc.Command.Default, fc.Path.DefaultWrite, fc.Path.Root, fc.Command.DenyCatastrophicRM, fc.Path.DenySensitivePaths)
 	}
-	if len(fc.Command.Allow) != 2 || fc.Command.Allow[0] != "go build" || fc.Command.Allow[1] != "go test" {
+	if len(fc.Command.Allow) != 3 || fc.Command.Allow[0] != "git push" || fc.Command.Allow[1] != "go build" || fc.Command.Allow[2] != "go test" {
 		t.Fatalf("unexpected command.allow: %+v", fc.Command.Allow)
+	}
+	for _, ask := range fc.Command.Ask {
+		if ask == "git push" {
+			t.Fatalf("expected git push removed from command.ask when saved to command.allow: %+v", fc.Command.Ask)
+		}
 	}
 	if len(fc.Path.AllowWrite) != 1 || fc.Path.AllowWrite[0] != "." {
 		t.Fatalf("unexpected path.allow_write: %+v", fc.Path.AllowWrite)

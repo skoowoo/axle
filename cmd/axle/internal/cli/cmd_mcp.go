@@ -487,7 +487,7 @@ func renderMCPStatusDetails(w io.Writer, details []mcpStatusDetail, styled bool,
 				if sp.ReadOnly {
 					line += "  " + render(th.Success, "[readonly]")
 				}
-				if dest, _ := sp.Meta["destructiveHint"].(bool); dest {
+				if sp.Annotations.Destructive {
 					line += "  " + render(th.Danger, "[destructive]")
 				}
 				fmt.Fprintln(w, line)

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,7 +11,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
@@ -21,20 +20,6 @@ type activeTool struct {
 	Name     string
 	Summary  string
 	ReadOnly bool
-}
-
-type roGroup struct {
-	count     int
-	totalMs   int64
-	firstLine string
-	labels    []string
-}
-
-func (g *roGroup) reset() {
-	g.count = 0
-	g.totalMs = 0
-	g.firstLine = ""
-	g.labels = nil
 }
 
 // runView tracks in-flight agent run state, tool activity, streaming buffers,
@@ -48,7 +33,7 @@ type runView struct {
 	activeOrder []string
 	thoughtBuf  strings.Builder
 	textBuf     strings.Builder
-	ro          roGroup
+	ro          host.ReadOnlyGroup
 
 	pending      *approvalReqMsg
 	pendingQueue []approvalReqMsg
@@ -75,7 +60,7 @@ func (r *runView) Start(cancel context.CancelFunc) {
 	r.activeOrder = nil
 	r.thoughtBuf.Reset()
 	r.textBuf.Reset()
-	r.ro.reset()
+	r.ro.Reset()
 	r.drainPendingOnStop()
 	r.pending = nil
 	r.pendingQueue = nil
@@ -164,30 +149,19 @@ func (r *runView) finishQuestion() {
 // FlushPendingReadOnly returns a formatted summary line for any buffered read-only
 // tool calls and resets the buffer.
 func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
-	if r.ro.count == 0 {
+	single, header, totalMs, ok := r.ro.Flush(max(width-46, 20), truncateDisplay)
+	if !ok {
 		return ""
 	}
-	var out string
-	if r.ro.count == 1 && r.ro.firstLine != "" {
-		out = r.ro.firstLine
-	} else {
-		preview := strings.Join(r.ro.labels, ", ")
-		if r.ro.count > len(r.ro.labels) && len(r.ro.labels) > 0 {
-			preview += fmt.Sprintf(" +%d", r.ro.count-len(r.ro.labels))
-		}
-		header := fmt.Sprintf("explored %d items", r.ro.count)
-		if preview != "" {
-			header += ": " + truncateDisplay(preview, max(width-46, 20))
-		}
-		out = th.Success.Render("  ✓ ") + header +
-			th.Muted.Render(fmt.Sprintf("  (%dms)", r.ro.totalMs))
+	if single != "" {
+		return single
 	}
-	r.ro.reset()
-	return out
+	return th.Success.Render("  ✓ ") + header +
+		th.Muted.Render(fmt.Sprintf("  (%dms)", totalMs))
 }
 
 // ApplyEvent updates live state and optionally returns completed lines to print above the view.
-func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(string, json.RawMessage) bool, th Theme, width int) string {
+func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) string {
 	switch ev.Type {
 	case runtime.EventStepStart:
 		r.statusText = "Thinking…"
@@ -213,12 +187,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 			r.textBuf.Reset()
 		}
 		if ev.ToolCall != nil {
-			isRO := false
-			if isReadOnly != nil {
-				isRO = isReadOnly(ev.ToolCall.Name, ev.ToolCall.Input)
-			} else {
-				isRO = permission.IsReadOnlyToolCall(ev.ToolCall.Name, ev.ToolCall.Input)
-			}
+			isRO := ev.ToolCall.ReadOnly
 			if !isRO {
 				if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
 					lines = append(lines, roLine)
@@ -270,22 +239,15 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, isReadOnly func(strin
 
 		line := th.Success.Render("  ✓ ") + display + th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
 		if isRO {
-			if r.ro.count == 0 {
-				r.ro.firstLine = line
-			}
-			r.ro.count++
-			r.ro.totalMs += ev.DurationMs
-			if len(r.ro.labels) < 3 {
-				lbl := name
-				if summary != "" {
-					if name == "bash" {
-						lbl = CompactBashLabel(summary)
-					} else {
-						lbl = name + " " + truncateDisplay(summary, 24)
-					}
+			lbl := name
+			if summary != "" {
+				if name == "bash" {
+					lbl = CompactBashLabel(summary)
+				} else {
+					lbl = name + " " + truncateDisplay(summary, 24)
 				}
-				r.ro.labels = append(r.ro.labels, lbl)
 			}
+			r.ro.Add(line, lbl, ev.DurationMs)
 			return ""
 		}
 
@@ -624,23 +586,23 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 			}
 			rows = append(rows, line)
 		}
-		if r.ro.count > 0 {
+		if c := r.ro.Count(); c > 0 {
 			unit := "ops"
-			if r.ro.count == 1 {
+			if c == 1 {
 				unit = "op"
 			}
-			rows = append(rows, th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", r.ro.count, unit)))
+			rows = append(rows, th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", c, unit)))
 		}
 		return strings.Join(rows, "\n"), nil
 	}
-	if r.ro.count > 0 {
+	if c := r.ro.Count(); c > 0 {
 		unit := "ops"
-		if r.ro.count == 1 {
+		if c == 1 {
 			unit = "op"
 		}
-		detail := fmt.Sprintf("Exploring… (%d read-only %s)", r.ro.count, unit)
+		detail := fmt.Sprintf("Exploring… (%d read-only %s)", c, unit)
 		if st := strings.TrimSpace(r.statusText); st != "" {
-			detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", r.ro.count, unit, st)
+			detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", c, unit, st)
 		}
 		return fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail)), nil
 	}

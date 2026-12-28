@@ -269,7 +269,7 @@ func renderSkillsList(w io.Writer, list []runtime.SkillMeta, opts skillListRende
 		if len(g.items) == 1 {
 			unit = "skill"
 		}
-		header := fmt.Sprintf("%s (%s) · %d %s", g.label, shortenPathForCLI(g.dir), len(g.items), unit)
+		header := fmt.Sprintf("%s (%s) · %d %s", g.label, tui.ShortenHome(g.dir), len(g.items), unit)
 		fmt.Fprintln(w, render(th.Muted.Bold(true), header))
 		fmt.Fprintln(w)
 
@@ -289,7 +289,7 @@ func renderSkillsList(w io.Writer, list []runtime.SkillMeta, opts skillListRende
 
 			if opts.verbose {
 				if sk.Path != "" {
-					fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "path:"), render(th.Muted, shortenPathForCLI(sk.Path)))
+					fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "path:"), render(th.Muted, tui.ShortenHome(sk.Path)))
 				}
 				if sk.Compatibility != "" {
 					fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "compatibility:"), sk.Compatibility)
@@ -319,7 +319,7 @@ func renderSkillShow(w io.Writer, meta runtime.SkillMeta, raw string, resources 
 	}
 	fmt.Fprintln(w, th.Heading.Render(title))
 	if meta.Path != "" {
-		fmt.Fprintln(w, th.Muted.Render(shortenPathForCLI(meta.Path)))
+		fmt.Fprintln(w, th.Muted.Render(tui.ShortenHome(meta.Path)))
 	}
 	if meta.Compatibility != "" {
 		fmt.Fprintf(w, "%s %s\n", th.Muted.Render("compatibility:"), meta.Compatibility)
@@ -373,7 +373,7 @@ func renderSkillsValidation(w io.Writer, results []skill.ValidationResult, style
 
 	for _, r := range ordered {
 		pad := strings.Repeat(" ", max(nameWidth-ansi.StringWidth(r.Name)+2, 2))
-		shortPath := shortenPathForCLI(r.Path)
+		shortPath := tui.ShortenHome(r.Path)
 		if r.Valid {
 			okCount++
 			badge := render(th.Success, "✓")
@@ -477,14 +477,10 @@ func isSubpath(base, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func shortenPathForCLI(p string) string {
-	return tui.ShortenHome(p)
-}
-
 func formatShortDirList(dirs []string) string {
 	short := make([]string, 0, len(dirs))
 	for _, d := range dirs {
-		short = append(short, shortenPathForCLI(d))
+		short = append(short, tui.ShortenHome(d))
 	}
 	return strings.Join(short, ", ")
 }

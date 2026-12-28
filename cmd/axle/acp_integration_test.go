@@ -663,7 +663,7 @@ func TestACPIntegration_PersistenceAcrossRestartLoadResumeListDelete(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if listPre, err := host1.ListSessions(ctx, env.workspace); err != nil || len(listPre) != 1 {
+	if listPre, err := host1.ListByCwd(ctx, env.workspace); err != nil || len(listPre) != 1 {
 		t.Fatalf("expected active session in list before first prompt, list=%+v err=%v", listPre, err)
 	}
 	if _, err := host1.Prompt(ctx, sess.SessionID, "remember-secret"); err != nil {
@@ -678,11 +678,11 @@ func TestACPIntegration_PersistenceAcrossRestartLoadResumeListDelete(t *testing.
 	if _, err := host2.Initialize(ctx, acpInitOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	list, err := host2.ListSessions(ctx, env.workspace)
+	list, err := host2.ListByCwd(ctx, env.workspace)
 	if err != nil || len(list) != 1 || list[0].SessionID != sess.SessionID {
 		t.Fatalf("expected persisted session %q, got %+v err=%v", sess.SessionID, list, err)
 	}
-	if other, err := host2.ListSessions(ctx, filepath.Join(env.workspace, "other")); err != nil || len(other) != 0 {
+	if other, err := host2.ListByCwd(ctx, filepath.Join(env.workspace, "other")); err != nil || len(other) != 0 {
 		t.Fatalf("expected strict cwd filter to exclude other workspace, got %+v err=%v", other, err)
 	}
 	if _, err := host2.LoadSession(ctx, "does-not-exist", env.workspace, nil); !isRPCErrorCode(err, -32002) {
@@ -747,10 +747,10 @@ func TestACPIntegration_PersistenceAcrossRestartLoadResumeListDelete(t *testing.
 			t.Fatalf("ResumeSession must not replay history, got %+v", upd)
 		}
 	}
-	if err := host3.DeleteSession(ctx, sess.SessionID); err != nil {
-		t.Fatalf("DeleteSession: %v", err)
+	if err := host3.Delete(ctx, sess.SessionID); err != nil {
+		t.Fatalf("Delete: %v", err)
 	}
-	if afterDel, err := host3.ListSessions(ctx, env.workspace); err != nil || len(afterDel) != 0 {
+	if afterDel, err := host3.ListByCwd(ctx, env.workspace); err != nil || len(afterDel) != 0 {
 		t.Fatalf("expected session deleted, list=%+v err=%v", afterDel, err)
 	}
 	if err := host3.Close(5 * time.Second); err != nil {

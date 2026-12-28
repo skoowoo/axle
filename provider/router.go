@@ -47,7 +47,7 @@ var builtinSpecs = []builtinSpec{
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.DeepSeek },
 		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
-			return NewDeepSeek(DeepSeekConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+			return NewDeepSeek(DeepSeekConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
 	{
@@ -59,7 +59,7 @@ var builtinSpecs = []builtinSpec{
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Anthropic },
 		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
-			return NewAnthropic(AnthropicConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+			return NewAnthropic(AnthropicConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
 	{
@@ -71,7 +71,7 @@ var builtinSpecs = []builtinSpec{
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenAI },
 		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
-			return NewOpenAI(OpenAIConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+			return NewOpenAI(OpenAIConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
 	{
@@ -83,7 +83,7 @@ var builtinSpecs = []builtinSpec{
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Google },
 		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
-			return NewGemini(GeminiConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, Client: client})
+			return NewGemini(GeminiConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
 	{
@@ -95,7 +95,7 @@ var builtinSpecs = []builtinSpec{
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenCodeGo },
 		build: func(ep EndpointConfig, client *http.Client, ua string) runtime.Provider {
-			return NewOpenCodeGo(OpenCodeGoConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, UserAgent: ua, Client: client})
+			return NewOpenCodeGo(OpenCodeGoConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, UserAgent: ua, HTTPClient: client})
 		},
 	},
 	{
@@ -115,7 +115,7 @@ var builtinSpecs = []builtinSpec{
 				APIKey:       ep.APIKey,
 				BaseURL:      ep.BaseURL,
 				DefaultModel: ep.Model,
-				Client:       client,
+				HTTPClient:   client,
 			})
 		},
 	},
@@ -431,7 +431,7 @@ func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 		if len(r.providers) == 0 {
 			return nil, "", &APIError{
 				Provider: provID,
-				Kind:     ErrAuth,
+				Kind:     ErrKindAuth,
 				Message:  "no model provider configured (missing API key or base URL)",
 			}
 		}
@@ -439,7 +439,7 @@ func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 			if s.ID == provID {
 				return nil, "", &APIError{
 					Provider: provID,
-					Kind:     ErrAuth,
+					Kind:     ErrKindAuth,
 					Message:  fmt.Sprintf("provider %q is not configured (missing API key or base URL)", provID),
 				}
 			}

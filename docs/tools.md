@@ -20,9 +20,9 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 ---
 
-## 2. Custom Go Tools (`NewFuncTool` & `NewTypedTool`)
+## 2. Custom Go Tools (`tool.NewFunc` & `tool.NewResultFunc`)
 
-`tool.NewFuncTool` creates a strongly typed `runtime.Tool` returning text with automatic JSON Schema generation and input unmarshaling. Use `tool.NewTypedTool` when you need a full `runtime.ToolResult` (multimodal `Blocks`, file `Locations`, or `Meta`) while keeping the same typed schema and option ergonomics:
+`tool.NewFunc` (aliased as `axle.NewFuncTool`) creates a strongly typed `runtime.Tool` returning text with automatic JSON Schema generation and input unmarshaling. Use `tool.NewResultFunc` (aliased as `axle.NewResultTool`) when you need a full `runtime.ToolResult` (multimodal `Blocks`, file `Locations`, or `Meta`) while keeping the same typed schema and option ergonomics:
 
 ```go
 type WeatherIn struct {
@@ -30,7 +30,7 @@ type WeatherIn struct {
     Unit string `json:"unit,omitempty" jsonschema:"celsius or fahrenheit"`
 }
 
-weatherTool := tool.NewFuncTool(
+weatherTool := tool.NewFunc(
     "get_weather",
     "Get current weather for a city",
     func(ctx context.Context, in WeatherIn) (string, error) {
@@ -39,11 +39,11 @@ weatherTool := tool.NewFuncTool(
         _ = info
         return fmt.Sprintf("%s: 22C, sunny", in.City), nil
     },
-    tool.FuncToolReadOnly(), // Enables concurrency and skips approval in supervised mode (ModeSupervised)
+    tool.WithReadOnly(), // Enables concurrency and skips approval in supervised mode (ModeSupervised)
 )
 
-// Rich tool returning multimodal Blocks + file Locations + destructiveHint annotation:
-deleteNote := tool.NewTypedTool(
+// Rich tool returning multimodal Blocks + file Locations + typed Destructive annotation:
+deleteNote := tool.NewResultFunc(
     "delete_note",
     "Delete a note",
     func(ctx context.Context, in struct{ Path string `json:"path"` }) (runtime.ToolResult, error) {
@@ -52,7 +52,7 @@ deleteNote := tool.NewTypedTool(
             Locations: []runtime.Location{{Path: in.Path, Action: "write"}},
         }, nil
     },
-    tool.FuncToolDestructive(), // Sets Meta["destructiveHint"]=true (prompts in ModeStandard, denied in sub-agents)
+    tool.WithDestructive(), // Sets ToolSpec.Annotations.Destructive=true (prompts in ModeStandard, denied in sub-agents)
 )
 
 ag, _ := runtime.New(
@@ -61,7 +61,7 @@ ag, _ := runtime.New(
 )
 ```
 
-Available options: `tool.FuncToolReadOnly()`, `tool.FuncToolDestructive()`, `tool.FuncToolMeta(map[string]any)`. Implement `runtime.Tool` (`Spec()` + `Execute()`) directly only when you need custom raw JSON schemas.
+Available options: `tool.WithReadOnly()`, `tool.WithDestructive()`, `tool.WithMeta(map[string]any)` (root aliases: `axle.ToolReadOnly()`, `axle.ToolDestructive()`). Implement `runtime.Tool` (`Spec()` + `Execute()`) directly only when you need custom raw JSON schemas.
 
 ---
 
@@ -83,13 +83,13 @@ ag, _ := runtime.New(
 
 ### Step-Dynamic Tools
 
-Implement `runtime.ToolSource` to vary exposed tools per `step` or request `meta`:
+Implement `runtime.ToolSource` to vary exposed tools per step using typed `runtime.ToolSourceState` (`Step`, `SessionID`, `HasSkills`, `HasCompactedHistory`, and caller `Meta`):
 
 ```go
 type StageTools struct{}
 
-func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error) {
-    if step == 1 {
+func (StageTools) Tools(ctx context.Context, state runtime.ToolSourceState) ([]runtime.Tool, error) {
+    if state.Step == 1 {
         return []runtime.Tool{searchTool}, nil
     }
     return []runtime.Tool{searchTool, writeReportTool}, nil

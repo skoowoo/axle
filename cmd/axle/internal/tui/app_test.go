@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,7 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/skoowoo/axle/prompt"
+	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
@@ -142,7 +141,7 @@ func TestBridgeApprovalScopeMemory(t *testing.T) {
 	dangerous, key, label, _, _ := resolveApprovalMeta(runtime.ToolCall{
 		Name:  "bash",
 		Input: []byte(`{"command":"go test ./permission"}`),
-	}, "mutating command")
+	})
 	if dangerous || key != "bash:go test" || label != "go test" {
 		t.Fatalf("unexpected resolveApprovalMeta: dangerous=%v key=%q label=%q", dangerous, key, label)
 	}
@@ -183,8 +182,8 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	th := DefaultTheme()
 	rv := newRunView()
 	rv.Start(nil)
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", nil, th, 80)
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", nil, th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
 
 	live, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
 	if !strings.Contains(live, "Hello! What can I help you with?") {
@@ -354,17 +353,11 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 func TestBridgePolicyHooksAndSessionScopes(t *testing.T) {
 	b := NewBridge()
 	b.BindPolicy(PolicyHooks{
-		ConfigPath: "/tmp/agsh.json",
-		IsReadOnlyTool: func(name string, _ json.RawMessage) bool {
-			return name == "custom_ro"
-		},
+		ConfigPath: "/tmp/policy.json",
 	})
-	if !b.IsReadOnlyTool("custom_ro", nil) {
-		t.Fatal("expected BindPolicy IsReadOnlyTool hook to be consulted")
-	}
 	cfgPath, _, _ := b.PermissionSummary()
-	if cfgPath != "/tmp/agsh.json" {
-		t.Fatalf("ConfigPath = %q, want /tmp/agsh.json", cfgPath)
+	if cfgPath != "/tmp/policy.json" {
+		t.Fatalf("ConfigPath = %q, want /tmp/policy.json", cfgPath)
 	}
 
 	b.allowedSession["bash:go build"] = true
@@ -418,11 +411,11 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 	rv := newRunView()
 	rv.Start(nil)
 
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Checking staged diff first."}, "/repo", nil, th, 100)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Checking staged diff first."}, "/repo", th, 100)
 	flushed := rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
-		ToolCall: &runtime.ToolCall{ID: "t1", Name: "bash", Input: []byte(`{"command":"git status --short"}`)},
-	}, "/repo", nil, th, 100)
+		ToolCall: &runtime.ToolCall{ID: "t1", Name: "bash", Input: []byte(`{"command":"git status --short"}`), ReadOnly: true},
+	}, "/repo", th, 100)
 	if !strings.Contains(flushed, "Checking staged diff first.") {
 		t.Fatalf("expected intermediate narration flushed on tool start, got %q", flushed)
 	}
@@ -431,26 +424,26 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 		Type:       runtime.EventToolEnd,
 		DurationMs: 15,
 		ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "bash", Content: "M a.go"},
-	}, "/repo", nil, th, 100); out != "" {
+	}, "/repo", th, 100); out != "" {
 		t.Fatalf("expected read-only tool buffered, got %q", out)
 	}
 
 	rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
-		ToolCall: &runtime.ToolCall{ID: "t2", Name: "read", Input: []byte(`{"path":"/repo/main.go"}`)},
-	}, "/repo", nil, th, 100)
+		ToolCall: &runtime.ToolCall{ID: "t2", Name: "read", Input: []byte(`{"path":"/repo/main.go"}`), ReadOnly: true},
+	}, "/repo", th, 100)
 	if out := rv.ApplyEvent(runtime.Event{
 		Type:       runtime.EventToolEnd,
 		DurationMs: 10,
 		ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "read", Content: "package main"},
-	}, "/repo", nil, th, 100); out != "" {
+	}, "/repo", th, 100); out != "" {
 		t.Fatalf("expected second read-only tool buffered, got %q", out)
 	}
 
 	summary := rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "t3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
-	}, "/repo", nil, th, 100)
+	}, "/repo", th, 100)
 	if !strings.Contains(summary, "explored 2 items") || !strings.Contains(summary, "25ms") {
 		t.Fatalf("expected grouped read-only summary, got %q", summary)
 	}
@@ -526,22 +519,23 @@ func TestCompactBashLabel(t *testing.T) {
 	}
 }
 
-func TestStructuredAgshMetaAvoidsDisplayReparse(t *testing.T) {
-	// Even if a commit message contains `; rm x` or `$5`, structured metadata from agsh
-	// keeps dangerous=false and preserves the git commit scope without re-parsing display text.
+func TestStructuredApprovalInfoAvoidsDisplayReparse(t *testing.T) {
+	// Even if a commit message contains `; rm x` or `$5`, typed Approval metadata from
+	// permission.NewShellHooks keeps dangerous=false and preserves the git commit scope
+	// without re-parsing display text.
 	dangerous, scopeKey, scopeLabel, allKeys, _ := resolveApprovalMeta(runtime.ToolCall{
 		Name:  "bash",
 		Input: []byte(`{"command":"git commit -m \"fix $5; rm x\""}`),
-		Meta: map[string]any{
-			"agsh_structured": true,
-			"dangerous":       false,
-			"scope_key":       "bash:git commit",
-			"scope_label":     "git commit",
-			"scope_keys":      []string{"bash:git commit"},
+		Approval: &runtime.ApprovalInfo{
+			Dangerous: false,
+			Scopes: []runtime.ApprovalScope{{
+				Key:   "bash:git commit",
+				Label: "git commit",
+			}},
 		},
-	}, "mutating command")
+	})
 	if dangerous || scopeKey != "bash:git commit" || scopeLabel != "git commit" || len(allKeys) != 1 {
-		t.Fatalf("structured meta not honored: dangerous=%v key=%q label=%q keys=%v", dangerous, scopeKey, scopeLabel, allKeys)
+		t.Fatalf("typed ApprovalInfo not honored: dangerous=%v key=%q label=%q keys=%v", dangerous, scopeKey, scopeLabel, allKeys)
 	}
 }
 
@@ -550,7 +544,7 @@ func TestExploringStatusSingularAndNoTrailingSeparator(t *testing.T) {
 	rv := newRunView()
 	rv.Start(nil)
 	rv.statusText = ""
-	rv.ro.count = 1
+	rv.ro.Add("  ✓ read a.go", "read a.go", 10)
 	liveRaw, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
 	live := ansi.Strip(liveRaw)
 	if !strings.Contains(live, "1 read-only op)") || strings.Contains(live, "· )") {
@@ -574,7 +568,7 @@ func TestCancelledAskUserDoesNotDuplicateErrorLine(t *testing.T) {
 	rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "q1", Name: "ask_user", Input: []byte(`{"question":"Proceed?"}`)},
-	}, "/repo", nil, th, 80)
+	}, "/repo", th, 80)
 	out := rv.ApplyEvent(runtime.Event{
 		Type:       runtime.EventToolEnd,
 		DurationMs: 5,
@@ -584,7 +578,7 @@ func TestCancelledAskUserDoesNotDuplicateErrorLine(t *testing.T) {
 			Content:    "User cancelled the question without selecting an option. Stop and wait for further instruction.",
 			IsError:    true,
 		},
-	}, "/repo", nil, th, 80)
+	}, "/repo", th, 80)
 	if out != "" {
 		t.Fatalf("expected cancelled ask_user tool end to suppress duplicate error line, got %q", out)
 	}
@@ -629,7 +623,7 @@ func TestStreamingHeightClampAndCodeBlockWrap(t *testing.T) {
 	for i := 1; i <= 40; i++ {
 		sb.WriteString("line content\n")
 	}
-	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: sb.String()}, "", nil, th, 80)
+	rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: sb.String()}, "", th, 80)
 
 	live, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 18)
 	lines := strings.Split(live, "\n")
@@ -773,7 +767,7 @@ func (emptyStream) Next() (runtime.ModelEvent, error) { return runtime.ModelEven
 func (emptyStream) Close() error                      { return nil }
 
 func TestSlashContextInspectAndDump(t *testing.T) {
-	rec := prompt.NewContextRecorder()
+	rec := observe.NewContextRecorder()
 	wrapped := rec.Interceptor()(func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
 		return emptyStream{}, nil
 	})

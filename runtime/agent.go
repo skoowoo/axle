@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	DefaultContextWindow      = 200_000
 	DefaultMaxSteps           = 64
 	DefaultToolTimeout        = 5 * time.Minute
 	DefaultMaxToolConcurrency = 8
@@ -48,8 +49,8 @@ type RunResult struct {
 	TotalUsage      Usage
 	LastInputTokens int
 	ContextWindow   int
-	StopReason      string
-	PendingAction   *PendingAction // non-nil when StopReason == "suspended"
+	StopReason      StopReason
+	PendingAction   *PendingAction // non-nil when StopReason == StopSuspended
 	Duration        time.Duration
 }
 
@@ -58,15 +59,102 @@ type sessionLock struct {
 	refs int
 }
 
-type Agent struct {
-	mu                 sync.RWMutex
-	sessionLocksMu     sync.Mutex
-	sessionLocks       map[string]*sessionLock
-	activeMu           sync.Mutex
-	activeRuns         map[string]*steerQueue
-	provider           Provider
+type sessionLockTable struct {
+	mu    sync.Mutex
+	locks map[string]*sessionLock
+}
+
+func (t *sessionLockTable) acquire(ctx context.Context, sessionID string) (func(), error) {
+	if sessionID == "" {
+		return func() {}, nil
+	}
+	t.mu.Lock()
+	if t.locks == nil {
+		t.locks = map[string]*sessionLock{}
+	}
+	lk := t.locks[sessionID]
+	if lk == nil {
+		lk = &sessionLock{ch: make(chan struct{}, 1)}
+		t.locks[sessionID] = lk
+	}
+	lk.refs++
+	t.mu.Unlock()
+
+	releaseRef := func() {
+		t.mu.Lock()
+		lk.refs--
+		if lk.refs == 0 && t.locks[sessionID] == lk {
+			delete(t.locks, sessionID)
+		}
+		t.mu.Unlock()
+	}
+
+	select {
+	case lk.ch <- struct{}{}:
+		return func() {
+			<-lk.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+type agentLive struct {
+	mu            sync.RWMutex
+	provider      Provider
+	contextWindow int
+	permission    PermissionPolicy
+}
+
+func (l *agentLive) getProvider() Provider {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.provider
+}
+
+func (l *agentLive) setProvider(p Provider) {
+	if p == nil {
+		return
+	}
+	l.mu.Lock()
+	l.provider = p
+	l.mu.Unlock()
+}
+
+func (l *agentLive) getContextWindow() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.contextWindow
+}
+
+func (l *agentLive) setContextWindow(tokens int) {
+	if tokens > 0 {
+		l.mu.Lock()
+		l.contextWindow = tokens
+		l.mu.Unlock()
+	}
+}
+
+func (l *agentLive) getPermission() PermissionPolicy {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.permission
+}
+
+func (l *agentLive) setPermission(policy PermissionPolicy) {
+	if policy == nil {
+		return
+	}
+	l.mu.Lock()
+	l.permission = policy
+	l.mu.Unlock()
+}
+
+// agentConfig holds fields that are immutable once New completes.
+type agentConfig struct {
 	model              string
-	contextWindow      int
 	reasoning          ReasoningEffort
 	maxTokens          int
 	cwd                string
@@ -84,10 +172,8 @@ type Agent struct {
 	toolSources        []ToolSource
 	toolInterceptors   []ToolInterceptor
 	truncator          OutputTruncator
-	permission         PermissionPolicy
 	approver           Approver
 	stopCondition      StopCondition
-	stopConditions     []StopCondition
 	maxSteps           int
 	maxTotalTokens     int
 	toolTimeout        time.Duration
@@ -100,83 +186,77 @@ type Agent struct {
 	stepReminders      []StepReminder
 }
 
+type Agent struct {
+	agentConfig
+	live   agentLive
+	locks  sessionLockTable
+	active activeRunTable
+}
+
 func New(opts ...Option) (*Agent, error) {
 	e := &Agent{
-		sessionLocks:       map[string]*sessionLock{},
-		contextWindow:      200_000,
-		reasoning:          DefaultReasoning,
-		maxTokens:          8192,
-		maxSteps:           DefaultMaxSteps,
-		toolTimeout:        DefaultToolTimeout,
-		maxToolConcurrency: DefaultMaxToolConcurrency,
-		doomLoopLimit:      DefaultDoomLoopLimit,
+		agentConfig: agentConfig{
+			reasoning:          DefaultReasoning,
+			maxTokens:          8192,
+			maxSteps:           DefaultMaxSteps,
+			toolTimeout:        DefaultToolTimeout,
+			maxToolConcurrency: DefaultMaxToolConcurrency,
+			doomLoopLimit:      DefaultDoomLoopLimit,
+		},
+		live: agentLive{
+			contextWindow: 200_000,
+		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(e)
 		}
 	}
-	if e.provider == nil {
+	if e.live.provider == nil {
 		return nil, errors.New("axle: provider is required")
 	}
 	e.fillDefaults()
 	return e, nil
 }
 
-func (e *Agent) ContextWindow() int {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.contextWindow
+func (a *Agent) ContextWindow() int {
+	return a.live.getContextWindow()
 }
 
 // SetProvider atomically replaces the Agent's backing model Provider for future model calls.
-func (e *Agent) SetProvider(p Provider) {
-	if p == nil {
-		return
-	}
-	e.mu.Lock()
-	e.provider = p
-	e.mu.Unlock()
+func (a *Agent) SetProvider(p Provider) {
+	a.live.setProvider(p)
 }
 
-func (e *Agent) SetContextWindow(tokens int) {
-	if tokens > 0 {
-		e.mu.Lock()
-		e.contextWindow = tokens
-		e.mu.Unlock()
-	}
+func (a *Agent) SetContextWindow(tokens int) {
+	a.live.setContextWindow(tokens)
 }
 
-func (e *Agent) SetPermissionPolicy(policy PermissionPolicy) {
-	if policy == nil {
-		return
-	}
-	e.mu.Lock()
-	e.permission = policy
-	e.mu.Unlock()
+func (a *Agent) SetPermissionPolicy(policy PermissionPolicy) {
+	a.live.setPermission(policy)
 }
 
-func (e *Agent) LoadSession(ctx context.Context, sessionID string) ([]Record, error) {
-	return e.sessions.Load(ctx, sessionID)
+func (a *Agent) History(ctx context.Context, sessionID string) ([]Record, error) {
+	return a.sessions.Load(ctx, sessionID)
 }
 
 // Fork branches a new independent linear session from sourceSessionID at atRecordID
 // (or the latest record when atRecordID is empty).
-func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error) {
+func (a *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error) {
 	if strings.TrimSpace(sourceSessionID) == "" {
 		return "", errors.New("axle: source session id is required")
 	}
-	unlock, err := e.lockSession(ctx, sourceSessionID)
+	unlock, err := a.lockSession(ctx, sourceSessionID)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 
-	if forker, ok := e.sessions.(SessionForker); ok {
+	if forker, ok := a.sessions.(SessionForker); ok {
 		return forker.Fork(ctx, sourceSessionID, atRecordID, newSessionID)
 	}
 
-	srcRecs, err := e.sessions.Load(ctx, sourceSessionID)
+	srcRecs, err := a.sessions.Load(ctx, sourceSessionID)
 	if err != nil {
 		return "", err
 	}
@@ -184,7 +264,7 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 		return "", fmt.Errorf("axle: session %q not found", sourceSessionID)
 	}
 	if target := strings.TrimSpace(newSessionID); target != "" {
-		if existing, lerr := e.sessions.Load(ctx, target); lerr == nil && len(existing) > 0 {
+		if existing, lerr := a.sessions.Load(ctx, target); lerr == nil && len(existing) > 0 {
 			return "", fmt.Errorf("axle: target session %q already exists", target)
 		}
 	}
@@ -201,12 +281,12 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 		actualAt = srcRecs[len(srcRecs)-1].ID
 	}
 
-	newID, err := e.sessions.OpenOrCreate(ctx, newSessionID, SessionMeta{Cwd: e.cwd, Model: e.model})
+	newID, err := a.sessions.OpenOrCreate(ctx, newSessionID, SessionMeta{Cwd: a.cwd, Model: a.model})
 	if err != nil {
 		return "", err
 	}
-	newRecs, _ := e.sessions.Load(ctx, newID)
-	newRecs, err = appendRecord(ctx, e.sessions, newID, newRecs, Record{
+	newRecs, _ := a.sessions.Load(ctx, newID)
+	newRecs, err = appendRecord(ctx, a.sessions, newID, newRecs, Record{
 		ID:         uuid.NewString(),
 		Kind:       RecordMeta,
 		ForkedFrom: &ForkOrigin{SessionID: sourceSessionID, RecordID: actualAt},
@@ -221,7 +301,7 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 		}
 		cp := r
 		cp.Seq = 0
-		newRecs, err = appendRecord(ctx, e.sessions, newID, newRecs, cp)
+		newRecs, err = appendRecord(ctx, a.sessions, newID, newRecs, cp)
 		if err != nil {
 			return "", err
 		}
@@ -229,95 +309,73 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	return newID, nil
 }
 
-func (e *Agent) fillDefaults() {
-	if e.promptComposer == nil {
-		e.promptComposer = PromptComposerFunc(DefaultPromptComposer)
+func (a *Agent) fillDefaults() {
+	if a.promptComposer == nil {
+		a.promptComposer = PromptComposerFunc(MinimalPromptComposer)
 	}
-	if e.historyView == nil {
-		e.historyView = HistoryViewFunc(DefaultHistoryView)
+	if a.historyView == nil {
+		a.historyView = HistoryViewFunc(DefaultHistoryView)
 	}
-	if e.tokenEstimator == nil {
-		e.tokenEstimator = TokenEstimatorFunc(DefaultTokenEstimator)
+	if a.tokenEstimator == nil {
+		a.tokenEstimator = TokenEstimatorFunc(DefaultTokenEstimator)
 	}
-	if e.truncator == nil {
-		e.truncator = OutputTruncatorFunc(DefaultOutputTruncator)
+	if a.truncator == nil {
+		a.truncator = OutputTruncatorFunc(DefaultOutputTruncator)
 	}
-	if e.retry == nil {
-		e.retry = RetryPolicyFunc(DefaultRetryPolicy)
+	if a.retry == nil {
+		a.retry = RetryPolicyFunc(DefaultRetryPolicy)
 	}
-	if e.permission == nil {
-		e.permission = PermissionPolicyFunc(DefaultPermissionPolicy)
+	if a.live.permission == nil {
+		a.live.permission = PermissionPolicyFunc(DefaultPermissionPolicy)
 	}
-	if e.approver == nil {
-		e.approver = ApproverFunc(func(_ context.Context, _ ToolCall, _ string) (bool, error) {
+	if a.approver == nil {
+		a.approver = ApproverFunc(func(_ context.Context, _ ToolCall, _ string) (bool, error) {
 			return false, nil
 		})
 	}
 	var conds []StopCondition
-	if e.maxSteps > 0 {
-		conds = append(conds, MaxSteps(e.maxSteps))
+	if a.maxSteps > 0 {
+		conds = append(conds, MaxSteps(a.maxSteps))
 	}
-	if e.maxTotalTokens > 0 {
-		conds = append(conds, MaxTotalTokens(e.maxTotalTokens))
+	if a.maxTotalTokens > 0 {
+		conds = append(conds, MaxTotalTokens(a.maxTotalTokens))
 	}
-	conds = append(conds, e.stopConditions...)
+	if a.stopCondition != nil {
+		conds = append(conds, a.stopCondition)
+	}
 	if len(conds) == 0 {
-		e.stopCondition = StopConditionFunc(func(context.Context, StopState) (bool, string) { return false, "" })
+		a.stopCondition = StopConditionFunc(func(context.Context, StopState) (bool, StopReason) { return false, "" })
 	} else {
-		e.stopCondition = ComposeStopConditions(conds...)
+		a.stopCondition = ComposeStopConditions(conds...)
 	}
-	if e.sessions == nil {
-		e.sessions = NewMemorySessionStore()
+	if a.sessions == nil {
+		a.sessions = newMemorySessionStore()
 	}
 }
 
-func (e *Agent) lockSession(ctx context.Context, sessionID string) (func(), error) {
-	if sessionID == "" {
-		return func() {}, nil
-	}
-	e.sessionLocksMu.Lock()
-	lk := e.sessionLocks[sessionID]
-	if lk == nil {
-		lk = &sessionLock{ch: make(chan struct{}, 1)}
-		e.sessionLocks[sessionID] = lk
-	}
-	lk.refs++
-	e.sessionLocksMu.Unlock()
-
-	releaseRef := func() {
-		e.sessionLocksMu.Lock()
-		lk.refs--
-		if lk.refs == 0 && e.sessionLocks[sessionID] == lk {
-			delete(e.sessionLocks, sessionID)
-		}
-		e.sessionLocksMu.Unlock()
-	}
-
-	select {
-	case lk.ch <- struct{}{}:
-		return func() {
-			<-lk.ch
-			releaseRef()
-		}, nil
-	case <-ctx.Done():
-		releaseRef()
-		return nil, ctx.Err()
-	}
+func (a *Agent) lockSession(ctx context.Context, sessionID string) (func(), error) {
+	return a.locks.acquire(ctx, sessionID)
 }
 
 // resolveTools collects static and dynamic tools, deduplicating by name so later
 // registrations cleanly override earlier ones (e.g. overriding a built-in tool).
-func (e *Agent) resolveTools(ctx context.Context, step int, sessionID string, hasSkills, hasCompacted bool, meta map[string]any) ([]Tool, error) {
-	stepMeta := make(map[string]any, len(meta)+3)
-	maps.Copy(stepMeta, meta)
-	stepMeta[MetaKeySessionID] = sessionID
-	stepMeta[MetaKeyHasSkills] = hasSkills
-	stepMeta[MetaKeyHasCompactedHistory] = hasCompacted
-
+func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, hasSkills, hasCompacted bool, meta map[string]any) ([]Tool, error) {
 	var raw []Tool
-	raw = append(raw, e.staticTools...)
-	for _, ts := range e.toolSources {
-		tools, err := ts.Tools(ctx, step, stepMeta)
+	raw = append(raw, a.staticTools...)
+	for _, ts := range a.toolSources {
+		var metaCopy map[string]any
+		if len(meta) > 0 {
+			metaCopy = make(map[string]any, len(meta))
+			maps.Copy(metaCopy, meta)
+		}
+		state := ToolSourceState{
+			Step:                step,
+			SessionID:           sessionID,
+			HasSkills:           hasSkills,
+			HasCompactedHistory: hasCompacted,
+			Meta:                metaCopy,
+		}
+		tools, err := ts.Tools(ctx, state)
 		if err != nil {
 			return nil, err
 		}
@@ -346,17 +404,17 @@ func (e *Agent) resolveTools(ctx context.Context, step int, sessionID string, ha
 }
 
 // Skills returns the deduplicated list of Agent Skills currently visible to this Agent.
-func (e *Agent) Skills(ctx context.Context) []SkillMeta {
-	return e.collectSkills(ctx)
+func (a *Agent) Skills(ctx context.Context) []SkillMeta {
+	return a.collectSkills(ctx)
 }
 
 // SkillResources returns relative companion resource paths for the named skill, if available.
-func (e *Agent) SkillResources(ctx context.Context, name string) []string {
+func (a *Agent) SkillResources(ctx context.Context, name string) []string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil
 	}
-	for _, src := range e.skillSources {
+	for _, src := range a.skillSources {
 		rl, ok := src.(SkillResourceLister)
 		if !ok {
 			continue
@@ -373,10 +431,10 @@ func (e *Agent) SkillResources(ctx context.Context, name string) []string {
 	return nil
 }
 
-func (e *Agent) collectSkills(ctx context.Context) []SkillMeta {
+func (a *Agent) collectSkills(ctx context.Context) []SkillMeta {
 	seen := map[string]struct{}{}
 	var out []SkillMeta
-	for _, src := range e.skillSources {
+	for _, src := range a.skillSources {
 		list, err := src.List(ctx)
 		if err != nil {
 			continue
@@ -492,7 +550,7 @@ func IsApprovedCall(ctx context.Context) bool {
 	return v
 }
 
-func (e *Agent) emit(ctx context.Context, ev Event) {
+func (a *Agent) emit(ctx context.Context, ev Event) {
 	rc := runContextFrom(ctx)
 	if ev.RunID == "" && rc != nil {
 		ev.RunID = rc.runID
@@ -508,7 +566,7 @@ func (e *Agent) emit(ctx context.Context, ev Event) {
 		// without blocking other concurrent sessions on the same Agent.
 		rc.emitMu.Lock()
 	}
-	for _, s := range e.sinks {
+	for _, s := range a.sinks {
 		if s != nil {
 			s.Emit(ev)
 		}

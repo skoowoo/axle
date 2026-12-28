@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/term"
 )
 
@@ -51,9 +53,9 @@ const (
 	ErrKindTruncated        runtime.ErrorKind = "truncated"
 )
 
-// CLIError carries structured error metadata so text, json, and stream-json modes
+// Error carries structured error metadata so text, json, and stream-json modes
 // report consistent categories, hints, retryability, and exit codes without duplication.
-type CLIError struct {
+type Error struct {
 	Kind        runtime.ErrorKind
 	Message     string
 	Hint        string
@@ -63,7 +65,7 @@ type CLIError struct {
 	Cause       error
 }
 
-func (e *CLIError) Error() string {
+func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
@@ -82,11 +84,11 @@ func (e *CLIError) Error() string {
 	return "unknown error"
 }
 
-func (e *CLIError) Unwrap() error { return e.Cause }
+func (e *Error) Unwrap() error { return e.Cause }
 
 // ErrorKind implements runtime.ClassifiedError so CLI errors returned from
 // hooks like Approver flow through runtime.Agent with structured classification.
-func (e *CLIError) ErrorKind() runtime.ErrorKind {
+func (e *Error) ErrorKind() runtime.ErrorKind {
 	if e.Kind != "" {
 		return e.Kind
 	}
@@ -94,7 +96,7 @@ func (e *CLIError) ErrorKind() runtime.ErrorKind {
 }
 
 // Retryable implements runtime.ClassifiedError.
-func (e *CLIError) Retryable() bool { return e.IsRetryable }
+func (e *Error) Retryable() bool { return e.IsRetryable }
 
 // JSONErrorDetail is the structured error object emitted in --format json mode.
 type JSONErrorDetail struct {
@@ -111,7 +113,7 @@ type JSONErrorEnvelope struct {
 	Error JSONErrorDetail `json:"error"`
 }
 
-func (e *CLIError) Detail() *JSONErrorDetail {
+func (e *Error) Detail() *JSONErrorDetail {
 	if e == nil {
 		return nil
 	}
@@ -132,8 +134,8 @@ func (e *CLIError) Detail() *JSONErrorDetail {
 	}
 }
 
-func usageError(msg, hint string) *CLIError {
-	return &CLIError{
+func usageError(msg, hint string) *Error {
+	return &Error{
 		Kind:     ErrKindInvalidInput,
 		Message:  strings.TrimSpace(msg),
 		Hint:     strings.TrimSpace(hint),
@@ -141,12 +143,12 @@ func usageError(msg, hint string) *CLIError {
 	}
 }
 
-func configError(msg, hint string, cause error) *CLIError {
+func configError(msg, hint string, cause error) *Error {
 	m := strings.TrimSpace(msg)
 	if m == "" && cause != nil {
 		m = cause.Error()
 	}
-	return &CLIError{
+	return &Error{
 		Kind:     ErrKindConfig,
 		Message:  m,
 		Hint:     strings.TrimSpace(hint),
@@ -155,8 +157,8 @@ func configError(msg, hint string, cause error) *CLIError {
 	}
 }
 
-func authError(msg, hint string) *CLIError {
-	return &CLIError{
+func authError(msg, hint string) *Error {
+	return &Error{
 		Kind:     runtime.ErrKindAuth,
 		Message:  strings.TrimSpace(msg),
 		Hint:     strings.TrimSpace(hint),
@@ -164,12 +166,12 @@ func authError(msg, hint string) *CLIError {
 	}
 }
 
-func sessionError(msg string, cause error) *CLIError {
+func sessionError(msg string, cause error) *Error {
 	m := strings.TrimSpace(msg)
 	if m == "" && cause != nil {
 		m = cause.Error()
 	}
-	return &CLIError{
+	return &Error{
 		Kind:     ErrKindSession,
 		Message:  m,
 		ExitCode: ExitUsage,
@@ -177,8 +179,8 @@ func sessionError(msg string, cause error) *CLIError {
 	}
 }
 
-func permissionError(msg, hint string) *CLIError {
-	return &CLIError{
+func permissionError(msg, hint string) *Error {
+	return &Error{
 		Kind:     ErrKindPermission,
 		Message:  strings.TrimSpace(msg),
 		Hint:     strings.TrimSpace(hint),
@@ -186,12 +188,12 @@ func permissionError(msg, hint string) *CLIError {
 	}
 }
 
-func schemaError(msg string, cause error) *CLIError {
+func schemaError(msg string, cause error) *Error {
 	m := strings.TrimSpace(msg)
 	if m == "" && cause != nil {
 		m = cause.Error()
 	}
-	return &CLIError{
+	return &Error{
 		Kind:     ErrKindSchemaValidation,
 		Message:  m,
 		ExitCode: ExitRuntime,
@@ -199,11 +201,11 @@ func schemaError(msg string, cause error) *CLIError {
 	}
 }
 
-func reportedError(exitCode int, cause error) *CLIError {
+func reportedError(exitCode int, cause error) *Error {
 	if exitCode == 0 {
 		exitCode = ExitRuntime
 	}
-	var ce *CLIError
+	var ce *Error
 	if errors.As(cause, &ce) {
 		cp := *ce
 		cp.Reported = true
@@ -214,7 +216,7 @@ func reportedError(exitCode int, cause error) *CLIError {
 	if cause != nil {
 		msg = cause.Error()
 	}
-	return &CLIError{
+	return &Error{
 		Kind:     runtime.ErrKindUnknown,
 		Message:  msg,
 		ExitCode: exitCode,
@@ -223,11 +225,11 @@ func reportedError(exitCode int, cause error) *CLIError {
 	}
 }
 
-func classifyCLIError(err error) *CLIError {
+func classifyError(err error) *Error {
 	if err == nil {
 		return nil
 	}
-	var ce *CLIError
+	var ce *Error
 	if errors.As(err, &ce) {
 		cp := *ce
 		if cp.Kind == "" {
@@ -242,7 +244,7 @@ func classifyCLIError(err error) *CLIError {
 		return &cp
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &CLIError{
+		return &Error{
 			Kind:        ErrKindTimeout,
 			Message:     err.Error(),
 			IsRetryable: true,
@@ -251,7 +253,7 @@ func classifyCLIError(err error) *CLIError {
 		}
 	}
 	if errors.Is(err, context.Canceled) {
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindCancelled,
 			Message:  "run cancelled",
 			ExitCode: ExitInterrupted,
@@ -261,7 +263,7 @@ func classifyCLIError(err error) *CLIError {
 	if errors.Is(err, session.ErrSessionNotFound) ||
 		errors.Is(err, session.ErrAmbiguousSessionID) ||
 		errors.Is(err, session.ErrInvalidSessionID) {
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindSession,
 			Message:  err.Error(),
 			ExitCode: ExitUsage,
@@ -269,7 +271,7 @@ func classifyCLIError(err error) *CLIError {
 		}
 	}
 	if errors.Is(err, runtime.ErrSessionSuspended) {
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindSession,
 			Message:  err.Error(),
 			ExitCode: ExitRuntime,
@@ -280,7 +282,7 @@ func classifyCLIError(err error) *CLIError {
 	if kind == "" {
 		kind = runtime.ErrKindUnknown
 	}
-	return &CLIError{
+	return &Error{
 		Kind:        kind,
 		Message:     err.Error(),
 		IsRetryable: retryable,
@@ -339,36 +341,54 @@ func resolveSubcommandFormat(cmd *cobra.Command, format string, asJSON bool) (Ou
 	return parseOutputFormat(format, false)
 }
 
-var managementSubcommands = map[string]bool{
-	"models":   true,
-	"sessions": true,
-	"session":  true,
-	"skills":   true,
-	"skill":    true,
-	"mcp":      true,
-	"config":   true,
-	"acp":      true,
-}
+var (
+	cliMetaOnce           sync.Once
+	managementSubcommands map[string]bool
+	valueTakingFlags      map[string]bool
+)
 
-var valueTakingFlags = map[string]bool{
-	"-p": true, "--prompt": true,
-	"-m": true, "--model": true,
-	"--reasoning": true, "--cwd": true,
-	"--session-id": true, "--fork": true,
-	"--permission-mode": true, "--shell-config": true,
-	"--add-dir": true, "--skills-dir": true,
-	"-i": true, "--image": true,
-	"--mcp-config": true, "--system-prompt": true, "--system-prompt-file": true,
-	"--output-schema": true, "--max-steps": true, "--max-total-tokens": true,
-	"--timeout": true, "--dump-context": true,
-	"--url": true, "--type": true, "--header": true, "--env": true,
-	"--allow-tool": true, "--deny-tool": true, "--at": true,
-	"-n": true, "--limit": true,
+func initCLIFlagMeta() {
+	cliMetaOnce.Do(func() {
+		managementSubcommands = make(map[string]bool)
+		valueTakingFlags = make(map[string]bool)
+
+		root := NewRootCmd()
+		var walk func(cmd *cobra.Command, isRoot bool)
+		walk = func(cmd *cobra.Command, isRoot bool) {
+			if !isRoot {
+				managementSubcommands[cmd.Name()] = true
+				for _, alias := range cmd.Aliases {
+					managementSubcommands[alias] = true
+				}
+			}
+			recordFlags := func(fs *pflag.FlagSet) {
+				if fs == nil {
+					return
+				}
+				fs.VisitAll(func(f *pflag.Flag) {
+					if f.NoOptDefVal != "" {
+						return
+					}
+					valueTakingFlags["--"+f.Name] = true
+					if f.Shorthand != "" {
+						valueTakingFlags["-"+f.Shorthand] = true
+					}
+				})
+			}
+			recordFlags(cmd.Flags())
+			recordFlags(cmd.PersistentFlags())
+			for _, sub := range cmd.Commands() {
+				walk(sub, false)
+			}
+		}
+		walk(root, true)
+	})
 }
 
 // detectFormatFromArgs inspects raw CLI arguments before Cobra parsing so
 // flag/usage errors can still be reported in the caller's requested format.
 func detectFormatFromArgs(args []string) OutputFormat {
+	initCLIFlagMeta()
 	isSubcmd := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -394,14 +414,7 @@ func detectFormatFromArgs(args []string) OutputFormat {
 		if a == "--" {
 			break
 		}
-		if valueTakingFlags[a] {
-			i++
-			continue
-		}
-		switch {
-		case a == "--json" || a == "--json=true":
-			detected = FormatJSON
-		case a == "--format" && i+1 < len(args):
+		if a == "--format" && i+1 < len(args) {
 			v := strings.ToLower(strings.TrimSpace(args[i+1]))
 			switch v {
 			case string(FormatJSON):
@@ -416,7 +429,9 @@ func detectFormatFromArgs(args []string) OutputFormat {
 				detected = FormatText
 			}
 			i++
-		case strings.HasPrefix(a, "--format="):
+			continue
+		}
+		if strings.HasPrefix(a, "--format=") {
 			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--format=")))
 			switch v {
 			case string(FormatJSON):
@@ -430,6 +445,14 @@ func detectFormatFromArgs(args []string) OutputFormat {
 			case string(FormatText):
 				detected = FormatText
 			}
+			continue
+		}
+		if valueTakingFlags[a] {
+			i++
+			continue
+		}
+		if a == "--json" || a == "--json=true" {
+			detected = FormatJSON
 		}
 	}
 	if detected == "" {
@@ -455,7 +478,7 @@ func writeNDJSONEvent(w io.Writer, ev runtime.Event) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
-func writeCLIError(stdout, stderr io.Writer, format OutputFormat, ce *CLIError, styledStderr bool) {
+func writeError(stdout, stderr io.Writer, format OutputFormat, ce *Error, styledStderr bool) {
 	if ce == nil || ce.Reported {
 		return
 	}
@@ -522,10 +545,10 @@ func executeWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, 
 		return ExitOK
 	}
 
-	ce := classifyCLIError(err)
+	ce := classifyError(err)
 	// Flag parsing or arg validation errors from Cobra happen before RunE and
-	// are not wrapped in CLIError yet; normalize them to invalid_input / ExitUsage.
-	var alreadyCLI *CLIError
+	// are not wrapped in Error yet; normalize them to invalid_input / ExitUsage.
+	var alreadyCLI *Error
 	if !errors.As(err, &alreadyCLI) && isCobraUsageError(err) {
 		ce.Kind = ErrKindInvalidInput
 		ce.ExitCode = ExitUsage
@@ -533,7 +556,7 @@ func executeWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, 
 
 	if !ce.Reported {
 		format := detectFormatFromArgs(args)
-		writeCLIError(stdout, stderr, format, ce, shouldStyleWriter(stderr))
+		writeError(stdout, stderr, format, ce, shouldStyleWriter(stderr))
 	}
 	return ce.ExitCode
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
+	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/provider"
 	"github.com/spf13/cobra"
 )
@@ -80,7 +82,7 @@ type configShowView struct {
 	ConfigFileExists bool                 `json:"configFileExists"`
 	DataDir          string               `json:"dataDir"`
 	DefaultModel     string               `json:"defaultModel"`
-	ShellPolicy      string               `json:"shellPolicy,omitempty"`
+	Policy           string               `json:"policy,omitempty"`
 	Providers        []configProviderView `json:"providers"`
 	MCPServers       []configMCPView      `json:"mcpServers,omitempty"`
 	Warning          string               `json:"warning,omitempty"`
@@ -119,10 +121,10 @@ func runConfigShow(stdout, stderr io.Writer, outFormat OutputFormat) error {
 
 	var policyDesc string
 	wd, _ := os.Getwd()
-	if _, modeLabel, loadedShellPath, serr := resolveShellConfig("", wd); serr == nil {
+	if _, modeLabel, loadedShellPath, serr := host.ResolvePolicyFile("", wd); serr == nil {
 		policyDesc = modeLabel + " (built-in default)"
 		if loadedShellPath != "" {
-			policyDesc = fmt.Sprintf("%s (%s)", modeLabel, shortenPathForCLI(loadedShellPath))
+			policyDesc = fmt.Sprintf("%s (%s)", modeLabel, tui.ShortenHome(loadedShellPath))
 		}
 	}
 
@@ -173,7 +175,7 @@ func runConfigShow(stdout, stderr io.Writer, outFormat OutputFormat) error {
 			ConfigFileExists: fileExists,
 			DataDir:          cfg.DataDir,
 			DefaultModel:     cfg.DefaultModel,
-			ShellPolicy:      policyDesc,
+			Policy:           policyDesc,
 			Providers:        providers,
 			MCPServers:       mcpViews,
 		}

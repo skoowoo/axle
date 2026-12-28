@@ -19,24 +19,24 @@ import (
 
 	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/output"
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 // Result is the structured outcome of one Shell.Run invocation.
 type Result struct {
-	RunID          string              `json:"run_id"`
-	ExitCode       int                 `json:"exit_code"`
-	Cwd            string              `json:"cwd"`
-	DurationMs     int64               `json:"duration_ms"`
-	TimedOut       bool                `json:"timed_out,omitempty"`
-	Denied         bool                `json:"denied,omitempty"`
-	DenyReason     string              `json:"deny_reason,omitempty"`
-	BackgroundJobs []BackgroundJobInfo `json:"background_jobs,omitempty"`
-	Stdout         output.Snapshot     `json:"stdout"`
-	Stderr         output.Snapshot     `json:"stderr"`
-	Err            error               `json:"-"`
+	RunID          string          `json:"run_id"`
+	ExitCode       int             `json:"exit_code"`
+	Cwd            string          `json:"cwd"`
+	DurationMs     int64           `json:"duration_ms"`
+	TimedOut       bool            `json:"timed_out,omitempty"`
+	Denied         bool            `json:"denied,omitempty"`
+	DenyReason     string          `json:"deny_reason,omitempty"`
+	BackgroundJobs []BackgroundJob `json:"background_jobs,omitempty"`
+	Stdout         output.Snapshot `json:"stdout"`
+	Stderr         output.Snapshot `json:"stderr"`
+	Err            error           `json:"-"`
 }
 
 // swapWriter isolates an ephemeral Runner's stdout/stderr so unredirected
@@ -76,8 +76,7 @@ type Shell struct {
 	baseEnv   []string
 	runSeq    atomic.Uint64
 
-	stdin   io.Reader
-	stdinPr *os.File
+	stdin io.Reader
 
 	lifeMu   sync.RWMutex // RLock held by in-flight Runs; Lock held by Close/Reset
 	closed   bool
@@ -87,8 +86,8 @@ type Shell struct {
 	jobs     *bgRegistry
 	auditMu  sync.Mutex
 
-	pathGuard         *policy.PathGuard
-	classifier        *policy.Classifier
+	pathGuard         *guard.PathGuard
+	classifier        *guard.Classifier
 	allowWrite        atomic.Bool
 	manageTempWrite   bool
 	beforeRun         func(ctx context.Context, script, cwd string) (context.Context, error)
@@ -132,7 +131,7 @@ func New(cfg Config) (*Shell, error) {
 	manageTempWrite := false
 	if pg == nil {
 		manageTempWrite = !cfg.Sandbox.DenyTempWrite
-		pg = policy.NewPathGuard(policy.PathGuardConfig{
+		pg = guard.NewPathGuard(guard.PathGuardConfig{
 			Root:           absDir,
 			AllowTempWrite: !cfg.ReadOnly && !cfg.Sandbox.DenyTempWrite,
 		})
@@ -142,7 +141,7 @@ func New(cfg Config) (*Shell, error) {
 
 	cls := cfg.Classifier
 	if cls == nil {
-		cls = policy.DefaultClassifier()
+		cls = guard.DefaultClassifier()
 	}
 
 	sb := cfg.Sandbox.Backend
@@ -165,37 +164,13 @@ func New(cfg Config) (*Shell, error) {
 		aud = audit.NopSink{}
 	}
 
-	// When Stdin is nil, interp uses nil (os.DevNull) with zero pipe overhead.
-	// When Stdin is a non-file io.Reader, bridge it once into an *os.File pipe.
-	var (
-		stdin   io.Reader
-		stdinPr *os.File
-	)
-	switch r := cfg.Stdin.(type) {
-	case nil:
-	case *os.File:
-		stdin = r
-	default:
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, fmt.Errorf("agsh: init stdin pipe: %w", err)
-		}
-		go func() {
-			_, _ = io.Copy(pw, r)
-			_ = pw.Close()
-		}()
-		stdin = pr
-		stdinPr = pr
-	}
-
 	jobsCtx, stopJobs := context.WithCancel(context.Background())
 
 	s := &Shell{
 		sessionID:         cfg.SessionID,
 		dir:               absDir,
 		baseEnv:           buildEnviron(cfg.Env, baseFilter),
-		stdin:             stdin,
-		stdinPr:           stdinPr,
+		stdin:             cfg.Stdin,
 		jobsCtx:           jobsCtx,
 		stopJobs:          stopJobs,
 		jobs:              newBgRegistry(),
@@ -230,16 +205,16 @@ func (s *Shell) IsReadOnlyScript(script string) bool {
 	if strings.TrimSpace(script) == "" {
 		return false
 	}
-	file, err := policy.ParseScript(script)
+	file, err := guard.ParseScript(script)
 	if err != nil {
 		return false
 	}
-	return policy.IsReadOnlyFile(s.classifier, file)
+	return guard.IsReadOnlyFile(s.classifier, file)
 }
 
 // Inspect statically analyzes script without executing anything.
-func (s *Shell) Inspect(script string) policy.Inspection {
-	return policy.Inspect(s.classifier, script)
+func (s *Shell) Inspect(script string) guard.Inspection {
+	return guard.Inspect(s.classifier, script)
 }
 
 // Run parses and executes script in a fresh stateless interpreter anchored at
@@ -254,7 +229,7 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		Cwd:   s.dir,
 	}
 
-	file, parseErr := policy.ParseScript(script)
+	file, parseErr := guard.ParseScript(script)
 	if parseErr != nil {
 		res.ExitCode = 2
 		res.DurationMs = time.Since(start).Milliseconds()
@@ -445,7 +420,7 @@ func (s *Shell) Dir() string {
 }
 
 // PathGuard returns the Shell's active filesystem PathGuard.
-func (s *Shell) PathGuard() *policy.PathGuard {
+func (s *Shell) PathGuard() *guard.PathGuard {
 	return s.pathGuard
 }
 
@@ -471,14 +446,14 @@ func (s *Shell) SetNetworkMode(mode sandbox.NetworkMode) {
 
 // BackgroundJobs returns a snapshot of all currently tracked background OS jobs
 // (both running and not-yet-reported exited jobs).
-func (s *Shell) BackgroundJobs() []BackgroundJobInfo {
+func (s *Shell) BackgroundJobs() []BackgroundJob {
 	vis := s.jobs.listVisible()
 	if len(vis) == 0 {
 		return nil
 	}
-	out := make([]BackgroundJobInfo, 0, len(vis))
+	out := make([]BackgroundJob, 0, len(vis))
 	for _, j := range vis {
-		out = append(out, BackgroundJobInfo{
+		out = append(out, BackgroundJob{
 			Job:     j.num,
 			PID:     j.pid,
 			Command: j.command,
@@ -540,19 +515,11 @@ func (s *Shell) Close() error {
 	}
 	s.bgWG.Wait()
 
-	s.lifeMu.Lock()
-	stdinPr := s.stdinPr
-	s.stdinPr = nil
-	s.lifeMu.Unlock()
-
 	s.auditMu.Lock()
 	aud := s.audit
 	s.audit = nil
 	s.auditMu.Unlock()
 
-	if stdinPr != nil {
-		_ = stdinPr.Close()
-	}
 	if aud != nil {
 		return aud.Close()
 	}

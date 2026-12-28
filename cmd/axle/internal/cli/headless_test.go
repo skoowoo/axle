@@ -13,18 +13,19 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/runtime"
 )
 
-func TestResolveShellConfigPrecedence(t *testing.T) {
+func TestResolvePolicyFilePrecedence(t *testing.T) {
 	ws := t.TempDir()
 	homeDir := t.TempDir()
-	homeCfg := filepath.Join(homeDir, "agsh.json")
-	projCfg := filepath.Join(ws, ".axle", "agsh.json")
+	homeCfg := filepath.Join(homeDir, "policy.json")
+	projCfg := filepath.Join(ws, ".axle", "policy.json")
 	explicitCfg := filepath.Join(t.TempDir(), "custom.json")
 
 	// 1. Neither project nor home exists -> built-in standard preset.
-	fc, label, loaded, err := resolveShellConfigWithHome("", ws, homeCfg)
+	fc, label, loaded, err := host.ResolvePolicyFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Command.Default != "allow" || fc.Path.DefaultWrite != "allow" || label != "standard" || loaded != "" || !fc.Command.DenyCatastrophicRM || len(fc.Command.AskCategories) == 0 || len(fc.Command.Deny) == 0 {
 		t.Fatalf("expected built-in standard default, got cmdDef=%q writeDef=%q label=%q loaded=%q denyCatRM=%v askCats=%v deny=%d err=%v", fc.Command.Default, fc.Path.DefaultWrite, label, loaded, fc.Command.DenyCatastrophicRM, fc.Command.AskCategories, len(fc.Command.Deny), err)
 	}
@@ -34,56 +35,56 @@ func TestResolveShellConfigPrecedence(t *testing.T) {
 	if err := os.WriteFile(bareAllowCfg, []byte(`{"command":{"default":"allow"},"path":{"default_write":"allow"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, bareLabel, _, err := resolveShellConfigWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "custom" {
+	if _, bareLabel, _, err := host.ResolvePolicyFileWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "custom" {
 		t.Fatalf("expected custom label, got %q err=%v", bareLabel, err)
 	}
 
-	// 2. Home ~/.config/axle/agsh.json exists, cwd has no .axle/agsh.json -> loads home.
+	// 2. Home ~/.config/axle/policy.json exists, cwd has no .axle/policy.json -> loads home.
 	if err := os.WriteFile(homeCfg, []byte(`{"command":{"default":"deny","allow":["go test"]},"path":{"default_write":"ask"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg)
+	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Command.Default != "deny" || label != "custom" || loaded != homeCfg {
-		t.Fatalf("expected home agsh.json, got cmdDef=%q label=%q loaded=%q err=%v", fc.Command.Default, label, loaded, err)
+		t.Fatalf("expected home policy.json, got cmdDef=%q label=%q loaded=%q err=%v", fc.Command.Default, label, loaded, err)
 	}
 
-	// 3. Project <cwd>/.axle/agsh.json takes precedence over home.
+	// 3. Project <cwd>/.axle/policy.json takes precedence over home.
 	if err := os.MkdirAll(filepath.Dir(projCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(projCfg, []byte(`{"command":{"default":"deny","allow_categories":["readonly"]},"path":{"root":".","default_write":"deny"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome("", ws, homeCfg)
+	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Command.Default != "deny" || fc.Path.DefaultWrite != "deny" || label != "readonly" || loaded != projCfg {
-		t.Fatalf("expected project .axle/agsh.json precedence, got cmdDef=%q writeDef=%q label=%q loaded=%q err=%v", fc.Command.Default, fc.Path.DefaultWrite, label, loaded, err)
+		t.Fatalf("expected project .axle/policy.json precedence, got cmdDef=%q writeDef=%q label=%q loaded=%q err=%v", fc.Command.Default, fc.Path.DefaultWrite, label, loaded, err)
 	}
 
-	// 4. Explicit --shell-config overrides project and home.
+	// 4. Explicit --policy-config overrides project and home.
 	if err := os.WriteFile(explicitCfg, []byte(`{"command":{"default":"ask","allow":["git commit"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = resolveShellConfigWithHome(explicitCfg, ws, homeCfg)
+	fc, label, loaded, err = host.ResolvePolicyFileWithHome(explicitCfg, ws, homeCfg)
 	if err != nil || fc.Command.Default != "ask" || loaded != explicitCfg {
-		t.Fatalf("expected explicit --shell-config override, got cmdDef=%q loaded=%q err=%v", fc.Command.Default, loaded, err)
+		t.Fatalf("expected explicit --policy-config override, got cmdDef=%q loaded=%q err=%v", fc.Command.Default, loaded, err)
 	}
 
 	// 5. Missing explicit path fails fast.
-	if _, _, _, err := resolveShellConfigWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg); err == nil {
-		t.Fatal("expected error for missing explicit --shell-config")
+	if _, _, _, err := host.ResolvePolicyFileWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg); err == nil {
+		t.Fatal("expected error for missing explicit --policy-config")
 	}
 }
 
 func TestHeadlessPolicyApproverFailsClosed(t *testing.T) {
 	ok, err := headlessPolicyApprover().Approve(context.Background(), runtime.ToolCall{Name: "write"}, "network command")
-	if ok || err == nil || !strings.Contains(err.Error(), ".axle/agsh.json") || !strings.Contains(err.Error(), "--shell-config") {
-		t.Fatalf("expected fail-closed agsh policy guidance, ok=%v err=%v", ok, err)
+	if ok || err == nil || !strings.Contains(err.Error(), ".axle/policy.json") || !strings.Contains(err.Error(), "--policy-config") {
+		t.Fatalf("expected fail-closed permission policy guidance, ok=%v err=%v", ok, err)
 	}
 	kind, retryable := runtime.ClassifyError(err)
 	if kind != ErrKindPermission || retryable {
 		t.Fatalf("expected permission non-retryable error, got kind=%q retryable=%v", kind, retryable)
 	}
-	ce := classifyCLIError(err)
+	ce := classifyError(err)
 	if ce.ExitCode != ExitPermission {
 		t.Fatalf("expected exit code %d, got %d", ExitPermission, ce.ExitCode)
 	}
@@ -98,7 +99,7 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: "max_tokens"}); err == nil {
 		t.Fatal("expected max_tokens truncation to fail the process")
-	} else if ce := classifyCLIError(err); ce.Kind != ErrKindTruncated || ce.ExitCode != ExitRuntime {
+	} else if ce := classifyError(err); ce.Kind != ErrKindTruncated || ce.ExitCode != ExitRuntime {
 		t.Fatalf("unexpected max_tokens error: %+v", ce)
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: "token_budget"}); err == nil {
@@ -112,12 +113,12 @@ func TestHeadlessRunError(t *testing.T) {
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopMaxDuration}); err == nil {
 		t.Fatal("expected max_duration to fail the headless process")
-	} else if ce := classifyCLIError(err); ce.Kind != ErrKindTimeout || ce.ExitCode != ExitTimeout {
+	} else if ce := classifyError(err); ce.Kind != ErrKindTimeout || ce.ExitCode != ExitTimeout {
 		t.Fatalf("unexpected max_duration error: %+v", ce)
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopCancelled}); err == nil {
 		t.Fatal("expected cancelled to fail the headless process")
-	} else if ce := classifyCLIError(err); ce.Kind != ErrKindCancelled || ce.ExitCode != ExitInterrupted {
+	} else if ce := classifyError(err); ce.Kind != ErrKindCancelled || ce.ExitCode != ExitInterrupted {
 		t.Fatalf("unexpected cancelled error: %+v", ce)
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopRefusal}); err == nil {
@@ -145,10 +146,10 @@ func TestResolveCLICwdSafetyAndNormalization(t *testing.T) {
 	}
 
 	// Home and filesystem root are classified as broad roots.
-	if !isBroadWorkspaceRoot(home) || !isBroadWorkspaceRoot(string(filepath.Separator)) {
+	if !host.IsBroadWorkspaceRoot(home) || !host.IsBroadWorkspaceRoot(string(filepath.Separator)) {
 		t.Fatalf("expected home and root to be classified as broad roots")
 	}
-	if isBroadWorkspaceRoot(proj) {
+	if host.IsBroadWorkspaceRoot(proj) {
 		t.Fatalf("project subdir should not be classified as broad root")
 	}
 }
@@ -169,9 +170,9 @@ func emitSampleHeadlessRun(sink runtime.EventSink) {
 	sink.Emit(runtime.Event{Type: runtime.EventStepStart, Step: 1})
 	sink.Emit(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "plan the review"})
 	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Checking modified files first."})
-	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t1", Name: "read", Input: []byte(`{"path":"/repo/README.md"}`)}})
+	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t1", Name: "read", Input: []byte(`{"path":"/repo/README.md"}`), ReadOnly: true}})
 	sink.Emit(runtime.Event{Type: runtime.EventToolEnd, ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "read", Content: "readme body"}, DurationMs: 2})
-	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t2", Name: "bash", Input: []byte(`{"command":"rg TODO cli"}`)}})
+	sink.Emit(runtime.Event{Type: runtime.EventToolStart, ToolCall: &runtime.ToolCall{ID: "t2", Name: "bash", Input: []byte(`{"command":"rg TODO cli"}`), ReadOnly: true}})
 	sink.Emit(runtime.Event{Type: runtime.EventToolEnd, ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "bash", Content: "cli/root.go:1: TODO"}, DurationMs: 5})
 	sink.Emit(runtime.Event{Type: runtime.EventStepStart, Step: 2})
 	sink.Emit(runtime.Event{Type: runtime.EventTextDelta, Delta: "Final clean answer."})
@@ -436,9 +437,9 @@ func TestWriteHeadlessJSONResultSuccessAndFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected reported error")
 	}
-	var outCE *CLIError
+	var outCE *Error
 	if !errors.As(err, &outCE) || !outCE.Reported || outCE.ExitCode != ExitRuntime {
-		t.Fatalf("expected reported CLIError, got %+v", err)
+		t.Fatalf("expected reported Error, got %+v", err)
 	}
 	var failDoc headlessJSONResult
 	if uerr := json.Unmarshal(failBuf.Bytes(), &failDoc); uerr != nil {

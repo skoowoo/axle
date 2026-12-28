@@ -19,10 +19,10 @@ const (
 
 // OpenCodeGoConfig configures the OpenCode Go subscription provider.
 type OpenCodeGoConfig struct {
-	APIKey    string
-	BaseURL   string // defaults to https://opencode.ai/inference/go
-	UserAgent string // defaults to axle/dev (OpenCode Go requires a non-generic User-Agent)
-	Client    *http.Client
+	APIKey     string
+	BaseURL    string // defaults to https://opencode.ai/inference/go
+	UserAgent  string // defaults to axle/dev (OpenCode Go requires a non-generic User-Agent)
+	HTTPClient *http.Client
 }
 
 // NewOpenCodeGo creates an OpenCode Go provider ("opencode-go").
@@ -54,7 +54,7 @@ func NewOpenCodeGo(cfg OpenCodeGoConfig) *HTTPProvider {
 			},
 			ModelsPath: modelsPath,
 		},
-		HTTPClient: cfg.Client,
+		HTTPClient: cfg.HTTPClient,
 		Models:     openCodeGoPresetModels,
 	})
 }

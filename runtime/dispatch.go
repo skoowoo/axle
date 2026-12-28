@@ -18,7 +18,7 @@ import (
 // If a tool or approver triggers Suspend, dispatchTools returns a non-nil
 // *toolSuspendSignal capturing already-completed results and remaining unstarted
 // calls so Agent.Resume can continue cleanly.
-func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue, usageAcc *usageAccumulator) ([]ContentBlock, *toolSuspendSignal, error) {
+func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue, usageAcc *usageAccumulator) ([]ContentBlock, *toolSuspendSignal, error) {
 	results := make([]ToolResult, len(calls))
 	errs := make([]error, len(calls))
 	order := make([]string, len(calls))
@@ -26,7 +26,7 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		order[i] = c.ID
 	}
 
-	limit := e.maxToolConcurrency
+	limit := a.maxToolConcurrency
 	if limit <= 0 {
 		limit = DefaultMaxToolConcurrency
 	}
@@ -73,7 +73,7 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 							}
 							return
 						}
-						results[pos], errs[pos] = e.executeTool(ctx, sessionID, step, toolMap, c, usageAcc)
+						results[pos], errs[pos] = a.executeTool(ctx, sessionID, step, toolMap, c, usageAcc)
 					case <-ctx.Done():
 						results[pos] = ToolResult{
 							ToolCallID: c.ID,
@@ -158,7 +158,7 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 			i++
 			continue
 		}
-		results[i], errs[i] = e.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
+		results[i], errs[i] = a.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
 		if errs[i] != nil {
 			var isusp *internalSuspend
 			if errors.As(errs[i], &isusp) {
@@ -200,9 +200,8 @@ func (e *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 	return blocks, nil, nil
 }
 
-func isReadOnlyToolCall(ctx context.Context, toolMap map[string]Tool, call ToolCall) bool {
-	t, ok := toolMap[call.Name]
-	if !ok {
+func isReadOnlyTool(ctx context.Context, t Tool, call ToolCall) bool {
+	if t == nil {
 		return false
 	}
 	if t.Spec().ReadOnly {
@@ -214,54 +213,63 @@ func isReadOnlyToolCall(ctx context.Context, toolMap map[string]Tool, call ToolC
 	return false
 }
 
-func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
-	started := time.Now()
-	t, ok := toolMap[call.Name]
-	if !ok {
-		e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
-	}
+func isReadOnlyToolCall(ctx context.Context, toolMap map[string]Tool, call ToolCall) bool {
+	return isReadOnlyTool(ctx, toolMap[call.Name], call)
+}
 
+func prepareToolCall(ctx context.Context, t Tool, call ToolCall) (ToolSpec, ToolCall) {
 	spec := t.Spec()
-	if len(spec.Meta) > 0 || spec.ReadOnly {
-		merged := make(map[string]any, len(spec.Meta)+len(call.Meta)+1)
+	call.Destructive = call.Destructive || spec.Annotations.Destructive
+	call.ReadOnly = call.ReadOnly || isReadOnlyTool(ctx, t, call)
+	if ri, ok := t.(ResourceInspector); ok {
+		call.Resources = ri.InspectResources(call.Input)
+	}
+	if len(spec.Meta) > 0 {
+		merged := make(map[string]any, len(spec.Meta)+len(call.Meta))
 		maps.Copy(merged, spec.Meta)
-		if spec.ReadOnly {
-			merged["readOnly"] = true
-		}
 		maps.Copy(merged, call.Meta)
 		call.Meta = merged
 	}
-	e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+	return spec, call
+}
+
+func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+	started := time.Now()
+	t, ok := toolMap[call.Name]
+	if !ok {
+		a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
+	}
+
+	spec, call := prepareToolCall(ctx, t, call)
+	a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 
 	if InSubAgent(ctx) {
 		if IsSubAgentTool(spec) {
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "nested sub-agents are not allowed", IsError: true}), nil
+			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "nested sub-agents are not allowed", IsError: true}), nil
 		}
 		if IsInteractiveTool(spec) {
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "interactive tools are disabled inside sub-agents", IsError: true}), nil
+			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "interactive tools are disabled inside sub-agents", IsError: true}), nil
 		}
 	}
 
-	e.mu.RLock()
-	gk, ap := e.permission, e.approver
-	e.mu.RUnlock()
+	gk, ap := a.live.getPermission(), a.approver
 	if runAp, ok := RunApproverFromContext(ctx); ok {
 		ap = runAp
 	}
 	decision, err := gk.Evaluate(ctx, call, spec)
 	if err != nil {
-		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
+		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
 	}
 	switch decision.Action {
 	case PermissionAllow:
-		return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+		return a.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
 	case PermissionDeny:
 		msg := decision.Reason
 		if msg == "" {
 			msg = "tool call denied by policy"
 		}
-		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
+		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
 	case PermissionAsk, PermissionPass:
 		reason := decision.Reason
 		if reason == "" {
@@ -272,7 +280,7 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 			}
 		}
 		if InSubAgent(ctx) {
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + reason, IsError: true}), nil
+			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + reason, IsError: true}), nil
 		}
 		ok, aerr := ap.Approve(ctx, call, reason)
 		if aerr != nil {
@@ -280,45 +288,36 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 				return ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
 			}
 			if rej, isRej := AsUserRejectionError(aerr); isRej {
-				return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: rej.Error(), IsError: true}), nil
+				return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: rej.Error(), IsError: true}), nil
 			}
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
+			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
 		}
 		if !ok {
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
+			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
 		}
-		return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+		return a.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
 	default:
 		msg := fmt.Sprintf("invalid permission action %q", decision.Action)
-		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
+		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
 	}
 }
 
-func (e *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+func (a *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
 	started := time.Now()
 	t, ok := toolMap[call.Name]
 	if !ok {
-		e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
+		a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
-	spec := t.Spec()
-	if len(spec.Meta) > 0 || spec.ReadOnly {
-		merged := make(map[string]any, len(spec.Meta)+len(call.Meta)+1)
-		maps.Copy(merged, spec.Meta)
-		if spec.ReadOnly {
-			merged["readOnly"] = true
-		}
-		maps.Copy(merged, call.Meta)
-		call.Meta = merged
-	}
-	e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-	return e.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, call, usageAcc)
+	_, call = prepareToolCall(ctx, t, call)
+	a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+	return a.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, call, usageAcc)
 }
 
-func (e *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+func (a *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
 	execFn := ToolExecFunc(t.Execute)
-	for i := len(e.toolInterceptors) - 1; i >= 0; i-- {
-		execFn = e.toolInterceptors[i](execFn)
+	for i := len(a.toolInterceptors) - 1; i >= 0; i-- {
+		execFn = a.toolInterceptors[i](execFn)
 	}
 
 	toolCtx := withParentToolHooks(ctx, &parentToolHooks{
@@ -327,13 +326,13 @@ func (e *Agent) executeToolBody(ctx context.Context, sessionID string, step int,
 		toolCallID: call.ID,
 		toolName:   call.Name,
 		emit: func(ev Event) {
-			e.emit(ctx, ev)
+			a.emit(ctx, ev)
 		},
 		usage: usageAcc,
 	})
 	var cancel context.CancelFunc
-	if e.toolTimeout > 0 {
-		toolCtx, cancel = context.WithTimeout(toolCtx, e.toolTimeout)
+	if a.toolTimeout > 0 {
+		toolCtx, cancel = context.WithTimeout(toolCtx, a.toolTimeout)
 		defer cancel()
 	}
 
@@ -359,17 +358,17 @@ func (e *Agent) executeToolBody(ctx context.Context, sessionID string, step int,
 	if res.Name == "" {
 		res.Name = call.Name
 	}
-	if e.truncator != nil {
+	if a.truncator != nil {
 		if res.Content != "" {
-			res.Content = e.truncator.Truncate(call.Name, res.Content)
+			res.Content = a.truncator.Truncate(call.Name, res.Content)
 		}
 		for i := range res.Blocks {
 			if res.Blocks[i].Type == BlockText && res.Blocks[i].Text != "" {
-				res.Blocks[i].Text = e.truncator.Truncate(call.Name, res.Blocks[i].Text)
+				res.Blocks[i].Text = a.truncator.Truncate(call.Name, res.Blocks[i].Text)
 			}
 		}
 	}
-	return e.finishTool(ctx, sessionID, step, started, res), nil
+	return a.finishTool(ctx, sessionID, step, started, res), nil
 }
 
 func invokeToolSafely(ctx context.Context, fn ToolExecFunc, call ToolCall) (res ToolResult, err error) {
@@ -407,8 +406,8 @@ func toolBatchErrorSignature(calls []ToolCall, blocks []ContentBlock) (bool, str
 	return true, strings.Join(parts, "\n")
 }
 
-func (e *Agent) finishTool(ctx context.Context, sessionID string, step int, started time.Time, res ToolResult) ToolResult {
-	e.emit(ctx, Event{
+func (a *Agent) finishTool(ctx context.Context, sessionID string, step int, started time.Time, res ToolResult) ToolResult {
+	a.emit(ctx, Event{
 		Type:       EventToolEnd,
 		SessionID:  sessionID,
 		Step:       step,

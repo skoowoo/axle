@@ -150,33 +150,13 @@ func makeBlobPreview(content string) string {
 	if len(content) <= blobPreviewHead+blobPreviewTail+64 {
 		return content
 	}
-	headEnd := alignUTF8End(content, blobPreviewHead)
-	tailStart := alignUTF8Start(content, len(content)-blobPreviewTail)
+	headEnd := runtime.AlignUTF8End(content, blobPreviewHead)
+	tailStart := runtime.AlignUTF8Start(content, len(content)-blobPreviewTail)
 	dropped := tailStart - headEnd
 	if dropped <= 0 {
 		return content
 	}
 	return content[:headEnd] + fmt.Sprintf("\n\n... [%d bytes offloaded to session blob] ...\n\n", dropped) + content[tailStart:]
-}
-
-func alignUTF8End(s string, idx int) int {
-	if idx >= len(s) {
-		return len(s)
-	}
-	for idx > 0 && (s[idx]&0xc0) == 0x80 {
-		idx--
-	}
-	return idx
-}
-
-func alignUTF8Start(s string, idx int) int {
-	if idx <= 0 {
-		return 0
-	}
-	for idx < len(s) && (s[idx]&0xc0) == 0x80 {
-		idx++
-	}
-	return idx
 }
 
 // hydrateActiveWindow restores externalized blobs only for records inside the active

@@ -107,14 +107,14 @@ func TestRouterDefaultModelCompatEnvAndAuthError(t *testing.T) {
 		t.Fatalf("Resolve(\"\") = p=%v model=%q err=%v", p, model, err)
 	}
 
-	// Missing built-in provider classifies as ErrAuth rather than ErrUnknown.
-	if _, _, err := r.Resolve("anthropic/claude-sonnet-4-5"); !IsErrorKind(err, ErrAuth) {
-		t.Fatalf("expected ErrAuth for unconfigured built-in provider, got %v", err)
+	// Missing built-in provider classifies as ErrKindAuth rather than ErrKindUnknown.
+	if _, _, err := r.Resolve("anthropic/claude-sonnet-4-5"); !IsErrorKind(err, ErrKindAuth) {
+		t.Fatalf("expected ErrKindAuth for unconfigured built-in provider, got %v", err)
 	}
 
-	// Empty router also classifies as ErrAuth.
+	// Empty router also classifies as ErrKindAuth.
 	empty := BuildRouter(RouterConfig{})
-	if _, _, err := empty.Resolve(""); !IsErrorKind(err, ErrAuth) {
-		t.Fatalf("expected ErrAuth for empty router, got %v", err)
+	if _, _, err := empty.Resolve(""); !IsErrorKind(err, ErrKindAuth) {
+		t.Fatalf("expected ErrKindAuth for empty router, got %v", err)
 	}
 }

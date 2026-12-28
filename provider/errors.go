@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
 )
@@ -15,13 +14,13 @@ import (
 type ErrorKind = runtime.ErrorKind
 
 const (
-	ErrAuth            ErrorKind = runtime.ErrKindAuth
-	ErrRateLimit       ErrorKind = runtime.ErrKindRateLimit
-	ErrContextOverflow ErrorKind = runtime.ErrKindContextOverflow
-	ErrBadRequest      ErrorKind = runtime.ErrKindBadRequest
-	ErrServer          ErrorKind = runtime.ErrKindServer
-	ErrNetwork         ErrorKind = runtime.ErrKindNetwork
-	ErrUnknown         ErrorKind = runtime.ErrKindUnknown
+	ErrKindAuth            ErrorKind = runtime.ErrKindAuth
+	ErrKindRateLimit       ErrorKind = runtime.ErrKindRateLimit
+	ErrKindContextOverflow ErrorKind = runtime.ErrKindContextOverflow
+	ErrKindBadRequest      ErrorKind = runtime.ErrKindBadRequest
+	ErrKindServer          ErrorKind = runtime.ErrKindServer
+	ErrKindNetwork         ErrorKind = runtime.ErrKindNetwork
+	ErrKindUnknown         ErrorKind = runtime.ErrKindUnknown
 )
 
 // APIError normalizes provider-specific HTTP and stream failures for retry/fallback policies.
@@ -48,11 +47,11 @@ func (e *APIError) ErrorKind() runtime.ErrorKind {
 }
 
 func (e *APIError) Retryable() bool {
-	return e.Kind == ErrRateLimit || e.Kind == ErrServer || e.Kind == ErrNetwork
+	return e.Kind == ErrKindRateLimit || e.Kind == ErrKindServer || e.Kind == ErrKindNetwork
 }
 
 func (e *APIError) IsContextOverflow() bool {
-	return e.Kind == ErrContextOverflow
+	return e.Kind == ErrKindContextOverflow
 }
 
 func IsErrorKind(err error, kind ErrorKind) bool {
@@ -77,30 +76,26 @@ func truncateErrorMessage(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "..."
+	return s[:runtime.AlignUTF8End(s, maxBytes)] + "..."
 }
 
 func classifyHTTPError(providerID string, status int, body string) *APIError {
 	lower := strings.ToLower(body)
-	kind := ErrUnknown
+	kind := ErrKindUnknown
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		kind = ErrAuth
+		kind = ErrKindAuth
 	case status == http.StatusRequestTimeout:
-		kind = ErrNetwork
+		kind = ErrKindNetwork
 	case status == http.StatusTooManyRequests:
-		kind = ErrRateLimit
+		kind = ErrKindRateLimit
 	case status >= 500:
-		kind = ErrServer
+		kind = ErrKindServer
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
 		if isContextOverflowMessage(lower) {
-			kind = ErrContextOverflow
+			kind = ErrKindContextOverflow
 		} else {
-			kind = ErrBadRequest
+			kind = ErrKindBadRequest
 		}
 	}
 	return &APIError{
@@ -116,25 +111,25 @@ func classifyHTTPError(providerID string, status int, body string) *APIError {
 // into a structured *APIError so retry and context-overflow policies work uniformly.
 func classifyStreamError(providerID string, status int, errType, msg string) *APIError {
 	combined := strings.ToLower(errType + " " + msg)
-	kind := ErrUnknown
+	kind := ErrKindUnknown
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden ||
 		strings.Contains(combined, "authentication") || strings.Contains(combined, "permission_denied") || strings.Contains(combined, "unauthenticated"):
-		kind = ErrAuth
+		kind = ErrKindAuth
 	case status == http.StatusTooManyRequests ||
 		strings.Contains(combined, "rate_limit") || strings.Contains(combined, "resource_exhausted") || strings.Contains(combined, "too many requests"):
-		kind = ErrRateLimit
+		kind = ErrKindRateLimit
 	case status == http.StatusRequestTimeout || strings.Contains(combined, "timeout"):
-		kind = ErrNetwork
+		kind = ErrKindNetwork
 	case isContextOverflowMessage(combined):
-		kind = ErrContextOverflow
+		kind = ErrKindContextOverflow
 	case status >= 500 ||
 		strings.Contains(combined, "overloaded") || strings.Contains(combined, "server_error") ||
 		strings.Contains(combined, "internal") || strings.Contains(combined, "unavailable"):
-		kind = ErrServer
+		kind = ErrKindServer
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity ||
 		strings.Contains(combined, "invalid_request") || strings.Contains(combined, "invalid_argument"):
-		kind = ErrBadRequest
+		kind = ErrKindBadRequest
 	}
 	text := strings.TrimSpace(msg)
 	if text == "" {

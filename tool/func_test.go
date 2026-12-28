@@ -51,9 +51,9 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 		A int `json:"a" jsonschema:"first number"`
 		B int `json:"b" jsonschema:"second number"`
 	}
-	tl := tool.NewFuncTool("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
+	tl := tool.NewFunc("add", "Add two integers", func(_ context.Context, in AddIn) (string, error) {
 		return json.Number(string(rune('0' + in.A + in.B))).String(), nil
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
 	sp := tl.Spec()
 	if !sp.ReadOnly || sp.Name != "add" {
@@ -74,12 +74,12 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 
 func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	type Empty struct{}
-	first := tool.NewFuncTool("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
+	first := tool.NewFunc("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
 		return "v1", nil
-	}, tool.FuncToolReadOnly())
-	override := tool.NewFuncTool("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
+	}, tool.WithReadOnly())
+	override := tool.NewFunc("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
 		return "v2", nil
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -123,7 +123,7 @@ func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 		runtime.WithProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithPromptComposer(runtime.PromptComposerFunc(func(ctx context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-			sp, err := runtime.DefaultPromptComposer(ctx, s)
+			sp, err := runtime.MinimalPromptComposer(ctx, s)
 			if err != nil {
 				return sp, err
 			}
@@ -152,7 +152,7 @@ func TestFuncToolPropagatesSuspendError(t *testing.T) {
 	type WaitIn struct {
 		Task string `json:"task"`
 	}
-	waitTool := tool.NewFuncTool("wait_external", "Suspend until external callback completes", func(_ context.Context, in WaitIn) (string, error) {
+	waitTool := tool.NewFunc("wait_external", "Suspend until external callback completes", func(_ context.Context, in WaitIn) (string, error) {
 		return "", runtime.Suspend("awaiting "+in.Task, nil)
 	})
 
@@ -205,11 +205,11 @@ func TestFuncToolPropagatesSuspendError(t *testing.T) {
 	}
 }
 
-func TestNewTypedToolOptionsAndRichResult(t *testing.T) {
+func TestNewResultFuncOptionsAndRichResult(t *testing.T) {
 	type EditNoteIn struct {
 		Path string `json:"path" jsonschema:"Note path"`
 	}
-	tl := tool.NewTypedTool(
+	tl := tool.NewResultFunc(
 		"delete_note",
 		"Delete a note and return preview image + touched locations",
 		func(_ context.Context, in EditNoteIn) (runtime.ToolResult, error) {
@@ -220,15 +220,15 @@ func TestNewTypedToolOptionsAndRichResult(t *testing.T) {
 				Meta:      map[string]any{"count": 1},
 			}, nil
 		},
-		tool.FuncToolDestructive(),
-		tool.FuncToolMeta(map[string]any{"category": "notes"}),
+		tool.WithDestructive(),
+		tool.WithMeta(map[string]any{"category": "notes"}),
 	)
 
 	sp := tl.Spec()
 	if sp.ReadOnly {
 		t.Fatalf("expected non-readonly spec")
 	}
-	if dest, _ := sp.Meta["destructiveHint"].(bool); !dest {
+	if !sp.Annotations.Destructive {
 		t.Fatalf("expected destructiveHint=true, got %+v", sp.Meta)
 	}
 	if sp.Meta["category"] != "notes" {

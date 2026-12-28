@@ -20,7 +20,7 @@ func NewAnthropic(cfg AnthropicConfig) *HTTPProvider {
 		Headers:      map[string]string{"anthropic-version": "2023-06-01"},
 		Auth:         HeaderAuth("anthropic", "x-api-key", cfg.APIKey),
 		Codec:        AnthropicCodec{},
-		HTTPClient:   cfg.Client,
+		HTTPClient:   cfg.HTTPClient,
 		Models:       anthropicPresetModels,
 	})
 }
@@ -146,7 +146,7 @@ func buildAnthropicMessages(msgs []runtime.Message) []map[string]any {
 		if m.Role == runtime.RoleAssistant {
 			role = "assistant"
 		}
-		isEphemeral, _ := m.Meta["ephemeral"].(bool)
+		isEphemeral := m.Ephemeral
 		var blocks []map[string]any
 		for _, b := range m.Blocks {
 			switch b.Type {

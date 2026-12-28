@@ -60,7 +60,7 @@ func main() {
 ```go
 pg := agsh.NewPathGuard(agsh.PathGuardConfig{
 	Root: ws,
-	Rules: []agsh.PathRule{
+	Rules: []agsh.BoundaryRule{
 		{Deny: true, Op: agsh.FileWrite, Path: ".git/hooks", Reason: "hooks are protected"},
 		{Deny: true, Op: agsh.FileWrite, Path: ".git/config", Reason: "git config is protected"},
 	},
@@ -154,7 +154,7 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 }
 ```
 
-> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.FileConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp) which embeds the same `path`/`env`/`sandbox`/`output` knobs alongside command `allow`/`ask`/`deny` rules.
+> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.PolicyConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp) which embeds the same `path`/`env`/`sandbox`/`output` knobs alongside command `allow`/`ask`/`deny` rules.
 
 ---
 
@@ -177,4 +177,4 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 | `agsh.Sandbox` (`agsh.SandboxProfile`) | `Sandbox.Backend` | Custom OS/process isolation backend (`Capabilities`, `WrapCommand`) |
 | `agsh.AuditSink` (`AuditFunc`, `MultiAuditSink`) | `Audit` | Structured execution & file audit consumer (fan out multiple sinks with `agsh.MultiAuditSink`) |
 
-> When embedding `agsh` inside `axle.Open`, `workspace.AgshConfig` also accepts `Builtins`, `Rules`, `PathRules`, `Audit`, and `SandboxBackend` directly via `axle.Config.Workspace.Shell`.
+> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `DefaultTimeout`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`, `SandboxBackend`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`), and pass policy rules (`PolicyConfig`, `CommandRules`, `PathRules`, `Mode`) via `axle.Config.Safety`.

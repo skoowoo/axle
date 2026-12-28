@@ -44,18 +44,21 @@ func ClassifyError(err error) (ErrorKind, bool) {
 	return ErrKindUnknown, false
 }
 
+// StopReason identifies why an Agent run terminated.
+type StopReason string
+
 // Standard RunResult.StopReason and Event.StopReason values.
 const (
-	StopEndTurn     = "end_turn"
-	StopMaxSteps    = "max_steps"
-	StopMaxTokens   = "max_tokens"
-	StopTokenBudget = "token_budget"
-	StopMaxDuration = "max_duration"
-	StopDoomLoop    = "doom_loop"
-	StopRefusal     = "refusal"
-	StopSuspended   = "suspended"
-	StopCancelled   = "cancelled"
-	StopError       = "error"
+	StopEndTurn     StopReason = "end_turn"
+	StopMaxSteps    StopReason = "max_steps"
+	StopMaxTokens   StopReason = "max_tokens"
+	StopTokenBudget StopReason = "token_budget"
+	StopMaxDuration StopReason = "max_duration"
+	StopDoomLoop    StopReason = "doom_loop"
+	StopRefusal     StopReason = "refusal"
+	StopSuspended   StopReason = "suspended"
+	StopCancelled   StopReason = "cancelled"
+	StopError       StopReason = "error"
 )
 
 type Role string
@@ -134,11 +137,32 @@ type Location struct {
 	Line   int    `json:"line,omitempty"`
 }
 
+// ApprovalScope describes a reusable session or persistent approval scope.
+type ApprovalScope struct {
+	Key   string `json:"key"`
+	Label string `json:"label,omitempty"`
+}
+
+// ApprovalInfo carries structured approval metadata (danger flag, reusable
+// scopes, and batch sub-operations) attached to a ToolCall when prompting
+// an Approver.
+type ApprovalInfo struct {
+	Dangerous  bool            `json:"dangerous,omitempty"`
+	Scopes     []ApprovalScope `json:"scopes,omitempty"`
+	BatchItems []string        `json:"batchItems,omitempty"`
+}
+
 type ToolCall struct {
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
-	Meta  map[string]any  `json:"meta,omitempty"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Input             json.RawMessage  `json:"input"`
+	ReadOnly          bool             `json:"readOnly,omitempty"`
+	Destructive       bool             `json:"destructive,omitempty"`
+	Resources         []ResourceAccess `json:"resources,omitempty"`
+	Approval          *ApprovalInfo    `json:"approval,omitempty"`
+	Signature         string           `json:"signature,omitempty"`
+	SignatureProvider string           `json:"signatureProvider,omitempty"`
+	Meta              map[string]any   `json:"meta,omitempty"`
 }
 
 type ToolResult struct {
@@ -258,6 +282,7 @@ type Message struct {
 	Blocks    []ContentBlock `json:"blocks"`
 	Model     string         `json:"model,omitempty"`
 	Usage     *Usage         `json:"usage,omitempty"`
+	Ephemeral bool           `json:"ephemeral,omitempty"`
 	CreatedAt time.Time      `json:"createdAt"`
 	Meta      map[string]any `json:"meta,omitempty"`
 }
@@ -311,6 +336,7 @@ type Record struct {
 	ForkedFrom  *ForkOrigin        `json:"forkedFrom,omitempty"` // lineage metadata when forked from another session
 	Suspend     *SuspendCheckpoint `json:"suspend,omitempty"`
 	ResumeToken string             `json:"resumeToken,omitempty"`
+	SteerMode   SteerMode          `json:"steerMode,omitempty"`
 	CreatedAt   time.Time          `json:"createdAt"`
 	Meta        map[string]any     `json:"meta,omitempty"`
 }
@@ -369,6 +395,6 @@ type Event struct {
 	Error         string         `json:"error,omitempty"`
 	ErrorKind     ErrorKind      `json:"errorKind,omitempty"`
 	Retryable     bool           `json:"retryable,omitempty"`
-	StopReason    string         `json:"stopReason,omitempty"`
+	StopReason    StopReason     `json:"stopReason,omitempty"`
 	Meta          map[string]any `json:"meta,omitempty"`
 }

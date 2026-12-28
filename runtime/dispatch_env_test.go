@@ -330,7 +330,7 @@ func (cancellingProvider) Stream(ctx context.Context, _ ModelRequest) (ModelStre
 
 func TestMidStepCancelEmitsStopCancelledWithoutEventError(t *testing.T) {
 	var sawError bool
-	var endStop string
+	var endStop StopReason
 	ag, err := New(
 		WithProvider(cancellingProvider{}),
 		WithModel("cancel/test"),

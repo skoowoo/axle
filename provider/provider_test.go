@@ -47,9 +47,9 @@ func TestDeepSeekDialectAndStream(t *testing.T) {
 	})
 
 	ds := provider.NewDeepSeek(provider.DeepSeekConfig{
-		APIKey:  "ds-test-key",
-		BaseURL: "https://api.deepseek.test",
-		Client:  client,
+		APIKey:     "ds-test-key",
+		BaseURL:    "https://api.deepseek.test",
+		HTTPClient: client,
 	})
 
 	stream, err := ds.Stream(context.Background(), runtime.ModelRequest{
@@ -139,9 +139,9 @@ func TestDeepSeekThinkTagsLeakedIntoContent(t *testing.T) {
 		}, nil
 	})
 	ds := provider.NewDeepSeek(provider.DeepSeekConfig{
-		APIKey:  "ds-test-key",
-		BaseURL: "https://api.deepseek.test",
-		Client:  client,
+		APIKey:     "ds-test-key",
+		BaseURL:    "https://api.deepseek.test",
+		HTTPClient: client,
 	})
 	stream, err := ds.Stream(context.Background(), runtime.ModelRequest{
 		Model:    "deepseek-flash",
@@ -196,8 +196,8 @@ func TestAPIErrorClassification(t *testing.T) {
 	}
 
 	_, err := makeProv("rate").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !provider.IsErrorKind(err, provider.ErrRateLimit) {
-		t.Fatalf("expected ErrRateLimit, got %v", err)
+	if !provider.IsErrorKind(err, provider.ErrKindRateLimit) {
+		t.Fatalf("expected ErrKindRateLimit, got %v", err)
 	}
 	var ae *provider.APIError
 	if !errors.As(err, &ae) || !ae.Retryable() {
@@ -205,13 +205,13 @@ func TestAPIErrorClassification(t *testing.T) {
 	}
 
 	_, err = makeProv("ctx").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !provider.IsErrorKind(err, provider.ErrContextOverflow) {
-		t.Fatalf("expected ErrContextOverflow, got %v", err)
+	if !provider.IsErrorKind(err, provider.ErrKindContextOverflow) {
+		t.Fatalf("expected ErrKindContextOverflow, got %v", err)
 	}
 
 	_, err = makeProv("auth").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !provider.IsErrorKind(err, provider.ErrAuth) {
-		t.Fatalf("expected ErrAuth, got %v", err)
+	if !provider.IsErrorKind(err, provider.ErrKindAuth) {
+		t.Fatalf("expected ErrKindAuth, got %v", err)
 	}
 }
 
@@ -225,7 +225,7 @@ func TestGeminiUsageIsIncrementalAndKeepsSignature(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(sse)),
 		}, nil
 	})
-	g := provider.NewGemini(provider.GeminiConfig{APIKey: "k", BaseURL: "https://gemini.test", Client: client})
+	g := provider.NewGemini(provider.GeminiConfig{APIKey: "k", BaseURL: "https://gemini.test", HTTPClient: client})
 	stream, err := g.Stream(context.Background(), runtime.ModelRequest{Model: "gemini-2.5-flash"})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -301,9 +301,9 @@ func TestRouterAliasAndLookup(t *testing.T) {
 	})
 
 	r := provider.NewRouter("deepseek", provider.NewDeepSeek(provider.DeepSeekConfig{
-		APIKey:  "k",
-		BaseURL: "https://api.deepseek.test",
-		Client:  client,
+		APIKey:     "k",
+		BaseURL:    "https://api.deepseek.test",
+		HTTPClient: client,
 	}))
 	r.Alias("r1", "deepseek/deepseek-reasoner")
 
@@ -350,7 +350,7 @@ func TestAnthropicUsageNormalizationAndMultimodalToolResult(t *testing.T) {
 		}, nil
 	})
 
-	ant := provider.NewAnthropic(provider.AnthropicConfig{APIKey: "ant-key", BaseURL: "https://ant.test", Client: client})
+	ant := provider.NewAnthropic(provider.AnthropicConfig{APIKey: "ant-key", BaseURL: "https://ant.test", HTTPClient: client})
 	stream, err := ant.Stream(context.Background(), runtime.ModelRequest{
 		Model: "claude-sonnet-4-5",
 		Messages: []runtime.Message{
@@ -427,7 +427,7 @@ func TestGeminiHeaderAuthSchemaSanitizationAndResponseFormat(t *testing.T) {
 		}, nil
 	})
 
-	g := provider.NewGemini(provider.GeminiConfig{APIKey: "secret-gem-key", BaseURL: "https://gem.test", Client: client})
+	g := provider.NewGemini(provider.GeminiConfig{APIKey: "secret-gem-key", BaseURL: "https://gem.test", HTTPClient: client})
 	stream, err := g.Stream(context.Background(), runtime.ModelRequest{
 		Model: "gemini-2.5-flash",
 		ResponseFormat: &runtime.ResponseFormat{
@@ -470,8 +470,8 @@ func TestLookupPresetModelMakesZeroNetworkCalls(t *testing.T) {
 		return nil, errors.New("network should not be called")
 	})
 	r := provider.NewRouter("anthropic", provider.NewAnthropic(provider.AnthropicConfig{
-		APIKey: "k",
-		Client: client,
+		APIKey:     "k",
+		HTTPClient: client,
 	}))
 	info, ok := r.LookupPresetModel("anthropic/claude-sonnet-4-5")
 	if !ok || info.ContextWindow != 200_000 {
@@ -497,9 +497,9 @@ func TestAnthropicMessageCacheBreakpointSkipsEphemeralReminder(t *testing.T) {
 				{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "tc1", Name: "read", Content: "file body"}},
 			}},
 			{
-				Role:   runtime.RoleUser,
-				Blocks: []runtime.ContentBlock{runtime.TextBlock("<system-reminder>\ndynamic memory\n</system-reminder>")},
-				Meta:   map[string]any{"ephemeral": true},
+				Role:      runtime.RoleUser,
+				Blocks:    []runtime.ContentBlock{runtime.TextBlock("<system-reminder>\ndynamic memory\n</system-reminder>")},
+				Ephemeral: true,
 			},
 		},
 	})
@@ -576,10 +576,10 @@ func TestOpenCodeGoHeadersEndpointsAndModels(t *testing.T) {
 
 	// Passing the OpenAI-prefixed base URL should normalize so /v1/models and /openai/v1/chat/completions both work.
 	p := provider.NewOpenCodeGo(provider.OpenCodeGoConfig{
-		APIKey:    "oc-key",
-		BaseURL:   "https://opencode.test/inference/go/openai/v1",
-		UserAgent: "axle/1.2.3",
-		Client:    client,
+		APIKey:     "oc-key",
+		BaseURL:    "https://opencode.test/inference/go/openai/v1",
+		UserAgent:  "axle/1.2.3",
+		HTTPClient: client,
 	})
 
 	stream, err := p.Stream(context.Background(), runtime.ModelRequest{
@@ -689,9 +689,9 @@ func TestOpenCodeGoLegacyV1BaseURL(t *testing.T) {
 		}, nil
 	})
 	p := provider.NewOpenCodeGo(provider.OpenCodeGoConfig{
-		APIKey:  "oc-key",
-		BaseURL: "https://opencode.test/zen/go/v1",
-		Client:  client,
+		APIKey:     "oc-key",
+		BaseURL:    "https://opencode.test/zen/go/v1",
+		HTTPClient: client,
 	})
 	stream, err := p.Stream(context.Background(), runtime.ModelRequest{SessionID: "s1", Model: "kimi-k3"})
 	if err != nil {
@@ -720,8 +720,8 @@ func TestOpenAICodecToolCallsSameIndexDistinctIDs(t *testing.T) {
 	})
 
 	p := provider.NewOpenAICompat(provider.OpenAICompatConfig{
-		BaseURL: "https://compat.test/v1",
-		Client:  client,
+		BaseURL:    "https://compat.test/v1",
+		HTTPClient: client,
 	})
 	stream, err := p.Stream(context.Background(), runtime.ModelRequest{
 		Model:    "local-model",
@@ -815,8 +815,8 @@ func TestRouterListModelsReportSurfacesErrorsWithPresetFallback(t *testing.T) {
 		t.Fatal("expected static preset models as fallback on live fetch error")
 	}
 	err, ok := errs["deepseek"]
-	if !ok || !provider.IsErrorKind(err, provider.ErrAuth) {
-		t.Fatalf("expected ErrAuth in ListModelsReport errs, got %+v", errs)
+	if !ok || !provider.IsErrorKind(err, provider.ErrKindAuth) {
+		t.Fatalf("expected ErrKindAuth in ListModelsReport errs, got %+v", errs)
 	}
 	// ListModels remains graceful for callers like TUI startup.
 	fallbackOnly, lerr := r.ListModels(context.Background())
@@ -887,13 +887,13 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 		p := provider.NewOpenAI(provider.OpenAIConfig{
 			APIKey:  "k",
 			BaseURL: "https://api.test",
-			Client: newMockClient(func(_ *http.Request) (*http.Response, error) {
+			HTTPClient: newMockClient(func(_ *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(body))}, nil
 			}),
 		})
 		_, err := p.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
-		if !provider.IsErrorKind(err, provider.ErrContextOverflow) {
-			t.Fatalf("expected ErrContextOverflow for %q, got %v", body, err)
+		if !provider.IsErrorKind(err, provider.ErrKindContextOverflow) {
+			t.Fatalf("expected ErrKindContextOverflow for %q, got %v", body, err)
 		}
 	}
 
@@ -901,13 +901,13 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 	p408 := provider.NewOpenAI(provider.OpenAIConfig{
 		APIKey:  "k",
 		BaseURL: "https://api.test",
-		Client: newMockClient(func(_ *http.Request) (*http.Response, error) {
+		HTTPClient: newMockClient(func(_ *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusRequestTimeout, Body: io.NopCloser(strings.NewReader(cjkBody))}, nil
 		}),
 	})
 	_, err := p408.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
-	if !provider.IsErrorKind(err, provider.ErrNetwork) {
-		t.Fatalf("expected HTTP 408 to classify as ErrNetwork, got %v", err)
+	if !provider.IsErrorKind(err, provider.ErrKindNetwork) {
+		t.Fatalf("expected HTTP 408 to classify as ErrKindNetwork, got %v", err)
 	}
 	if !utf8.ValidString(err.Error()) {
 		t.Fatalf("truncated error message contains invalid UTF-8: %q", err.Error())
@@ -916,20 +916,20 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 	// 2. In-band SSE error frames on OpenAI, Gemini, and Anthropic must surface classified *APIError (not silent EOF).
 	openaiSSE := "data: {\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\",\"code\":503}}\n\n"
 	sOpenAI := (provider.OpenAICodec{}).DecodeStream(io.NopCloser(strings.NewReader(openaiSSE)))
-	if _, serr := sOpenAI.Next(); !provider.IsErrorKind(serr, provider.ErrServer) {
-		t.Fatalf("expected OpenAI SSE error classified as ErrServer, got %v", serr)
+	if _, serr := sOpenAI.Next(); !provider.IsErrorKind(serr, provider.ErrKindServer) {
+		t.Fatalf("expected OpenAI SSE error classified as ErrKindServer, got %v", serr)
 	}
 
 	geminiSSE := "data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
 	sGemini := (provider.GeminiCodec{}).DecodeStream(io.NopCloser(strings.NewReader(geminiSSE)))
-	if _, serr := sGemini.Next(); !provider.IsErrorKind(serr, provider.ErrRateLimit) {
-		t.Fatalf("expected Gemini SSE error classified as ErrRateLimit, got %v", serr)
+	if _, serr := sGemini.Next(); !provider.IsErrorKind(serr, provider.ErrKindRateLimit) {
+		t.Fatalf("expected Gemini SSE error classified as ErrKindRateLimit, got %v", serr)
 	}
 
 	anthSSE := "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
 	sAnth := (provider.AnthropicCodec{}).DecodeStream(io.NopCloser(strings.NewReader(anthSSE)))
-	if _, serr := sAnth.Next(); !provider.IsErrorKind(serr, provider.ErrServer) {
-		t.Fatalf("expected Anthropic SSE error classified as ErrServer, got %v", serr)
+	if _, serr := sAnth.Next(); !provider.IsErrorKind(serr, provider.ErrKindServer) {
+		t.Fatalf("expected Anthropic SSE error classified as ErrKindServer, got %v", serr)
 	}
 }
 
@@ -1044,12 +1044,12 @@ func TestRouterReloadPreservesPoolAliasesAndClassifiesErrors(t *testing.T) {
 	}
 
 	// 3. *provider.APIError satisfies runtime.ClassifiedError cleanly.
-	authErr := &provider.APIError{Provider: "openai", StatusCode: 401, Kind: provider.ErrAuth, Message: "bad key"}
+	authErr := &provider.APIError{Provider: "openai", StatusCode: 401, Kind: provider.ErrKindAuth, Message: "bad key"}
 	kind, retryable := runtime.ClassifyError(authErr)
 	if kind != runtime.ErrKindAuth || retryable {
 		t.Fatalf("ClassifyError(auth) = (%q, %v), want (auth, false)", kind, retryable)
 	}
-	rlErr := &provider.APIError{Provider: "openai", StatusCode: 429, Kind: provider.ErrRateLimit, Message: "slow down"}
+	rlErr := &provider.APIError{Provider: "openai", StatusCode: 429, Kind: provider.ErrKindRateLimit, Message: "slow down"}
 	kind, retryable = runtime.ClassifyError(rlErr)
 	if kind != runtime.ErrKindRateLimit || !retryable {
 		t.Fatalf("ClassifyError(rate_limit) = (%q, %v), want (rate_limit, true)", kind, retryable)

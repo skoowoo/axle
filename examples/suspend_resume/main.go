@@ -76,9 +76,9 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 
 	hA, err := axle.Open(ctx, axle.Config{
 		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []axle.Tool{publishTool}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
 		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: axle.SuspendApprover()},
+		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: runtime.SuspendApprover()},
 		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
@@ -112,9 +112,9 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 
 	hB, err := axle.Open(ctx, axle.Config{
 		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []axle.Tool{publishTool}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
 		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: axle.SuspendApprover()},
+		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: runtime.SuspendApprover()},
 		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
@@ -161,7 +161,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 
 	hA, err := axle.Open(ctx, axle.Config{
 		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []axle.Tool{deployTool}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
 		Workspace: axle.WorkspaceConfig{Disable: true},
 		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
 		Session:   axle.SessionConfig{Dir: sessionDir},
@@ -198,7 +198,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 
 	hB, err := axle.Open(ctx, axle.Config{
 		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []axle.Tool{deployTool}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
 		Workspace: axle.WorkspaceConfig{Disable: true},
 		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
 		Session:   axle.SessionConfig{Dir: sessionDir},
@@ -211,7 +211,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	resB, err := hB.Resume(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
-		ToolResult: &axle.ToolResult{
+		ToolResult: &runtime.ToolResult{
 			Content: "CI job ci-job-42 succeeded: https://staging.example.com",
 		},
 	})

@@ -21,7 +21,7 @@ type subAgentTool struct {
 // only the final distilled answer to the parent agent.
 func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool) (runtime.Tool, error) {
 	if sub == nil {
-		return nil, errors.New("axle: subagent is required")
+		return nil, errors.New("tool: subagent is required")
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -35,6 +35,7 @@ func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool
 		Name:        name,
 		Description: description,
 		ReadOnly:    readOnly,
+		Annotations: runtime.ToolAnnotations{SubAgent: true},
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -43,7 +44,6 @@ func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool
 			},
 			"required": ["task"]
 		}`),
-		Meta: map[string]any{runtime.MetaKeySubAgent: true},
 	}
 	return &subAgentTool{spec: spec, sub: sub}, nil
 }

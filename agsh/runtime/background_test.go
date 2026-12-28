@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
@@ -253,7 +253,7 @@ func TestBackgroundJobLateHookFailsClosedViaForegroundContext(t *testing.T) {
 	var prompted atomic.Int32
 	sh := newTestShell(t, false, ws, func(c *Config) {
 		c.BeforeExec = func(ctx context.Context, ev ExecEvent) error {
-			if ev.Category == policy.CategoryReadOnly {
+			if ev.Category == guard.CategoryReadOnly {
 				return nil
 			}
 			_, release, ok := ForegroundContext(ctx)

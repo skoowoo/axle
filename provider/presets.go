@@ -10,9 +10,9 @@ import (
 // ClientConfig holds standard credentials and transport options for built-in official providers.
 // BaseURL is optional and primarily intended for Go SDK callers (custom gateways or test mocks).
 type ClientConfig struct {
-	APIKey  string
-	BaseURL string
-	Client  *http.Client
+	APIKey     string
+	BaseURL    string
+	HTTPClient *http.Client
 }
 
 type (
@@ -76,7 +76,7 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 		DefaultModel: "deepseek-flash",
 		Auth:         BearerAuth("deepseek", cfg.APIKey),
 		Codec:        OpenAICodec{ProviderID: "deepseek", Dialect: DialectDeepSeek},
-		HTTPClient:   cfg.Client,
+		HTTPClient:   cfg.HTTPClient,
 		Models:       deepSeekPresetModels,
 	})
 }
@@ -93,7 +93,7 @@ func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 		DefaultModel: "gpt-5",
 		Auth:         BearerAuth("openai", cfg.APIKey),
 		Codec:        OpenAICodec{ProviderID: "openai", Dialect: DialectOpenAI},
-		HTTPClient:   cfg.Client,
+		HTTPClient:   cfg.HTTPClient,
 		Models:       openAIPresetModels,
 	})
 }
@@ -106,7 +106,7 @@ type OpenAICompatConfig struct {
 	BaseURL      string
 	DefaultModel string
 	Dialect      *OpenAIDialect
-	Client       *http.Client
+	HTTPClient   *http.Client
 	Models       []runtime.ModelInfo
 }
 
@@ -126,7 +126,7 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *HTTPProvider {
 		DefaultModel: cfg.DefaultModel,
 		Auth:         OptionalBearerAuth(cfg.APIKey),
 		Codec:        OpenAICodec{ProviderID: id, Dialect: dialect},
-		HTTPClient:   cfg.Client,
+		HTTPClient:   cfg.HTTPClient,
 		Models:       cfg.Models,
 	})
 }

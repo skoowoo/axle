@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
-	"time"
 
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
@@ -48,15 +48,7 @@ type rpcError struct {
 }
 
 // MCPServerInfo describes the live connection state and tools of one MCP server in a session.
-type MCPServerInfo struct {
-	Name      string   `json:"name"`
-	Transport string   `json:"transport,omitempty"`
-	Connected bool     `json:"connected"`
-	ToolCount int      `json:"toolCount"`
-	LatencyMs int64    `json:"latencyMs,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	Tools     []string `json:"tools,omitempty"`
-}
+type MCPServerInfo = host.MCPServerInfo
 
 // SessionFactory creates an Agent for a session given its runtime parameters.
 type SessionConfig struct {
@@ -150,18 +142,12 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 type SessionFactory func(ctx context.Context, cfg SessionConfig) (*runtime.Agent, func(), error)
 
 // SessionInfo is one entry returned by session/list.
-type SessionInfo struct {
-	SessionID             string
-	Cwd                   string
-	Title                 string
-	UpdatedAt             time.Time
-	AdditionalDirectories []string
-}
+type SessionInfo = host.SessionInfo
 
 // SessionAdmin lists and deletes persisted sessions.
 type SessionAdmin interface {
-	ListSessions(ctx context.Context, cwd string) ([]SessionInfo, error)
-	DeleteSession(ctx context.Context, sessionID string) error
+	ListByCwd(ctx context.Context, cwd string) ([]SessionInfo, error)
+	Delete(ctx context.Context, sessionID string) error
 }
 
 // ModelLister returns models that can be offered as a session config option.

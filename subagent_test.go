@@ -423,7 +423,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 			gotDefaultReasoning = req.Reasoning
 			return []runtime.ModelEvent{
 				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
-				{Type: runtime.ModelEventDone, StopReason: runtime.StopEndTurn},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			}
 		}}},
 		Workspace: WorkspaceConfig{Disable: true},
@@ -435,8 +435,8 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 	if _, err := h.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("hi")}}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if gotDefaultReasoning != ReasoningMedium {
-		t.Fatalf("default reasoning = %q, want %q", gotDefaultReasoning, ReasoningMedium)
+	if gotDefaultReasoning != runtime.ReasoningMedium {
+		t.Fatalf("default reasoning = %q, want %q", gotDefaultReasoning, runtime.ReasoningMedium)
 	}
 
 	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeSupervised))

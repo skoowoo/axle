@@ -502,7 +502,7 @@ type memAdmin struct {
 	sessions []acp.SessionInfo
 }
 
-func (a *memAdmin) ListSessions(_ context.Context, cwd string) ([]acp.SessionInfo, error) {
+func (a *memAdmin) ListByCwd(_ context.Context, cwd string) ([]acp.SessionInfo, error) {
 	var out []acp.SessionInfo
 	for _, sess := range a.sessions {
 		if cwd != "" && sess.Cwd != cwd {
@@ -513,7 +513,7 @@ func (a *memAdmin) ListSessions(_ context.Context, cwd string) ([]acp.SessionInf
 	return out, nil
 }
 
-func (a *memAdmin) DeleteSession(_ context.Context, sessionID string) error {
+func (a *memAdmin) Delete(_ context.Context, sessionID string) error {
 	kept := a.sessions[:0]
 	for _, sess := range a.sessions {
 		if sess.SessionID != sessionID {
@@ -567,7 +567,7 @@ func suspendFactory(store *session.JSONLStore) acp.SessionFactory {
 	return func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(deployProvider{}),
-			runtime.WithTools(tool.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
+			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil

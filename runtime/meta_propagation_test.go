@@ -56,7 +56,7 @@ func (p *metaTestProvider) Stream(_ context.Context, _ runtime.ModelRequest) (ru
 }
 
 func TestExecuteToolMergesSpecMetaForApprover(t *testing.T) {
-	var seenMeta map[string]any
+	var seenCall runtime.ToolCall
 	ag, err := runtime.New(
 		runtime.WithProvider(&metaTestProvider{}),
 		runtime.WithModel("stub/m"),
@@ -64,10 +64,11 @@ func TestExecuteToolMergesSpecMetaForApprover(t *testing.T) {
 			Name:        "github__delete_repo",
 			Description: "delete repo",
 			InputSchema: json.RawMessage(`{"type":"object"}`),
-			Meta:        map[string]any{"destructiveHint": true, "mcp_server": "github"},
+			Annotations: runtime.ToolAnnotations{Destructive: true},
+			Meta:        map[string]any{"mcp_server": "github", "owner": "platform"},
 		}}),
 		runtime.WithApprover(runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
-			seenMeta = call.Meta
+			seenCall = call
 			return false, &runtime.UserRejectionError{Reason: "do not delete"}
 		})),
 	)
@@ -81,8 +82,11 @@ func TestExecuteToolMergesSpecMetaForApprover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected non-fatal UserRejectionError, got %v", err)
 	}
-	if seenMeta == nil || seenMeta["destructiveHint"] != true || seenMeta["mcp_server"] != "github" {
-		t.Fatalf("expected spec.Meta merged into call.Meta for approver, got %+v", seenMeta)
+	if !seenCall.Destructive || seenCall.ReadOnly {
+		t.Fatalf("expected typed Destructive=true ReadOnly=false on ToolCall, got %+v", seenCall)
+	}
+	if seenCall.Meta == nil || seenCall.Meta["owner"] != "platform" || seenCall.Meta["mcp_server"] != "github" {
+		t.Fatalf("expected spec.Meta merged into call.Meta for approver, got %+v", seenCall.Meta)
 	}
 	if res.Message.Text() != "Understood." {
 		t.Fatalf("unexpected final response: %q", res.Message.Text())

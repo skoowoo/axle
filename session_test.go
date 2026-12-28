@@ -98,7 +98,7 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
 		Workspace: WorkspaceConfig{Disable: true},
 		Tools: ToolsConfig{
-			Static: []Tool{
+			Static: []runtime.Tool{
 				NewFuncTool("wait_tool", "Blocks until released", func(_ context.Context, _ struct{}) (string, error) {
 					select {
 					case toolEntered <- struct{}{}:
@@ -115,18 +115,18 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 		},
 		Safety: SafetyConfig{
 			Mode: ModeStandard,
-			Policies: []PermissionPolicy{
-				PermissionPolicyFunc(func(_ context.Context, call ToolCall, _ ToolSpec) (PermissionDecision, error) {
+			Policies: []runtime.PermissionPolicy{
+				runtime.PermissionPolicyFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 					if call.Name == "gated_tool" {
-						return PermissionDecision{Action: PermissionAsk, Reason: "need approval"}, nil
+						return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "need approval"}, nil
 					}
-					return PermissionDecision{Action: PermissionAllow}, nil
+					return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 				}),
 			},
 		},
 		Session: SessionConfig{
-			Compactor: CompactorFunc(func(_ context.Context, _ CompactState) (CompactOutput, error) {
-				return CompactOutput{Summary: "## Compacted\nSummary text"}, nil
+			Compactor: runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
+				return runtime.CompactOutput{Summary: "## Compacted\nSummary text"}, nil
 			}),
 		},
 	})
@@ -165,7 +165,7 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 	}
 	var msgCount int
 	for _, r := range recs {
-		if r.Kind == RecordMessage {
+		if r.Kind == runtime.RecordMessage {
 			msgCount++
 		}
 	}
@@ -223,7 +223,7 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 	susp := h.Session("susp-1")
 	resSusp, err := susp.Run(ctx, RunInput{
 		Blocks:   []ContentBlock{TextBlock("run gated")},
-		Approver: SuspendApprover(),
+		Approver: runtime.SuspendApprover(),
 	})
 	if err != nil || resSusp.StopReason != runtime.StopSuspended || resSusp.PendingAction == nil {
 		t.Fatalf("expected suspend, got res=%+v err=%v", resSusp, err)
@@ -244,7 +244,7 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 	// Trigger a second suspension and cancel it via CancelPending.
 	resSusp2, err := susp.Run(ctx, RunInput{
 		Blocks:   []ContentBlock{TextBlock("run gated again")},
-		Approver: SuspendApprover(),
+		Approver: runtime.SuspendApprover(),
 	})
 	if err != nil || resSusp2.StopReason != runtime.StopSuspended {
 		t.Fatalf("expected second suspend, got res=%+v err=%v", resSusp2, err)

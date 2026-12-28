@@ -21,7 +21,7 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 		DefaultModel: "gemini-2.5-pro",
 		Auth:         HeaderAuth("google", "x-goog-api-key", cfg.APIKey),
 		Codec:        GeminiCodec{},
-		HTTPClient:   cfg.Client,
+		HTTPClient:   cfg.HTTPClient,
 		Models:       geminiPresetModels,
 	})
 }
@@ -264,9 +264,9 @@ func buildGeminiContents(msgs []runtime.Message) []map[string]any {
 					}
 					sig := b.Signature
 					sp := b.SignatureProvider
-					if sig == "" && b.ToolCall.Meta != nil {
-						sig, _ = b.ToolCall.Meta["signature"].(string)
-						sp, _ = b.ToolCall.Meta["signatureProvider"].(string)
+					if sig == "" {
+						sig = b.ToolCall.Signature
+						sp = b.ToolCall.SignatureProvider
 					}
 					if sig != "" && allowGeminiSignature(sp) {
 						part["thoughtSignature"] = sig

@@ -13,25 +13,30 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// FileConfig is Axle's single declarative JSON policy & shell configuration
-// schema (.axle/agsh.json or ~/.config/axle/agsh.json).
+// PolicyConfig is Axle's single declarative JSON policy & shell configuration
+// schema (.axle/policy.json or ~/.config/axle/policy.json).
 //
 // There is no "mode" field: every policy is expressed directly through
 // explicit rules (Deny > Ask > Allow) plus two orthogonal default actions
 // (command.default and path.default_write). Use Preset(mode) to start from
 // one of Axle's four built-in presets.
-type FileConfig struct {
+type PolicyConfig struct {
 	Cwd      string                 `json:"cwd,omitempty"`
 	Timeout  string                 `json:"timeout,omitempty"`
-	Command  CommandFileConfig      `json:"command,omitempty"`
-	Path     PathFileConfig         `json:"path,omitempty"`
+	Command  CommandPolicyConfig    `json:"command,omitempty"`
+	Path     PathPolicyConfig       `json:"path,omitempty"`
 	Env      agsh.EnvFileConfig     `json:"env,omitempty"`
 	Sandbox  agsh.SandboxFileConfig `json:"sandbox,omitempty"`
 	Output   agsh.OutputFileConfig  `json:"output,omitempty"`
 	AuditLog string                 `json:"audit_log,omitempty"`
+
+	// presetMode records which built-in Preset constructed this PolicyConfig in Go
+	// (empty for user-authored JSON files) so Engine keeps mode-baseline rules
+	// cleanly separated from explicit user rules across ApplyMode transitions.
+	presetMode Mode
 }
 
-type CommandFileConfig struct {
+type CommandPolicyConfig struct {
 	Default            string            `json:"default,omitempty"` // "allow" | "ask" (default) | "deny"
 	Allow              []string          `json:"allow,omitempty"`
 	Ask                []string          `json:"ask,omitempty"`
@@ -43,7 +48,7 @@ type CommandFileConfig struct {
 	DenyCatastrophicRM bool              `json:"deny_catastrophic_rm,omitempty"`
 }
 
-type PathFileConfig struct {
+type PathPolicyConfig struct {
 	DefaultWrite       string   `json:"default_write,omitempty"` // "allow" | "ask" (default) | "deny"
 	Root               string   `json:"root,omitempty"`
 	RestrictReads      bool     `json:"restrict_reads,omitempty"`
@@ -56,42 +61,42 @@ type PathFileConfig struct {
 	DenySensitivePaths bool     `json:"deny_sensitive_paths,omitempty"`
 }
 
-// ParseConfig strictly decodes JSON bytes into a FileConfig (rejecting unknown fields).
-func ParseConfig(data []byte) (FileConfig, error) {
-	var cfg FileConfig
+// ParsePolicy strictly decodes JSON bytes into a PolicyConfig (rejecting unknown fields).
+func ParsePolicy(data []byte) (PolicyConfig, error) {
+	var cfg PolicyConfig
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return FileConfig{}, fmt.Errorf("parse policy config: %w", err)
+		return PolicyConfig{}, fmt.Errorf("parse policy config: %w", err)
 	}
 	return cfg, nil
 }
 
-// LoadConfigFile explicitly reads and parses a JSON policy file from path.
-func LoadConfigFile(path string) (FileConfig, error) {
+// LoadPolicyFile explicitly reads and parses a JSON policy file from path.
+func LoadPolicyFile(path string) (PolicyConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return FileConfig{}, fmt.Errorf("read policy config %q: %w", path, err)
+		return PolicyConfig{}, fmt.Errorf("read policy config %q: %w", path, err)
 	}
-	cfg, err := ParseConfig(raw)
+	cfg, err := ParsePolicy(raw)
 	if err != nil {
-		return FileConfig{}, fmt.Errorf("parse policy config %q: %w", path, err)
+		return PolicyConfig{}, fmt.Errorf("parse policy config %q: %w", path, err)
 	}
 	return cfg, nil
 }
 
 var configFileMu sync.Mutex
 
-// MutateConfigFile loads path (or starts from a zero FileConfig if missing),
+// MutatePolicyFile loads path (or starts from a zero PolicyConfig if missing),
 // applies fn, and atomically writes the formatted JSON back to path.
-func MutateConfigFile(path string, fn func(*FileConfig)) error {
+func MutatePolicyFile(path string, fn func(*PolicyConfig)) error {
 	configFileMu.Lock()
 	defer configFileMu.Unlock()
 
-	var cfg FileConfig
+	var cfg PolicyConfig
 	raw, err := os.ReadFile(path)
 	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		cfg, err = ParseConfig(raw)
+		cfg, err = ParsePolicy(raw)
 		if err != nil {
 			return fmt.Errorf("parse policy config %q: %w", path, err)
 		}
@@ -139,8 +144,8 @@ func MutateConfigFile(path string, fn func(*FileConfig)) error {
 	return nil
 }
 
-// BuildEngine compiles FileConfig into a live *Engine anchored at dir.
-func (fc FileConfig) BuildEngine(dir string) (*Engine, error) {
+// BuildEngine compiles PolicyConfig into a live *Engine anchored at dir.
+func (fc PolicyConfig) BuildEngine(dir string) (*Engine, error) {
 	cmdDef := runtime.PermissionAsk
 	if raw := strings.TrimSpace(fc.Command.Default); raw != "" {
 		a, ok := parseAction(raw)
@@ -181,9 +186,18 @@ func (fc FileConfig) BuildEngine(dir string) (*Engine, error) {
 		}
 	}
 
-	var rules []Rule
+	var rules []CommandRule
+	var presetRules []CommandRule
+	presetSet := presetRuleKeySet(fc.presetMode)
+	appendRule := func(r CommandRule, key string) {
+		if len(presetSet) > 0 && presetSet[key] {
+			presetRules = append(presetRules, r)
+			return
+		}
+		rules = append(rules, r)
+	}
 	if fc.Command.DenyCatastrophicRM {
-		rules = append(rules, Rule{
+		rules = append(rules, CommandRule{
 			Name:   "deny:catastrophic-rm",
 			Action: runtime.PermissionDeny,
 			Match: func(req agsh.CommandRequest) bool {
@@ -193,13 +207,13 @@ func (fc FileConfig) BuildEngine(dir string) (*Engine, error) {
 		})
 	}
 	for _, p := range fc.Command.Deny {
-		rules = append(rules, Rule{Action: runtime.PermissionDeny, Prefix: p})
+		appendRule(CommandRule{Action: runtime.PermissionDeny, Prefix: p}, "deny:prefix:"+strings.TrimSpace(p))
 	}
 	for _, p := range fc.Command.Ask {
-		rules = append(rules, Rule{Action: runtime.PermissionAsk, Prefix: p})
+		appendRule(CommandRule{Action: runtime.PermissionAsk, Prefix: p}, "ask:prefix:"+strings.TrimSpace(p))
 	}
 	for _, p := range fc.Command.Allow {
-		rules = append(rules, Rule{Action: runtime.PermissionAllow, Prefix: p})
+		appendRule(CommandRule{Action: runtime.PermissionAllow, Prefix: p}, "allow:prefix:"+strings.TrimSpace(p))
 	}
 	addCatRules := func(action runtime.PermissionAction, list []string) error {
 		for _, s := range list {
@@ -207,7 +221,7 @@ func (fc FileConfig) BuildEngine(dir string) (*Engine, error) {
 			if !ok {
 				return fmt.Errorf("invalid command category %q", s)
 			}
-			rules = append(rules, Rule{Action: action, Category: cat})
+			appendRule(CommandRule{Action: action, Category: cat}, string(action)+":category:"+cat.String())
 		}
 		return nil
 	}
@@ -221,18 +235,22 @@ func (fc FileConfig) BuildEngine(dir string) (*Engine, error) {
 		return nil, err
 	}
 
-	return NewEngine(EngineConfig{
+	eng := NewEngine(EngineConfig{
 		Cwd:            dir,
 		DefaultCommand: cmdDef,
 		DefaultWrite:   writeDef,
-		Rules:          rules,
+		CommandRules:   rules,
 		PathRules:      askPathRules,
 		PathGuard:      pg,
 		Classifier:     cls,
-	}), nil
+	})
+	if len(presetRules) > 0 {
+		eng.setPreset(cmdDef, writeDef, presetRules)
+	}
+	return eng, nil
 }
 
-func (fc FileConfig) toAgshFileConfig(readOnly bool) agsh.FileConfig {
+func (fc PolicyConfig) toAgshFileConfig(readOnly bool) agsh.FileConfig {
 	return agsh.FileConfig{
 		Cwd:      fc.Cwd,
 		Timeout:  fc.Timeout,
@@ -253,11 +271,11 @@ func (fc FileConfig) toAgshFileConfig(readOnly bool) agsh.FileConfig {
 	}
 }
 
-// BuildShellConfig projects FileConfig's runtime/sandbox/env/output/audit
+// BuildShellConfig projects PolicyConfig's runtime/sandbox/env/output/audit
 // settings onto agsh.FileConfig and delegates compilation to
 // agsh.FileConfig.BuildConfigWithPathGuard, reusing eng's already-compiled
 // PathGuard and Classifier with zero duplicate compilation.
-func (fc FileConfig) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
+func (fc PolicyConfig) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
 	readOnly := eng != nil && eng.IsReadOnly()
 	var pg *agsh.PathGuard
 	if eng != nil {

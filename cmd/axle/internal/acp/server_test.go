@@ -411,7 +411,7 @@ func TestACPSuspendAndResume(t *testing.T) {
 	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithProvider(deployProvider{}),
-			runtime.WithTools(tool.NewFuncTool("deploy", "deploy", func(_ context.Context, in struct {
+			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil

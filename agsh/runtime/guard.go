@@ -17,7 +17,7 @@ import (
 	"mvdan.cc/sh/v3/interp"
 
 	"github.com/skoowoo/axle/agsh/audit"
-	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
@@ -224,7 +224,7 @@ func (s *Shell) execGuardMiddleware(next interp.ExecHandlerFunc) interp.ExecHand
 				})
 				return interp.Fatal(126, blk)
 			}
-		} else if !s.allowWrite.Load() && cat != policy.CategoryReadOnly {
+		} else if !s.allowWrite.Load() && cat != guard.CategoryReadOnly {
 			reason := "read-only shell blocks " + catReason
 			s.logAudit(ctx, audit.Event{
 				Kind:     audit.KindExec,
@@ -428,14 +428,14 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 	}
 
 	abs := resolveAbs(hc.Dir, path)
-	op := policy.FileRead
+	op := guard.FileRead
 	if isWriteOpenFlag(flag) {
-		op = policy.FileWrite
+		op = guard.FileWrite
 	}
 
-	var chk policy.CheckResult
+	var chk guard.PathCheck
 	if s.pathGuard != nil {
-		chk = s.pathGuard.Check(policy.FileRequest{Path: abs, Op: op, Cwd: hc.Dir})
+		chk = s.pathGuard.Check(guard.FileRequest{Path: abs, Op: op, Cwd: hc.Dir})
 		if !chk.Allowed {
 			s.logAudit(ctx, audit.Event{
 				Kind:   audit.KindFileOpen,
@@ -456,7 +456,7 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 		chk.Allowed = true
 	}
 
-	if op == policy.FileWrite && abs != "/dev/null" && !s.allowWrite.Load() {
+	if op == guard.FileWrite && abs != "/dev/null" && !s.allowWrite.Load() {
 		reason := "read-only shell blocks file write: " + abs
 		s.logAudit(ctx, audit.Event{
 			Kind:   audit.KindFileOpen,
@@ -493,7 +493,7 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 		}
 	}
 
-	if op == policy.FileWrite {
+	if op == guard.FileWrite {
 		s.logAudit(ctx, audit.Event{
 			Kind:   audit.KindFileOpen,
 			Cwd:    hc.Dir,
@@ -510,12 +510,12 @@ func (s *Shell) readDirGuard(ctx context.Context, path string) ([]fs.DirEntry, e
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
 	if s.pathGuard != nil {
-		if chk := s.pathGuard.Check(policy.FileRequest{Path: abs, Op: policy.FileReadDir, Cwd: hc.Dir}); !chk.Allowed {
+		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileReadDir, Cwd: hc.Dir}); !chk.Allowed {
 			s.logAudit(ctx, audit.Event{
 				Kind:   audit.KindFileStat,
 				Cwd:    hc.Dir,
 				Path:   abs,
-				Op:     policy.FileReadDir.String(),
+				Op:     guard.FileReadDir.String(),
 				Action: "deny",
 				Rule:   chk.Rule,
 				Reason: chk.Reason,
@@ -530,7 +530,7 @@ func (s *Shell) statGuard(ctx context.Context, path string, followSymlinks bool)
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
 	if s.pathGuard != nil {
-		if chk := s.pathGuard.Check(policy.FileRequest{Path: abs, Op: policy.FileStat, Cwd: hc.Dir}); !chk.Allowed {
+		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileStat, Cwd: hc.Dir}); !chk.Allowed {
 			return nil, &os.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
 		}
 	}

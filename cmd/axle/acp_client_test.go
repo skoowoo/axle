@@ -399,7 +399,7 @@ func (c *acpClient) ResumeSession(ctx context.Context, sessionID, cwd string, me
 	return res, err
 }
 
-func (c *acpClient) ListSessions(ctx context.Context, cwd string) ([]acpSessionSummary, error) {
+func (c *acpClient) ListByCwd(ctx context.Context, cwd string) ([]acpSessionSummary, error) {
 	params := map[string]any{}
 	if cwd != "" {
 		params["cwd"] = cwd
@@ -415,7 +415,7 @@ func (c *acpClient) CloseSession(ctx context.Context, sessionID string) error {
 	return c.call(ctx, "session/close", map[string]any{"sessionId": sessionID}, nil)
 }
 
-func (c *acpClient) DeleteSession(ctx context.Context, sessionID string) error {
+func (c *acpClient) Delete(ctx context.Context, sessionID string) error {
 	return c.call(ctx, "session/delete", map[string]any{"sessionId": sessionID}, nil)
 }
 

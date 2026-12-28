@@ -417,10 +417,10 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 		}
 	default:
 		kind = "other"
+		if call.ReadOnly {
+			kind = "read"
+		}
 		if call.Meta != nil {
-			if ro, _ := call.Meta["readOnly"].(bool); ro {
-				kind = "read"
-			}
 			if t, _ := call.Meta["title"].(string); strings.TrimSpace(t) != "" {
 				title = strings.TrimSpace(t)
 			} else if srv, _ := call.Meta["mcp_server"].(string); srv != "" {
@@ -465,6 +465,15 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 		var rawInput any
 		_ = json.Unmarshal(call.Input, &rawInput)
 		title, kind := acpToolTitleAndKind(&call)
+		permMeta := map[string]any{"reason": reason}
+		if call.Approval != nil {
+			if call.Approval.Dangerous {
+				permMeta["dangerous"] = true
+			}
+			if len(call.Approval.BatchItems) > 0 {
+				permMeta["batchItems"] = call.Approval.BatchItems
+			}
+		}
 		s.writeJSON(rpcMessage{
 			JSONRPC: "2.0",
 			ID:      mustMarshal(reqID),
@@ -482,7 +491,7 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 					{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
 					{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
 				},
-				"_meta": map[string]string{"reason": reason},
+				"_meta": permMeta,
 			}),
 		})
 

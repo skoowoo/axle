@@ -22,50 +22,48 @@ type compactRequest struct {
 	keepFrom  string
 }
 
-func (e *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record) (CompactState, error) {
-	msgs, err := e.historyView.Project(ctx, req.records)
+func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record) (CompactState, error) {
+	msgs, err := a.historyView.Project(ctx, req.records)
 	if err != nil {
 		return CompactState{}, err
 	}
-	est := e.tokenEstimator.Estimate(req.sysPrompt, msgs, req.lastUsage)
+	est := a.tokenEstimator.Estimate(req.sysPrompt, msgs, req.lastUsage)
 	if req.lastUsage.PromptTokens() == 0 && len(req.tools) > 0 {
 		est += estimateToolsTokens(req.tools)
 	}
 	return CompactState{
 		SessionID:             req.sessionID,
 		Model:                 req.model,
-		ContextWindow:         e.ContextWindow(),
+		ContextWindow:         a.ContextWindow(),
 		EstimatedTokens:       est,
 		LastUsage:             req.lastUsage,
 		Records:               prefix,
 		StepsSinceLastCompact: stepsSinceCompact(req.records),
 		Meta:                  req.meta,
-		Stream:                e.compactionStreamFunc(req.sessionID, req.step),
+		Stream:                a.compactionStreamFunc(req.sessionID, req.step),
 	}, nil
 }
 
 // compactionStreamFunc builds a StreamFunc that routes compaction model calls
 // through the Agent's current Provider, ModelInterceptors, and RetryPolicy.
-func (e *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
+func (a *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
 	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
-		e.mu.RLock()
-		prov := e.provider
-		e.mu.RUnlock()
+		prov := a.live.getProvider()
 		if prov == nil {
 			return nil, errors.New("axle: provider is not configured")
 		}
-		return e.openStreamWithRetry(ctx, sessionID, step, e.wrapModelStream(prov.Stream), req)
+		return a.openStreamWithRetry(ctx, sessionID, step, a.wrapModelStream(prov.Stream), req)
 	}
 }
 
-func (e *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record, *Usage, error) {
-	if e.compactTrigger == nil || e.compactor == nil || len(req.records) == 0 {
+func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record, *Usage, error) {
+	if a.compactTrigger == nil || a.compactor == nil || len(req.records) == 0 {
 		return req.records, nil, nil
 	}
 
 	// L1: Zero-cost micro-compaction (prune older large tool outputs before invoking LLM).
-	if cw := e.ContextWindow(); cw > 0 {
-		if st, perr := e.buildCompactState(ctx, req, req.records); perr == nil {
+	if cw := a.ContextWindow(); cw > 0 {
+		if st, perr := a.buildCompactState(ctx, req, req.records); perr == nil {
 			pruneThreshold := int(float64(cw) * DefaultPruneSoftRatio)
 			if DefaultPruneMaxTokens > 0 && pruneThreshold > DefaultPruneMaxTokens {
 				pruneThreshold = DefaultPruneMaxTokens
@@ -87,41 +85,41 @@ func (e *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 		}
 	}
 
-	effectiveKeepFrom := e.selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, a.ContextWindow())
 	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		return req.records, nil, nil
 	}
-	cState, err := e.buildCompactState(ctx, req, prefix)
+	cState, err := a.buildCompactState(ctx, req, prefix)
 	if err != nil {
 		return req.records, nil, err
 	}
-	ok, reason := e.compactTrigger.ShouldCompact(ctx, cState)
+	ok, reason := a.compactTrigger.ShouldCompact(ctx, cState)
 	if !ok {
 		return req.records, nil, nil
 	}
-	return e.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
+	return a.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
 }
 
-func (e *Agent) forceCompact(ctx context.Context, req compactRequest, reason string) ([]Record, *Usage, error) {
-	if e.compactor == nil || len(req.records) == 0 {
+func (a *Agent) forceCompact(ctx context.Context, req compactRequest, reason string) ([]Record, *Usage, error) {
+	if a.compactor == nil || len(req.records) == 0 {
 		return req.records, nil, nil
 	}
-	effectiveKeepFrom := e.selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, a.ContextWindow())
 	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		// Nothing before tail; compact everything up to the current records.
 		prefix = req.records
 		effectiveKeepFrom = ""
 	}
-	cState, err := e.buildCompactState(ctx, req, prefix)
+	cState, err := a.buildCompactState(ctx, req, prefix)
 	if err != nil {
 		return req.records, nil, err
 	}
-	return e.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
+	return a.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
 }
 
-func (e *Agent) runCompact(
+func (a *Agent) runCompact(
 	ctx context.Context,
 	store SessionStore,
 	sessionID string,
@@ -132,20 +130,20 @@ func (e *Agent) runCompact(
 	keepFrom string,
 	reason string,
 ) ([]Record, *Usage, error) {
-	e.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
-	out, cerr := e.compactor.Compact(ctx, cState)
+	a.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
+	out, cerr := a.compactor.Compact(ctx, cState)
 	if cerr != nil {
 		kind, retryable := ClassifyError(cerr)
-		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
-		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
+		a.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
+		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
 		return records, nil, nil
 	}
 	if out.Usage != nil && out.Usage.Total() > 0 {
 		u := *out.Usage
-		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
+		a.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
 	}
 	if strings.TrimSpace(out.Summary) == "" {
-		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "skipped"})
+		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "skipped"})
 		return records, out.Usage, nil
 	}
 	records, err := appendRecord(ctx, store, sessionID, records, Record{
@@ -162,8 +160,8 @@ func (e *Agent) runCompact(
 		endStatus = "failed"
 	} else {
 		afterTokens := 0
-		if afterMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
-			afterTokens = e.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
+		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
+			afterTokens = a.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
 		}
 		compactInfo = &CompactInfo{
 			BeforeTokens: cState.EstimatedTokens,
@@ -171,16 +169,16 @@ func (e *Agent) runCompact(
 			KeepFrom:     keepFrom,
 		}
 	}
-	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: endStatus, Compact: compactInfo})
+	a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: endStatus, Compact: compactInfo})
 	return records, out.Usage, err
 }
 
-func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, error) {
-	store := e.sessions
+func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, error) {
+	store := a.sessions
 	if sessionID == "" {
 		return "", errors.New("axle: session id is required")
 	}
-	unlock, err := e.lockSession(ctx, sessionID)
+	unlock, err := a.lockSession(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
@@ -193,17 +191,17 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if activeCheckpoint(records) != nil {
 		return "", ErrSessionSuspended
 	}
-	if e.compactor == nil {
+	if a.compactor == nil {
 		return "", errors.New("axle: compactor is not configured")
 	}
-	resolvedModel := e.resolveModel(model)
-	keepFrom := e.selectCompactTail(records, "", e.ContextWindow())
+	resolvedModel := a.resolveModel(model)
+	keepFrom := a.selectCompactTail(records, "", a.ContextWindow())
 	prefix := recordsBefore(records, keepFrom)
 	if len(prefix) == 0 {
 		prefix = records
 		keepFrom = ""
 	}
-	cState, err := e.buildCompactState(ctx, compactRequest{
+	cState, err := a.buildCompactState(ctx, compactRequest{
 		store:     store,
 		sessionID: sessionID,
 		model:     resolvedModel,
@@ -212,20 +210,20 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if err != nil {
 		return "", err
 	}
-	e.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Status: "manual"})
-	out, err := e.compactor.Compact(ctx, cState)
+	a.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Status: "manual"})
+	out, err := a.compactor.Compact(ctx, cState)
 	if err != nil {
 		kind, retryable := ClassifyError(err)
-		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Error: "compact failed: " + err.Error(), ErrorKind: kind, Retryable: retryable})
-		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "failed"})
+		a.emit(ctx, Event{Type: EventError, SessionID: sessionID, Error: "compact failed: " + err.Error(), ErrorKind: kind, Retryable: retryable})
+		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "failed"})
 		return "", err
 	}
 	if out.Usage != nil && out.Usage.Total() > 0 {
 		u := *out.Usage
-		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Usage: &u})
+		a.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Usage: &u})
 	}
 	if strings.TrimSpace(out.Summary) == "" {
-		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "skipped"})
+		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "skipped"})
 		return "", errors.New("axle: compactor returned empty summary")
 	}
 	records, err = appendRecord(ctx, store, sessionID, records, Record{
@@ -242,8 +240,8 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 		endStatus = "failed"
 	} else {
 		afterTokens := 0
-		if afterMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
-			afterTokens = e.tokenEstimator.Estimate(SystemPrompt{}, afterMsgs, Usage{})
+		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
+			afterTokens = a.tokenEstimator.Estimate(SystemPrompt{}, afterMsgs, Usage{})
 		}
 		compactInfo = &CompactInfo{
 			BeforeTokens: cState.EstimatedTokens,
@@ -251,7 +249,7 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 			KeepFrom:     keepFrom,
 		}
 	}
-	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: endStatus, Compact: compactInfo})
+	a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: endStatus, Compact: compactInfo})
 	return out.Summary, err
 }
 
@@ -315,7 +313,7 @@ func selectPruneCutoff(eff []Record, keepFrom string) string {
 
 // selectCompactTail picks a RoleUser boundary for KeepFrom so recent turns stay verbatim
 // after compaction (~15% of contextWindow, aligned to clean user turn boundaries).
-func (e *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
+func (a *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
 	if explicitKeepFrom != "" {
 		return explicitKeepFrom
 	}
@@ -334,7 +332,7 @@ func (e *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, context
 	if budget <= 0 {
 		budget = 16_000
 	}
-	estimator := e.tokenEstimator
+	estimator := a.tokenEstimator
 	if estimator == nil {
 		estimator = TokenEstimatorFunc(DefaultTokenEstimator)
 	}

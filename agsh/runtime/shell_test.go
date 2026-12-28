@@ -12,14 +12,14 @@ import (
 
 	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/output"
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 func newTestShell(t *testing.T, readOnly bool, dir string, extra ...func(*Config)) *Shell {
 	t.Helper()
-	pg := policy.NewPathGuard(policy.PathGuardConfig{Root: dir})
+	pg := guard.NewPathGuard(guard.PathGuardConfig{Root: dir})
 	cfg := Config{
 		SessionID: "test",
 		Dir:       dir,
@@ -168,7 +168,7 @@ func TestBinaryHooksAndCustomErrorPropagation(t *testing.T) {
 	if !errors.Is(rBlock.Err, sentinelErr) {
 		t.Fatalf("expected BlockError to preserve custom host error via errors.Is, got %v", rBlock.Err)
 	}
-	if len(seen) != 2 || seen[1].Category != policy.CategoryDestructive {
+	if len(seen) != 2 || seen[1].Category != guard.CategoryDestructive {
 		t.Fatalf("unexpected ExecEvent sequence: %+v", seen)
 	}
 }

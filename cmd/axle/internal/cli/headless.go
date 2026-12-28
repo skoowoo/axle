@@ -13,15 +13,15 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
 // headlessPolicyApprover fails closed for any operation that resolves to Ask
 // under the active policy during non-interactive headless runs.
 func headlessPolicyApprover() runtime.Approver {
-	const hint = "pass --permission-mode permissive, or allow it in .axle/agsh.json, ~/.config/axle/agsh.json, or via --shell-config"
+	const hint = "pass --permission-mode permissive, or allow it in .axle/policy.json, ~/.config/axle/policy.json, or via --policy-config"
 	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		detail := strings.TrimSpace(reason)
 		if detail != "" {
@@ -39,32 +39,32 @@ func headlessRunError(res *runtime.RunResult) error {
 	case "", runtime.StopEndTurn:
 		return nil
 	case runtime.StopMaxTokens:
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindTruncated,
 			Message:  "run truncated: hit max_tokens limit",
 			ExitCode: ExitRuntime,
 		}
 	case runtime.StopMaxDuration:
-		return &CLIError{
+		return &Error{
 			Kind:        ErrKindTimeout,
 			Message:     "run stopped: max_duration",
 			IsRetryable: true,
 			ExitCode:    ExitTimeout,
 		}
 	case runtime.StopCancelled:
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindCancelled,
 			Message:  "run stopped: cancelled",
 			ExitCode: ExitInterrupted,
 		}
 	case runtime.StopError:
-		return &CLIError{
+		return &Error{
 			Kind:     runtime.ErrKindUnknown,
 			Message:  "run stopped: error",
 			ExitCode: ExitRuntime,
 		}
 	default:
-		return &CLIError{
+		return &Error{
 			Kind:     ErrKindStopCondition,
 			Message:  fmt.Sprintf("run stopped: %s", res.StopReason),
 			ExitCode: ExitRuntime,
@@ -72,24 +72,24 @@ func headlessRunError(res *runtime.RunResult) error {
 	}
 }
 
-func classifySchemaRunError(typed *runtime.TypedResult[json.RawMessage], err error) *CLIError {
+func classifySchemaRunError(typed *runtime.TypedResult[json.RawMessage], err error) *Error {
 	if err == nil {
 		if typed != nil {
 			if rerr := headlessRunError(typed.Result); rerr != nil {
-				return classifyCLIError(rerr)
+				return classifyError(rerr)
 			}
 		}
 		return nil
 	}
 	if typed != nil && typed.Result != nil && typed.Result.StopReason != "" && typed.Result.StopReason != runtime.StopEndTurn {
 		if rerr := headlessRunError(typed.Result); rerr != nil {
-			return classifyCLIError(rerr)
+			return classifyError(rerr)
 		}
 	}
 	if strings.Contains(err.Error(), "structured output failed") {
 		return schemaError(err.Error(), err)
 	}
-	return classifyCLIError(err)
+	return classifyError(err)
 }
 
 // resolveHeadlessPrompt combines -p / positional args / piped stdin cleanly:
@@ -187,20 +187,6 @@ type headlessActiveTool struct {
 	ReadOnly bool
 }
 
-type headlessROGroup struct {
-	count     int
-	totalMs   int64
-	firstLine string
-	labels    []string
-}
-
-func (g *headlessROGroup) reset() {
-	g.count = 0
-	g.totalMs = 0
-	g.firstLine = ""
-	g.labels = nil
-}
-
 // headlessTextSink formats non-interactive (-p) output with strict stdout/stderr separation:
 //   - stdout always receives ONLY the final assistant answer (rendered Markdown on TTY,
 //     pure UTF-8 Markdown with zero ANSI escapes when piped/non-TTY).
@@ -217,7 +203,6 @@ type headlessTextSink struct {
 	cwd             string
 	styledStdout    bool
 	width           int
-	policy          *permission.Engine
 	stepText        strings.Builder
 	inThought       bool
 	stepThought     int
@@ -226,7 +211,7 @@ type headlessTextSink struct {
 	thoughtMs       int64
 	currentStep     int
 	activeTools     map[string]headlessActiveTool
-	ro              headlessROGroup
+	ro              host.ReadOnlyGroup
 	emittedProgress bool
 	flushedFinal    bool
 	suppressStdout  bool
@@ -268,14 +253,6 @@ func (s *headlessTextSink) SetStyledStdout(styled bool, width int) {
 func (s *headlessTextSink) SetSuppressStdout(suppress bool) {
 	s.mu.Lock()
 	s.suppressStdout = suppress
-	s.mu.Unlock()
-}
-
-// SetPolicyEngine attaches the active permission engine so read-only grouping
-// honors custom command.classify entries from .axle/agsh.json.
-func (s *headlessTextSink) SetPolicyEngine(pol *permission.Engine) {
-	s.mu.Lock()
-	s.policy = pol
 	s.mu.Unlock()
 }
 
@@ -342,7 +319,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 			}
 		}
 		if ev.ToolCall != nil {
-			isRO := permission.IsReadOnlyToolCallWithEngine(s.policy, ev.ToolCall.Name, ev.ToolCall.Input)
+			isRO := ev.ToolCall.ReadOnly
 			summary := tui.FormatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, s.cwd)
 			s.activeTools[ev.ToolCall.ID] = headlessActiveTool{
 				Name:     ev.ToolCall.Name,
@@ -385,14 +362,7 @@ func (s *headlessTextSink) Emit(ev runtime.Event) {
 
 		if s.level == 1 && isRO {
 			line := fmt.Sprintf("  ✓ %s  (%dms)", display, ev.DurationMs)
-			if s.ro.count == 0 {
-				s.ro.firstLine = line
-			}
-			s.ro.count++
-			s.ro.totalMs += ev.DurationMs
-			if len(s.ro.labels) < 3 {
-				s.ro.labels = append(s.ro.labels, compactHeadlessLabel(name, summary))
-			}
+			s.ro.Add(line, compactHeadlessLabel(name, summary), ev.DurationMs)
 			return
 		}
 
@@ -533,24 +503,16 @@ func (s *headlessTextSink) endThoughtLocked() {
 }
 
 func (s *headlessTextSink) flushROLocked() {
-	if s.ro.count == 0 {
+	single, header, totalMs, ok := s.ro.Flush(0, nil)
+	if !ok {
 		return
 	}
-	if s.ro.count == 1 && s.ro.firstLine != "" {
-		fmt.Fprintln(s.stderr, s.ro.firstLine)
+	if single != "" {
+		fmt.Fprintln(s.stderr, single)
 	} else {
-		preview := strings.Join(s.ro.labels, ", ")
-		if s.ro.count > len(s.ro.labels) && len(s.ro.labels) > 0 {
-			preview += fmt.Sprintf(" +%d", s.ro.count-len(s.ro.labels))
-		}
-		if preview != "" {
-			fmt.Fprintf(s.stderr, "  ✓ explored %d items: %s  (%dms)\n", s.ro.count, preview, s.ro.totalMs)
-		} else {
-			fmt.Fprintf(s.stderr, "  ✓ explored %d items  (%dms)\n", s.ro.count, s.ro.totalMs)
-		}
+		fmt.Fprintf(s.stderr, "  ✓ %s  (%dms)\n", header, totalMs)
 	}
 	s.emittedProgress = true
-	s.ro.reset()
 }
 
 func (s *headlessTextSink) flushFinalStdoutLocked() {
@@ -702,7 +664,7 @@ func (s *headlessStreamJSONSink) EmitWarning(component, message string, extra ma
 
 // CloseWithError ensures the JSON stream terminates cleanly with a structured error event
 // (and closing run_end if a run was open) without emitting duplicates, marking ce.Reported = true.
-func (s *headlessStreamJSONSink) CloseWithError(ce *CLIError, stopReason string, res *runtime.RunResult) {
+func (s *headlessStreamJSONSink) CloseWithError(ce *Error, stopReason runtime.StopReason, res *runtime.RunResult) {
 	if ce == nil {
 		return
 	}
@@ -780,25 +742,25 @@ func (s *headlessStreamJSONSink) CloseWithError(ce *CLIError, stopReason string,
 
 // headlessJSONResult is the single JSON document emitted by --format json in headless mode.
 type headlessJSONResult struct {
-	OK         bool             `json:"ok"`
-	RunID      string           `json:"runId,omitempty"`
-	SessionID  string           `json:"sessionId,omitempty"`
-	Model      string           `json:"model,omitempty"`
-	Text       string           `json:"text,omitempty"`
-	Structured json.RawMessage  `json:"structured,omitempty"`
-	StopReason string           `json:"stopReason,omitempty"`
-	Steps      int              `json:"steps,omitempty"`
-	DurationMs int64            `json:"durationMs,omitempty"`
-	Usage      *runtime.Usage   `json:"usage,omitempty"`
-	Warnings   []string         `json:"warnings,omitempty"`
-	Error      *JSONErrorDetail `json:"error,omitempty"`
+	OK         bool               `json:"ok"`
+	RunID      string             `json:"runId,omitempty"`
+	SessionID  string             `json:"sessionId,omitempty"`
+	Model      string             `json:"model,omitempty"`
+	Text       string             `json:"text,omitempty"`
+	Structured json.RawMessage    `json:"structured,omitempty"`
+	StopReason runtime.StopReason `json:"stopReason,omitempty"`
+	Steps      int                `json:"steps,omitempty"`
+	DurationMs int64              `json:"durationMs,omitempty"`
+	Usage      *runtime.Usage     `json:"usage,omitempty"`
+	Warnings   []string           `json:"warnings,omitempty"`
+	Error      *JSONErrorDetail   `json:"error,omitempty"`
 }
 
 func writeHeadlessJSONResult(
 	w io.Writer,
 	res *runtime.RunResult,
 	typed *runtime.TypedResult[json.RawMessage],
-	ce *CLIError,
+	ce *Error,
 	fallbackModel string,
 	noSession bool,
 	warnings []string,

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
@@ -83,12 +82,11 @@ type (
 )
 
 // PolicyHooks decouples the TUI from the underlying permission/sandbox implementation.
-// Hosts supply callbacks for live session grants, persistent rule writes, and read-only classification.
+// Hosts supply callbacks for live session grants and persistent rule writes.
 type PolicyHooks struct {
-	ConfigPath     string
-	AllowSession   func(scopeKey string)
-	AllowAlways    func(scopeKey string) error
-	IsReadOnlyTool func(name string, raw json.RawMessage) bool
+	ConfigPath   string
+	AllowSession func(scopeKey string)
+	AllowAlways  func(scopeKey string) error
 }
 
 // Bridge connects synchronous Agent callbacks (EventSink / Approver / QuestionPrompter)
@@ -117,19 +115,6 @@ func (b *Bridge) BindPolicy(hooks PolicyHooks) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.policy = hooks
-}
-
-// IsReadOnlyTool reports whether a tool call should be grouped as read-only exploration.
-func (b *Bridge) IsReadOnlyTool(name string, raw json.RawMessage) bool {
-	if b != nil {
-		b.mu.Lock()
-		fn := b.policy.IsReadOnlyTool
-		b.mu.Unlock()
-		if fn != nil {
-			return fn(name, raw)
-		}
-	}
-	return permission.IsReadOnlyToolCall(name, raw)
 }
 
 // PermissionSummary returns the active policy config path and rules granted during this session.
@@ -215,67 +200,51 @@ func (b *Bridge) flushDeltas() {
 	}
 }
 
-func extractStringSliceMeta(meta map[string]any, key string) []string {
-	if meta == nil {
-		return nil
-	}
-	switch v := meta[key].(type) {
-	case []string:
-		return append([]string(nil), v...)
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if s, ok := item.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
-}
-
 // resolveApprovalMeta extracts dangerousness and approval scopes once, outside any lock.
-// When call carries structured metadata from agsh (agsh_structured=true), it trusts those
-// pre-computed policy fields directly instead of re-parsing the formatted display command.
-func resolveApprovalMeta(call runtime.ToolCall, reason string) (dangerous bool, scopeKey, scopeLabel string, allKeys []string, subItems []string) {
-	subItems = extractStringSliceMeta(call.Meta, "batch_items")
-
-	if call.Meta != nil {
-		if structured, ok := call.Meta["agsh_structured"].(bool); ok && structured {
-			dangerous, _ = call.Meta["dangerous"].(bool)
-			if !dangerous {
-				scopeKey, _ = call.Meta["scope_key"].(string)
-				scopeLabel, _ = call.Meta["scope_label"].(string)
-				allKeys = extractStringSliceMeta(call.Meta, "scope_keys")
+// When call carries typed Approval metadata (from permission.NewShellHooks), it trusts
+// those pre-computed policy fields directly instead of re-parsing the formatted command.
+func resolveApprovalMeta(call runtime.ToolCall) (dangerous bool, scopeKey, scopeLabel string, allKeys []string, subItems []string) {
+	if call.Approval != nil {
+		subItems = append([]string(nil), call.Approval.BatchItems...)
+		dangerous = call.Approval.Dangerous || call.Destructive
+		if !dangerous && len(call.Approval.Scopes) > 0 {
+			allKeys = make([]string, len(call.Approval.Scopes))
+			for i, sc := range call.Approval.Scopes {
+				allKeys[i] = sc.Key
 			}
-			return dangerous, scopeKey, scopeLabel, allKeys, subItems
+			if len(call.Approval.Scopes) == 1 {
+				scopeKey = call.Approval.Scopes[0].Key
+				scopeLabel = call.Approval.Scopes[0].Label
+			}
 		}
+		return dangerous, scopeKey, scopeLabel, allKeys, subItems
 	}
 
-	dangerous = permission.IsDangerousToolCall(call) || strings.Contains(strings.ToLower(reason), "destructive")
-	if dangerous {
-		return true, "", "", nil, subItems
+	if permission.IsDangerousToolCall(call) {
+		return true, "", "", nil, nil
 	}
 	if call.Name == "bash" {
-		keys, labels, ok := permission.BashApprovalScopesFromInput(call.Input)
-		if ok {
-			allKeys = keys
-			if len(keys) == 1 {
-				scopeKey, scopeLabel = keys[0], labels[0]
+		if scopes, ok := permission.BashApprovalScopesFromInput(call.Input); ok {
+			allKeys = make([]string, len(scopes))
+			for i, sc := range scopes {
+				allKeys[i] = sc.Key
+			}
+			if len(scopes) == 1 {
+				scopeKey, scopeLabel = scopes[0].Key, scopes[0].Label
 			}
 		}
-		return false, scopeKey, scopeLabel, allKeys, subItems
+		return false, scopeKey, scopeLabel, allKeys, nil
 	}
 	if call.Name != "" {
-		return false, call.Name, call.Name, []string{call.Name}, subItems
+		return false, call.Name, call.Name, []string{call.Name}, nil
 	}
-	return false, "", "", nil, subItems
+	return false, "", "", nil, nil
 }
 
 func (b *Bridge) Approver() runtime.Approver {
 	return runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		// Compute policy/scope metadata before acquiring b.mu so streaming deltas never contend with parsing.
-		dangerous, scopeKey, scopeLabel, allKeys, subItems := resolveApprovalMeta(call, reason)
+		dangerous, scopeKey, scopeLabel, allKeys, subItems := resolveApprovalMeta(call)
 		hasScope := scopeKey != "" && scopeLabel != ""
 
 		b.mu.Lock()
@@ -340,7 +309,7 @@ func (b *Bridge) Approver() runtime.Approver {
 					if err := saveFn(scopeKey); err != nil {
 						b.Send(noticeMsg{
 							Warning: true,
-							Text:    "· allowed for session, but failed to update agsh.json: " + err.Error(),
+							Text:    "· allowed for session, but failed to update policy.json: " + err.Error(),
 						})
 					} else {
 						b.mu.Lock()

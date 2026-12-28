@@ -153,7 +153,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pending, err := ag2.PendingAction(ctx, sid)
+	pending, err := ag2.Pending(ctx, sid)
 	if err != nil || pending == nil || pending.Token != res1.PendingAction.Token {
 		t.Fatalf("Process 2 PendingAction mismatch: pending=%+v err=%v", pending, err)
 	}
@@ -388,7 +388,7 @@ func TestCancelPendingUnblocksSessionForNewRuns(t *testing.T) {
 	if err := ag.CancelPending(ctx, sid, "user closed ticket"); err != nil {
 		t.Fatalf("CancelPending failed: %v", err)
 	}
-	if p, err := ag.PendingAction(ctx, sid); err != nil || p != nil {
+	if p, err := ag.Pending(ctx, sid); err != nil || p != nil {
 		t.Fatalf("expected nil PendingAction after cancel, got p=%+v err=%v", p, err)
 	}
 

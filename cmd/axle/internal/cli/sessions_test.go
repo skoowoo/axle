@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
@@ -30,20 +31,22 @@ func TestResolveCLISessionIDPrefixReuseAndCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	svc := host.NewSessionService(store)
+
 	// Passing the 12-char short ID printed by `axle sessions list` must resolve to the existing full UUID.
-	got, err := resolveCLISessionID(ctx, store, "fef5d24f-9e7", "", false)
+	got, err := svc.ResolveSessionID(ctx, "fef5d24f-9e7", "", false)
 	if err != nil || got != full1 {
-		t.Fatalf("resolveCLISessionID(short prefix) = (%q, %v), want %q", got, err, full1)
+		t.Fatalf("ResolveSessionID(short prefix) = (%q, %v), want %q", got, err, full1)
 	}
 
 	// Passing an unknown custom session ID preserves it so callers can pre-allocate new session IDs.
-	got, err = resolveCLISessionID(ctx, store, "my-custom-session", "", false)
+	got, err = svc.ResolveSessionID(ctx, "my-custom-session", "", false)
 	if err != nil || got != "my-custom-session" {
-		t.Fatalf("resolveCLISessionID(new custom) = (%q, %v), want my-custom-session", got, err)
+		t.Fatalf("ResolveSessionID(new custom) = (%q, %v), want my-custom-session", got, err)
 	}
 
 	// Passing an ambiguous prefix returns an error instead of creating a duplicate session.
-	if _, err := resolveCLISessionID(ctx, store, "fef5d24f", "", false); !errors.Is(err, session.ErrAmbiguousSessionID) {
+	if _, err := svc.ResolveSessionID(ctx, "fef5d24f", "", false); !errors.Is(err, session.ErrAmbiguousSessionID) {
 		t.Fatalf("expected ErrAmbiguousSessionID, got %v", err)
 	}
 }

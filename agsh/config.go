@@ -115,10 +115,10 @@ func (fc FileConfig) BuildPathGuard(dir string, readOnly bool) *PathGuard {
 		}
 	}
 
-	var pathRules []PathRule
+	var pathRules []BoundaryRule
 	add := func(deny bool, op FileOp, list []string) {
 		for _, p := range list {
-			pathRules = append(pathRules, PathRule{Deny: deny, Op: op, Path: p})
+			pathRules = append(pathRules, BoundaryRule{Deny: deny, Op: op, Path: p})
 		}
 	}
 	if fc.Path.DenySensitivePaths {

@@ -5,12 +5,12 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/agsh/builtin"
-	"github.com/skoowoo/axle/agsh/policy"
+	"github.com/skoowoo/axle/agsh/guard"
 )
 
 func BenchmarkShellRunBuiltinEcho(b *testing.B) {
 	ws := b.TempDir()
-	pg := policy.NewPathGuard(policy.PathGuardConfig{Root: ws})
+	pg := guard.NewPathGuard(guard.PathGuardConfig{Root: ws})
 	sh, err := New(Config{
 		Dir:       ws,
 		PathGuard: pg,

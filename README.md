@@ -45,9 +45,9 @@
 ```
 
 - `runtime/` is a pure orchestration kernel with zero UI, CLI, or OS dependencies.
-- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a single-import, minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`); optional external packages like `mcpclient` plug in via `axle.Option`.
-- `cmd/axle/` is a separate Go module isolating `internal/{cli,tui,acp,config}` and all CLI/TUI dependencies from SDK consumers.
-- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `agsh/`, sharing one `agsh.PathGuard` + `permission/` boundary.
+- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`); optional packages like `mcpclient` plug in via `runtime.Extension` (`mcpclient.WithServers`), and advanced customization imports focused subpackages (`runtime`, `permission`, `tool`, `observe`, etc.) directly.
+- `cmd/axle/` is a separate Go module isolating `internal/{config,host,cli,tui,acp}` and all CLI/TUI dependencies from SDK consumers.
+- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `workspace.AgshExec` (`agsh/`), governed by a single `permission.Controller` + `agsh.PathGuard` boundary.
 
 ## Go SDK Quickstart
 
@@ -150,7 +150,7 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 | [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
 | [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
 | [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context debugging |
-| [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `NewFuncTool` / `NewTypedTool`, overrides, dynamic `ToolSource`, MCP, interceptors |
+| [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `NewFuncTool` / `NewResultTool`, overrides, dynamic `ToolSource`, MCP, interceptors |
 | [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, L1/L2/L3 compaction, `recall_history`, blob GC, custom stores |
 | [Providers & Routing](./docs/providers.md) | Built-in providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
 | [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |

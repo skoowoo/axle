@@ -23,7 +23,7 @@ func (f AuthFunc) Apply(ctx context.Context, req *http.Request) error { return f
 func BearerAuth(providerID, key string) AuthProvider {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
-			return &APIError{Provider: providerID, Kind: ErrAuth, Message: "API key is not configured"}
+			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		return nil
@@ -42,7 +42,7 @@ func OptionalBearerAuth(key string) AuthProvider {
 func HeaderAuth(providerID, header, key string) AuthProvider {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
-			return &APIError{Provider: providerID, Kind: ErrAuth, Message: "API key is not configured"}
+			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
 		}
 		req.Header.Set(header, key)
 		return nil
@@ -163,7 +163,7 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 
 	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -171,7 +171,7 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
 	}
 	live, err := lister.DecodeListModels(body)
 	if err != nil {
@@ -251,7 +251,7 @@ func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (ru
 
 	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrNetwork, Message: err.Error()}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()

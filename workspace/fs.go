@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -24,49 +23,6 @@ type FS interface {
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm fs.FileMode) error
 }
-
-type ExecRequest struct {
-	Command string
-	Cwd     string
-	Timeout time.Duration
-	Env     []string
-}
-
-type BackgroundJob struct {
-	Job     int
-	PID     int
-	Command string
-}
-
-type ExecResult struct {
-	Stdout         string
-	Stderr         string
-	ExitCode       int
-	Cwd            string          // optional working directory trailer when a custom Exec changes cwd
-	TimedOut       bool            // true when execution hit its deadline (partial stdout/stderr preserved)
-	Timeout        time.Duration   // effective deadline when TimedOut is true
-	Truncated      bool            // true when stdout or stderr exceeded output budget
-	ArtifactPath   string          // path to full spilled output artifact when available
-	BackgroundJobs []BackgroundJob // real OS background processes started during this command
-}
-
-type Exec interface {
-	Run(ctx context.Context, req ExecRequest) (ExecResult, error)
-}
-
-// ExecToolDescriber is an optional Exec extension returning a compact, factual
-// tool description of the backing shell runtime (used by BashTool.Spec).
-type ExecToolDescriber interface {
-	ToolDescription() string
-}
-
-// ExecReadOnlyClassifier is an optional Exec extension reporting whether a
-// command string is pure read-only and safe for concurrent execution.
-type ExecReadOnlyClassifier interface {
-	IsReadOnlyCommand(command string) bool
-}
-
-const defaultExecOutputLimit = 32 * 1024
 
 // LocalFS restricts file access to cwd and optional extra allowed roots.
 // When bound to an agsh.PathGuard via WithPathGuard, it also enforces all
@@ -143,8 +99,23 @@ func (l *LocalFS) resolveForOp(p string, op agsh.FileOp) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if op == agsh.FileWrite && inAnyRoot(real, l.readOnlyDirs) && !inAnyRoot(real, l.allowDirs) {
-		return "", fmt.Errorf("path %q is in a read-only directory", p)
+	if op == agsh.FileWrite {
+		if inAnyRoot(real, l.readOnlyDirs) && !inAnyRoot(real, l.allowDirs) {
+			return "", fmt.Errorf("path %q is in a read-only directory", p)
+		}
+		if l.pathGuard != nil {
+			chk := l.pathGuard.Check(agsh.FileRequest{Path: real, Op: op, Cwd: l.cwd})
+			if !chk.Allowed {
+				return "", errors.New(chk.Reason)
+			}
+			if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) {
+				return real, nil
+			}
+		}
+		if !inAnyRoot(real, l.allowDirs) {
+			return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
+		}
+		return real, nil
 	}
 	if l.pathGuard != nil {
 		chk := l.pathGuard.Check(agsh.FileRequest{Path: real, Op: op, Cwd: l.cwd})
@@ -154,15 +125,6 @@ func (l *LocalFS) resolveForOp(p string, op agsh.FileOp) (string, error) {
 		if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) {
 			return real, nil
 		}
-	}
-	if op == agsh.FileWrite {
-		if !inAnyRoot(real, l.allowDirs) {
-			if inAnyRoot(real, l.readOnlyDirs) {
-				return "", fmt.Errorf("path %q is in a read-only directory", p)
-			}
-			return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
-		}
-		return real, nil
 	}
 	if !l.isAllowed(real) {
 		return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
@@ -200,22 +162,6 @@ func realPath(p string) (string, error) {
 
 func (l *LocalFS) isAllowed(abs string) bool {
 	return inAnyRoot(abs, l.allowDirs) || inAnyRoot(abs, l.readOnlyDirs)
-}
-
-func (l *LocalFS) isWritable(abs string) bool {
-	if inAnyRoot(abs, l.readOnlyDirs) && !inAnyRoot(abs, l.allowDirs) {
-		return false
-	}
-	if l.pathGuard != nil {
-		res := l.pathGuard.Check(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: l.cwd})
-		if !res.Allowed {
-			return false
-		}
-		if res.Explicit || l.pathGuard.IsAllowedTempPath(abs) {
-			return true
-		}
-	}
-	return inAnyRoot(abs, l.allowDirs)
 }
 
 func inAnyRoot(abs string, roots []string) bool {

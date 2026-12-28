@@ -329,7 +329,7 @@ func renderSessionShow(w io.Writer, id string, recs []runtime.Record, verbose, s
 				metaParts = append(metaParts, m)
 			}
 			if c, _ := r.Meta["cwd"].(string); c != "" {
-				metaParts = append(metaParts, shortenPathForCLI(c))
+				metaParts = append(metaParts, tui.ShortenHome(c))
 			}
 			break
 		}
@@ -438,7 +438,7 @@ func renderSessionsList(w io.Writer, list []session.Summary, styled bool, width 
 		}
 		meta = append(meta, formatByteSize(s.Bytes))
 		if s.Cwd != "" {
-			meta = append(meta, shortenPathForCLI(s.Cwd))
+			meta = append(meta, tui.ShortenHome(s.Cwd))
 		}
 		fmt.Fprintln(w, "    "+render(th.Muted, strings.Join(meta, " · ")))
 	}

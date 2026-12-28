@@ -74,7 +74,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		if app == nil {
 			return ctx, nil
 		}
-		plan := eng.ExplainScript(script, cwd)
+		plan := eng.EvalScript(script, cwd)
 		if plan.ParseError != "" || plan.HasDynamicCode || plan.Overall != runtime.PermissionAsk {
 			return ctx, nil
 		}
@@ -142,24 +142,21 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 			return ctx, nil
 		}
 
-		meta := map[string]any{
-			"agsh_structured": true,
-			"dangerous":       dangerous,
-			"batch_items":     subItems,
+		approval := &runtime.ApprovalInfo{
+			Dangerous:  dangerous,
+			BatchItems: subItems,
 		}
 		if allScoped && !dangerous && len(scopes) > 0 {
-			keys := make([]string, len(scopes))
+			approval.Scopes = make([]runtime.ApprovalScope, len(scopes))
 			for i, s := range scopes {
-				keys[i] = "bash:" + s
-			}
-			meta["scope_keys"] = keys
-			if len(scopes) == 1 {
-				meta["scope_key"] = keys[0]
-				meta["scope_label"] = scopes[0]
+				approval.Scopes[i] = runtime.ApprovalScope{
+					Key:   "bash:" + s,
+					Label: s,
+				}
 			}
 		}
 
-		ok, err := invokeBashApprover(ctx, app, script, reason, meta)
+		ok, err := invokeBashApprover(ctx, app, script, reason, approval)
 		catStr := agsh.CategoryMutating.String()
 		if dangerous {
 			catStr = agsh.CategoryDestructive.String()
@@ -181,7 +178,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		ctx context.Context,
 		preApproved bool,
 		decisionReason, noApproverFallback, defaultPromptReason, display string,
-		meta map[string]any,
+		approval *runtime.ApprovalInfo,
 		onAudit func(approved bool, reason string),
 	) error {
 		if runtime.IsApprovedCall(ctx) || preApproved {
@@ -204,7 +201,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		if reason == "" {
 			reason = defaultPromptReason
 		}
-		approved, err := invokeBashApprover(approveCtx, app, display, reason, meta)
+		approved, err := invokeBashApprover(approveCtx, app, display, reason, approval)
 		if onAudit != nil {
 			onAudit(approved && err == nil, reason)
 		}
@@ -232,15 +229,12 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 			return errors.New("command denied by policy")
 		case runtime.PermissionAsk:
 			dangerous := dec.Category == agsh.CategoryDestructive
-			meta := map[string]any{
-				"agsh_structured": true,
-				"dangerous":       dangerous,
-			}
+			approval := &runtime.ApprovalInfo{Dangerous: dangerous}
 			if !dangerous && dec.Scope != "" {
-				key := "bash:" + dec.Scope
-				meta["scope_key"] = key
-				meta["scope_label"] = dec.Scope
-				meta["scope_keys"] = []string{key}
+				approval.Scopes = []runtime.ApprovalScope{{
+					Key:   "bash:" + dec.Scope,
+					Label: dec.Scope,
+				}}
 			}
 			return handleAsk(
 				ctx,
@@ -249,7 +243,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 				"command requires approval",
 				"shell operation requires approval",
 				formatArgvDisplay(ev.Argv),
-				meta,
+				approval,
 				func(approved bool, reason string) {
 					logApproval(ev.Cwd, "", "", "", ev.Argv, approved, dec.Category.String(), dec.Rule, reason)
 				},
@@ -272,10 +266,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 			}
 			return errors.New("file access denied by policy")
 		case runtime.PermissionAsk:
-			meta := map[string]any{
-				"agsh_structured": true,
-				"dangerous":       false,
-			}
+			approval := &runtime.ApprovalInfo{Dangerous: false}
 			return handleAsk(
 				ctx,
 				isPreApprovedFile(ctx, ev.Path, ev.Op),
@@ -283,7 +274,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 				"file access requires approval",
 				"shell file operation requires approval",
 				fmt.Sprintf("> %s", ev.Path),
-				meta,
+				approval,
 				func(approved bool, reason string) {
 					logApproval(ev.Cwd, "", ev.Path, ev.Op.String(), nil, approved, "", dec.Rule, reason)
 				},
@@ -299,15 +290,16 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 	}
 }
 
-func invokeBashApprover(ctx context.Context, app runtime.Approver, displayCmd, reason string, meta map[string]any) (bool, error) {
+func invokeBashApprover(ctx context.Context, app runtime.Approver, displayCmd, reason string, approval *runtime.ApprovalInfo) (bool, error) {
 	payload, _ := json.Marshal(struct {
 		Command string `json:"command"`
 	}{Command: displayCmd})
 	return app.Approve(ctx, runtime.ToolCall{
-		ID:    runtime.ToolCallIDFromContext(ctx),
-		Name:  "bash",
-		Input: payload,
-		Meta:  meta,
+		ID:          runtime.ToolCallIDFromContext(ctx),
+		Name:        "bash",
+		Input:       payload,
+		Destructive: approval != nil && approval.Dangerous,
+		Approval:    approval,
 	}, reason)
 }
 

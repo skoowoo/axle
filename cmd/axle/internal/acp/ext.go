@@ -41,7 +41,7 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 	s.reply(msg.ID, map[string]any{"accepted": ok}, nil)
 }
 
-func (s *Server) handleAxleResume(sess *activeSession, runSeq uint64, runCtx context.Context, msg rpcMessage) {
+func (s *Server) handleSuspendResume(sess *activeSession, runSeq uint64, runCtx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID  string              `json:"sessionId"`
 		Token      string              `json:"token"`
@@ -100,7 +100,7 @@ func (s *Server) handlePending(ctx context.Context, msg rpcMessage) {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
-	pending, err := sess.ag.PendingAction(ctx, p.SessionID)
+	pending, err := sess.ag.Pending(ctx, p.SessionID)
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return

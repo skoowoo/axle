@@ -11,6 +11,7 @@ import (
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/tool"
 )
 
 func TestPruneAndHistoryProjection(t *testing.T) {
@@ -107,7 +108,7 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 	agFresh, err := runtime.New(
 		runtime.WithProvider(provFresh),
 		runtime.WithSessionStore(store),
-		runtime.WithToolSources(session.NewRecallToolSource(store)),
+		runtime.WithToolSources(tool.NewRecallToolSource(store)),
 		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
@@ -178,7 +179,7 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 	agRecall, err := runtime.New(
 		runtime.WithProvider(provRecall),
 		runtime.WithSessionStore(store),
-		runtime.WithToolSources(session.NewRecallToolSource(store)),
+		runtime.WithToolSources(tool.NewRecallToolSource(store)),
 		runtime.WithProjectContext(nil),
 	)
 	if err != nil {

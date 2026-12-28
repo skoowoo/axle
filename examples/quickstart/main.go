@@ -15,6 +15,7 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/runtime"
 )
 
 type weatherInput struct {
@@ -40,17 +41,17 @@ func main() {
 		func(_ context.Context, in weatherInput) (string, error) {
 			return fmt.Sprintf("%s: 19C, light rain in the evening", in.City), nil
 		},
-		axle.FuncToolReadOnly(),
+		axle.ToolReadOnly(),
 	)
 
 	ctx := context.Background()
 	h, err := axle.Open(ctx, axle.Config{
 		Model:     axle.ModelConfig{Router: routerCfg},
 		Prompt:    axle.PromptConfig{Instructions: "You are a concise travel assistant. Use get_weather before giving weather advice."},
-		Tools:     axle.ToolsConfig{Static: []axle.Tool{weatherTool}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{weatherTool}},
 		Workspace: axle.WorkspaceConfig{Disable: true},
 		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
-			if ev.Type == axle.EventTextDelta {
+			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
 		})},
@@ -64,7 +65,7 @@ func main() {
 	fmt.Println("=== Streamed Reply ===")
 	res, err := h.RunText(ctx, "quickstart", "What is the weather in Tokyo today?")
 	if err != nil {
-		kind, retryable := axle.ClassifyError(err)
+		kind, retryable := runtime.ClassifyError(err)
 		log.Fatalf("run failed (kind=%s retryable=%v): %v", kind, retryable, err)
 	}
 	fmt.Printf("\n[stop=%s steps=%d tokens=%d]\n\n", res.StopReason, res.Steps, res.TotalUsage.Total())

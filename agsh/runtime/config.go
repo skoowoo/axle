@@ -10,8 +10,8 @@ import (
 
 	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/agsh/builtin"
+	"github.com/skoowoo/axle/agsh/guard"
 	"github.com/skoowoo/axle/agsh/output"
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
@@ -21,14 +21,14 @@ const defaultKillGrace = 2 * time.Second
 type ExecEvent struct {
 	Argv           []string
 	Cwd            string
-	Category       policy.CommandCategory
+	Category       guard.CommandCategory
 	CategoryReason string
 }
 
 // FileEvent describes a shell-level filesystem access (redirection, source, stat, readdir).
 type FileEvent struct {
 	Path          string
-	Op            policy.FileOp
+	Op            guard.FileOp
 	Cwd           string
 	ExplicitAllow bool // true when PathGuard matched an explicit allow rule
 }
@@ -95,10 +95,10 @@ type Config struct {
 	// PathGuard enforces hard workspace containment and sensitive-path boundaries
 	// (also synchronized with OS sandboxes). If nil, defaults to a PathGuard
 	// anchored at Dir.
-	PathGuard *policy.PathGuard
+	PathGuard *guard.PathGuard
 	// Classifier categorizes commands for ExecEvent, audit logs, and IsReadOnlyScript.
-	// Defaults to policy.DefaultClassifier().
-	Classifier *policy.Classifier
+	// Defaults to guard.DefaultClassifier().
+	Classifier *guard.Classifier
 	// ReadOnly starts the shell with writes disabled (both shell redirections and
 	// OS sandbox AllowWrite=false). Toggleable live via Shell.SetAllowWrite.
 	ReadOnly bool

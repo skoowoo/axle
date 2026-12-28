@@ -129,7 +129,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 				if b.ToolCall != nil {
 					inp := string(b.ToolCall.Input)
 					if len(inp) > 1000 {
-						inp = inp[:alignUTF8End(inp, 1000)] + "...[truncated]"
+						inp = inp[:runtime.AlignUTF8End(inp, 1000)] + "...[truncated]"
 					}
 					fmt.Fprintf(&sec, "tool_call %s(%s)\n", b.ToolCall.Name, inp)
 				}
@@ -137,7 +137,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 				if b.ToolResult != nil {
 					content := b.ToolResult.TextContent()
 					if len(content) > 1000 {
-						content = content[:alignUTF8End(content, 1000)] + "...[truncated]"
+						content = content[:runtime.AlignUTF8End(content, 1000)] + "...[truncated]"
 					}
 					if b.ToolResult.HasImages() {
 						content += " [with image output]"

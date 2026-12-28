@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
@@ -42,7 +43,7 @@ type Config struct {
 
 func ConfigPath() (string, error) {
 	if envPath := strings.TrimSpace(os.Getenv("AXLE_CONFIG")); envPath != "" {
-		return expandHomePath(envPath), nil
+		return agsh.ExpandHome(envPath), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -51,37 +52,21 @@ func ConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "axle", "config.toml"), nil
 }
 
-func expandHomePath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, p[2:])
-		}
-	}
-	return p
-}
-
-// AgshConfigPath returns axle's user-level agsh policy path (~/.config/axle/agsh.json).
-func AgshConfigPath() (string, error) {
+// PolicyConfigPath returns axle's user-level permission policy path (~/.config/axle/policy.json).
+func PolicyConfigPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "axle", "agsh.json"), nil
+	return filepath.Join(home, ".config", "axle", "policy.json"), nil
 }
 
-// ProjectAgshConfigPath returns the workspace-local agsh policy path (<cwd>/.axle/agsh.json).
-func ProjectAgshConfigPath(cwd string) string {
+// ProjectPolicyConfigPath returns the workspace-local permission policy path (<cwd>/.axle/policy.json).
+func ProjectPolicyConfigPath(cwd string) string {
 	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
-	return filepath.Join(cwd, ".axle", "agsh.json")
+	return filepath.Join(cwd, ".axle", "policy.json")
 }
 
 // SaveDefaultModel persists default_model into config.toml while preserving all other fields.
@@ -177,18 +162,18 @@ func RemoveMCPServerAt(path, name string) (bool, error) {
 	return removed, err
 }
 
-// SaveAgshAllow persists a TUI approval scope (e.g. "bash:go test", "edit", "write")
-// directly into an agsh.json policy file so TUI and headless share one source of truth.
-func SaveAgshAllow(path, scopeKey string) error {
+// SavePolicyAllow persists a TUI approval scope (e.g. "bash:go test", "edit", "write")
+// directly into an policy.json policy file so TUI and headless share one source of truth.
+func SavePolicyAllow(path, scopeKey string) error {
 	scopeKey = strings.TrimSpace(scopeKey)
 	if scopeKey == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
-	return permission.MutateConfigFile(path, func(fc *permission.FileConfig) {
+	return permission.MutatePolicyFile(path, func(fc *permission.PolicyConfig) {
 		if fc.Command.Default == "" && fc.Path.DefaultWrite == "" && fc.Path.Root == "" &&
 			!fc.Command.DenyCatastrophicRM &&
 			len(fc.Command.Deny) == 0 && len(fc.Command.Allow) == 0 && len(fc.Path.AllowWrite) == 0 {
-			// Seed a brand-new agsh.json from Axle's standard preset so
+			// Seed a brand-new policy.json from Axle's standard preset so
 			// saving a single allow scope never strips default guardrails.
 			if preset, ok := permission.Preset(permission.ModeStandard); ok {
 				*fc = preset
@@ -207,6 +192,16 @@ func SaveAgshAllow(path, scopeKey string) error {
 			prefix = strings.TrimSpace(prefix)
 			if prefix == "" {
 				return
+			}
+			// Remove any matching Ask rule so the persisted Allow actually takes effect on reload.
+			if len(fc.Command.Ask) > 0 {
+				kept := fc.Command.Ask[:0]
+				for _, existing := range fc.Command.Ask {
+					if strings.TrimSpace(existing) != prefix {
+						kept = append(kept, existing)
+					}
+				}
+				fc.Command.Ask = kept
 			}
 			for _, existing := range fc.Command.Allow {
 				if existing == prefix {
@@ -384,9 +379,9 @@ func LoadWithBaseStrict(base Config, overrides map[string]string) (Config, error
 		return os.Getenv(key)
 	}
 	if envDataDir := strings.TrimSpace(getEnv("AXLE_DATA_DIR")); envDataDir != "" {
-		cfg.DataDir = expandHomePath(envDataDir)
+		cfg.DataDir = agsh.ExpandHome(envDataDir)
 	} else if cfg.DataDir != "" {
-		cfg.DataDir = expandHomePath(cfg.DataDir)
+		cfg.DataDir = agsh.ExpandHome(cfg.DataDir)
 	}
 	rc := cfg.RouterConfig(nil).OverlayEnv(getEnv)
 	cfg.applyRouterConfig(rc)

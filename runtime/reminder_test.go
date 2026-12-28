@@ -13,9 +13,9 @@ import (
 )
 
 func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
-	echoTool := tool.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
+	echoTool := tool.NewFunc("ping", "ping tool", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
-	}, tool.FuncToolReadOnly())
+	}, tool.WithReadOnly())
 
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -108,7 +108,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	}
 	tail0 := prov.reqs[0].Messages[len(prov.reqs[0].Messages)-1]
 	tail1 := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1]
-	if isEph, _ := tail0.Meta["ephemeral"].(bool); !isEph {
+	if !tail0.Ephemeral {
 		t.Fatalf("step 1 tail missing ephemeral meta: %+v", tail0)
 	}
 	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>", "one-shot step 1 notice"} {
@@ -118,7 +118,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	}
 	// On Step 2: RunReminder + RunInput.Reminder stay active automatically, while
 	// the single-step StepReminder from Step 1 is gone.
-	if isEph, _ := tail1.Meta["ephemeral"].(bool); !isEph {
+	if !tail1.Ephemeral {
 		t.Fatalf("step 2 tail missing ephemeral meta: %+v", tail1)
 	}
 	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>"} {
@@ -131,7 +131,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	}
 
 	// 3. Ephemeral reminders must NEVER be persisted to SessionStore.
-	recs, err := ag.LoadSession(context.Background(), sid)
+	recs, err := ag.History(context.Background(), sid)
 	if err != nil {
 		t.Fatal(err)
 	}

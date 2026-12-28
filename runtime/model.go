@@ -14,7 +14,7 @@ import (
 type modelCallOutcome struct {
 	Message    Message
 	Usage      Usage
-	StopReason string
+	StopReason StopReason
 	TTFTMs     int64
 }
 
@@ -39,33 +39,31 @@ func resolveProviderID(prov Provider, modelSpec string) string {
 	return ""
 }
 
-func (e *Agent) wrapModelStream(base StreamFunc) StreamFunc {
+func (a *Agent) wrapModelStream(base StreamFunc) StreamFunc {
 	fn := base
-	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
-		fn = e.modelInterceptors[i](fn)
+	for i := len(a.modelInterceptors) - 1; i >= 0; i-- {
+		fn = a.modelInterceptors[i](fn)
 	}
 	return fn
 }
 
-func (e *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
+func (a *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
 	for attempt := 0; ; attempt++ {
 		stream, err := streamFn(ctx, req)
 		if err == nil {
 			return stream, nil
 		}
-		if !e.waitRetry(ctx, sessionID, step, attempt, err) {
+		if !a.waitRetry(ctx, sessionID, step, attempt, err) {
 			return nil, err
 		}
 	}
 }
 
-func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
-	e.mu.RLock()
-	prov := e.provider
-	e.mu.RUnlock()
+func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
+	prov := a.live.getProvider()
 
 	effectiveModel := req.Model
-	streamFn := e.wrapModelStream(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
+	streamFn := a.wrapModelStream(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
 		effectiveModel = r.Model
 		return prov.Stream(ctx, r)
 	})
@@ -74,37 +72,37 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 		effectiveModel = req.Model
 		stream, err := streamFn(ctx, req)
 		if err != nil {
-			if !e.waitRetry(ctx, sessionID, step, attempt, err) {
+			if !a.waitRetry(ctx, sessionID, step, attempt, err) {
 				return modelCallOutcome{}, err
 			}
 			continue
 		}
 
 		sigProvider := resolveProviderID(prov, effectiveModel)
-		out, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
+		out, emittedAny, serr := a.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
 		_ = stream.Close()
 		if serr == nil {
 			return out, nil
 		}
 		// Only retry mid-stream failures if nothing was emitted to the caller yet.
-		if !emittedAny && e.waitRetry(ctx, sessionID, step, attempt, serr) {
+		if !emittedAny && a.waitRetry(ctx, sessionID, step, attempt, serr) {
 			continue
 		}
 		return out, serr
 	}
 }
 
-func (e *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
-	if e.retry == nil || ctx.Err() != nil {
+func (a *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
+	if a.retry == nil || ctx.Err() != nil {
 		return false
 	}
-	dec := e.retry.Decide(attempt, err)
+	dec := a.retry.Decide(attempt, err)
 	if !dec.Retry {
 		return false
 	}
 	status := fmt.Sprintf("retrying model call (attempt %d, waiting %s): %s",
 		attempt+1, dec.Delay.Round(time.Millisecond), strings.TrimSpace(err.Error()))
-	e.emit(ctx, Event{
+	a.emit(ctx, Event{
 		Type:      EventStatus,
 		SessionID: sessionID,
 		Step:      step,
@@ -123,7 +121,7 @@ func (e *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt i
 	}
 }
 
-func (e *Agent) consumeStream(
+func (a *Agent) consumeStream(
 	ctx context.Context,
 	stream ModelStream,
 	sessionID string,
@@ -135,7 +133,7 @@ func (e *Agent) consumeStream(
 	var thoughtSig string
 	var calls []ToolCall
 	var usage Usage
-	var stopReason string
+	var stopReason StopReason
 	var ttftMs int64
 	gotFirstToken := false
 	emittedAny := false
@@ -157,7 +155,7 @@ func (e *Agent) consumeStream(
 					ttftMs = time.Since(stepStarted).Milliseconds()
 				}
 				textBuf.WriteString(ev.Delta)
-				e.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				a.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -170,7 +168,7 @@ func (e *Agent) consumeStream(
 					ttftMs = time.Since(stepStarted).Milliseconds()
 				}
 				thoughtBuf.WriteString(ev.Delta)
-				e.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				a.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -180,12 +178,9 @@ func (e *Agent) consumeStream(
 				emittedAny = true
 				c := *ev.ToolCall
 				if ev.Signature != "" {
-					if c.Meta == nil {
-						c.Meta = map[string]any{}
-					}
-					c.Meta["signature"] = ev.Signature
+					c.Signature = ev.Signature
 					if sigProvider != "" {
-						c.Meta["signatureProvider"] = sigProvider
+						c.SignatureProvider = sigProvider
 					}
 				}
 				calls = append(calls, c)
@@ -202,7 +197,7 @@ func (e *Agent) consumeStream(
 	}
 
 	if usage.Total() > 0 {
-		e.emit(ctx, Event{
+		a.emit(ctx, Event{
 			Type:       EventUsage,
 			SessionID:  sessionID,
 			Step:       step,
@@ -231,12 +226,8 @@ func (e *Agent) consumeStream(
 	}
 	for i := range calls {
 		c := calls[i]
-		sig := ""
-		sp := ""
-		if c.Meta != nil {
-			sig, _ = c.Meta["signature"].(string)
-			sp, _ = c.Meta["signatureProvider"].(string)
-		}
+		sig := c.Signature
+		sp := c.SignatureProvider
 		if sig != "" && sp == "" {
 			sp = sigProvider
 		}
@@ -266,17 +257,17 @@ func (e *Agent) consumeStream(
 
 // normalizeModelStopReason maps provider-native finish reasons (OpenAI "stop"/"length",
 // Gemini "stop"/"safety", Anthropic "end_turn"/"max_tokens") onto runtime.Stop* constants.
-func normalizeModelStopReason(raw string) string {
+func normalizeModelStopReason(raw string) StopReason {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "end_turn", "stop", "stop_sequence":
 		return StopEndTurn
 	case "max_tokens", "length":
 		return StopMaxTokens
 	case "tool_use", "tool_calls":
-		return "tool_use"
+		return StopReason("tool_use")
 	case "refusal", "content_filter", "safety", "recitation", "prohibited_content":
 		return StopRefusal
 	default:
-		return strings.TrimSpace(raw)
+		return StopReason(strings.TrimSpace(raw))
 	}
 }

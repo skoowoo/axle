@@ -40,6 +40,10 @@ type ReadTool struct {
 	FS workspace.FS
 }
 
+func (t *ReadTool) InspectResources(input json.RawMessage) []runtime.ResourceAccess {
+	return []runtime.ResourceAccess{{Path: extractToolPathArg(input), Op: runtime.ResourceRead}}
+}
+
 func (t *ReadTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "read",
@@ -212,6 +216,10 @@ type EditTool struct {
 	FS workspace.FS
 }
 
+func (t *EditTool) InspectResources(input json.RawMessage) []runtime.ResourceAccess {
+	return []runtime.ResourceAccess{{Path: extractToolPathArg(input), Op: runtime.ResourceWrite}}
+}
+
 func (t *EditTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "edit",
@@ -312,6 +320,23 @@ type WriteTool struct {
 	FS workspace.FS
 }
 
+func (t *WriteTool) InspectResources(input json.RawMessage) []runtime.ResourceAccess {
+	return []runtime.ResourceAccess{{Path: extractToolPathArg(input), Op: runtime.ResourceWrite}}
+}
+
+func extractToolPathArg(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var payload struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return payload.Path
+}
+
 func (t *WriteTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "write",
@@ -372,6 +397,7 @@ func (t *BashTool) Spec() runtime.ToolSpec {
 	return runtime.ToolSpec{
 		Name:        "bash",
 		Description: desc,
+		Annotations: runtime.ToolAnnotations{Shell: true},
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {

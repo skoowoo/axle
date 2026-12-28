@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/skill"
 )
 
 func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {
@@ -60,8 +60,9 @@ func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {
 }
 
 func TestHeadlessLoadSkillSummaryAndReadOnly(t *testing.T) {
-	if !permission.IsReadOnlyToolCall("load_skill", []byte(`{"name":"paseo"}`)) {
-		t.Fatal("expected load_skill to be classified as read-only")
+	tl := skill.NewLoadSkillTool(skill.NewStaticSource(skill.StaticSkill{Name: "paseo", Description: "demo", Content: "body"}))
+	if tl == nil || !tl.Spec().ReadOnly {
+		t.Fatal("expected load_skill tool spec to declare ReadOnly=true")
 	}
 	if got := tui.FormatToolSummary("load_skill", []byte(`{"name":"paseo"}`), "/repo"); got != "paseo" {
 		t.Fatalf("summary = %q, want paseo", got)

@@ -17,11 +17,11 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
+	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
-	"github.com/skoowoo/axle/workspace"
 )
 
 const (
@@ -51,15 +51,15 @@ type SubAgentConfig struct {
 	Description string // tool description shown to parent model
 
 	// Model & Provider
-	Model     string          // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
-	Provider  Provider        // custom Provider or shared *Router (takes precedence over Router)
-	Router    RouterConfig    // built-in multi-provider configuration
-	Reasoning ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
+	Model     string                  // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
+	Provider  runtime.Provider        // custom Provider or shared *Router (takes precedence over Router)
+	Router    provider.RouterConfig   // built-in multi-provider configuration
+	Reasoning runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
-	Instructions string        // replaces DefaultSubAgentInstructions when non-empty
-	Tools        []Tool        // extra tools (sub-agent and interactive tools are stripped structurally)
-	Skills       []SkillSource // lazy-loaded Agent Skills
+	Instructions string                // replaces DefaultSubAgentInstructions when non-empty
+	Tools        []runtime.Tool        // extra tools (sub-agent and interactive tools are stripped structurally)
+	Skills       []runtime.SkillSource // lazy-loaded Agent Skills
 
 	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
 	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
@@ -77,7 +77,7 @@ type SubAgentConfig struct {
 	MaxDuration    time.Duration // optional per-invocation wall-clock cap
 	Network        string        // "" (default: "none") | "localhost" | "all"
 
-	AgentOptions []AgentOption
+	AgentOptions []runtime.Option
 }
 
 // SubAgentTool is an autonomous, workspace-isolated sub-agent implementing runtime.Tool.
@@ -170,6 +170,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 			Name:        name,
 			Description: desc,
 			ReadOnly:    readOnly,
+			Annotations: runtime.ToolAnnotations{SubAgent: true},
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -178,7 +179,6 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 				},
 				"required": ["task"]
 			}`),
-			Meta: map[string]any{runtime.MetaKeySubAgent: true},
 		},
 	}
 
@@ -196,7 +196,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 	return st, nil
 }
 
-func (t *SubAgentTool) Spec() ToolSpec { return t.spec }
+func (t *SubAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
 // AddReadOnlyPaths mounts additional host directories or files read-only into
 // future invocations of this sub-agent (zero copy; writes are denied).
@@ -250,7 +250,7 @@ func (t *SubAgentTool) AddFile(relPath string, data []byte) error {
 	return nil
 }
 
-func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
+func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	if runtime.InSubAgent(ctx) {
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
@@ -315,41 +315,25 @@ func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "populate workspace files: " + err.Error(), IsError: true}, nil
 		}
 
-		effectiveRO := append([]string(nil), roPaths...)
-		for _, src := range t.skills {
-			effectiveRO = append(effectiveRO, skillDirsFromSource(ctx, src)...)
-		}
-
-		subFC := permission.SubAgentPreset(effectiveRO...)
+		subFC := permission.SubAgentPreset(roPaths...)
 		if t.network != "" {
 			subFC.Sandbox.Network = t.network
 		}
-
-		agExec, err := workspace.NewAgshExec(workspace.AgshConfig{
-			FileConfig: &subFC,
-			DefaultCwd: tmpDir,
+		wsAsm, err := assembleWorkspace(ctx, workspaceAssemblyParams{
+			cwd:          tmpDir,
+			readOnlyDirs: roPaths,
+			skills:       t.skills,
+			safety: SafetyConfig{
+				PolicyConfig: &subFC,
+				Approver:     runtime.DenyApprover(),
+			},
 		})
 		if err != nil {
-			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent shell: " + err.Error(), IsError: true}, nil
+			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent workspace: " + err.Error(), IsError: true}, nil
 		}
-		closeShell = agExec.Close
-		bashExec := agExec
-		polEng := agExec.Policy()
-		pathGuard := agExec.PathGuard()
-
-		localFS := workspace.NewLocalFS(tmpDir)
-		if len(effectiveRO) > 0 {
-			localFS.WithReadOnlyDirs(effectiveRO...)
-		}
-		if agExec.ArtifactDir() != "" {
-			localFS.WithReadOnlyDirs(agExec.ArtifactDir())
-		}
-		if pathGuard != nil {
-			localFS.WithPathGuard(pathGuard)
-		}
-
-		tools = tool.DefaultBuiltins(localFS, bashExec)
-		policy = subAgentPolicy(polEng)
+		closeShell = wsAsm.closeShell
+		tools = wsAsm.tools
+		policy = subAgentPolicy(wsAsm.controller.Policy())
 	} else {
 		policy = subAgentPolicy(runtime.PermissionPolicyFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
@@ -427,10 +411,8 @@ func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 		if runtime.IsInteractiveTool(spec) {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "interactive tools are disabled inside sub-agents"}, nil
 		}
-		if spec.Meta != nil {
-			if destructive, _ := spec.Meta["destructiveHint"].(bool); destructive {
-				return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive tool is forbidden inside sub-agents: " + call.Name}, nil
-			}
+		if runtime.IsDestructiveTool(spec) {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive tool is forbidden inside sub-agents: " + call.Name}, nil
 		}
 		return base.Evaluate(ctx, call, spec)
 	}))

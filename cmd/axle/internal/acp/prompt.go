@@ -138,7 +138,7 @@ func (s *Server) replyRun(id json.RawMessage, wasCancelled bool, res *runtime.Ru
 	}, nil)
 }
 
-func mapStopReason(reason string) string {
+func mapStopReason(reason runtime.StopReason) string {
 	switch reason {
 	case runtime.StopCancelled:
 		return "cancelled"
@@ -149,7 +149,7 @@ func mapStopReason(reason string) string {
 	case runtime.StopRefusal:
 		return "refusal"
 	default:
-		return runtime.StopEndTurn
+		return string(runtime.StopEndTurn)
 	}
 }
 

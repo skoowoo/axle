@@ -84,10 +84,10 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	}
 }
 
-type funcToolSource func(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error)
+type funcToolSource func(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error)
 
-func (f funcToolSource) Tools(ctx context.Context, step int, meta map[string]any) ([]runtime.Tool, error) {
-	return f(ctx, step, meta)
+func (f funcToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
+	return f(ctx, sc)
 }
 
 type simpleTool struct {
@@ -387,7 +387,7 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 		runtime.WithProvider(childProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(nestedStatic),
-		runtime.WithToolSources(funcToolSource(func(context.Context, int, map[string]any) ([]runtime.Tool, error) {
+		runtime.WithToolSources(funcToolSource(func(context.Context, runtime.ToolSourceState) ([]runtime.Tool, error) {
 			return []runtime.Tool{nestedDynamic}, nil
 		})),
 	)

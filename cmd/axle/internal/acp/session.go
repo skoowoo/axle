@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
@@ -78,13 +78,13 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	cwd := strings.TrimSpace(p.Cwd)
 	if cwd == "" {
 		if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
-			wd = cleanAbsPath(wd)
-			if !isBroadRootDir(wd) {
+			wd = host.CleanAbsPath(wd)
+			if !host.IsBroadWorkspaceRoot(wd) {
 				cwd = wd
 			}
 		}
 	} else {
-		cwd = cleanAbsPath(cwd)
+		cwd = host.CleanAbsPath(cwd)
 	}
 
 	cfg := SessionConfig{
@@ -156,7 +156,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 
 	var records []runtime.Record
 	if kind == sessionLoad || kind == sessionResume {
-		records, err = ag.LoadSession(ctx, sid)
+		records, err = ag.History(ctx, sid)
 		if err != nil {
 			if cleanup != nil {
 				cleanup()
@@ -228,12 +228,12 @@ func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 
-	wantCwd := cleanAbsPath(strings.TrimSpace(p.Cwd))
+	wantCwd := host.CleanAbsPath(strings.TrimSpace(p.Cwd))
 
 	var infos []SessionInfo
 	seen := map[string]struct{}{}
 	if s.admin != nil {
-		list, err := s.admin.ListSessions(ctx, wantCwd)
+		list, err := s.admin.ListByCwd(ctx, wantCwd)
 		if err != nil {
 			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 			return
@@ -262,7 +262,7 @@ func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
 
 	out := make([]map[string]any, 0, len(infos))
 	for _, info := range infos {
-		if wantCwd != "" && (info.Cwd == "" || cleanAbsPath(info.Cwd) != wantCwd) {
+		if wantCwd != "" && (info.Cwd == "" || host.CleanAbsPath(info.Cwd) != wantCwd) {
 			continue
 		}
 		item := map[string]any{
@@ -331,7 +331,7 @@ func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
 		cleanup()
 	}
 	if s.admin != nil {
-		if err := s.admin.DeleteSession(ctx, p.SessionID); err != nil && !os.IsNotExist(err) {
+		if err := s.admin.Delete(ctx, p.SessionID); err != nil && !os.IsNotExist(err) {
 			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 			return
 		}
@@ -540,28 +540,4 @@ func applySystemPrompt(mode, text string) string {
 		return text
 	}
 	return strings.TrimSpace(prompt.DefaultBaseInstructions + "\n\n" + text)
-}
-
-func cleanAbsPath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		return filepath.Clean(abs)
-	}
-	return filepath.Clean(p)
-}
-
-func isBroadRootDir(dir string) bool {
-	clean := filepath.Clean(dir)
-	if filepath.Dir(clean) == clean {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if clean == filepath.Clean(home) {
-			return true
-		}
-	}
-	return false
 }

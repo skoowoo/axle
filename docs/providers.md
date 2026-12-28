@@ -114,7 +114,7 @@ Key normalization guarantees:
 
 ### 4.1 Unified Error Classification (`provider.APIError` & `runtime.ClassifyError`)
 
-HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*provider.APIError` (inspectable via `provider.IsErrorKind(err, provider.ErrRateLimit)` or `runtime.ClassifyError(err)`):
+HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*provider.APIError` (inspectable via `provider.IsErrorKind(err, provider.ErrKindRateLimit)` or `runtime.ClassifyError(err)`):
 
 | `ErrorKind` | Trigger Condition | Runtime Behavior |
 | :--- | :--- | :--- |

@@ -165,7 +165,7 @@ func (s *Server) dispatchLongRunning(ctx context.Context, msg rpcMessage) {
 		case "session/prompt":
 			s.handlePrompt(sess, seq, runCtx, msg)
 		case extResume:
-			s.handleAxleResume(sess, seq, runCtx, msg)
+			s.handleSuspendResume(sess, seq, runCtx, msg)
 		}
 	}()
 }

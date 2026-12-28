@@ -39,7 +39,7 @@ var (
 		"shutdown", "reboot", "halt", "poweroff",
 	}
 	hardDenyReadPaths  = []string{"~/.config/axle"}
-	hardDenyWritePaths = []string{".axle/agsh.json", ".git/hooks", ".git/config", "~/.config/axle"}
+	hardDenyWritePaths = []string{".axle/policy.json", ".git/hooks", ".git/config", "~/.config/axle"}
 	standardAskCmds    = []string{
 		"git push",
 		"npm publish",
@@ -76,16 +76,17 @@ func ParseMode(s string) (Mode, bool) {
 	}
 }
 
-// Preset returns the canonical declarative FileConfig for mode.
+// Preset returns the canonical declarative PolicyConfig for mode.
 // Callers can customize any field of the returned config and pass it via
-// axle.WorkspaceConfig.Shell for fine-grained control.
-func Preset(mode Mode) (FileConfig, bool) {
-	base := FileConfig{
-		Command: CommandFileConfig{
+// axle.SafetyConfig.PolicyConfig for fine-grained control.
+func Preset(mode Mode) (PolicyConfig, bool) {
+	base := PolicyConfig{
+		presetMode: mode,
+		Command: CommandPolicyConfig{
 			DenyCatastrophicRM: true,
 			Deny:               append([]string(nil), hardDenyCommands...),
 		},
-		Path: PathFileConfig{
+		Path: PathPolicyConfig{
 			Root:               ".",
 			DenyRead:           append([]string(nil), hardDenyReadPaths...),
 			DenyWrite:          append([]string(nil), hardDenyWritePaths...),
@@ -124,15 +125,15 @@ func Preset(mode Mode) (FileConfig, bool) {
 		base.Path.DefaultWrite = string(runtime.PermissionAllow)
 		return base, true
 	default:
-		return FileConfig{}, false
+		return PolicyConfig{}, false
 	}
 }
 
-// SubAgentPreset returns the autonomous, zero-approval FileConfig preset for
+// SubAgentPreset returns the autonomous, zero-approval PolicyConfig preset for
 // isolated sub-agents: starts from ModeStandard, upgrades all Ask rules to Deny,
 // enables OS kernel read isolation (allowing allowReadPaths), disables outbound
 // network, and disables /tmp writes.
-func SubAgentPreset(allowReadPaths ...string) FileConfig {
+func SubAgentPreset(allowReadPaths ...string) PolicyConfig {
 	fc, _ := Preset(ModeStandard)
 	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
 	fc.Command.AskCategories = nil
@@ -149,9 +150,9 @@ func SubAgentPreset(allowReadPaths ...string) FileConfig {
 	return fc
 }
 
-// LabelForConfig returns a concise display label for a declarative FileConfig
+// LabelForPolicy returns a concise display label for a declarative PolicyConfig
 // without reverse-engineering user rules.
-func LabelForConfig(fc FileConfig) string {
+func LabelForPolicy(fc PolicyConfig) string {
 	cmdDef, okCmd := parseAction(fc.Command.Default)
 	if !okCmd {
 		cmdDef = runtime.PermissionAsk
@@ -166,8 +167,55 @@ func LabelForConfig(fc FileConfig) string {
 	return "custom"
 }
 
-// ApplyMode updates a live *Engine to match one of the four built-in presets
-// while preserving all user-configured rules, session approvals, and PathGuard rules.
+// applyProtectedPaths enforces Axle's immutable self-protection boundaries on eng
+// (workspace policy file, git hooks/config, and ~/.config/axle) regardless of
+// whether eng was built from Preset or a custom PolicyConfig.
+func applyProtectedPaths(eng *Engine) {
+	if eng == nil {
+		return
+	}
+	var rules []PathRule
+	for _, p := range hardDenyReadPaths {
+		rules = append(rules, PathRule{
+			Name:   "deny:read:" + p,
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileReadAny,
+			Path:   p,
+			Reason: "reading " + p + " is denied",
+		})
+	}
+	for _, p := range hardDenyWritePaths {
+		rules = append(rules, PathRule{
+			Name:   "deny:write:" + p,
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileWrite,
+			Path:   p,
+			Reason: "writing to " + p + " is denied",
+		})
+	}
+	eng.AddPathRule(rules...)
+}
+
+func presetRuleKeySet(mode Mode) map[string]bool {
+	switch mode {
+	case ModeReadOnly, ModeSupervised:
+		return map[string]bool{
+			"allow:category:" + agsh.CategoryReadOnly.String(): true,
+		}
+	case ModeStandard:
+		m := make(map[string]bool, 1+len(standardAskCmds))
+		m["ask:category:"+agsh.CategoryDestructive.String()] = true
+		for _, p := range standardAskCmds {
+			m["ask:prefix:"+p] = true
+		}
+		return m
+	default:
+		return nil
+	}
+}
+
+// ApplyMode atomically replaces the engine's mode preset baseline rules and
+// defaults while preserving all explicit user rules, session approvals, and PathGuard rules.
 func (e *Engine) ApplyMode(mode Mode) error {
 	if e == nil {
 		return nil
@@ -176,47 +224,36 @@ func (e *Engine) ApplyMode(mode Mode) error {
 		return fmt.Errorf("unknown permission mode: %q", mode)
 	}
 
-	// Remove preset-managed rules (whether added by Preset().BuildEngine or ApplyMode).
-	e.RemoveRuleByPrefix("preset:")
-	e.RemoveRule("allow:category:readonly")
-	e.RemoveRule("ask:category:destructive")
-	for _, p := range standardAskCmds {
-		e.RemoveRule("ask:" + p)
-	}
-
 	switch mode {
 	case ModeReadOnly:
-		e.SetDefaults(runtime.PermissionDeny, runtime.PermissionDeny)
-		e.AddRule(Rule{
+		e.setPreset(runtime.PermissionDeny, runtime.PermissionDeny, []CommandRule{{
 			Name:     "preset:allow:category:readonly",
 			Action:   runtime.PermissionAllow,
 			Category: agsh.CategoryReadOnly,
-		})
+		}})
 	case ModeSupervised:
-		e.SetDefaults(runtime.PermissionAsk, runtime.PermissionAsk)
-		e.AddRule(Rule{
+		e.setPreset(runtime.PermissionAsk, runtime.PermissionAsk, []CommandRule{{
 			Name:     "preset:allow:category:readonly",
 			Action:   runtime.PermissionAllow,
 			Category: agsh.CategoryReadOnly,
-		})
+		}})
 	case ModeStandard:
-		e.SetDefaults(runtime.PermissionAllow, runtime.PermissionAllow)
-		rules := make([]Rule, 0, 1+len(standardAskCmds))
-		rules = append(rules, Rule{
+		rules := make([]CommandRule, 0, 1+len(standardAskCmds))
+		rules = append(rules, CommandRule{
 			Name:     "preset:ask:category:destructive",
 			Action:   runtime.PermissionAsk,
 			Category: agsh.CategoryDestructive,
 		})
 		for _, p := range standardAskCmds {
-			rules = append(rules, Rule{
+			rules = append(rules, CommandRule{
 				Name:   "preset:ask:" + p,
 				Action: runtime.PermissionAsk,
 				Prefix: p,
 			})
 		}
-		e.AddRule(rules...)
+		e.setPreset(runtime.PermissionAllow, runtime.PermissionAllow, rules)
 	case ModePermissive:
-		e.SetDefaults(runtime.PermissionAllow, runtime.PermissionAllow)
+		e.setPreset(runtime.PermissionAllow, runtime.PermissionAllow, nil)
 	}
 	return nil
 }

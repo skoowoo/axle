@@ -8,7 +8,7 @@ import (
 type Option func(*Agent)
 
 func WithProvider(p Provider) Option {
-	return func(a *Agent) { a.provider = p }
+	return func(a *Agent) { a.live.provider = p }
 }
 
 func WithModel(model string) Option {
@@ -16,7 +16,7 @@ func WithModel(model string) Option {
 }
 
 func WithContextWindow(tokens int) Option {
-	return func(a *Agent) { a.contextWindow = tokens }
+	return func(a *Agent) { a.live.contextWindow = tokens }
 }
 
 func WithReasoning(effort ReasoningEffort) Option {
@@ -101,7 +101,7 @@ func WithOutputTruncator(ot OutputTruncator) Option {
 }
 
 func WithPermissionPolicy(policy PermissionPolicy) Option {
-	return func(a *Agent) { a.permission = policy }
+	return func(a *Agent) { a.live.permission = policy }
 }
 
 func WithApprover(ap Approver) Option {
@@ -111,17 +111,24 @@ func WithApprover(ap Approver) Option {
 // WithStopConditions appends one or more StopConditions (the first to trigger stops the run).
 func WithStopConditions(conds ...StopCondition) Option {
 	return func(a *Agent) {
+		var list []StopCondition
+		if a.stopCondition != nil {
+			list = append(list, a.stopCondition)
+		}
 		for _, sc := range conds {
 			if sc != nil {
-				a.stopConditions = append(a.stopConditions, sc)
+				list = append(list, sc)
 			}
+		}
+		if len(list) > 0 {
+			a.stopCondition = ComposeStopConditions(list...)
 		}
 	}
 }
 
 // MaxSteps returns a StopCondition that stops after n reasoning steps.
 func MaxSteps(n int) StopCondition {
-	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
+	return StopConditionFunc(func(_ context.Context, s StopState) (bool, StopReason) {
 		if n > 0 && s.Step >= n {
 			return true, StopMaxSteps
 		}
@@ -131,7 +138,7 @@ func MaxSteps(n int) StopCondition {
 
 // MaxTotalTokens returns a StopCondition that stops once cumulative tokens reach limit.
 func MaxTotalTokens(limit int) StopCondition {
-	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
+	return StopConditionFunc(func(_ context.Context, s StopState) (bool, StopReason) {
 		if limit > 0 && s.TotalUsage.Total() >= limit {
 			return true, StopTokenBudget
 		}
@@ -141,7 +148,7 @@ func MaxTotalTokens(limit int) StopCondition {
 
 // MaxDuration returns a StopCondition that stops once elapsed wall-clock time reaches limit.
 func MaxDuration(limit time.Duration) StopCondition {
-	return StopConditionFunc(func(_ context.Context, s StopState) (bool, string) {
+	return StopConditionFunc(func(_ context.Context, s StopState) (bool, StopReason) {
 		if limit > 0 && s.Elapsed >= limit {
 			return true, StopMaxDuration
 		}
@@ -151,7 +158,7 @@ func MaxDuration(limit time.Duration) StopCondition {
 
 // ComposeStopConditions combines multiple StopConditions, stopping when the first one triggers.
 func ComposeStopConditions(conds ...StopCondition) StopCondition {
-	return StopConditionFunc(func(ctx context.Context, s StopState) (bool, string) {
+	return StopConditionFunc(func(ctx context.Context, s StopState) (bool, StopReason) {
 		for _, c := range conds {
 			if c == nil {
 				continue

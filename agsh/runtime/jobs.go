@@ -13,8 +13,8 @@ import (
 	"mvdan.cc/sh/v3/interp"
 )
 
-// BackgroundJobInfo describes an OS-backed background process started during a Run.
-type BackgroundJobInfo struct {
+// BackgroundJob describes an OS-backed background process started during a Run.
+type BackgroundJob struct {
 	Job     int    `json:"job"`
 	PID     int    `json:"pid"`
 	Command string `json:"command,omitempty"`
@@ -308,18 +308,18 @@ func (c *runBgCollector) ready() <-chan struct{} {
 }
 
 // snapshot returns only background jobs that are still running when Run finishes.
-func (c *runBgCollector) snapshot() []BackgroundJobInfo {
+func (c *runBgCollector) snapshot() []BackgroundJob {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []BackgroundJobInfo
+	var out []BackgroundJob
 	for _, j := range c.jobs {
 		if j.isDone() {
 			continue
 		}
-		out = append(out, BackgroundJobInfo{
+		out = append(out, BackgroundJob{
 			Job:     j.num,
 			PID:     j.pid,
 			Command: j.command,

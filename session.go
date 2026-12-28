@@ -91,7 +91,7 @@ func (s *Session) History(ctx context.Context) ([]Record, error) {
 	if s == nil || s.h == nil || s.h.Agent == nil {
 		return nil, errors.New("axle: session harness is not initialized")
 	}
-	return s.h.Agent.LoadSession(ctx, s.id)
+	return s.h.Agent.History(ctx, s.id)
 }
 
 // Compact manually triggers L2 rolling compaction on this session.
@@ -121,7 +121,7 @@ func (s *Session) Pending(ctx context.Context) (*PendingAction, error) {
 	if s == nil || s.h == nil || s.h.Agent == nil {
 		return nil, errors.New("axle: session harness is not initialized")
 	}
-	return s.h.Agent.PendingAction(ctx, s.id)
+	return s.h.Agent.Pending(ctx, s.id)
 }
 
 // CancelPending aborts an unresolved suspension checkpoint on this session.

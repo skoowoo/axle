@@ -83,7 +83,7 @@ func TestMCPMultimodalAndStructuredTools(t *testing.T) {
 		t.Fatalf("unexpected statuses: %+v", statuses)
 	}
 
-	tools, err := mgr.Tools(ctx, 1, nil)
+	tools, err := mgr.Tools(ctx, runtime.ToolSourceState{Step: 1})
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestMCPProgressTokenAndSanitization(t *testing.T) {
 	}
 
 	// Verify tool name sanitization (no dot, <= 64 chars) without synthetic resource/prompt tools.
-	tools, err := mgr.Tools(ctx, 1, nil)
+	tools, err := mgr.Tools(ctx, runtime.ToolSourceState{Step: 1})
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestMCPFailSafeDestructiveDefaultAndCollisionDisambiguation(t *testing.T) {
 		if sp.ReadOnly {
 			t.Fatalf("unannotated tool %q must not be ReadOnly", sp.Name)
 		}
-		if d, _ := sp.Meta["destructiveHint"].(bool); !d {
+		if !sp.Annotations.Destructive {
 			t.Fatalf("unannotated tool %q must default to destructiveHint=true, meta=%+v", sp.Name, sp.Meta)
 		}
 	}
