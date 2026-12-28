@@ -1,21 +1,24 @@
-// Package permission adapts axle's runtime.PermissionPolicy interface to
-// four monotonic restriction levels (readonly / supervised / standard / permissive)
-// backed by agsh.FileConfig and agsh.PolicyEngine as the single source of truth.
-// Whether hitting a soft fence prompts a human or fails closed is controlled
-// orthogonally by runtime.Approver.
+// Package permission is Axle's single unified permission engine.
+//
+// It owns all three-way permission decisions (runtime.PermissionAllow /
+// PermissionAsk / PermissionDeny), the four built-in presets (readonly /
+// supervised / standard / permissive), declarative policy configs, and the
+// binary execution hooks plugged into agsh.
+//
+// Underlying agsh remains a pure execution, sandbox, and shell-fact library
+// with zero knowledge of Mode, Ask, or Approver workflows.
 package permission
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/runtime"
 )
 
+// Mode identifies one of Axle's four built-in permission presets.
 type Mode string
 
 const (
@@ -50,14 +53,13 @@ var (
 		"cargo publish",
 	}
 
-	agshReadOnlyEngine   = mustBuildModeEngine(ModeReadOnly)
-	agshSupervisedEngine = mustBuildModeEngine(ModeSupervised)
-	agshStandardEngine   = mustBuildModeEngine(ModeStandard)
-	agshPermissiveEngine = mustBuildModeEngine(ModePermissive)
-	agshAskEngine        = agshSupervisedEngine
+	presetReadOnlyEngine   = mustBuildPresetEngine(ModeReadOnly)
+	presetSupervisedEngine = mustBuildPresetEngine(ModeSupervised)
+	presetStandardEngine   = mustBuildPresetEngine(ModeStandard)
+	presetPermissiveEngine = mustBuildPresetEngine(ModePermissive)
 )
 
-// ParseMode parses one of the four built-in restriction levels:
+// ParseMode parses one of the four built-in preset names:
 // readonly, supervised, standard, or permissive.
 func ParseMode(s string) (Mode, bool) {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
@@ -74,16 +76,16 @@ func ParseMode(s string) (Mode, bool) {
 	}
 }
 
-// FileConfig returns the canonical agsh.FileConfig preset for mode.
+// Preset returns the canonical declarative FileConfig for mode.
 // Callers can customize any field of the returned config and pass it via
 // axle.WorkspaceConfig.Shell for fine-grained control.
-func FileConfig(mode Mode) (agsh.FileConfig, bool) {
-	base := agsh.FileConfig{
-		Command: agsh.CommandFileConfig{
+func Preset(mode Mode) (FileConfig, bool) {
+	base := FileConfig{
+		Command: CommandFileConfig{
 			DenyCatastrophicRM: true,
 			Deny:               append([]string(nil), hardDenyCommands...),
 		},
-		Path: agsh.PathFileConfig{
+		Path: PathFileConfig{
 			Root:               ".",
 			DenyRead:           append([]string(nil), hardDenyReadPaths...),
 			DenyWrite:          append([]string(nil), hardDenyWritePaths...),
@@ -101,90 +103,153 @@ func FileConfig(mode Mode) (agsh.FileConfig, bool) {
 
 	switch mode {
 	case ModeReadOnly:
-		base.Mode = "readonly"
+		base.Command.Default = string(runtime.PermissionDeny)
+		base.Command.AllowCategories = []string{"readonly"}
+		base.Path.DefaultWrite = string(runtime.PermissionDeny)
 		base.Sandbox.Network = "none"
 		return base, true
 	case ModeSupervised:
-		base.Mode = "ask"
+		base.Command.Default = string(runtime.PermissionAsk)
+		base.Command.AllowCategories = []string{"readonly"}
+		base.Path.DefaultWrite = string(runtime.PermissionAsk)
 		return base, true
 	case ModeStandard:
-		base.Mode = "bypass"
+		base.Command.Default = string(runtime.PermissionAllow)
 		base.Command.AskCategories = []string{"destructive"}
 		base.Command.Ask = append([]string(nil), standardAskCmds...)
+		base.Path.DefaultWrite = string(runtime.PermissionAllow)
 		return base, true
 	case ModePermissive:
-		base.Mode = "bypass"
+		base.Command.Default = string(runtime.PermissionAllow)
+		base.Path.DefaultWrite = string(runtime.PermissionAllow)
 		return base, true
 	default:
-		return agsh.FileConfig{}, false
+		return FileConfig{}, false
 	}
 }
 
-// ApplyModeToEngine updates a live *agsh.DefaultEngine to match one of the four
-// restriction levels while preserving custom user rules, session approvals, and PathGuard rules.
-func ApplyModeToEngine(eng *agsh.DefaultEngine, mode Mode) error {
-	if eng == nil {
+// SubAgentPreset returns the autonomous, zero-approval FileConfig preset for
+// isolated sub-agents: starts from ModeStandard, upgrades all Ask rules to Deny,
+// enables OS kernel read isolation (allowing allowReadPaths), disables outbound
+// network, and disables /tmp writes.
+func SubAgentPreset(allowReadPaths ...string) FileConfig {
+	fc, _ := Preset(ModeStandard)
+	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
+	fc.Command.AskCategories = nil
+	fc.Command.Deny = append(fc.Command.Deny, fc.Command.Ask...)
+	fc.Command.Ask = nil
+	fc.Path.RestrictReads = true
+	if len(allowReadPaths) > 0 {
+		fc.Path.AllowRead = append([]string(nil), allowReadPaths...)
+	}
+	fc.Path.DenyWrite = append(fc.Path.DenyWrite, fc.Path.AskWrite...)
+	fc.Path.AskWrite = nil
+	fc.Sandbox.Network = "none"
+	fc.Sandbox.DenyTempWrite = true
+	return fc
+}
+
+// LabelForConfig returns a concise display label for a declarative FileConfig
+// without reverse-engineering user rules.
+func LabelForConfig(fc FileConfig) string {
+	cmdDef, okCmd := parseAction(fc.Command.Default)
+	if !okCmd {
+		cmdDef = runtime.PermissionAsk
+	}
+	writeDef, okWrite := parseAction(fc.Path.DefaultWrite)
+	if !okWrite {
+		writeDef = runtime.PermissionAsk
+	}
+	if cmdDef == runtime.PermissionDeny && writeDef == runtime.PermissionDeny {
+		return string(ModeReadOnly)
+	}
+	return "custom"
+}
+
+// ApplyMode updates a live *Engine to match one of the four built-in presets
+// while preserving all user-configured rules, session approvals, and PathGuard rules.
+func (e *Engine) ApplyMode(mode Mode) error {
+	if e == nil {
 		return nil
 	}
 	if _, ok := ParseMode(string(mode)); !ok {
 		return fmt.Errorf("unknown permission mode: %q", mode)
 	}
-	eng.RemoveRule("ask:category:destructive")
+
+	// Remove preset-managed rules (whether added by Preset().BuildEngine or ApplyMode).
+	e.RemoveRuleByPrefix("preset:")
+	e.RemoveRule("allow:category:readonly")
+	e.RemoveRule("ask:category:destructive")
 	for _, p := range standardAskCmds {
-		eng.RemoveRule("ask:" + p)
+		e.RemoveRule("ask:" + p)
 	}
+
 	switch mode {
 	case ModeReadOnly:
-		eng.SetMode(agsh.ModeReadOnly)
+		e.SetDefaults(runtime.PermissionDeny, runtime.PermissionDeny)
+		e.AddRule(Rule{
+			Name:     "preset:allow:category:readonly",
+			Action:   runtime.PermissionAllow,
+			Category: agsh.CategoryReadOnly,
+		})
 	case ModeSupervised:
-		eng.SetMode(agsh.ModeAsk)
+		e.SetDefaults(runtime.PermissionAsk, runtime.PermissionAsk)
+		e.AddRule(Rule{
+			Name:     "preset:allow:category:readonly",
+			Action:   runtime.PermissionAllow,
+			Category: agsh.CategoryReadOnly,
+		})
 	case ModeStandard:
-		eng.SetMode(agsh.ModeBypass)
-		rules := make([]agsh.Rule, 0, 1+len(standardAskCmds))
-		rules = append(rules, agsh.Rule{Action: agsh.Ask, Category: agsh.CategoryDestructive})
+		e.SetDefaults(runtime.PermissionAllow, runtime.PermissionAllow)
+		rules := make([]Rule, 0, 1+len(standardAskCmds))
+		rules = append(rules, Rule{
+			Name:     "preset:ask:category:destructive",
+			Action:   runtime.PermissionAsk,
+			Category: agsh.CategoryDestructive,
+		})
 		for _, p := range standardAskCmds {
-			rules = append(rules, agsh.Rule{Action: agsh.Ask, Prefix: p})
+			rules = append(rules, Rule{
+				Name:   "preset:ask:" + p,
+				Action: runtime.PermissionAsk,
+				Prefix: p,
+			})
 		}
-		eng.AddRule(rules...)
+		e.AddRule(rules...)
 	case ModePermissive:
-		eng.SetMode(agsh.ModeBypass)
+		e.SetDefaults(runtime.PermissionAllow, runtime.PermissionAllow)
 	}
 	return nil
 }
 
-func mustBuildModeEngine(mode Mode) *agsh.DefaultEngine {
-	fc, ok := FileConfig(mode)
+func mustBuildPresetEngine(mode Mode) *Engine {
+	fc, ok := Preset(mode)
 	if !ok {
 		panic("invalid built-in permission mode: " + string(mode))
 	}
-	eng, err := fc.BuildPolicy("", "")
+	eng, err := fc.BuildEngine("")
 	if err != nil {
-		panic("build mode policy " + string(mode) + ": " + err.Error())
+		panic("build preset engine " + string(mode) + ": " + err.Error())
 	}
+	// NewModePolicy is workspace-agnostic (used with MemFS or custom Exec);
+	// do not confine virtual paths to the process working directory.
+	eng.pathGuard = nil
+	eng.cwd = ""
 	return eng
 }
 
-// NewModePolicy builds a mode-based PermissionPolicy for non-agsh hosts,
-// custom executors, or asynchronous Suspend/Resume pre-checks. For bash calls,
-// it delegates static command analysis to agsh.Explain using the mode's preset.
+// NewModePolicy returns a PermissionPolicy backed by the preset engine for mode
+// (used when workspace/agsh is disabled or a custom Exec is injected).
 func NewModePolicy(mode Mode) runtime.PermissionPolicy {
-	if _, ok := ParseMode(string(mode)); !ok {
-		mode = ModeStandard
+	switch mode {
+	case ModeReadOnly:
+		return presetReadOnlyEngine.PreFlightPolicy()
+	case ModeSupervised:
+		return presetSupervisedEngine.PreFlightPolicy()
+	case ModePermissive:
+		return presetPermissiveEngine.PreFlightPolicy()
+	default:
+		return presetStandardEngine.PreFlightPolicy()
 	}
-	return modePolicy{mode: mode}
-}
-
-// NewAgshPolicy builds a unified PermissionPolicy backed directly by an agsh.PolicyEngine
-// so built-in file tools (read/edit/write) and bash share the exact same
-// PathGuard and policy boundaries defined by agsh.
-func NewAgshPolicy(eng agsh.PolicyEngine, cwd string) runtime.PermissionPolicy {
-	absCwd := strings.TrimSpace(cwd)
-	if absCwd != "" {
-		if a, err := filepath.Abs(absCwd); err == nil {
-			absCwd = filepath.Clean(a)
-		}
-	}
-	return agshPolicy{eng: eng, cwd: absCwd}
 }
 
 // DenyOnAsk wraps base so any PermissionAsk verdict is converted to PermissionDeny.
@@ -208,248 +273,4 @@ func DenyOnAsk(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 		}
 		return dec, nil
 	})
-}
-
-type agshPolicy struct {
-	eng agsh.PolicyEngine
-	cwd string
-}
-
-func (p agshPolicy) mode() agsh.Mode {
-	if m, ok := p.eng.(interface{ Mode() agsh.Mode }); ok {
-		return m.Mode()
-	}
-	return agsh.ModeAsk
-}
-
-func (p agshPolicy) asksOnDestructive() bool {
-	if p.eng == nil {
-		return true
-	}
-	dec := p.eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: p.cwd})
-	return dec.Action == agsh.Ask
-}
-
-func (p agshPolicy) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-	if call.Name == "ask_user" {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if call.Name == "bash" {
-		if runAp, ok := runtime.RunApproverFromContext(ctx); ok && runtime.IsSuspendApprover(runAp) && p.eng != nil {
-			return evaluateBashViaEngine(p.eng, p.cwd, call.Input), nil
-		}
-		// Delegated to agsh runtime for post-expansion policy + sandbox enforcement.
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if p.eng == nil {
-		return modePolicy{mode: ModeSupervised}.Evaluate(ctx, call, spec)
-	}
-
-	switch call.Name {
-	case "read":
-		target := extractPathArg(call.Input)
-		if target == "" {
-			target = "."
-		}
-		abs := resolvePolicyPath(p.cwd, target)
-		dec := p.eng.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileRead, Cwd: p.cwd})
-		return verdictFromAgsh(dec), nil
-
-	case "edit", "write":
-		target := extractPathArg(call.Input)
-		if target == "" {
-			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "missing path for " + call.Name}, nil
-		}
-		abs := resolvePolicyPath(p.cwd, target)
-		dec := p.eng.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: p.cwd})
-		return verdictFromAgsh(dec), nil
-	}
-
-	if spec.ReadOnly || knownReadOnlyTools[call.Name] {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if p.mode() == agsh.ModeReadOnly {
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "readonly policy forbids " + call.Name}, nil
-	}
-	if p.mode() == agsh.ModeBypass {
-		if isDestructiveSpec(spec) && p.asksOnDestructive() {
-			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if isDestructiveSpec(spec) {
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-	}
-	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
-}
-
-type modePolicy struct {
-	mode Mode
-}
-
-func (m modePolicy) Evaluate(_ context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-	if call.Name == "ask_user" {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if call.Name == "bash" {
-		return evaluateBashViaAgsh(m.mode, call.Input), nil
-	}
-	if m.mode == ModePermissive {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if spec.ReadOnly || knownReadOnlyTools[call.Name] {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if m.mode == ModeReadOnly {
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids " + call.Name}, nil
-	}
-	if m.mode == ModeStandard {
-		if isDestructiveSpec(spec) {
-			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	// ModeSupervised
-	if isDestructiveSpec(spec) {
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-	}
-	return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
-}
-
-func verdictFromAgsh(dec agsh.Decision) runtime.PermissionDecision {
-	switch dec.Action {
-	case agsh.Allow:
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow, Reason: dec.Reason}
-	case agsh.Deny:
-		reason := dec.Reason
-		if reason == "" {
-			reason = "denied by agsh path policy"
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: reason}
-	default:
-		reason := dec.Reason
-		if reason == "" {
-			reason = "requires approval by agsh path policy"
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: reason}
-	}
-}
-
-func resolvePolicyPath(cwd, target string) string {
-	if filepath.IsAbs(target) || cwd == "" {
-		return filepath.Clean(target)
-	}
-	return filepath.Clean(filepath.Join(cwd, target))
-}
-
-func extractPathArg(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var payload struct {
-		Path string `json:"path"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return ""
-	}
-	return payload.Path
-}
-
-func isDestructiveSpec(spec runtime.ToolSpec) bool {
-	if spec.Meta == nil {
-		return false
-	}
-	d, _ := spec.Meta["destructiveHint"].(bool)
-	return d
-}
-
-func evaluateBashViaEngine(eng agsh.PolicyEngine, cwd string, raw json.RawMessage) runtime.PermissionDecision {
-	roMode := false
-	if m, ok := eng.(interface{ Mode() agsh.Mode }); ok && m.Mode() == agsh.ModeReadOnly {
-		roMode = true
-	}
-	cmd := strings.TrimSpace(ExtractBashCommand(raw))
-	if cmd == "" {
-		if roMode {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids empty bash command"}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for bash command"}
-	}
-	exp := agsh.Explain(eng, cmd, cwd)
-	if exp.ParseError != "" {
-		if roMode {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "bash syntax error requires approval: " + exp.ParseError}
-	}
-	switch exp.Overall {
-	case agsh.Allow:
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}
-	case agsh.Deny:
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "policy forbids bash command")}
-	default:
-		if roMode {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids dynamic or mutating bash command")}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: firstReason(exp, "requires approval for bash command")}
-	}
-}
-
-func evaluateBashViaAgsh(mode Mode, raw json.RawMessage) runtime.PermissionDecision {
-	cmd := strings.TrimSpace(ExtractBashCommand(raw))
-	if cmd == "" {
-		if mode == ModeReadOnly {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids empty bash command"}
-		}
-		if mode == ModePermissive {
-			return runtime.PermissionDecision{Action: runtime.PermissionAllow}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for bash command"}
-	}
-
-	eng := agshStandardEngine
-	switch mode {
-	case ModeReadOnly:
-		eng = agshReadOnlyEngine
-	case ModeSupervised:
-		eng = agshSupervisedEngine
-	case ModePermissive:
-		eng = agshPermissiveEngine
-	}
-	exp := agsh.Explain(eng, cmd, "")
-	if exp.ParseError != "" {
-		if mode == ModeReadOnly {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only mode forbids bash: " + exp.ParseError}
-		}
-		if mode == ModePermissive {
-			return runtime.PermissionDecision{Action: runtime.PermissionAllow}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "bash syntax error requires approval: " + exp.ParseError}
-	}
-
-	switch exp.Overall {
-	case agsh.Allow:
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}
-	case agsh.Deny:
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "policy forbids bash command")}
-	default:
-		if mode == ModeReadOnly {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: firstReason(exp, "read-only mode forbids dynamic or mutating bash command")}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: firstReason(exp, "requires approval for bash command")}
-	}
-}
-
-func firstReason(exp agsh.Explanation, fallback string) string {
-	for _, c := range exp.Commands {
-		if c.Decision.Action != agsh.Allow && c.Decision.Reason != "" {
-			return c.Decision.Reason
-		}
-	}
-	for _, r := range exp.Redirects {
-		if r.Write {
-			return "write redirection requires approval: " + r.Op + " " + r.Target
-		}
-	}
-	return fallback
 }

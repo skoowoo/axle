@@ -1,25 +1,6 @@
 {
-  "mode": "ask",
   "timeout": "2m",
-  "command": {
-    "allow": [
-      "go test",
-      "go build",
-      "go vet"
-    ],
-    "deny": [
-      "rm -rf /",
-      "git push --force"
-    ],
-    "ask": [
-      "git push",
-      "npm publish"
-    ],
-    "deny_categories": [
-      "destructive"
-    ],
-    "classify": {}
-  },
+  "read_only": false,
   "path": {
     "root": ".",
     "restrict_reads": false,
@@ -30,8 +11,6 @@
       ".git/hooks",
       ".git/config"
     ],
-    "ask_read": [],
-    "ask_write": [],
     "deny_sensitive_paths": true
   },
   "env": {

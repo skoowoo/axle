@@ -93,6 +93,12 @@ func sanitizeHistory(msgs []Message) []Message {
 	return out
 }
 
+// EstimateTextTokens estimates token count for text (~4 ASCII chars/token,
+// ~1.5 tokens per CJK/non-ASCII rune). Shared by compaction and context diagnostics.
+func EstimateTextTokens(s string) int {
+	return estimateTextTokens(s)
+}
+
 func estimateTextTokens(s string) int {
 	if s == "" {
 		return 0

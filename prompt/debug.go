@@ -443,10 +443,11 @@ func formatBlock(sb *strings.Builder, b runtime.ContentBlock) {
 			if b.ToolResult.IsError {
 				status = " · ERROR"
 			}
+			text := b.ToolResult.TextContent()
 			fmt.Fprintf(sb, "    [tool_result %s · %s%s · %d chars]\n",
-				b.ToolResult.ToolCallID, b.ToolResult.Name, status, len(b.ToolResult.Content))
-			if b.ToolResult.Content != "" {
-				writeIndented(sb, b.ToolResult.Content, "    ")
+				b.ToolResult.ToolCallID, b.ToolResult.Name, status, len(text))
+			if text != "" {
+				writeIndented(sb, text, "    ")
 			}
 			for _, sub := range b.ToolResult.Blocks {
 				if sub.Type == runtime.BlockImage {
@@ -517,6 +518,11 @@ func isEphemeralReminderMessage(m runtime.Message) bool {
 	if m.Role != runtime.RoleUser {
 		return false
 	}
+	if m.Meta != nil {
+		if eph, ok := m.Meta["ephemeral"].(bool); ok {
+			return eph
+		}
+	}
 	txt := strings.TrimSpace(m.Text())
 	return strings.HasPrefix(txt, "<system-reminder>") && strings.HasSuffix(txt, "</system-reminder>")
 }
@@ -562,26 +568,10 @@ func analyzeMessage(m runtime.Message) (chars, tokens, thoughtChars, thoughtToke
 	return chars, tokens, thoughtChars, thoughtTokens
 }
 
-// estimateTextTokens mirrors runtime's ASCII/CJK token heuristic (~4 ASCII chars/token,
-// ~1.5 tokens per non-ASCII rune) so context dumps match runtime token accounting.
+// estimateTextTokens delegates to runtime.EstimateTextTokens so context dumps
+// match runtime compaction token accounting identically.
 func estimateTextTokens(s string) int {
-	if s == "" {
-		return 0
-	}
-	ascii := 0
-	nonASCII := 0
-	for _, r := range s {
-		if r < 128 {
-			ascii++
-		} else {
-			nonASCII++
-		}
-	}
-	tok := ascii/4 + (nonASCII*3+1)/2
-	if tok == 0 {
-		return 1
-	}
-	return tok
+	return runtime.EstimateTextTokens(s)
 }
 
 func firstLine(s string) string {

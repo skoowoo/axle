@@ -11,8 +11,8 @@ import (
 	"sync"
 
 	"github.com/pelletier/go-toml/v2"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/session"
 )
@@ -184,9 +184,21 @@ func SaveAgshAllow(path, scopeKey string) error {
 	if scopeKey == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
-	return agsh.MutateConfigFile(path, func(fc *agsh.FileConfig) {
-		if fc.Mode == "" {
-			fc.Mode = "ask"
+	return permission.MutateConfigFile(path, func(fc *permission.FileConfig) {
+		if fc.Command.Default == "" && fc.Path.DefaultWrite == "" && fc.Path.Root == "" &&
+			!fc.Command.DenyCatastrophicRM &&
+			len(fc.Command.Deny) == 0 && len(fc.Command.Allow) == 0 && len(fc.Path.AllowWrite) == 0 {
+			// Seed a brand-new agsh.json from Axle's standard preset so
+			// saving a single allow scope never strips default guardrails.
+			if preset, ok := permission.Preset(permission.ModeStandard); ok {
+				*fc = preset
+			}
+		}
+		if fc.Command.Default == "" {
+			fc.Command.Default = "allow"
+		}
+		if fc.Path.DefaultWrite == "" {
+			fc.Path.DefaultWrite = "allow"
 		}
 		if fc.Path.Root == "" {
 			fc.Path.Root = "."
@@ -428,14 +440,6 @@ func (c Config) RouterConfig(client *http.Client) provider.RouterConfig {
 		OpenCodeGo:   provider.EndpointConfig{APIKey: c.OpenCodeGo.APIKey},
 		Compat:       provider.EndpointConfig{APIKey: c.Compat.APIKey, BaseURL: c.Compat.BaseURL, Model: c.Compat.Model},
 	}
-}
-
-func BuildRouter(cfg Config) *provider.Router {
-	return BuildRouterWithClient(cfg, nil)
-}
-
-func BuildRouterWithClient(cfg Config, client *http.Client) *provider.Router {
-	return provider.BuildRouter(cfg.RouterConfig(client))
 }
 
 func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {

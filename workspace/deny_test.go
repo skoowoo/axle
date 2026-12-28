@@ -31,19 +31,6 @@ func TestDenyDirsBlocksPrivateTree(t *testing.T) {
 	if err := fs.WriteFile(".secret/meta.db", []byte("x"), 0o600); err == nil {
 		t.Fatal("expected denied write to fail")
 	}
-
-	var seen []string
-	if err := fs.Walk("", func(path string, isDir bool) error {
-		seen = append(seen, path)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range seen {
-		if filepath.Base(p) == ".secret" || filepath.Base(filepath.Dir(p)) == ".secret" {
-			t.Fatalf("walk leaked denied path %s", p)
-		}
-	}
 }
 
 func TestDenyDirsResolvesSymlinkedDenyTarget(t *testing.T) {

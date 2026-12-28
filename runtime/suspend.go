@@ -117,6 +117,9 @@ type SuspendCheckpoint struct {
 	ResponseFormat   *ResponseFormat `json:"responseFormat,omitempty"`
 	KeepFrom         string          `json:"keepFrom,omitempty"`
 	Meta             map[string]any  `json:"meta,omitempty"`
+	Step             int             `json:"step,omitempty"`
+	TotalUsage       Usage           `json:"totalUsage,omitempty"`
+	ElapsedMs        int64           `json:"elapsedMs,omitempty"`
 }
 
 // ResumeInput carries the external decision or tool output needed to resume a
@@ -316,9 +319,13 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		baseReasoning = e.reasoning
 	}
 	reasoning := e.resolveReasoning(baseReasoning, in.Reasoning)
-	runReminder := cp.Reminder
-	if strings.TrimSpace(in.Reminder) != "" {
-		runReminder = strings.TrimSpace(in.Reminder)
+	runReminder := strings.TrimSpace(cp.Reminder)
+	if extra := strings.TrimSpace(in.Reminder); extra != "" {
+		if runReminder != "" {
+			runReminder = runReminder + "\n\n" + extra
+		} else {
+			runReminder = extra
+		}
 	}
 	respFmt := cp.ResponseFormat
 	if in.ResponseFormat != nil {
@@ -328,12 +335,21 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	maps.Copy(meta, in.Meta)
 	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
 
-	e.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Status: "resuming", Meta: meta})
+	resumeStarted := started
+	if cp.ElapsedMs > 0 {
+		resumeStarted = started.Add(-time.Duration(cp.ElapsedMs) * time.Millisecond)
+	}
+	resumedStep := cp.Step
+	if resumedStep <= 0 {
+		resumedStep = 1
+	}
+
+	e.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Step: resumedStep, Status: "resuming", Meta: meta})
 	sq := e.registerActiveRun(in.SessionID)
 	defer e.unregisterActiveRun(in.SessionID, sq)
 
 	l := e.newLoop(ctx, loopConfig{
-		started:        started,
+		started:        resumeStarted,
 		store:          e.sessions,
 		sessionID:      in.SessionID,
 		model:          model,
@@ -346,8 +362,10 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		currentInput:   latestUserInputBlocks(records),
 		sq:             sq,
 	})
+	l.steps = cp.Step
+	l.totalUsage = cp.TotalUsage
 
-	_, toolMap, err := l.resolveStepTools(ctx, 1)
+	_, toolMap, err := l.resolveStepTools(ctx, resumedStep)
 	if err != nil {
 		return l.finish(ctx, StopError, err)
 	}
@@ -396,6 +414,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		e.emit(ctx, Event{
 			Type:       EventToolEnd,
 			SessionID:  in.SessionID,
+			Step:       resumedStep,
 			ToolResult: &resolved,
 		})
 	case cp.Action.Kind == SuspendKindApproval && !*in.Approved:
@@ -412,13 +431,14 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		e.emit(ctx, Event{
 			Type:       EventToolEnd,
 			SessionID:  in.SessionID,
+			Step:       resumedStep,
 			ToolResult: &resolved,
 		})
 	default:
 		// Approved: run the tool directly (permission already granted).
 		var execErr error
 		l.usageAcc.setParentUsage(l.totalUsage)
-		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, 0, toolMap, cp.Action.ToolCall, l.usageAcc)
+		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, resumedStep, toolMap, cp.Action.ToolCall, l.usageAcc)
 		l.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if execErr != nil {
 			var isusp *internalSuspend
@@ -442,7 +462,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	// 2. Run any remaining tool calls from the same batch.
 	if len(cp.RemainingCalls) > 0 {
 		l.usageAcc.setParentUsage(l.totalUsage)
-		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, 0, toolMap, cp.RemainingCalls, sq, l.usageAcc)
+		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, resumedStep, toolMap, cp.RemainingCalls, sq, l.usageAcc)
 		l.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if suspSig != nil {
 			return reSuspend(suspSig)
@@ -501,6 +521,14 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		return l.finish(ctx, StopError, err)
 	}
 
+	// Drain any interrupt steering queued during resumed tool execution before
+	// entering the next model step.
+	if steered := sq.drainInterrupt(); len(steered) > 0 {
+		if err := l.applySteerMessages(ctx, steered); err != nil {
+			return l.finish(ctx, StopError, err)
+		}
+	}
+
 	// 4. Continue the shared loop.
 	return l.run(ctx)
 }
@@ -536,6 +564,9 @@ func (l *loop) persistSuspend(ctx context.Context, in suspendPersistInput) (*Run
 		ResponseFormat:   l.responseFormat,
 		KeepFrom:         l.userRecID,
 		Meta:             l.meta,
+		Step:             l.steps,
+		TotalUsage:       l.totalUsage,
+		ElapsedMs:        time.Since(l.started).Milliseconds(),
 	}
 	if err := l.appendRecord(ctx, Record{
 		ID:        uuid.NewString(),

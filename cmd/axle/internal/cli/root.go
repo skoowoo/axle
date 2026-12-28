@@ -214,28 +214,10 @@ func NewRootCmd() *cobra.Command {
 					}
 				}
 
-				var shellFC agsh.FileConfig
-				shellFC, modeLabel, loadedShellPath, err = resolveShellConfig(shellConfigPath, resolvedCwd)
+				shellCfg, modeLabel, loadedShellPath, err = buildCLIShellConfig(shellConfigPath, resolvedCwd, parsedPermMode)
 				if err != nil {
 					return configError(fmt.Sprintf("invalid shell config: %v", err), "", err)
 				}
-				if loadedShellPath == "" && parsedPermMode != "" {
-					if preset, ok := permission.FileConfig(parsedPermMode); ok {
-						shellFC = preset
-						modeLabel = string(parsedPermMode)
-					}
-				}
-				var shellPathRules []agsh.PathRule
-				if loadedShellPath != "" {
-					shellPathRules = append(shellPathRules, agsh.PathRule{
-						Name:   "deny:write:active-agsh-config",
-						Action: agsh.Deny,
-						Op:     agsh.FileWrite,
-						Path:   loadedShellPath,
-						Reason: "modifying active agsh policy config is denied",
-					})
-				}
-				shellCfg = &workspace.AgshConfig{FileConfig: &shellFC, PathRules: shellPathRules}
 			}
 
 			var sink runtime.EventSink
@@ -343,13 +325,6 @@ func NewRootCmd() *cobra.Command {
 			rt := h
 			defer rt.Close()
 
-			if !noWorkspace && loadedShellPath != "" && parsedPermMode != "" {
-				if merr := rt.SetPermissionMode(parsedPermMode); merr != nil {
-					return merr
-				}
-				modeLabel = string(parsedPermMode)
-			}
-
 			if bridge != nil {
 				persistPath := loadedShellPath
 				if persistPath == "" {
@@ -361,11 +336,11 @@ func NewRootCmd() *cobra.Command {
 						return axlecfg.SaveAgshAllow(persistPath, scopeKey)
 					}
 				}
-				eng := rt.AgshEngine()
+				eng := rt.PolicyEngine()
 				bridge.BindPolicy(tui.PolicyHooks{
 					ConfigPath: loadedShellPath,
 					AllowSession: func(scopeKey string) {
-						applyScopeToAgsh(eng, scopeKey)
+						applyScopeToPolicy(eng, scopeKey)
 					},
 					AllowAlways: saveFn,
 					IsReadOnlyTool: func(name string, raw json.RawMessage) bool {
@@ -374,7 +349,13 @@ func NewRootCmd() *cobra.Command {
 				})
 			}
 			if textSink != nil {
-				textSink.SetPolicyEngine(rt.AgshEngine())
+				textSink.SetPolicyEngine(rt.PolicyEngine())
+				if rt.Cwd() != "" {
+					textSink.SetCwd(rt.Cwd())
+				}
+			}
+			if streamSink != nil && rt.Cwd() != "" {
+				streamSink.SetCwd(rt.Cwd())
 			}
 
 			if !isOneShot {
@@ -386,7 +367,8 @@ func NewRootCmd() *cobra.Command {
 					MCP:             rt.MCP,
 					Bridge:          bridge,
 					ContextRecorder: ctxRecorder,
-					Cwd:             resolvedCwd,
+					Cwd:             rt.Cwd(),
+					NoWorkspace:     noWorkspace,
 					SessionID:       sessionID,
 					Model:           model,
 					Reasoning:       parsedReasoning,
@@ -581,27 +563,9 @@ func newACPCmd() *cobra.Command {
 				if sc.ApprovalMode == "suspend" {
 					approver = runtime.SuspendApprover()
 				}
-				var shellCfg *workspace.AgshConfig
-				var loadedPath string
-				if fc, _, lp, serr := resolveShellConfig("", sc.Cwd); serr == nil {
-					loadedPath = lp
-					if loadedPath == "" && sc.PermissionMode != "" {
-						if preset, ok := permission.FileConfig(sc.PermissionMode); ok {
-							fc = preset
-						}
-					}
-					shellCfg = &workspace.AgshConfig{
-						FileConfig: &fc,
-					}
-					if loadedPath != "" {
-						shellCfg.PathRules = []agsh.PathRule{{
-							Name:   "deny:write:active-agsh-config",
-							Action: agsh.Deny,
-							Op:     agsh.FileWrite,
-							Path:   loadedPath,
-							Reason: "modifying active agsh policy config is denied",
-						}}
-					}
+				shellCfg, _, _, serr := buildCLIShellConfig("", sc.Cwd, sc.PermissionMode)
+				if serr != nil {
+					return nil, nil, fmt.Errorf("load agsh policy: %w", serr)
 				}
 				model := sc.Model
 				if model == "" {
@@ -625,12 +589,6 @@ func newACPCmd() *cobra.Command {
 				})
 				if err != nil {
 					return nil, nil, err
-				}
-				if loadedPath != "" && sc.PermissionMode != "" && sc.PermissionMode != permission.ModeStandard {
-					if merr := rt.SetPermissionMode(sc.PermissionMode); merr != nil {
-						_ = rt.Close()
-						return nil, nil, merr
-					}
 				}
 				if sc.RegisterMCP != nil && rt.MCP != nil {
 					mgr := rt.MCP
@@ -790,6 +748,32 @@ func resolveCLISessionID(ctx context.Context, st *session.JSONLStore, sessionID,
 		}
 	}
 	return "", nil
+}
+
+func buildCLIShellConfig(agshPath, cwd string, permMode permission.Mode) (*workspace.AgshConfig, string, string, error) {
+	shellFC, modeLabel, loadedPath, err := resolveShellConfig(agshPath, cwd)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if permMode != "" {
+		if loadedPath == "" {
+			if preset, ok := permission.Preset(permMode); ok {
+				shellFC = preset
+			}
+		}
+		modeLabel = string(permMode)
+	}
+	var pathRules []permission.PathRule
+	if loadedPath != "" {
+		pathRules = append(pathRules, permission.PathRule{
+			Name:   "deny:write:active-agsh-config",
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileWrite,
+			Path:   loadedPath,
+			Reason: "modifying active agsh policy config is denied",
+		})
+	}
+	return &workspace.AgshConfig{FileConfig: &shellFC, PathRules: pathRules}, modeLabel, loadedPath, nil
 }
 
 func resolveCLICwd(explicitCwd string) (string, string, error) {

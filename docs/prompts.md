@@ -159,13 +159,15 @@ Context dumping plugs directly into `runtime.WithModelInterceptors` (keeping `ru
 ```go
 // Write one readable Markdown (or JSON) file per LLM step
 h, err := axle.Open(ctx, axle.Config{
-	Router: routerCfg,
-	AgentOptions: []axle.AgentOption{
-		axle.WithModelInterceptors(prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
-			// Full: true,               // Disable cross-step prefix folding
-			// IncludeToolSchemas: true, // Print tool JSON schemas
-			// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)
-		})),
+	Model: axle.ModelConfig{
+		Router: routerCfg,
+		Interceptors: []axle.ModelInterceptor{
+			prompt.DumpToDir("./debug-ctx", prompt.DebugOptions{
+				// Full: true,               // Disable cross-step prefix folding
+				// IncludeToolSchemas: true, // Print tool JSON schemas
+				// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)
+			}),
+		},
 	},
 })
 

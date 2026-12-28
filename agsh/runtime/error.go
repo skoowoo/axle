@@ -1,32 +1,57 @@
 // Package runtime implements the agsh shell execution engine on top of
-// mvdan.cc/sh/v3/interp with post-expansion policy enforcement, workspace
-// boundary guards, non-interactive safety defaults, process-group cleanup,
+// mvdan.cc/sh/v3/interp with binary execution hooks, workspace path guards,
+// OS-level sandboxing, non-interactive safety defaults, process-group cleanup,
 // bounded output capture, and structured auditing.
 package runtime
 
 import (
 	"fmt"
 	"strings"
-
-	"github.com/skoowoo/axle/agsh/policy"
 )
 
-// PolicyError is returned (wrapped in interp.Fatal) when runtime policy
-// blocks a command, builtin, or filesystem operation.
-type PolicyError struct {
-	Kind     string          // "command", "file", "dir", "builtin"
-	Target   string          // formatted command argv or path
-	Decision policy.Decision // structured policy verdict
+// BlockError is returned (wrapped in interp.Fatal) when PathGuard, read-only
+// posture, or a host hook (BeforeRun / BeforeExec / BeforeFile / BeforeDir)
+// blocks an operation. Unwrap preserves the host's underlying error verbatim.
+type BlockError struct {
+	Kind   string // "run", "command", "file", "dir", "builtin"
+	Target string // formatted command argv, path, or script
+	Reason string
+	Cause  error
 }
 
-func (e *PolicyError) Error() string {
+func (e *BlockError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Decision.Reason != "" {
-		return fmt.Sprintf("agsh policy %s (%s %q): %s", e.Decision.Action, e.Kind, e.Target, e.Decision.Reason)
+	if e.Reason != "" {
+		return fmt.Sprintf("agsh blocked (%s %q): %s", e.Kind, e.Target, e.Reason)
 	}
-	return fmt.Sprintf("agsh policy %s (%s %q)", e.Decision.Action, e.Kind, e.Target)
+	if e.Cause != nil {
+		return fmt.Sprintf("agsh blocked (%s %q): %s", e.Kind, e.Target, e.Cause.Error())
+	}
+	return fmt.Sprintf("agsh blocked (%s %q)", e.Kind, e.Target)
+}
+
+func (e *BlockError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func wrapBlockError(kind, target string, err error) *BlockError {
+	if err == nil {
+		return nil
+	}
+	if be, ok := err.(*BlockError); ok {
+		return be
+	}
+	return &BlockError{
+		Kind:   kind,
+		Target: target,
+		Reason: err.Error(),
+		Cause:  err,
+	}
 }
 
 func formatArgv(argv []string) string {

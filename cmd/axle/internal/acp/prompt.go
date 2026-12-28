@@ -62,6 +62,9 @@ func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context
 	}
 	ag := sess.ag
 	sess.mu.Unlock()
+	if p.Meta.Model != "" {
+		s.syncModelContextWindow(runCtx, ag, model)
+	}
 
 	in := runtime.RunInput{
 		SessionID: p.SessionID,

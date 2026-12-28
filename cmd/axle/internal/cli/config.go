@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle"
-	"github.com/skoowoo/axle/agsh"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
@@ -27,14 +26,14 @@ func BuildRouter(cfg Config) *provider.Router {
 	return provider.BuildRouter(rc)
 }
 
-// applyScopeToAgsh updates the live agsh.DefaultEngine for TUI session/always approvals.
-func applyScopeToAgsh(eng *agsh.DefaultEngine, scopeKey string) {
+// applyScopeToPolicy updates the live permission.Engine for TUI session/always approvals.
+func applyScopeToPolicy(eng *permission.Engine, scopeKey string) {
 	if eng == nil || scopeKey == "" {
 		return
 	}
 	if prefix, ok := strings.CutPrefix(scopeKey, "bash:"); ok {
 		if p := strings.TrimSpace(prefix); p != "" {
-			eng.Allow(p)
+			eng.AllowCommand(p)
 		}
 		return
 	}
@@ -66,24 +65,23 @@ type HarnessParams struct {
 	Timeout           time.Duration
 }
 
-// resolveShellConfig loads axle's declarative agsh policy in precedence order:
+// resolveShellConfig loads axle's declarative policy in precedence order:
 //  1. Explicit --shell-config path (errors if unreadable/invalid)
 //  2. Workspace-local <cwd>/.axle/agsh.json if present
 //  3. User-level ~/.config/axle/agsh.json if present
-//  4. Built-in unified 8/10 default (workspace.DefaultAgshFileConfig)
-func resolveShellConfig(explicitPath, cwd string) (agsh.FileConfig, string, string, error) {
+//  4. Built-in standard preset (permission.Preset(permission.ModeStandard))
+func resolveShellConfig(explicitPath, cwd string) (permission.FileConfig, string, string, error) {
 	homePath, _ := axlecfg.AgshConfigPath()
 	return resolveShellConfigWithHome(explicitPath, cwd, homePath)
 }
 
-func resolveShellConfigWithHome(explicitPath, cwd, homePath string) (agsh.FileConfig, string, string, error) {
-	labelFor := workspace.DescribeAgshFileConfig
-	load := func(p string) (agsh.FileConfig, string, string, error) {
-		fc, err := agsh.LoadConfigFile(p)
+func resolveShellConfigWithHome(explicitPath, cwd, homePath string) (permission.FileConfig, string, string, error) {
+	load := func(p string) (permission.FileConfig, string, string, error) {
+		fc, err := permission.LoadConfigFile(p)
 		if err != nil {
-			return agsh.FileConfig{}, "", "", err
+			return permission.FileConfig{}, "", "", err
 		}
-		return fc, labelFor(fc), p, nil
+		return fc, permission.LabelForConfig(fc), p, nil
 	}
 	if p := strings.TrimSpace(explicitPath); p != "" {
 		return load(p)
@@ -98,8 +96,8 @@ func resolveShellConfigWithHome(explicitPath, cwd, homePath string) (agsh.FileCo
 			return load(hp)
 		}
 	}
-	fc := workspace.DefaultAgshFileConfig()
-	return fc, labelFor(fc), "", nil
+	fc, _ := permission.Preset(permission.ModeStandard)
+	return fc, string(permission.ModeStandard), "", nil
 }
 
 // BuiltHarness wraps *axle.Harness with the CLI host's optional MCP manager.
@@ -118,26 +116,17 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*BuiltHarness, error) {
 	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
 		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
 	}
-	var agentOpts []runtime.Option
-	if len(p.ModelInterceptors) > 0 {
-		agentOpts = append(agentOpts, runtime.WithModelInterceptors(p.ModelInterceptors...))
-	}
-	if p.MaxSteps > 0 {
-		agentOpts = append(agentOpts, runtime.WithMaxSteps(p.MaxSteps))
-	}
-	if p.MaxTotalTokens > 0 {
-		agentOpts = append(agentOpts, runtime.WithMaxTotalTokens(p.MaxTotalTokens))
-	}
+	var stopConds []runtime.StopCondition
 	if p.Timeout > 0 {
-		agentOpts = append(agentOpts, runtime.WithStopConditions(runtime.MaxDuration(p.Timeout)))
+		stopConds = append(stopConds, runtime.MaxDuration(p.Timeout))
 	}
-	var wsCfg *axle.WorkspaceConfig
+	wsCfg := axle.WorkspaceConfig{
+		Cwd:     p.Cwd,
+		Disable: p.DisableWorkspace,
+	}
 	if !p.DisableWorkspace {
-		wsCfg = &axle.WorkspaceConfig{
-			ExtraWritableDirs: p.ExtraDirs,
-			ReadOnlyDirs:      skillDirs,
-			Shell:             p.Shell,
-		}
+		wsCfg.ExtraWritableDirs = p.ExtraDirs
+		wsCfg.Shell = p.Shell
 	}
 	var mcpMgr *mcpclient.Manager
 	var openOpts []axle.Option
@@ -148,21 +137,36 @@ func BuildHarness(ctx context.Context, p HarnessParams) (*BuiltHarness, error) {
 			func(m *mcpclient.Manager) { mcpMgr = m },
 		))
 	}
+	var sinks []axle.EventSink
+	if p.Sink != nil {
+		sinks = []axle.EventSink{p.Sink}
+	}
 	h, err := axle.Open(ctx, axle.Config{
-		Router:           routerCfg,
-		Model:            p.Model,
-		Reasoning:        p.Reasoning,
-		Cwd:              p.Cwd,
-		DisableWorkspace: p.DisableWorkspace,
-		Workspace:        wsCfg,
-		Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
-		PermissionMode:   p.PermissionMode,
-		Instructions:     p.Instructions,
-		Approver:         p.Approver,
-		QuestionPrompter: p.QuestionPrompter,
-		Sink:             p.Sink,
-		SessionDir:       sessionDir,
-		AgentOptions:     agentOpts,
+		Model: axle.ModelConfig{
+			Name:         p.Model,
+			Router:       routerCfg,
+			Reasoning:    p.Reasoning,
+			Interceptors: p.ModelInterceptors,
+		},
+		Prompt: axle.PromptConfig{
+			Instructions: p.Instructions,
+		},
+		Tools: axle.ToolsConfig{
+			Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
+			QuestionPrompter: p.QuestionPrompter,
+		},
+		Workspace: wsCfg,
+		Safety: axle.SafetyConfig{
+			Mode:           p.PermissionMode,
+			Approver:       p.Approver,
+			StopConditions: stopConds,
+			MaxSteps:       p.MaxSteps,
+			MaxTotalTokens: p.MaxTotalTokens,
+		},
+		Session: axle.SessionConfig{
+			Dir: sessionDir,
+		},
+		Sinks: sinks,
 	}, openOpts...)
 	if err != nil {
 		return nil, err

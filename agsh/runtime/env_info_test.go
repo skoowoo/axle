@@ -24,15 +24,11 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 		Root:        ws,
 		DeniedPaths: policy.DefaultSensitivePaths(),
 	})
-	eng := policy.NewEngine(policy.Config{
-		Mode:      policy.ModeAsk,
-		PathGuard: pg,
-	})
 
 	sh, err := New(Config{
-		Dir:      ws,
-		Policy:   eng,
-		Builtins: reg,
+		Dir:       ws,
+		PathGuard: pg,
+		Builtins:  reg,
 		Env: EnvConfig{
 			NonInteractive: true,
 			DenySensitive:  true,
@@ -105,16 +101,12 @@ func TestShellConcurrentReadOnlyExecutionAndWriteBarrier(t *testing.T) {
 	})
 
 	cls := policy.DefaultClassifier().Set("roprobe", policy.CategoryReadOnly)
-	eng := policy.NewEngine(policy.Config{
-		Mode:       policy.ModeBypass,
-		Classifier: cls,
-		PathGuard:  policy.NewPathGuard(policy.PathGuardConfig{Root: ws}),
-	})
 
 	sh, err := New(Config{
-		Dir:      ws,
-		Policy:   eng,
-		Builtins: reg,
+		Dir:        ws,
+		PathGuard:  policy.NewPathGuard(policy.PathGuardConfig{Root: ws}),
+		Classifier: cls,
+		Builtins:   reg,
 		Env: EnvConfig{
 			Set: map[string]string{"SHARED_VAR": "hello-concurrent"},
 		},

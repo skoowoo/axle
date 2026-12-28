@@ -770,3 +770,58 @@ func TestReasoningEffortNormalizationAndDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestPermissionFailClosedOnPassAndUnknownAction(t *testing.T) {
+	// 1. ComposePermissionPolicies with all-Pass policies must return PermissionAsk (fail-closed without approver).
+	composed := runtime.ComposePermissionPolicies(
+		runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+			return runtime.PermissionDecision{Action: runtime.PermissionPass}, nil
+		}),
+	)
+	dec, err := composed.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
+	if err != nil || dec.Action != runtime.PermissionAsk {
+		t.Fatalf("expected all-Pass ComposePermissionPolicies to return Ask, got dec=%+v err=%v", dec, err)
+	}
+
+	// 2. Dispatch must fail closed on zero-value PermissionPass and unknown invalid actions.
+	for _, tc := range []struct {
+		name   string
+		action runtime.PermissionAction
+	}{
+		{name: "empty_pass", action: runtime.PermissionPass},
+		{name: "unknown_typo", action: runtime.PermissionAction("alloww")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executed := false
+			customTool := tool.NewFuncTool("danger", "test danger tool", func(context.Context, struct{}) (string, error) {
+				executed = true
+				return "ran", nil
+			})
+			prov := &scriptProvider{
+				turns: [][]runtime.ModelEvent{
+					{
+						{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "tc-1", Name: "danger", Input: json.RawMessage(`{}`)}},
+						{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+					},
+					{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+				},
+			}
+			ag, err := runtime.New(
+				runtime.WithProvider(prov),
+				runtime.WithTools(customTool),
+				runtime.WithPermissionPolicy(runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+					return runtime.PermissionDecision{Action: tc.action}, nil
+				})),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("go")}}); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if executed {
+				t.Fatalf("tool executed unexpectedly for action %q (fail-open bug)", tc.action)
+			}
+		})
+	}
+}

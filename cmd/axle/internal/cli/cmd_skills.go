@@ -462,15 +462,11 @@ func groupSkillsBySource(list []runtime.SkillMeta, cwd string, extraDirs, allDir
 }
 
 func resolveSkillsCwd(explicitCwd string) (string, error) {
-	if strings.TrimSpace(explicitCwd) != "" {
-		abs, _, err := resolveCLICwd(explicitCwd)
-		if err != nil {
-			return "", usageError(err.Error(), "")
-		}
-		return abs, nil
+	abs, _, err := resolveCLICwd(explicitCwd)
+	if err != nil {
+		return "", usageError(err.Error(), "")
 	}
-	wd, _ := os.Getwd()
-	return wd, nil
+	return abs, nil
 }
 
 func isSubpath(base, target string) bool {
@@ -482,20 +478,7 @@ func isSubpath(base, target string) bool {
 }
 
 func shortenPathForCLI(p string) string {
-	if p == "" {
-		return ""
-	}
-	p = filepath.Clean(p)
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cleanHome := filepath.Clean(home)
-		if p == cleanHome {
-			return "~"
-		}
-		if strings.HasPrefix(p, cleanHome+string(filepath.Separator)) {
-			return "~" + strings.TrimPrefix(p, cleanHome)
-		}
-	}
-	return p
+	return tui.ShortenHome(p)
 }
 
 func formatShortDirList(dirs []string) string {

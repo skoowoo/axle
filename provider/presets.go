@@ -75,7 +75,7 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 		BaseURL:      base,
 		DefaultModel: "deepseek-flash",
 		Auth:         BearerAuth("deepseek", cfg.APIKey),
-		Codec:        OpenAICodec{Dialect: DialectDeepSeek},
+		Codec:        OpenAICodec{ProviderID: "deepseek", Dialect: DialectDeepSeek},
 		HTTPClient:   cfg.Client,
 		Models:       deepSeekPresetModels,
 	})
@@ -92,7 +92,7 @@ func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 		BaseURL:      base,
 		DefaultModel: "gpt-5",
 		Auth:         BearerAuth("openai", cfg.APIKey),
-		Codec:        OpenAICodec{Dialect: DialectOpenAI},
+		Codec:        OpenAICodec{ProviderID: "openai", Dialect: DialectOpenAI},
 		HTTPClient:   cfg.Client,
 		Models:       openAIPresetModels,
 	})
@@ -125,7 +125,7 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *HTTPProvider {
 		BaseURL:      cfg.BaseURL,
 		DefaultModel: cfg.DefaultModel,
 		Auth:         OptionalBearerAuth(cfg.APIKey),
-		Codec:        OpenAICodec{Dialect: dialect},
+		Codec:        OpenAICodec{ProviderID: id, Dialect: dialect},
 		HTTPClient:   cfg.Client,
 		Models:       cfg.Models,
 	})

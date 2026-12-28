@@ -48,7 +48,8 @@ var (
 )
 
 type OpenAICodec struct {
-	Dialect OpenAIDialect
+	ProviderID string // optional provider ID for stream error attribution (defaults to "openai")
+	Dialect    OpenAIDialect
 }
 
 func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, error) {
@@ -103,8 +104,7 @@ func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, er
 	}
 	if req.ResponseFormat != nil {
 		if d.SupportsJSONSchema && len(req.ResponseFormat.Schema) > 0 {
-			var schema any
-			if json.Unmarshal(req.ResponseFormat.Schema, &schema) == nil {
+			if schema := prepareOpenAISchema(req.ResponseFormat.Schema, req.ResponseFormat.Strict); schema != nil {
 				name := req.ResponseFormat.Name
 				if name == "" {
 					name = "output"
@@ -130,8 +130,94 @@ func (c OpenAICodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, er
 	return EncodedRequest{Path: d.Path, Body: body}, nil
 }
 
+func prepareOpenAISchema(raw json.RawMessage, strict bool) any {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	return normalizeOpenAISchemaNode(parsed, strict)
+}
+
+func normalizeOpenAISchemaNode(v any, strict bool) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x)+1)
+		for k, val := range x {
+			if k == "$schema" {
+				continue
+			}
+			out[k] = normalizeOpenAISchemaNode(val, strict)
+		}
+		if strict {
+			if typ, _ := out["type"].(string); typ == "object" {
+				if _, exists := out["additionalProperties"]; !exists {
+					out["additionalProperties"] = false
+				}
+				if props, ok := out["properties"].(map[string]any); ok && len(props) > 0 {
+					reqSet := map[string]bool{}
+					var reqList []string
+					if existing, ok := out["required"].([]any); ok {
+						for _, item := range existing {
+							if s, ok := item.(string); ok && !reqSet[s] {
+								reqSet[s] = true
+								reqList = append(reqList, s)
+							}
+						}
+					}
+					var missing []string
+					for k := range props {
+						if !reqSet[k] {
+							missing = append(missing, k)
+						}
+					}
+					sort.Strings(missing)
+					for _, k := range missing {
+						reqList = append(reqList, k)
+						if propMap, ok := props[k].(map[string]any); ok {
+							makeSchemaNullable(propMap)
+						}
+					}
+					if len(reqList) > 0 {
+						out["required"] = reqList
+					}
+				}
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeOpenAISchemaNode(item, strict)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func makeSchemaNullable(m map[string]any) {
+	switch t := m["type"].(type) {
+	case string:
+		if t != "null" {
+			m["type"] = []any{t, "null"}
+		}
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok && s == "null" {
+				return
+			}
+		}
+		m["type"] = append(t, "null")
+	}
+}
+
 func (c OpenAICodec) DecodeStream(body io.ReadCloser) runtime.ModelStream {
+	provID := strings.TrimSpace(c.ProviderID)
+	if provID == "" {
+		provID = "openai"
+	}
 	return &openaiStream{
+		providerID:    provID,
 		body:          body,
 		sse:           newSSEScanner(body),
 		toolCallByIdx: map[int]*partialOpenAITool{},
@@ -409,6 +495,7 @@ type openaiSSEChunk struct {
 }
 
 type openaiStream struct {
+	providerID    string
 	body          io.ReadCloser
 	sse           *sseScanner
 	toolCallList  []*partialOpenAITool
@@ -416,6 +503,7 @@ type openaiStream struct {
 	pending       []runtime.ModelEvent
 	flushed       bool
 	thinkSplit    thinkSplitter
+	usage         usageWatermarks
 }
 
 func (s *openaiStream) Close() error { return s.body.Close() }
@@ -516,7 +604,7 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 					errType += " " + c
 				}
 			}
-			return runtime.ModelEvent{}, classifyStreamError("openai", status, errType, doc.Error.Message)
+			return runtime.ModelEvent{}, classifyStreamError(s.providerID, status, errType, doc.Error.Message)
 		}
 		if doc.Usage != nil {
 			u := runtime.Usage{
@@ -531,8 +619,8 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 			if doc.Usage.PromptCacheHitTokens > 0 {
 				u.CacheReadTokens = doc.Usage.PromptCacheHitTokens
 			}
-			if u.Total() > 0 {
-				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &u})
+			if d, ok := s.usage.delta(u); ok {
+				s.pending = append(s.pending, runtime.ModelEvent{Type: runtime.ModelEventUsage, Usage: &d})
 			}
 		}
 		if len(doc.Choices) > 0 {

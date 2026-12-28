@@ -43,6 +43,7 @@ func NewOpenCodeGo(cfg OpenCodeGoConfig) *HTTPProvider {
 		Auth:         BearerAuth("opencode-go", cfg.APIKey),
 		Codec: OpenCodeGoCodec{
 			OpenAICodec: OpenAICodec{
+				ProviderID: "opencode-go",
 				Dialect: OpenAIDialect{
 					Path:                chatPath,
 					MaxTokensField:      "max_tokens",

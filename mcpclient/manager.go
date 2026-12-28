@@ -490,42 +490,6 @@ func (m *Manager) refreshServerTools(ctx context.Context, serverName string) err
 	return nil
 }
 
-type namedSession struct {
-	name    string
-	session *mcp.ClientSession
-	timeout time.Duration
-}
-
-func (m *Manager) connectedSessions() []namedSession {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var out []namedSession
-	for _, name := range m.order {
-		if entry, ok := m.servers[name]; ok && entry.status.Connected && entry.session != nil {
-			out = append(out, namedSession{
-				name:    name,
-				session: entry.session,
-				timeout: entry.cfg.effectiveTimeout(defaultCallTimeout),
-			})
-		}
-	}
-	return out
-}
-
-func (m *Manager) sessionFor(serverName string) (namedSession, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	entry, ok := m.servers[serverName]
-	if !ok || !entry.status.Connected || entry.session == nil {
-		return namedSession{}, fmt.Errorf("mcp server %q is not connected", serverName)
-	}
-	return namedSession{
-		name:    serverName,
-		session: entry.session,
-		timeout: entry.cfg.effectiveTimeout(defaultCallTimeout),
-	}, nil
-}
-
 type headerTransport struct {
 	base    http.RoundTripper
 	headers map[string]string

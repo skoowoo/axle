@@ -111,8 +111,10 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	l.userRecID = userRecID
 
 	e.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
-	l.sq = e.registerActiveRun(sessionID)
-	defer e.unregisterActiveRun(sessionID, l.sq)
+	if !ephemeral {
+		l.sq = e.registerActiveRun(sessionID)
+		defer e.unregisterActiveRun(sessionID, l.sq)
+	}
 
 	return l.run(ctx)
 }
@@ -315,6 +317,8 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 	l.lastAssistant = outcome.Message
 	if outcome.StopReason != "" {
 		l.stopReason = outcome.StopReason
+	} else {
+		l.stopReason = StopEndTurn
 	}
 
 	if err := l.appendRecord(ctx, Record{

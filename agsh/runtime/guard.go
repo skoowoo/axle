@@ -21,7 +21,7 @@ import (
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
-// runMetaKey attaches per-Run metadata (runID) to the execution context.
+// runMetaKey attaches per-Run metadata (runID, fgCtx, bgCollector) to the execution context.
 type runMetaKey struct{}
 
 type runMeta struct {
@@ -62,10 +62,11 @@ func isBackgroundExec(ctx context.Context) bool {
 	return fgCtx != nil && ctx.Done() != fgCtx.Done()
 }
 
-// boundApprovalContext bounds an interactive approval to the originating
-// foreground Run context. If the foreground Run has already finished, it
-// returns ok=false so background jobs fail closed instead of prompting late.
-func boundApprovalContext(ctx context.Context) (context.Context, func(), bool) {
+// ForegroundContext bounds a host interactive hook (such as an approval prompt)
+// to the originating foreground Run context. If the foreground Run has already
+// finished (e.g. a detached background job firing late), it returns ok=false so
+// hosts can fail closed instead of prompting after the command returned.
+func ForegroundContext(ctx context.Context) (context.Context, func(), bool) {
 	fgCtx := getFgCtx(ctx)
 	if fgCtx == nil {
 		return ctx, func() {}, true
@@ -73,11 +74,11 @@ func boundApprovalContext(ctx context.Context) (context.Context, func(), bool) {
 	if fgCtx.Err() != nil {
 		return nil, func() {}, false
 	}
-	approveCtx, cancelApprove := context.WithCancel(ctx)
-	stop := context.AfterFunc(fgCtx, cancelApprove)
-	return approveCtx, func() {
+	boundCtx, cancelBound := context.WithCancel(ctx)
+	stop := context.AfterFunc(fgCtx, cancelBound)
+	return boundCtx, func() {
 		stop()
-		cancelApprove()
+		cancelBound()
 	}, true
 }
 
@@ -93,23 +94,35 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 
 	switch cmd {
 	case "cd", "pushd":
-		if pg := s.currentPathGuard(); pg != nil {
-			target := resolveCDTarget(hc, args[1:])
-			if act, reason := pg.CheckDirChange(target); act != policy.Allow {
-				dec := policy.Decision{Action: act, Reason: reason, Rule: "path_guard"}
+		target := resolveCDTarget(hc, args[1:])
+		if s.pathGuard != nil {
+			if ok, reason := s.pathGuard.CheckDirChange(target); !ok {
 				s.logAudit(ctx, audit.Event{
 					Kind:   audit.KindDirChange,
 					Cwd:    hc.Dir,
 					Path:   target,
-					Action: act.String(),
-					Rule:   dec.Rule,
-					Reason: dec.Reason,
+					Action: "deny",
+					Rule:   "path_guard",
+					Reason: reason,
 				})
-				return nil, interp.Fatal(126, &PolicyError{
-					Kind:     "dir",
-					Target:   target,
-					Decision: dec,
+				return nil, interp.Fatal(126, &BlockError{
+					Kind:   "dir",
+					Target: target,
+					Reason: reason,
 				})
+			}
+		}
+		if s.beforeDir != nil {
+			if err := s.beforeDir(ctx, DirEvent{Target: target, Cwd: hc.Dir}); err != nil {
+				blk := wrapBlockError("dir", target, err)
+				s.logAudit(ctx, audit.Event{
+					Kind:   audit.KindDirChange,
+					Cwd:    hc.Dir,
+					Path:   target,
+					Action: "deny",
+					Reason: blk.Reason,
+				})
+				return nil, interp.Fatal(126, blk)
 			}
 		}
 
@@ -135,15 +148,10 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 		// Block loading dynamic shared libraries into the shell process.
 		for _, a := range args[1:] {
 			if a == "-f" || strings.HasPrefix(a, "-f") {
-				dec := policy.Decision{
-					Action: policy.Deny,
+				return nil, interp.Fatal(126, &BlockError{
+					Kind:   "builtin",
+					Target: formatArgv(args),
 					Reason: "dynamic builtin loading via enable -f is disabled",
-					Rule:   "builtin_guard",
-				}
-				return nil, interp.Fatal(126, &PolicyError{
-					Kind:     "builtin",
-					Target:   formatArgv(args),
-					Decision: dec,
 				})
 			}
 		}
@@ -180,74 +188,56 @@ func resolveCDTarget(hc interp.HandlerContext, args []string) string {
 	}
 }
 
-// policyExecMiddleware enforces policy.Engine + Approver on every external command
-// after all shell expansions have resolved the exact argv.
-func (s *Shell) policyExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
+// execGuardMiddleware invokes the host BeforeExec hook (or built-in ReadOnly guard)
+// after all shell expansions have resolved the exact argv, and emits audit events.
+func (s *Shell) execGuardMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	return func(ctx context.Context, args []string) error {
 		hc := interp.HandlerCtx(ctx)
-		dec := s.policy.EvalCommand(policy.CommandRequest{
-			Argv: args,
-			Cwd:  hc.Dir,
-		})
-
-		finalAction := dec.Action
-		if dec.Action == policy.Ask {
-			if isPreApprovedCommand(ctx, hc.Dir, args) {
-				finalAction = policy.Allow
-			} else if approveCtx, releaseApprove, ok := boundApprovalContext(ctx); !ok {
-				finalAction = policy.Deny
-				dec.Action = policy.Deny
-				dec.Reason = "background job requires approval after foreground command finished"
-			} else {
-				approved, err := s.approver.Approve(approveCtx, ApprovalRequest{
-					Kind:     "command",
-					Argv:     args,
-					Cwd:      hc.Dir,
-					Decision: dec,
-				})
-				releaseApprove()
-				s.logAudit(ctx, audit.Event{
-					Kind:     audit.KindApproval,
-					Cwd:      hc.Dir,
-					Argv:     args,
-					Action:   boolAction(approved),
-					Category: dec.Category.String(),
-					Rule:     dec.Rule,
-					Reason:   dec.Reason,
-				})
-				if err != nil {
-					dec.Action = policy.Deny
-					if rej, ok := AsRejectionError(err); ok {
-						dec.Reason = rej.Error()
-					} else {
-						dec.Reason = err.Error()
-					}
-					return interp.Fatal(126, &PolicyError{Kind: "command", Target: formatArgv(args), Decision: dec})
-				}
-				if approved {
-					finalAction = policy.Allow
-				} else {
-					finalAction = policy.Deny
-					dec.Action = policy.Deny
-					dec.Reason = "user denied approval"
-				}
+		evalArgs := args
+		if len(args) > 0 {
+			switch args[0] {
+			case internalJobsCmd:
+				evalArgs = append([]string{"jobs"}, args[1:]...)
+			case internalKillCmd:
+				evalArgs = append([]string{"kill"}, args[1:]...)
+			case internalWaitCmd:
+				evalArgs = append([]string{"wait"}, args[1:]...)
 			}
 		}
 
-		if finalAction != policy.Allow {
+		cat, catReason := s.classifier.Classify(evalArgs)
+		if s.beforeExec != nil {
+			if err := s.beforeExec(ctx, ExecEvent{
+				Argv:           evalArgs,
+				Cwd:            hc.Dir,
+				Category:       cat,
+				CategoryReason: catReason,
+			}); err != nil {
+				blk := wrapBlockError("command", formatArgv(evalArgs), err)
+				s.logAudit(ctx, audit.Event{
+					Kind:     audit.KindExec,
+					Cwd:      hc.Dir,
+					Argv:     evalArgs,
+					Action:   "deny",
+					Category: cat.String(),
+					Reason:   blk.Reason,
+				})
+				return interp.Fatal(126, blk)
+			}
+		} else if !s.allowWrite.Load() && cat != policy.CategoryReadOnly {
+			reason := "read-only shell blocks " + catReason
 			s.logAudit(ctx, audit.Event{
 				Kind:     audit.KindExec,
 				Cwd:      hc.Dir,
-				Argv:     args,
-				Action:   finalAction.String(),
-				Category: dec.Category.String(),
-				Rule:     dec.Rule,
-				Reason:   dec.Reason,
+				Argv:     evalArgs,
+				Action:   "deny",
+				Category: cat.String(),
+				Reason:   reason,
 			})
-			return interp.Fatal(126, &PolicyError{
-				Kind:     "command",
-				Target:   formatArgv(args),
-				Decision: dec,
+			return interp.Fatal(126, &BlockError{
+				Kind:   "command",
+				Target: formatArgv(evalArgs),
+				Reason: reason,
 			})
 		}
 
@@ -257,10 +247,9 @@ func (s *Shell) policyExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHan
 		s.logAudit(ctx, audit.Event{
 			Kind:       audit.KindExec,
 			Cwd:        hc.Dir,
-			Argv:       args,
-			Action:     policy.Allow.String(),
-			Category:   dec.Category.String(),
-			Rule:       dec.Rule,
+			Argv:       evalArgs,
+			Action:     "allow",
+			Category:   cat.String(),
 			ExitCode:   &code,
 			DurationMs: time.Since(start).Milliseconds(),
 			Sandbox:    s.sandboxName,
@@ -269,7 +258,7 @@ func (s *Shell) policyExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHan
 	}
 }
 
-// builtinExecMiddleware dispatches registered pure-Go in-process commands (M2)
+// builtinExecMiddleware dispatches registered pure-Go in-process commands
 // without spawning an OS process.
 func (s *Shell) builtinExecMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	return func(ctx context.Context, args []string) error {
@@ -327,8 +316,6 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 		}
 	}
 
-	// Configure process-group isolation on the final wrapped command so Cancel
-	// signals the actual running sandbox/child process group (-pgid).
 	cleanupPG := configureProcessGroup(ctx, cmd, defaultKillGrace)
 	err = cmd.Start()
 	if err != nil {
@@ -366,7 +353,7 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 				return interp.Fatal(code, context.Canceled)
 			}
 		}
-		if s.jobs.hasJobs() && len(args) > 1 {
+		if (s.jobs.hasJobs() || isVirtualJobID(hc.Env.Get("!").Str)) && len(args) > 1 {
 			if jobID, ok := findVirtualJobIDArg(args[1:]); ok {
 				fmt.Fprintf(hc.Stderr, "agsh: hint: %q is an agsh virtual job ID from $!, not an OS PID; use `jobs -p` or the reported [background: pid=...] for the real OS PID, or manage via shell builtins (jobs, wait, kill %%1, kill $!)\n", jobID)
 			}
@@ -383,8 +370,6 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	return interp.ExitStatus(126)
 }
 
-// findVirtualJobIDArg scans external command arguments for a mvdan/sh virtual
-// background job ID (e.g. "g1", "-pg1", "--pid=g1", or comma-separated lists).
 func findVirtualJobIDArg(args []string) (string, bool) {
 	for _, a := range args {
 		cand := a
@@ -414,41 +399,28 @@ func isVirtualJobID(s string) bool {
 	return true
 }
 
-func (s *Shell) currentPathGuard() *policy.PathGuard {
-	if eng, ok := s.policy.(*policy.DefaultEngine); ok {
-		if pg := eng.PathGuard(); pg != nil {
-			return pg
-		}
-	}
-	return s.pathGuard
-}
-
 func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
 	prof := sandbox.Profile{
 		Dir:            dir,
 		Env:            env,
+		AllowWrite:     s.allowWrite.Load(),
 		DenyTempWrite:  s.denyTempWrite,
 		DenyCacheWrite: s.denyCacheWrite,
 		Network:        sandbox.NetworkMode(s.networkMode.Load()),
 	}
-	if pg := s.currentPathGuard(); pg != nil {
-		prof.WorkspaceRoot = pg.Root()
-		prof.RestrictReads = pg.RestrictReads()
-		prof.ReadablePaths = pg.ReadablePaths()
-		prof.WritablePaths = pg.WritablePaths()
-		prof.DeniedReadPaths = pg.DeniedReadPaths()
-		prof.DeniedWritePaths = pg.DeniedWritePaths()
-	}
-	if eng, ok := s.policy.(*policy.DefaultEngine); ok {
-		prof.AllowWrite = eng.Mode() != policy.ModeReadOnly
-	} else {
-		prof.AllowWrite = true
+	if s.pathGuard != nil {
+		prof.WorkspaceRoot = s.pathGuard.Root()
+		prof.RestrictReads = s.pathGuard.RestrictReads()
+		prof.ReadablePaths = s.pathGuard.ReadablePaths()
+		prof.WritablePaths = s.pathGuard.WritablePaths()
+		prof.DeniedReadPaths = s.pathGuard.DeniedReadPaths()
+		prof.DeniedWritePaths = s.pathGuard.DeniedWritePaths()
 	}
 	return prof
 }
 
-// openGuard enforces policy.EvalFile on every shell-opened file (redirections,
-// `source`/`.`, `< file`, `> file`, `>> file`).
+// openGuard enforces PathGuard, AllowWrite, and the host BeforeFile hook on
+// every shell-opened file (redirections, `source`/`.`, `< file`, `> file`, `>> file`).
 func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
 	hc := interp.HandlerCtx(ctx)
 	if runtime.GOOS == "windows" && path == "/dev/null" {
@@ -461,72 +433,64 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 		op = policy.FileWrite
 	}
 
-	dec := s.policy.EvalFile(policy.FileRequest{
-		Path: abs,
-		Op:   op,
-		Cwd:  hc.Dir,
-	})
-
-	finalAction := dec.Action
-	if dec.Action == policy.Ask {
-		if isPreApprovedFile(ctx, abs, op) {
-			finalAction = policy.Allow
-		} else if approveCtx, releaseApprove, ok := boundApprovalContext(ctx); !ok {
-			finalAction = policy.Deny
-			dec.Action = policy.Deny
-			dec.Reason = "background job requires approval after foreground command finished"
-		} else {
-			approved, err := s.approver.Approve(approveCtx, ApprovalRequest{
-				Kind:     "file",
-				Path:     abs,
-				Op:       op,
-				Cwd:      hc.Dir,
-				Decision: dec,
-			})
-			releaseApprove()
+	var chk policy.CheckResult
+	if s.pathGuard != nil {
+		chk = s.pathGuard.Check(policy.FileRequest{Path: abs, Op: op, Cwd: hc.Dir})
+		if !chk.Allowed {
 			s.logAudit(ctx, audit.Event{
-				Kind:   audit.KindApproval,
+				Kind:   audit.KindFileOpen,
 				Cwd:    hc.Dir,
 				Path:   abs,
 				Op:     op.String(),
-				Action: boolAction(approved),
-				Rule:   dec.Rule,
-				Reason: dec.Reason,
+				Action: "deny",
+				Rule:   chk.Rule,
+				Reason: chk.Reason,
 			})
-			if err != nil {
-				dec.Action = policy.Deny
-				if rej, ok := AsRejectionError(err); ok {
-					dec.Reason = rej.Error()
-				} else {
-					dec.Reason = err.Error()
-				}
-				return nil, interp.Fatal(126, &PolicyError{Kind: "file", Target: abs, Decision: dec})
-			}
-			if approved {
-				finalAction = policy.Allow
-			} else {
-				finalAction = policy.Deny
-				dec.Action = policy.Deny
-				dec.Reason = "user denied approval"
-			}
+			return nil, interp.Fatal(126, &BlockError{
+				Kind:   "file",
+				Target: abs,
+				Reason: chk.Reason,
+			})
 		}
+	} else {
+		chk.Allowed = true
 	}
 
-	if finalAction != policy.Allow {
+	if op == policy.FileWrite && abs != "/dev/null" && !s.allowWrite.Load() {
+		reason := "read-only shell blocks file write: " + abs
 		s.logAudit(ctx, audit.Event{
 			Kind:   audit.KindFileOpen,
 			Cwd:    hc.Dir,
 			Path:   abs,
 			Op:     op.String(),
-			Action: finalAction.String(),
-			Rule:   dec.Rule,
-			Reason: dec.Reason,
+			Action: "deny",
+			Reason: reason,
 		})
-		return nil, interp.Fatal(126, &PolicyError{
-			Kind:     "file",
-			Target:   abs,
-			Decision: dec,
+		return nil, interp.Fatal(126, &BlockError{
+			Kind:   "file",
+			Target: abs,
+			Reason: reason,
 		})
+	}
+
+	if s.beforeFile != nil && abs != "/dev/null" {
+		if err := s.beforeFile(ctx, FileEvent{
+			Path:          abs,
+			Op:            op,
+			Cwd:           hc.Dir,
+			ExplicitAllow: chk.Explicit,
+		}); err != nil {
+			blk := wrapBlockError("file", abs, err)
+			s.logAudit(ctx, audit.Event{
+				Kind:   audit.KindFileOpen,
+				Cwd:    hc.Dir,
+				Path:   abs,
+				Op:     op.String(),
+				Action: "deny",
+				Reason: blk.Reason,
+			})
+			return nil, interp.Fatal(126, blk)
+		}
 	}
 
 	if op == policy.FileWrite {
@@ -535,7 +499,7 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 			Cwd:    hc.Dir,
 			Path:   abs,
 			Op:     op.String(),
-			Action: policy.Allow.String(),
+			Action: "allow",
 		})
 	}
 
@@ -545,18 +509,19 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 func (s *Shell) readDirGuard(ctx context.Context, path string) ([]fs.DirEntry, error) {
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
-	dec := s.policy.EvalFile(policy.FileRequest{Path: abs, Op: policy.FileReadDir, Cwd: hc.Dir})
-	if dec.Action != policy.Allow {
-		s.logAudit(ctx, audit.Event{
-			Kind:   audit.KindFileStat,
-			Cwd:    hc.Dir,
-			Path:   abs,
-			Op:     policy.FileReadDir.String(),
-			Action: dec.Action.String(),
-			Rule:   dec.Rule,
-			Reason: dec.Reason,
-		})
-		return nil, &os.PathError{Op: "readdir", Path: path, Err: fs.ErrPermission}
+	if s.pathGuard != nil {
+		if chk := s.pathGuard.Check(policy.FileRequest{Path: abs, Op: policy.FileReadDir, Cwd: hc.Dir}); !chk.Allowed {
+			s.logAudit(ctx, audit.Event{
+				Kind:   audit.KindFileStat,
+				Cwd:    hc.Dir,
+				Path:   abs,
+				Op:     policy.FileReadDir.String(),
+				Action: "deny",
+				Rule:   chk.Rule,
+				Reason: chk.Reason,
+			})
+			return nil, &os.PathError{Op: "readdir", Path: path, Err: fs.ErrPermission}
+		}
 	}
 	return os.ReadDir(abs)
 }
@@ -564,9 +529,10 @@ func (s *Shell) readDirGuard(ctx context.Context, path string) ([]fs.DirEntry, e
 func (s *Shell) statGuard(ctx context.Context, path string, followSymlinks bool) (fs.FileInfo, error) {
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
-	dec := s.policy.EvalFile(policy.FileRequest{Path: abs, Op: policy.FileStat, Cwd: hc.Dir})
-	if dec.Action != policy.Allow {
-		return nil, &os.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+	if s.pathGuard != nil {
+		if chk := s.pathGuard.Check(policy.FileRequest{Path: abs, Op: policy.FileStat, Cwd: hc.Dir}); !chk.Allowed {
+			return nil, &os.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
+		}
 	}
 	if !followSymlinks {
 		return os.Lstat(abs)
@@ -587,13 +553,6 @@ func flattenEnviron(env expand.Environ) []string {
 		out = append(out, name+"="+vr.String())
 	}
 	return out
-}
-
-func boolAction(ok bool) string {
-	if ok {
-		return policy.Allow.String()
-	}
-	return policy.Deny.String()
 }
 
 func extractExitCode(err error) int {

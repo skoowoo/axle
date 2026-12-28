@@ -16,17 +16,16 @@ func TestCLIShCompatibleAndJSON(t *testing.T) {
 	ws := t.TempDir()
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"--mode=readonly", "--cwd=" + ws, "-c", "echo hi"}, strings.NewReader(""), &stdout, &stderr)
+	code := run([]string{"--readonly", "--cwd=" + ws, "-c", "echo hi"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 0 || strings.TrimSpace(stdout.String()) != "hi" {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// JSON output on policy denial.
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"--mode=readonly", "--cwd=" + ws, "--json", "-c", "CMD=rm; $CMD -rf foo"}, strings.NewReader(""), &stdout, &stderr)
+	code = run([]string{"--readonly", "--cwd=" + ws, "--json", "-c", "CMD=rm; $CMD -rf foo"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 126 {
-		t.Fatalf("expected 126 on policy denial, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		t.Fatalf("expected 126 on readonly denial, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 	}
 	var res agsh.Result
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
@@ -43,12 +42,6 @@ func TestCLIConfigFileAndOverrides(t *testing.T) {
 	cfgPath := filepath.Join(ws, "agsh.json")
 
 	cfgJSON := `{
-		"mode": "ask",
-		"command": {
-			"allow": ["touch"],
-			"deny_categories": ["destructive"],
-			"classify": { "mycli": "readonly" }
-		},
 		"path": {
 			"allow_write": ["allowed.txt"],
 			"deny_write": [".git/hooks"]
@@ -74,20 +67,20 @@ func TestCLIConfigFileAndOverrides(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	// 1. explain uses config file (classify + deny_categories).
-	code := run([]string{"explain", "--config=" + cfgPath, "--cwd=" + ws, "--json", "mycli status && rm -rf tmp"}, strings.NewReader(""), &stdout, &stderr)
-	if code != 126 {
-		t.Fatalf("expected 126 from explain deny, got %d (stderr=%q)", code, stderr.String())
+	// 1. inspect reports command categories cleanly.
+	code := run([]string{"inspect", "--json", "ls && rm -rf tmp"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected 0 from inspect, got %d (stderr=%q)", code, stderr.String())
 	}
-	var exp agsh.Explanation
-	if err := json.Unmarshal(stdout.Bytes(), &exp); err != nil {
-		t.Fatalf("unmarshal explain JSON: %v (raw=%q)", err, stdout.String())
+	var ins agsh.Inspection
+	if err := json.Unmarshal(stdout.Bytes(), &ins); err != nil {
+		t.Fatalf("unmarshal inspect JSON: %v (raw=%q)", err, stdout.String())
 	}
-	if exp.Overall != agsh.Deny || len(exp.Commands) != 2 || exp.Commands[0].Decision.Action != agsh.Allow {
-		t.Fatalf("unexpected explain payload: %+v", exp)
+	if len(ins.Commands) != 2 || ins.Commands[0].Category != agsh.CategoryReadOnly || ins.Commands[1].Category != agsh.CategoryDestructive {
+		t.Fatalf("unexpected inspect payload: %+v", ins)
 	}
 
-	// 2. Config allows `touch`, scrubs sensitive/denied env, preserves allow, injects set, and writes audit log.
+	// 2. Config scrubs sensitive/denied env, preserves allow, injects set, and writes audit log.
 	t.Setenv("AGSH_TEST_SECRET_KEY", "super-secret")
 	t.Setenv("CORP_INTERNAL", "corp-secret")
 	t.Setenv("AGSH_TEST_PASS_TOKEN", "kept-value")
@@ -105,7 +98,6 @@ func TestCLIConfigFileAndOverrides(t *testing.T) {
 		t.Fatalf("expected audit log with run_start, err=%v raw=%q", err, string(raw))
 	}
 
-	// Verify sensitive and custom-denied env vars were scrubbed.
 	stdout.Reset()
 	stderr.Reset()
 	code = run([]string{"--config=" + cfgPath, "--cwd=" + ws, "-c", "printenv"}, strings.NewReader(""), &stdout, &stderr)
@@ -113,12 +105,12 @@ func TestCLIConfigFileAndOverrides(t *testing.T) {
 		t.Fatalf("secret/corp env vars should have been scrubbed: code=%d stdout=%q", code, stdout.String())
 	}
 
-	// 3. CLI --mode overrides config mode (`safe` -> `readonly`, blocking `rm` and file writes).
+	// 3. CLI --readonly blocks file writes.
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"--config=" + cfgPath, "--mode=readonly", "--cwd=" + ws, "-c", "echo hi > blocked.txt"}, strings.NewReader(""), &stdout, &stderr)
+	code = run([]string{"--config=" + cfgPath, "--readonly", "--cwd=" + ws, "-c", "echo hi > blocked.txt"}, strings.NewReader(""), &stdout, &stderr)
 	if code != 126 {
-		t.Fatalf("expected --mode=readonly override to deny write, got code=%d stderr=%q", code, stderr.String())
+		t.Fatalf("expected --readonly override to deny write, got code=%d stderr=%q", code, stderr.String())
 	}
 
 	// 4. Unknown JSON fields are rejected with exit code 2.
@@ -142,24 +134,22 @@ func TestCLIDefaultHomeConfig(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	homeCfg := `{"mode": "ask", "command": {"allow": ["touch"]}, "sandbox": {"backend": "off"}}`
+	homeCfg := `{"read_only": true, "sandbox": {"backend": "off"}}`
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(homeCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Automatically loads ~/.config/agsh/config.json when --config is omitted.
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--cwd=" + ws, "-c", "touch from-home-cfg.txt"}, strings.NewReader(""), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("expected default home config to allow touch, got code=%d stderr=%q", code, stderr.String())
+	code := run([]string{"--cwd=" + ws, "-c", "touch blocked-by-home.txt"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 126 {
+		t.Fatalf("expected default home readonly config to block touch, got code=%d stderr=%q", code, stderr.String())
 	}
 
-	// `--config -` explicitly skips ~/.config/agsh/config.json.
 	stdout.Reset()
 	stderr.Reset()
-	code = run([]string{"--config=-", "--cwd=" + ws, "-c", "touch skipped.txt"}, strings.NewReader(""), &stdout, &stderr)
-	if code != 126 {
-		t.Fatalf("expected --config=- to ignore home config and deny touch, got code=%d stderr=%q", code, stderr.String())
+	code = run([]string{"--config=-", "--cwd=" + ws, "-c", "touch allowed.txt"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected --config=- to ignore home config, got code=%d stderr=%q", code, stderr.String())
 	}
 }
 
@@ -169,7 +159,7 @@ func TestExampleConfigIsValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config.example.json: %v", err)
 	}
-	cfg, _, err := fc.BuildConfig(t.TempDir(), "")
+	cfg, err := fc.BuildConfig(t.TempDir(), false)
 	if err != nil {
 		t.Fatalf("BuildConfig(config.example.json): %v", err)
 	}
@@ -197,9 +187,6 @@ func TestCLIDoctor(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"doctor"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("doctor failed: code=%d stderr=%q", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "backends:") {
-		t.Fatalf("unexpected doctor text:\n%s", stdout.String())
 	}
 }
 

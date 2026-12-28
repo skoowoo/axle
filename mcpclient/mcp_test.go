@@ -267,7 +267,7 @@ func TestWithServersOption(t *testing.T) {
 	ctx := context.Background()
 	var captured *mcpclient.Manager
 	h, err := axle.Open(ctx, axle.Config{
-		DisableWorkspace: true,
+		Workspace: axle.WorkspaceConfig{Disable: true},
 	}, mcpclient.WithServers([]mcpclient.ServerConfig{
 		{Name: "offline", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "exit 1"}},
 	}, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Manager) {
@@ -283,5 +283,56 @@ func TestWithServersOption(t *testing.T) {
 	}
 	if failed := captured.FailedStatuses(); len(failed) != 1 || failed[0].Name != "offline" {
 		t.Fatalf("expected 1 failed offline status, got %+v", failed)
+	}
+}
+
+func TestMCPFailSafeDestructiveDefaultAndCollisionDisambiguation(t *testing.T) {
+	ctx := context.Background()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "safety-srv", Version: "1.0.0"}, nil)
+
+	// Unannotated tool -> per MCP spec, destructiveHint defaults to true.
+	srv.AddTool(&mcp.Tool{
+		Name:        "delete.repo",
+		Description: "Unannotated mutating tool",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	// Colliding sanitized name ("delete/repo" vs "delete.repo").
+	srv.AddTool(&mcp.Tool{
+		Name:        "delete/repo",
+		Description: "Colliding sanitized name",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	ct, st := mcp.NewInMemoryTransports()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _, _ = srv.Connect(runCtx, st, nil) }()
+
+	mgr := mcpclient.NewManager()
+	defer mgr.Close()
+	if err := mgr.ConnectTransport(ctx, "test", "gh", ct); err != nil {
+		t.Fatalf("ConnectTransport: %v", err)
+	}
+
+	tools := mgr.ServerTools("gh")
+	if len(tools) != 2 {
+		t.Fatalf("expected 2 tools, got %d", len(tools))
+	}
+	if tools[0].Spec().Name == tools[1].Spec().Name {
+		t.Fatalf("expected colliding tool names disambiguated, both got %q", tools[0].Spec().Name)
+	}
+	for _, tl := range tools {
+		sp := tl.Spec()
+		if sp.ReadOnly {
+			t.Fatalf("unannotated tool %q must not be ReadOnly", sp.Name)
+		}
+		if d, _ := sp.Meta["destructiveHint"].(bool); !d {
+			t.Fatalf("unannotated tool %q must default to destructiveHint=true, meta=%+v", sp.Name, sp.Meta)
+		}
 	}
 }

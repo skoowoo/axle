@@ -160,11 +160,11 @@ func (s *Server) listModels(ctx context.Context) []runtime.ModelInfo {
 	if err != nil {
 		return nil
 	}
-	if list == nil {
-		list = []runtime.ModelInfo{}
+	if len(list) == 0 {
+		return nil
 	}
 	s.modelMu.Lock()
-	if s.cachedModels == nil {
+	if len(s.cachedModels) == 0 {
 		s.cachedModels = list
 	}
 	cached := s.cachedModels

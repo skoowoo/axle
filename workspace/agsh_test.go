@@ -11,6 +11,7 @@ import (
 
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
@@ -29,25 +30,22 @@ func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
 	}
 	defer exec.Close()
 
-	// Read-only command succeeds.
 	res, err := exec.Run(context.Background(), ExecRequest{Command: "cat keep.txt"})
 	if err != nil || res.ExitCode != 0 || res.Stdout != "ok" {
 		t.Fatalf("cat failed: res=%+v err=%v", res, err)
 	}
 
-	// Dynamic variable bypass blocked at runtime after expansion.
 	res, err = exec.Run(context.Background(), ExecRequest{Command: "CMD=rm; $CMD keep.txt"})
 	if err != nil {
 		t.Fatalf("policy denial should return exit 126 with nil err, got %v", err)
 	}
-	if res.ExitCode != 126 || !strings.Contains(res.Stderr, "agsh policy") {
-		t.Fatalf("expected exit 126 policy denial, got %+v", res)
+	if res.ExitCode != 126 || !strings.Contains(res.Stderr, "agsh blocked") {
+		t.Fatalf("expected exit 126 block denial, got %+v", res)
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatalf("keep.txt should still exist: %v", err)
 	}
 
-	// Write redirection blocked in readonly mode.
 	res, err = exec.Run(context.Background(), ExecRequest{Command: "echo pwn > new.txt"})
 	if err != nil || res.ExitCode != 126 {
 		t.Fatalf("expected write redirect denial, got res=%+v err=%v", res, err)
@@ -57,17 +55,17 @@ func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
 	}
 }
 
-func TestAgshExecModeAskApprover(t *testing.T) {
+func TestAgshExecSupervisedApprover(t *testing.T) {
 	ws := t.TempDir()
-	var asked [][]string
+	var asked []string
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeAsk,
-		ModeSet:    true,
-		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
-			asked = append(asked, append([]string(nil), req.Argv...))
-			return len(req.Argv) > 0 && req.Argv[0] == "touch", nil
+		Mode:       permission.ModeSupervised,
+		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
+			cmd := permission.ExtractBashCommand(call.Input)
+			asked = append(asked, cmd)
+			return strings.HasPrefix(cmd, "touch"), nil
 		}),
 	})
 	if err != nil {
@@ -75,12 +73,11 @@ func TestAgshExecModeAskApprover(t *testing.T) {
 	}
 	defer exec.Close()
 
-	// Dynamic command resolves to ["touch", "ok.txt"] before approval.
 	res, err := exec.Run(context.Background(), ExecRequest{Command: "CMD=touch; $CMD ok.txt"})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("approved touch failed: res=%+v err=%v", res, err)
 	}
-	if len(asked) != 1 || strings.Join(asked[0], " ") != "touch ok.txt" {
+	if len(asked) != 1 || asked[0] != "touch ok.txt" {
 		t.Fatalf("expected post-expansion approval for 'touch ok.txt', got %v", asked)
 	}
 }
@@ -89,10 +86,11 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 
+	fc, _ := permission.Preset(permission.ModePermissive)
+	fc.Sandbox.DenyTempWrite = true
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd:  ws,
-		Mode:        agsh.ModeBypass,
-		ModeSet:     true,
+		FileConfig:  &fc,
 		OutputLimit: 256,
 		ArtifactDir: filepath.Join(ws, "artifacts"),
 	})
@@ -101,13 +99,11 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 	}
 	defer exec.Close()
 
-	// Write inside workspace works and ANSI sequences are stripped.
 	res, err := exec.Run(context.Background(), ExecRequest{Command: `printf '\033[32mhello\033[0m\n' > msg.txt && cat msg.txt`})
 	if err != nil || res.ExitCode != 0 || res.Stdout != "hello\n" {
 		t.Fatalf("expected clean output inside workspace, got res=%+v err=%v", res, err)
 	}
 
-	// Redirect write outside workspace blocked by PathGuard.
 	res, err = exec.Run(context.Background(), ExecRequest{Command: `echo bad > "` + filepath.Join(outside, "escape.txt") + `"`})
 	if err != nil || res.ExitCode != 126 {
 		t.Fatalf("expected outside write denial, got res=%+v err=%v", res, err)
@@ -116,7 +112,6 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 		t.Fatalf("escape.txt must not be created outside workspace")
 	}
 
-	// Timeout cleanly kills child process and returns DeadlineExceeded.
 	res, err = exec.Run(context.Background(), ExecRequest{
 		Command: "sleep 10",
 		Timeout: 150 * time.Millisecond,
@@ -135,8 +130,7 @@ func TestAgshExecStatelessIsolation(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeBypass,
-		ModeSet:    true,
+		Mode:       permission.ModePermissive,
 	})
 	if err != nil {
 		t.Fatalf("NewAgshExec: %v", err)
@@ -162,8 +156,7 @@ func TestAgshExecCloseWithAuditLog(t *testing.T) {
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeBypass,
-		ModeSet:    true,
+		Mode:       permission.ModePermissive,
 		AuditLog:   auditPath,
 	})
 	if err != nil {
@@ -174,7 +167,7 @@ func TestAgshExecCloseWithAuditLog(t *testing.T) {
 		t.Fatalf("run failed: res=%+v err=%v", res, err)
 	}
 	if err := exec.Close(); err != nil {
-		t.Fatalf("first Close returned error (possible double-close on audit sink): %v", err)
+		t.Fatalf("first Close returned error: %v", err)
 	}
 	if err := exec.Close(); err != nil {
 		t.Fatalf("second Close should be idempotent, got: %v", err)
@@ -187,14 +180,13 @@ func TestAgshExecCloseWithAuditLog(t *testing.T) {
 
 func TestAgshExecPreflightBatchApproval(t *testing.T) {
 	ws := t.TempDir()
-	var calls []agsh.ApprovalRequest
+	var calls []runtime.ToolCall
 
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeAsk,
-		ModeSet:    true,
-		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
-			calls = append(calls, req)
+		Mode:       permission.ModeSupervised,
+		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
+			calls = append(calls, call)
 			return true, nil
 		}),
 	})
@@ -203,13 +195,16 @@ func TestAgshExecPreflightBatchApproval(t *testing.T) {
 	}
 	defer exec.Close()
 
-	// Two mutating static commands in one chain should ask ONCE as a batch.
 	res, err := exec.Run(context.Background(), ExecRequest{Command: "touch a.txt && touch b.txt"})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("batch approved command failed: res=%+v err=%v", res, err)
 	}
-	if len(calls) != 1 || calls[0].Kind != "batch" || len(calls[0].SubItems) != 2 {
-		t.Fatalf("expected 1 batch approval with 2 sub-items, got %+v", calls)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 batch approval, got %d: %+v", len(calls), calls)
+	}
+	items, _ := calls[0].Meta["batch_items"].([]string)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 batch_items, got %+v", calls[0].Meta)
 	}
 	for _, f := range []string{"a.txt", "b.txt"} {
 		if _, err := os.Stat(filepath.Join(ws, f)); err != nil {
@@ -217,14 +212,12 @@ func TestAgshExecPreflightBatchApproval(t *testing.T) {
 		}
 	}
 
-	// Rejecting a batch must prevent ALL sub-commands from executing (zero partial side effects).
 	ws2 := t.TempDir()
 	execDeny, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws2,
-		Mode:       agsh.ModeAsk,
-		ModeSet:    true,
-		Approver: agsh.ApproverFunc(func(_ context.Context, req agsh.ApprovalRequest) (bool, error) {
-			return false, &agsh.RejectionError{Reason: "do not split"}
+		Mode:       permission.ModeSupervised,
+		Approver: runtime.ApproverFunc(func(_ context.Context, _ runtime.ToolCall, _ string) (bool, error) {
+			return false, &runtime.UserRejectionError{Reason: "do not split"}
 		}),
 	})
 	if err != nil {
@@ -236,7 +229,7 @@ func TestAgshExecPreflightBatchApproval(t *testing.T) {
 	if err != nil || resDeny.ExitCode != 126 {
 		t.Fatalf("expected exit 126 batch denial, got res=%+v err=%v", resDeny, err)
 	}
-	if !strings.Contains(resDeny.Stderr, "user denied approval: do not split") {
+	if !strings.Contains(resDeny.Stderr, "do not split") {
 		t.Fatalf("expected user rejection feedback in stderr, got %q", resDeny.Stderr)
 	}
 	if _, err := os.Stat(filepath.Join(ws2, "first.txt")); !os.IsNotExist(err) {
@@ -251,8 +244,7 @@ func TestAgshExecBlocksGitHooksRedirect(t *testing.T) {
 	}
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeBypass,
-		ModeSet:    true,
+		Mode:       permission.ModePermissive,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -269,20 +261,19 @@ func TestAgshExecBlocksGitHooksRedirect(t *testing.T) {
 	}
 }
 
-func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
+func TestStandardPresetAutonomyAndBoundaries(t *testing.T) {
 	ws := t.TempDir()
-	fc := DefaultAgshFileConfig()
+	fc, _ := permission.Preset(permission.ModeStandard)
 	exec, err := NewAgshExec(AgshConfig{
 		FileConfig: &fc,
 		DefaultCwd: ws,
-		Approver:   agsh.DenyApprover{},
+		Approver:   runtime.DenyApprover(),
 	})
 	if err != nil {
 		t.Fatalf("NewAgshExec default config: %v", err)
 	}
 	defer exec.Close()
 
-	// Normal workspace writes, single-file rm, and general scripts succeed autonomously.
 	res, err := exec.Run(context.Background(), ExecRequest{Command: "mkdir -p sub && echo ok > sub/hello.txt && cat sub/hello.txt && rm sub/hello.txt"})
 	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "ok" {
 		t.Fatalf("expected autonomous workspace write & single-file rm to succeed, got res=%+v err=%v", res, err)
@@ -292,13 +283,11 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 		t.Fatalf("expected general sh -c to succeed under 8/10 baseline, got res=%+v err=%v", res2, err)
 	}
 
-	// Default 8/10 baseline keeps RestrictReads=false (for toolchain frictionlessness)
-	// while still enforcing workspace write boundaries and sensitive path denies.
 	if fc.Path.RestrictReads {
-		t.Fatalf("expected DefaultAgshFileConfig RestrictReads=false")
+		t.Fatalf("expected standard preset RestrictReads=false")
 	}
 	if !fc.Path.DenySensitivePaths {
-		t.Fatalf("expected DefaultAgshFileConfig DenySensitivePaths=true")
+		t.Fatalf("expected standard preset DenySensitivePaths=true")
 	}
 	outsideFile := filepath.Join(string(filepath.Separator), "nonexistent-outside-root", "outside.txt")
 	if r, err := exec.Run(context.Background(), ExecRequest{Command: "echo bad > " + outsideFile}); err != nil || r.ExitCode != 126 {
@@ -310,12 +299,11 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 		t.Fatalf("expected /tmp write and cd /tmp allowed under default baseline, got res=%+v err=%v", r, err)
 	}
 
-	// Red-line hard denies (privilege escalation, catastrophic rm in any flag spelling,
-	// .git/config, .axle/agsh.json) must stay Denied even under AllowApprover.
+	allowAll := runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) { return true, nil })
 	allowExec, err := NewAgshExec(AgshConfig{
 		FileConfig: &fc,
 		DefaultCwd: ws,
-		Approver:   agsh.AllowApprover{},
+		Approver:   allowAll,
 	})
 	if err != nil {
 		t.Fatalf("NewAgshExec allow approver: %v", err)
@@ -333,12 +321,10 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 	} {
 		r, err := allowExec.Run(context.Background(), ExecRequest{Command: hardDenied})
 		if err != nil || r.ExitCode != 126 {
-			t.Fatalf("expected %q hard-denied even with AllowApprover (exit 126), got res=%+v err=%v", hardDenied, r, err)
+			t.Fatalf("expected %q hard-denied even with allowAll (exit 126), got res=%+v err=%v", hardDenied, r, err)
 		}
 	}
 
-	// Yellow-line asks (recursive rm on subdir, git reset --hard, git push) fail closed
-	// under DenyApprover (headless), and succeed when approved.
 	for _, askBlocked := range []string{
 		"rm -rf sub",
 		"git reset --hard HEAD",
@@ -352,28 +338,6 @@ func TestDefaultAgshFileConfigAutonomyAndBoundaries(t *testing.T) {
 	if r, err := allowExec.Run(context.Background(), ExecRequest{Command: "rm -rf sub"}); err != nil || r.ExitCode != 0 {
 		t.Fatalf("expected rm -rf sub allowed once approved, got res=%+v err=%v", r, err)
 	}
-
-	// DescribeAgshMode maps presets cleanly to standard / permissive / bypass / supervised / readonly.
-	if got := DescribeAgshMode(agsh.ModeBypass, &fc); got != "standard" {
-		t.Fatalf("expected standard baseline -> standard, got %q", got)
-	}
-	permFC := agsh.FileConfig{Mode: "bypass", Command: agsh.CommandFileConfig{DenyCatastrophicRM: true}}
-	if got := DescribeAgshMode(agsh.ModeBypass, &permFC); got != "permissive" {
-		t.Fatalf("expected permissive bypass -> permissive, got %q", got)
-	}
-	bare := agsh.FileConfig{Mode: "bypass"}
-	if got := DescribeAgshMode(agsh.ModeBypass, &bare); got != "bypass" {
-		t.Fatalf("expected bare bypass -> bypass, got %q", got)
-	}
-	ro := fc
-	ro.Mode = "readonly"
-	if got := DescribeAgshMode(agsh.ModeReadOnly, &ro); got != "readonly" {
-		t.Fatalf("expected readonly override -> readonly, got %q", got)
-	}
-	sup := agsh.FileConfig{Mode: "ask"}
-	if got := DescribeAgshMode(agsh.ModeAsk, &sup); got != "supervised" {
-		t.Fatalf("expected ask -> supervised, got %q", got)
-	}
 }
 
 func TestLocalFSWithAgshPathGuard(t *testing.T) {
@@ -385,41 +349,70 @@ func TestLocalFSWithAgshPathGuard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "secret.env"), []byte("SECRET=1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
 		Root: ws,
 		Rules: []agsh.PathRule{
-			{Action: agsh.Allow, Op: agsh.FileReadAny, Path: extRead},
-			{Action: agsh.Deny, Op: agsh.FileReadAny, Path: "*.env"},
+			{Deny: false, Op: agsh.FileReadAny, Path: extRead},
+			{Deny: true, Op: agsh.FileReadAny, Path: "*.env"},
 		},
 	})
 	fs := NewLocalFS(ws).WithPathGuard(pg)
 
-	// Path allowed by agsh PathGuard allow_read is readable through LocalFS.
 	data, err := fs.ReadFile(filepath.Join(extRead, "doc.txt"))
 	if err != nil || string(data) != "external" {
 		t.Fatalf("expected allow_read file readable via LocalFS: data=%q err=%v", data, err)
 	}
-	// Path denied by agsh PathGuard deny_read is blocked in ReadFile and skipped in Walk.
 	if _, err := fs.ReadFile("secret.env"); err == nil {
 		t.Fatalf("expected *.env denied via LocalFS")
 	}
-	var walked []string
-	if err := fs.Walk(".", func(p string, isDir bool) error {
-		if !isDir {
-			walked = append(walked, filepath.Base(p))
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+}
+
+func TestLocalFSAllowsTempWriteAndReadConsistentWithPathGuard(t *testing.T) {
+	ws := t.TempDir()
+	tmpDir := filepath.Join("/tmp", "axle-localfs-it-"+filepath.Base(ws))
+	defer os.RemoveAll(tmpDir)
+	target := filepath.Join(tmpDir, "mock.py")
+
+	// 1. Standard preset (AllowTempWrite=true): LocalFS write/read in /tmp succeeds.
+	fc, _ := permission.Preset(permission.ModeStandard)
+	exec, err := NewAgshExec(AgshConfig{FileConfig: &fc, DefaultCwd: ws})
+	if err != nil {
+		t.Fatalf("NewAgshExec: %v", err)
 	}
-	for _, name := range walked {
-		if name == "secret.env" {
-			t.Fatalf("Walk must skip deny_read file secret.env, got %v", walked)
-		}
+	defer exec.Close()
+
+	fs := NewLocalFS(ws).WithPathGuard(exec.PathGuard())
+	if err := fs.WriteFile(target, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatalf("expected LocalFS WriteFile to /tmp allowed under standard preset: %v", err)
+	}
+	got, err := fs.ReadFile(target)
+	if err != nil || string(got) != "print('ok')\n" {
+		t.Fatalf("expected LocalFS ReadFile from /tmp allowed under standard preset: data=%q err=%v", got, err)
+	}
+
+	// 2. Switching live to ModeReadOnly disables temp writes and reads in LocalFS.
+	if err := exec.ApplyMode(permission.ModeReadOnly); err != nil {
+		t.Fatalf("ApplyMode(readonly): %v", err)
+	}
+	if err := fs.WriteFile(target, []byte("nope"), 0o644); err == nil {
+		t.Fatalf("expected LocalFS WriteFile to /tmp denied after ApplyMode(readonly)")
+	}
+	if _, err := fs.ReadFile(target); err == nil {
+		t.Fatalf("expected LocalFS ReadFile from /tmp denied after ApplyMode(readonly)")
+	}
+
+	// 3. DenyTempWrite=true blocks /tmp in LocalFS even under standard mode.
+	fcNoTmp, _ := permission.Preset(permission.ModeStandard)
+	fcNoTmp.Sandbox.DenyTempWrite = true
+	execNoTmp, err := NewAgshExec(AgshConfig{FileConfig: &fcNoTmp, DefaultCwd: ws})
+	if err != nil {
+		t.Fatalf("NewAgshExec DenyTempWrite: %v", err)
+	}
+	defer execNoTmp.Close()
+	fsNoTmp := NewLocalFS(ws).WithPathGuard(execNoTmp.PathGuard())
+	if err := fsNoTmp.WriteFile(target, []byte("nope"), 0o644); err == nil {
+		t.Fatalf("expected LocalFS WriteFile to /tmp denied when DenyTempWrite=true")
 	}
 }
 
@@ -427,12 +420,9 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 	ws := t.TempDir()
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 
-	// 1. Two-layer AgshExec runs commands statelessly while preserving OS background
-	//    jobs across Run calls, propagating ApplyMode, and cleaning up on Close.
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd:     ws,
-		Mode:           agsh.ModeBypass,
-		ModeSet:        true,
+		Mode:           permission.ModePermissive,
 		AuditLog:       auditPath,
 		DefaultTimeout: 200 * time.Millisecond,
 	})
@@ -456,7 +446,6 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 		t.Fatalf("expected running background job and log output, got res=%+v err=%v", r2, err)
 	}
 
-	// ApplyMode dynamically updates the live shell manager's policy/network posture.
 	if err := exec.ApplyMode(permission.ModeReadOnly); err != nil {
 		t.Fatalf("ApplyMode(readonly): %v", err)
 	}
@@ -471,7 +460,6 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 		t.Fatalf("expected non-empty audit log after Close, err=%v len=%d", err, len(data))
 	}
 
-	// 2. Per-call Cwd override uses a one-off shell without closing shared auditSink.
 	sub := filepath.Join(ws, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -479,8 +467,7 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 	auditPath2 := filepath.Join(t.TempDir(), "audit2.jsonl")
 	overrideExec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
-		Mode:       agsh.ModeBypass,
-		ModeSet:    true,
+		Mode:       permission.ModePermissive,
 		AuditLog:   auditPath2,
 	})
 	if err != nil {
@@ -499,8 +486,7 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 	ws := t.TempDir()
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd:  ws,
-		Mode:        agsh.ModeBypass,
-		ModeSet:     true,
+		Mode:        permission.ModePermissive,
 		OutputLimit: 256,
 	})
 	if err != nil {
@@ -511,7 +497,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("expected ephemeral ArtifactDir configured by default")
 	}
 
-	// ToolDescription stays minimal by default and annotates read-only mode when active.
 	if desc := exec.ToolDescription(); desc != "Execute a shell command in the workspace." {
 		t.Fatalf("unexpected ToolDescription: %q", desc)
 	}
@@ -531,7 +516,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("expected redirect write NOT classified read-only")
 	}
 
-	// Small output triggers zero disk I/O (artifact directory does not exist yet).
 	rSmall, err := exec.Run(context.Background(), ExecRequest{Command: "echo hi"})
 	if err != nil || rSmall.Truncated || rSmall.ArtifactPath != "" {
 		t.Fatalf("small output should not truncate or spill: res=%+v err=%v", rSmall, err)
@@ -540,7 +524,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("artifact dir should be created lazily on overflow, statErr=%v", statErr)
 	}
 
-	// Oversized output spills to a readable artifact file accessible through LocalFS + PathGuard.
 	rBig, err := exec.Run(context.Background(), ExecRequest{Command: `i=0; while [ $i -lt 40 ]; do echo "line-$i-0123456789abcdef"; i=$((i+1)); done`})
 	if err != nil || !rBig.Truncated || rBig.ArtifactPath == "" {
 		t.Fatalf("expected oversized output to truncate and spill: res=%+v err=%v", rBig, err)
@@ -551,7 +534,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("expected spilled artifact readable via LocalFS: err=%v len=%d", err, len(spilledData))
 	}
 
-	// Partial stdout is preserved on timeout.
 	rTimeout, err := exec.Run(context.Background(), ExecRequest{
 		Command: `echo partial-before-timeout; sleep 5`,
 		Timeout: 150 * time.Millisecond,
@@ -563,7 +545,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("expected partial stdout preserved on timeout, got %+v", rTimeout)
 	}
 
-	// Close cleans up the executor-owned ephemeral artifact directory.
 	if err := exec.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

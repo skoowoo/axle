@@ -148,6 +148,9 @@ type CompactState struct {
 	Records               []Record
 	StepsSinceLastCompact int
 	Meta                  map[string]any
+	// Stream routes compaction model calls through the Agent's active Provider,
+	// ModelInterceptors, and RetryPolicy (populated automatically by Agent).
+	Stream StreamFunc
 }
 
 type CompactTrigger interface {
@@ -224,6 +227,12 @@ type ToolSource interface {
 	Tools(ctx context.Context, step int, meta map[string]any) ([]Tool, error)
 }
 
+type ToolSourceFunc func(ctx context.Context, step int, meta map[string]any) ([]Tool, error)
+
+func (f ToolSourceFunc) Tools(ctx context.Context, step int, meta map[string]any) ([]Tool, error) {
+	return f(ctx, step, meta)
+}
+
 type ToolExecFunc func(ctx context.Context, call ToolCall) (ToolResult, error)
 
 type ToolInterceptor func(next ToolExecFunc) ToolExecFunc
@@ -239,6 +248,9 @@ func (f OutputTruncatorFunc) Truncate(toolName, output string) string { return f
 type PermissionAction string
 
 const (
+	// PermissionPass indicates a layered PermissionPolicy has no opinion and
+	// delegates evaluation to the next policy in a composed chain.
+	PermissionPass  PermissionAction = ""
 	PermissionAllow PermissionAction = "allow"
 	PermissionDeny  PermissionAction = "deny"
 	PermissionAsk   PermissionAction = "ask"
@@ -257,6 +269,31 @@ type PermissionPolicyFunc func(ctx context.Context, call ToolCall, spec ToolSpec
 
 func (f PermissionPolicyFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 	return f(ctx, call, spec)
+}
+
+// ComposePermissionPolicies layers policies in order. Each policy returning
+// PermissionPass (empty Action) falls through to the next; the first concrete
+// Allow, Ask, or Deny decision wins. If every policy passes, PermissionAsk is
+// returned (failing closed when no Approver is configured).
+func ComposePermissionPolicies(policies ...PermissionPolicy) PermissionPolicy {
+	var chain []PermissionPolicy
+	for _, p := range policies {
+		if p != nil {
+			chain = append(chain, p)
+		}
+	}
+	return PermissionPolicyFunc(func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
+		for _, p := range chain {
+			dec, err := p.Evaluate(ctx, call, spec)
+			if err != nil {
+				return PermissionDecision{}, err
+			}
+			if dec.Action != PermissionPass {
+				return dec, nil
+			}
+		}
+		return PermissionDecision{Action: PermissionAsk, Reason: "no permission policy matched"}, nil
+	})
 }
 
 type Approver interface {

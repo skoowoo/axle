@@ -1,6 +1,5 @@
-// Command agsh is an agent-native POSIX/Bash shell with runtime policy
-// enforcement, OS-level sandboxing, workspace path guards, output budgeting,
-// and JSONL auditing.
+// Command agsh is a sandboxed POSIX/Bash shell with runtime execution hooks,
+// OS-level sandboxing, workspace path guards, output budgeting, and JSONL auditing.
 package main
 
 import (
@@ -18,11 +17,11 @@ import (
 	"github.com/skoowoo/axle/agsh"
 )
 
-const version = "0.2.0-m2"
+const version = "0.3.0"
 
 type cliFlags struct {
 	configPath string
-	mode       string
+	readOnly   bool
 	cwd        string
 	jsonOut    bool
 }
@@ -39,8 +38,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case "version", "--version", "-V":
 			fmt.Fprintf(stdout, "agsh %s\n", version)
 			return 0
-		case "explain":
-			return runExplain(args[1:], stdout, stderr)
+		case "inspect", "explain":
+			return runInspect(args[1:], stdout, stderr)
 		case "doctor":
 			return runDoctor(args[1:], stdout, stderr)
 		case "help", "-h", "--help":
@@ -54,7 +53,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func bindCommonFlags(fs *flag.FlagSet, f *cliFlags) {
 	fs.StringVar(&f.configPath, "config", "", "path to JSON config file (default: ~/.config/agsh/config.json if present; '-' disables)")
-	fs.StringVar(&f.mode, "mode", "", "policy mode override: readonly | safe | allowlist | bypass (default: safe)")
+	fs.BoolVar(&f.readOnly, "readonly", false, "run in read-only mode (blocks non-readonly commands and writes)")
 	fs.StringVar(&f.cwd, "cwd", "", "initial working directory (also default workspace root)")
 	fs.BoolVar(&f.jsonOut, "json", false, "emit structured JSON output")
 }
@@ -117,47 +116,30 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runExplain(args []string, stdout, stderr io.Writer) int {
+func runInspect(args []string, stdout, stderr io.Writer) int {
 	var flags cliFlags
-	fs := flag.NewFlagSet("agsh explain", flag.ContinueOnError)
+	fs := flag.NewFlagSet("agsh inspect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	bindCommonFlags(fs, &flags)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(stderr, "agsh explain: missing command string")
+		fmt.Fprintln(stderr, "agsh inspect: missing command string")
 		return 2
 	}
 	script := strings.Join(fs.Args(), " ")
-
-	fc, err := loadCLIConfig(flags.configPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "agsh: %v\n", err)
-		return 2
-	}
-	dir, err := fc.ResolveDir(flags.cwd)
-	if err != nil {
-		fmt.Fprintf(stderr, "agsh: %v\n", err)
-		return 1
-	}
-	eng, err := fc.BuildPolicy(dir, flags.mode)
-	if err != nil {
-		fmt.Fprintf(stderr, "agsh: %v\n", err)
-		return 2
-	}
-
-	exp := agsh.Explain(eng, script, dir)
+	ins := agsh.Inspect(agsh.DefaultClassifier(), script)
 	if flags.jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(exp)
+		_ = enc.Encode(ins)
 	} else {
-		fmt.Fprint(stdout, agsh.FormatExplanation(exp))
+		fmt.Fprint(stdout, agsh.FormatInspection(ins))
 	}
-	if exp.Overall == agsh.Deny {
-		return 126
+	if ins.ParseError != "" {
+		return 2
 	}
 	return 0
 }
@@ -200,7 +182,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "agsh: %v\n", err)
 		return 2
 	}
-	cfg, _, err := fc.BuildConfig(flags.cwd, flags.mode)
+	cfg, err := fc.BuildConfig(flags.cwd, flags.readOnly)
 	if err != nil {
 		fmt.Fprintf(stderr, "agsh: %v\n", err)
 		return 2
@@ -224,6 +206,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if flags.jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
 		_ = enc.Encode(res)
 		return res.ExitCode
 	}
@@ -243,20 +226,20 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `agsh %s - agent-native shell with runtime policy & OS sandboxing
+	fmt.Fprintf(w, `agsh %s - sandboxed POSIX/Bash shell with runtime hooks & OS sandboxing
 
 Usage:
   agsh [flags] -c "<script>"
   agsh [flags] <script-file>
-  agsh explain [flags] "<script>"
+  agsh inspect [flags] "<script>"
   agsh doctor [--json]
   agsh version
 
 Flags:
-  -c "<script>"                            Execute command string (POSIX sh -c compatible)
-  --config <file|->                        JSON config file (default: ~/.config/agsh/config.json; '-' disables)
-  --mode <readonly|safe|allowlist|bypass>  Policy mode override (default: safe)
-  --cwd <dir>                              Working directory (also default workspace root)
-  --json                                   Emit structured JSON output
+  -c "<script>"       Execute command string (POSIX sh -c compatible)
+  --config <file|->   JSON config file (default: ~/.config/agsh/config.json; '-' disables)
+  --readonly          Block non-readonly commands and writes
+  --cwd <dir>         Working directory (also default workspace root)
+  --json              Emit structured JSON output
 `, version)
 }

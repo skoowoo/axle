@@ -1,77 +1,48 @@
 # AGENTS.md
 
-Guidelines for AI coding agents and human contributors working in the `axle` repository.
+Principles and hard rules for contributing to `axle`.
 
 ## 1. Product Positioning
 
-- **General-purpose assistant Agent Harness**: Axle is a lightweight, embeddable Go SDK for building autonomous assistant agents (personal assistant, research, planning, automation, coding). Coding is **one capability**, not the whole identity — do not hardcode coding-only assumptions into `runtime/`, `session/`, or `prompt/`.
-- **Embed-first DX**: `axle.Open` (root package `github.com/skoowoo/axle`) is the primary entry point for Go hosts. It must stay minimal, predictable, zero-network on startup (preset metadata lookup only), and **never** implicitly read `~/.config/axle` or scan user home directories.
-- **Reference surfaces**: `cmd/axle` (its own Go module `github.com/skoowoo/axle/cmd/axle`) isolates `internal/cli`, `internal/tui`, `internal/acp`, and `internal/config` so CLI/TUI/TOML dependencies never leak into the root Go SDK module (`github.com/skoowoo/axle`). Host-specific config files, directory scanning, and UI state stay strictly inside `cmd/axle/internal/`.
+- **General-purpose embeddable Agent Harness**: Coding is one capability, not the whole identity. Keep `runtime/`, `session/`, and `prompt/` domain-agnostic.
+- **Embed-first Go SDK**: Root package `github.com/skoowoo/axle` (`axle.Open`) must stay minimal, predictable, zero-network on startup, and never implicitly read user home configs or mount `$HOME`.
+- **Isolated surfaces**: CLI, TUI, ACP, and host config files belong strictly in the separate `cmd/axle` Go module and must never leak dependencies into the root SDK.
 
-## 2. Core Engineering Principles
+## 2. Engineering Principles
 
-- **Simple and reliable, never over-engineered**: Prefer subtraction over addition. Reject speculative abstractions, parallel engines doing the same job, and unnecessary config knobs.
-- **Clean encapsulation, zero redundancy**: Keep one single source of truth per concern. Remove duplicate implementations, dead APIs, and stale wrappers promptly.
-- **Pluggable by design**: Extend behavior through small, composable `runtime` interfaces (`Provider`, `Tool`/`ToolSource`, `SessionStore`, `PromptComposer`, `RunReminder`, `StepReminder`, `PermissionPolicy`, `Approver`, `Compactor`, `CompactTrigger`, `StopCondition`, `EventSink`, `ModelInterceptor`, `ToolInterceptor`).
-- **Keep files focused**: Split overly large monolithic files by responsibility rather than letting single files grow past readability.
+- **Simple and reliable, never over-engineered**: Prefer subtraction over addition; reject speculative abstractions, parallel engines, and unnecessary knobs.
+- **Single source of truth**: Avoid duplicate implementations, dead APIs, and stale wrappers.
+- **Composable by small interfaces**: Extend via small, stable interfaces and optional companion interfaces — never add breaking methods to core `runtime` interfaces.
+- **Keep files focused**: Split large files by responsibility.
 
-## 3. Layered Architecture & Hard Boundaries
+## 3. Hard Architectural Boundaries
 
-```text
-Surfaces (cmd/axle module: internal/cli · internal/tui · internal/acp · internal/config)
-   ↓
-Go SDK (root package axle: axle.go)
-   ↓
-Core Runtime (runtime)
-   ↓
-Capabilities (provider · tool · mcpclient [opt-in axle.Option] · skill)
-Safety       (permission · workspace · agsh [submodule])
-Context      (prompt · session)
-```
-
-Follow these hard architectural invariants:
-
-- **Three Go modules (`go.work`)**:
-  - Root `github.com/skoowoo/axle`: pure Go SDK (no BubbleTea/Lipgloss/Cobra/TOML deps, no `replace` directives in `go.mod`).
-  - `agsh/` (`github.com/skoowoo/axle/agsh`): independent agent shell module; keep the `agsh` name unchanged.
-  - `cmd/axle/` (`github.com/skoowoo/axle/cmd/axle`): standalone CLI/TUI/ACP binary module isolating all UI/CLI/TOML deps and `internal/{cli,tui,acp,config}`.
-- **Root Go SDK stability (`axle.go`)**: Keep `github.com/skoowoo/axle` as the single minimal-import stable entry point. Never add breaking methods to core `runtime` interfaces (use optional extension interfaces instead); keep optional heavy integrations like `mcpclient` decoupled from root `axle` via `axle.Option` (`mcpclient.WithServers`).
-- **`runtime/` purity**: `runtime` is a pure orchestration kernel. It must **never** import `os`, `path/filepath`, or any other internal Axle package.
-- **Permissions (`permission/`)**: Keep `permission` as a thin adapter (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`, `FileConfig`, `ApplyModeToEngine`, `NewAgshPolicy`, `NewModePolicy`, `DenyOnAsk`). Do not re-introduce parallel rule engines; file/command rules belong in `agsh.FileConfig`, custom tool/MCP rules belong in `runtime.PermissionPolicyFunc`, and approval interaction belongs in `runtime.Approver`.
-- **Sessions (`session/`)**: Strictly monotonic append-only linear JSONL logs with content-addressed `blobs/<sha256>` and self-healing `index.json` (protected by `.index.lock`). Do not add non-linear session rewind; use `Fork` for branching.
-- **Prompt caching (`prompt/`)**: Keep `SystemPrompt.StaticPrefix` byte-stable across runs and steps. Attach run-wide (`RunInput.Reminder`, `RunReminder`) or single-step transient (`StepReminder`) dynamic context as ephemeral tail `<system-reminder>` messages.
-- **Sub-agents (`runtime/subagent.go`, `tool/subagent.go`, `axle.go`)**: Positioned for autonomous, low-harm, isolated work — always zero-approval (no `Approver`, no `ask_user`, no `Suspend`), structurally forbidden from nesting, isolated in per-invocation ephemeral temporary workspaces, with automatic usage/budget rollup and `EventSubAgent` forwarding.
-- **Workspace defaults (`axle.go`)**: When `Cwd` is empty and workspace is not disabled, `axle.Open` creates an isolated ephemeral temp workspace cleaned up on `Close()`. Never mount `$HOME` implicitly.
+- **Three Go modules (`go.work`)**: root SDK (`github.com/skoowoo/axle`, no UI/CLI/TOML deps, no `replace` directives), `agsh/` (independent shell submodule; keep the `agsh` name), and `cmd/axle/` (standalone surfaces module).
+- **Pure `runtime/` kernel**: Never import `os`, `path/filepath`, or any other internal Axle package in `runtime/`.
+- **Single permission boundary**: Keep `agsh/` focused on shell execution, OS sandboxing, binary path guards, and objective facts (no modes, `Allow`/`Ask`/`Deny`, or approvals); keep all permission rules, mode presets, and approval workflows in `permission/` using `runtime.PermissionAction`.
+- **Linear append-only sessions**: Never add non-linear session rewind; use `Fork` for branching.
+- **Prompt cache stability**: Keep system prompt static prefixes byte-stable across runs and steps; attach dynamic context as ephemeral tail reminders.
+- **Autonomous sub-agents**: Always zero-approval, non-nesting, and workspace-isolated.
+- **Safe workspace defaults**: Empty `Cwd` creates an isolated ephemeral temp workspace cleaned up on `Close()`.
 
 ## 4. Coding & Safety Standards
 
-- **UTF-8 safe truncation**: Never slice Go strings by raw byte offset without aligning to `utf8.RuneStart` — CJK/multi-byte text must remain valid UTF-8 after truncation.
-- **Path & ID safety**: Validate all externally supplied relative paths, session IDs, and symlink targets against path traversal (`..`, absolute paths, symlink escape).
-- **Concurrency safety**: Protect shared state cleanly and verify with `-race`; release locks before invoking external callbacks or forwarding events.
-- **Keep docs in sync**: Update `README.md` and `docs/*.md` whenever public APIs, defaults, or architectural boundaries change.
+- **UTF-8 safe truncation**: Always align string slicing to `utf8.RuneStart`.
+- **Path & ID safety**: Validate all external paths, IDs, and symlink targets against traversal and escape.
+- **Concurrency safety**: Verify with `-race`; release locks before invoking callbacks or emitting events.
+- **Keep docs in sync**: Update `README.md` and `docs/*.md` when public APIs, defaults, or boundaries change.
 
-## 5. Verification Before Finishing
-
-Run formatting, static analysis, build, and race-enabled tests before committing:
+## 5. Verification
 
 ```sh
 gofmt -w .
-go vet ./...
-go build ./...
-go test -race -count=1 ./...
+go vet ./... && go build ./... && go test -race -count=1 ./...
 (cd cmd/axle && go vet ./... && go build ./... && go test -race -count=1 ./...)
+(cd agsh && go vet ./... && go test -race -count=1 ./...) # when agsh/ changed
 ```
 
-If `agsh/` was modified, also verify the submodule:
+## 6. Git Rules
 
-```sh
-(cd agsh && go vet ./... && go test -race -count=1 ./...)
-```
-
-## 6. Git & Commit Rules
-
-- **One-line commit messages only**: Write a single concise, imperative English summary line (no multi-line bullet bodies).
-  - Good: `Remove session Rewind and harden Context layer`
-  - Bad: multi-paragraph or bulleted commit messages
-- **Do not push** to remote unless explicitly asked by the user.
-- **Do not commit** unrequested build artifacts (e.g., compiled `axle` binary).
+- **One-line commit messages only**: Single concise, imperative English line (no multi-line bodies).
+- **Do not push** unless explicitly requested.
+- **Do not commit** unrequested build artifacts (e.g. compiled `axle` binary).

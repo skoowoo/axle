@@ -13,7 +13,6 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
@@ -218,7 +217,7 @@ type headlessTextSink struct {
 	cwd             string
 	styledStdout    bool
 	width           int
-	policy          agsh.PolicyEngine
+	policy          *permission.Engine
 	stepText        strings.Builder
 	inThought       bool
 	stepThought     int
@@ -272,11 +271,17 @@ func (s *headlessTextSink) SetSuppressStdout(suppress bool) {
 	s.mu.Unlock()
 }
 
-// SetPolicyEngine attaches the active agsh policy engine so read-only grouping
+// SetPolicyEngine attaches the active permission engine so read-only grouping
 // honors custom command.classify entries from .axle/agsh.json.
-func (s *headlessTextSink) SetPolicyEngine(pol agsh.PolicyEngine) {
+func (s *headlessTextSink) SetPolicyEngine(pol *permission.Engine) {
 	s.mu.Lock()
 	s.policy = pol
+	s.mu.Unlock()
+}
+
+func (s *headlessTextSink) SetCwd(cwd string) {
+	s.mu.Lock()
+	s.cwd = cwd
 	s.mu.Unlock()
 }
 
@@ -633,6 +638,18 @@ func newHeadlessStreamJSONSink(w io.Writer, omitSession bool, runMeta map[string
 		omitSession: omitSession,
 		runMeta:     copied,
 	}
+}
+
+func (s *headlessStreamJSONSink) SetCwd(cwd string) {
+	if cwd == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.runMeta == nil {
+		s.runMeta = map[string]any{}
+	}
+	s.runMeta["cwd"] = cwd
+	s.mu.Unlock()
 }
 
 func (s *headlessStreamJSONSink) Emit(ev runtime.Event) {

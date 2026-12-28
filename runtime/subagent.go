@@ -86,6 +86,15 @@ func parentToolHooksFromContext(ctx context.Context) *parentToolHooks {
 	return h
 }
 
+// ToolCallIDFromContext returns the active tool call ID inside a running Tool.Execute
+// (or any nested Approver/callback invoked with that context), or "" if unavailable.
+func ToolCallIDFromContext(ctx context.Context) string {
+	if h := parentToolHooksFromContext(ctx); h != nil {
+		return h.toolCallID
+	}
+	return ""
+}
+
 type subAgentScope struct {
 	name           string
 	toolCallID     string

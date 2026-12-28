@@ -2,59 +2,38 @@ package policy
 
 import "testing"
 
-func BenchmarkEvalCommandReadOnly(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeAsk})
-	req := CommandRequest{Argv: []string{"git", "log", "-n", "10", "--oneline"}, Cwd: "/tmp"}
+func BenchmarkClassifyCommandReadOnly(b *testing.B) {
+	cls := DefaultClassifier()
+	argv := []string{"git", "log", "-n", "10", "--oneline"}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		d := eng.EvalCommand(req)
-		if d.Action != Allow {
+		cat, _ := cls.Classify(argv)
+		if cat != CategoryReadOnly {
 			b.Fatal("unexpected")
 		}
 	}
 }
 
-func BenchmarkEvalCommandWithRules(b *testing.B) {
-	eng := NewEngine(Config{
-		Mode: ModeAsk,
-		Rules: []Rule{
-			{Action: Deny, Prefix: "git push"},
-			{Action: Deny, Prefix: "rm -rf"},
-			{Action: Allow, Prefix: "go test"},
-			{Action: Allow, Prefix: "go vet"},
-		},
-	})
-	req := CommandRequest{Argv: []string{"go", "test", "-count=1", "./..."}, Cwd: "/tmp"}
+func BenchmarkInspectFastPath(b *testing.B) {
+	cls := DefaultClassifier()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		d := eng.EvalCommand(req)
-		if d.Action != Allow {
+		ins := Inspect(cls, "git log -n 10 --oneline")
+		if !ins.FastPath || len(ins.Commands) != 1 {
 			b.Fatal("unexpected")
 		}
 	}
 }
 
-func BenchmarkExplainFastPath(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeAsk})
+func BenchmarkInspectFullAST(b *testing.B) {
+	cls := DefaultClassifier()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		exp := Explain(eng, "git log -n 10 --oneline", "/tmp")
-		if !exp.FastPath || exp.Overall != Allow {
-			b.Fatal("unexpected")
-		}
-	}
-}
-
-func BenchmarkExplainFullAST(b *testing.B) {
-	eng := NewEngine(Config{Mode: ModeAsk})
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		exp := Explain(eng, "git status --short | head -n 20", "/tmp")
-		if exp.Overall != Allow {
+		ins := Inspect(cls, "git status --short | head -n 20")
+		if len(ins.Commands) != 2 {
 			b.Fatal("unexpected")
 		}
 	}

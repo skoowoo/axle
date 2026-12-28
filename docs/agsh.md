@@ -1,15 +1,24 @@
 # agsh
 
-**A sandboxed POSIX/Bash shell built for AI agents — embeddable as a lightweight Go SDK or run as a standalone CLI.**
+**A sandboxed POSIX/Bash shell kernel built for AI agents — embeddable as a lightweight Go SDK or run as a standalone CLI.**
 
 Zero Docker, zero daemon.
 
+### Architecture Principle
+
+`agsh` focuses strictly on **shell mechanism and objective facts**:
+- POSIX/Bash execution, real OS background jobs (`&`, `jobs`, `wait`, `kill`), bounded output spilling, and custom Go builtins.
+- Containerless OS sandboxing (macOS Seatbelt / Linux Landlock) and binary workspace `PathGuard` (symlink-aware path boundaries & sensitive-path protection).
+- Objective command/script analysis (`Classifier`, `NormalizeCommandArgv`, `Inspect`, `IsReadOnlyScript`) and binary host hooks (`BeforeRun`, `BeforeExec`, `BeforeFile`, `BeforeDir`).
+
+Higher-level agent permission policies (`Allow`/`Ask`/`Deny`, presets/modes, and human approval workflows) live in Axle's [`permission/`](./permissions.md) package (or in your own Go host hooks) — `agsh` stays free of agent business vocabulary.
+
 ### Highlights
 
-- **Bypass-Resistant Command Policy** — Evaluates commands, redirections, and globs *after* shell expansion, with built-in risk classification (`readonly` / `mutating` / `destructive` / `network`), hot-updatable rules, and dry-run `Explain`.
-- **Containerless OS Sandbox** — Enforces workspace file boundaries and network modes (`all` / `localhost` / `none`) natively via macOS Seatbelt and Linux Landlock.
+- **Post-Expansion Binary Hooks** — Intercepts scripts (`BeforeRun`), commands (`BeforeExec`, with post-expansion `argv` and objective risk category), file accesses (`BeforeFile`), and directory changes (`BeforeDir`). Return `nil` to allow or any `error` to block (wrapped errors are preserved via `BlockError.Unwrap()`).
+- **Containerless OS Sandbox** — Enforces workspace file boundaries, read-only posture, and network modes (`all` / `localhost` / `none`) natively via macOS Seatbelt and Linux Landlock.
 - **Built-In Secret & Hang Protection** — Blocks sensitive host paths (SSH/AWS/Docker credentials, `.git/hooks`), scrubs secret environment variables, and disables interactive prompts.
-- **Agent-Ready Runtime** — Two-layer runtime: stateless per-`Run` shell execution (zero cwd/env drift) backed by a top-level `Shell` manager that tracks real OS background jobs (`&`, `jobs`, `wait`, `kill`) and cleans up all process groups automatically on `Close()`, plus bounded output with artifact spilling, structured JSONL audit logs, and custom Go builtins.
+- **Agent-Ready Runtime** — Two-layer runtime: stateless per-`Run` shell execution (zero cwd/env drift) backed by a top-level `Shell` manager that tracks real OS background jobs and cleans up all process groups automatically on `Close()`, plus bounded output with artifact spilling, structured JSONL audit logs, and custom Go builtins.
 - **Embed-First** — Standalone Go module (`github.com/skoowoo/axle/agsh`) with a single-import API that never reads disk configs implicitly.
 
 ---
@@ -46,56 +55,50 @@ func main() {
 }
 ```
 
-### Policy, Approvals & Sandbox
+### PathGuard, Host Hooks & Sandbox
 
 ```go
-eng := agsh.NewEngine(agsh.PolicyConfig{
-	Mode:      agsh.ModeAsk,
-	PathGuard: agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws}),
-}).
-	Allow("go test", "go build").
-	Deny("rm -rf *", "git push --force").
-	Ask("git push", "npm publish").
-	AddRule(agsh.Rule{Action: agsh.Deny, Category: agsh.CategoryDestructive}).
-	DenyRead(agsh.DefaultSensitivePaths()...).
-	DenyWrite(".git/hooks", ".git/config")
-
-approver := agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
-	ok, remember := askUser(ctx, req)
-	if ok && remember && req.Decision.Scope != "" {
-		eng.Allow(req.Decision.Scope) // Hot-update for the session
-	}
-	return ok, nil
+pg := agsh.NewPathGuard(agsh.PathGuardConfig{
+	Root: ws,
+	Rules: []agsh.PathRule{
+		{Deny: true, Op: agsh.FileWrite, Path: ".git/hooks", Reason: "hooks are protected"},
+		{Deny: true, Op: agsh.FileWrite, Path: ".git/config", Reason: "git config is protected"},
+	},
 })
 
 sb, _ := agsh.ResolveSandbox("auto") // "auto" | "strict" | "seatbelt" | "landlock" | "off"
 auditSink, _ := agsh.OpenAuditFile(filepath.Join(ws, ".agsh/audit.jsonl"))
 
 sh, err := agsh.New(agsh.Config{
-	Dir:      ws,
-	Policy:   eng,
-	Approver: approver,
-	Env:      agsh.EnvConfig{NonInteractive: true, DenySensitive: true},
-	Sandbox:  agsh.SandboxConfig{Backend: sb, Network: agsh.NetworkLocalhost},
-	Audit:    auditSink,
-	Output:   agsh.OutputConfig{MaxBytes: 32 * 1024, MaxLines: 500, Sanitize: true},
-	Timeout:  2 * time.Minute,
+	Dir:       ws,
+	PathGuard: pg,
+	BeforeExec: func(ctx context.Context, ev agsh.ExecEvent) error {
+		if ev.Category == agsh.CategoryDestructive {
+			return fmt.Errorf("destructive command blocked: %v", ev.Argv)
+		}
+		return nil
+	},
+	Env:     agsh.EnvConfig{NonInteractive: true, DenySensitive: true},
+	Sandbox: agsh.SandboxConfig{Backend: sb, Network: agsh.NetworkLocalhost},
+	Audit:   auditSink,
+	Output:  agsh.OutputConfig{MaxBytes: 32 * 1024, MaxLines: 500, Sanitize: true},
+	Timeout: 2 * time.Minute,
 })
 defer sh.Close()
 
-exp := sh.Explain("git status && rm -rf tmp") // Dry-run analysis
+insp := sh.Inspect("git status && rm -rf tmp") // Pure static AST inspection
 res := sh.Run(context.Background(), "go test ./...")
 ```
 
-Opt-in JSON policy loading (never automatic in SDK):
+Opt-in JSON shell config loading (never automatic in SDK):
 
 ```go
 fc, err := agsh.LoadConfigFile("agsh.json") // or agsh.ParseConfig(jsonBytes)
-cfg, eng, err := fc.BuildConfig(ws, "")
+cfg, err := fc.BuildConfig(ws, "")
 sh, err := agsh.New(cfg)
 ```
 
-In-process Go builtins (still policy-checked):
+In-process Go builtins (still checked by `BeforeExec` hooks):
 
 ```go
 reg := agsh.NewBuiltinRegistry()
@@ -111,52 +114,37 @@ reg.Register("hello", func(ctx context.Context, io agsh.BuiltinIO, args []string
 ## Standalone CLI
 
 ```sh
-agsh doctor                                               # Check OS sandbox support (--json)
-agsh -c "git status && go list ./..."                     # Run in default ask mode + auto sandbox
-agsh --mode readonly -c "git log --oneline -5"            # Read-only mode
-agsh ./script.sh                                          # Run script file (or pipe via stdin)
-agsh --config agsh.json --json -c "go test ./..."         # Custom policy + JSON output
-agsh explain --mode readonly "git status && rm -rf tmp"   # Dry-run policy analysis
+agsh doctor                                     # Check OS sandbox support (--json)
+agsh -c "git status && go list ./..."           # Run inside auto OS sandbox + PathGuard
+agsh --readonly -c "git log --oneline -5"       # Read-only shell + no-write sandbox
+agsh ./script.sh                                # Run script file (or pipe via stdin)
+agsh --config agsh.json --json -c "go test ./..."
+agsh inspect "git status && rm -rf tmp"         # Static AST command & redirect analysis
 ```
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `-c "<script>"` | — | Execute command string (omit for script file or stdin) |
-| `--config <file\|->` | `~/.config/agsh/config.json` | JSON policy file (`-` disables auto-loading) |
-| `--mode <readonly\|ask\|allowlist\|bypass>` | `ask` | Baseline policy mode |
+| `--config <file\|->` | `~/.config/agsh/config.json` | JSON shell config file (`-` disables auto-loading) |
+| `--readonly` | `false` | Block writes and disable sandbox write access |
 | `--cwd <dir>` | Current directory | Working directory & workspace root |
 | `--json` | `false` | Structured JSON output |
 
-Exit codes: `0` ok · external exit code · `2` flag/config/syntax error · `124` timeout · `126` policy denied · `127` command not found.
+Exit codes: `0` ok · external exit code · `2` flag/config/syntax error · `124` timeout · `126` blocked by guard/hook · `127` command not found.
 
 ---
 
-## Policy Modes & Configuration
+## Shell Configuration (`agsh.FileConfig`)
 
-Precedence: `Explicit Deny > Explicit Ask > Explicit Allow > Baseline Mode`
-
-| Mode | Read-Only | Mutating / Unknown | Writes | Use Case |
-| :--- | :--- | :--- | :--- | :--- |
-| `readonly` | Allow | Deny | Deny | Exploration |
-| `ask` *(default)* | Allow | Ask | Ask | Interactive agents |
-| `allowlist` | Deny | Deny | Deny | Strict explicit allowlist |
-| `bypass` | Allow | Allow | Allow | Trusted automation (still enforces `Deny` & `PathGuard`) |
-
-CLI config template (full schema in [config.example.json](../agsh/config.example.json)):
+Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/config.example.json)):
 
 ```json
 {
-  "mode": "ask",
   "timeout": "2m",
-  "command": {
-    "allow": ["go test", "go build"],
-    "deny": ["rm -rf /", "git push --force"],
-    "ask": ["git push", "npm publish"],
-    "deny_categories": ["destructive"],
-    "deny_catastrophic_rm": true
-  },
+  "read_only": false,
   "path": {
     "root": ".",
+    "restrict_reads": false,
     "deny_write": [".git/hooks", ".git/config"],
     "deny_sensitive_paths": true
   },
@@ -166,12 +154,27 @@ CLI config template (full schema in [config.example.json](../agsh/config.example
 }
 ```
 
+> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.FileConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp) which embeds the same `path`/`env`/`sandbox`/`output` knobs alongside command `allow`/`ask`/`deny` rules.
+
 ---
 
 ## Core API
 
 | Type | Key Methods / Fields |
 | :--- | :--- |
-| **`DefaultEngine`** | `Allow`, `Deny`, `Ask`, `AddRule`, `RemoveRule`, `SetMode` · `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `AskRead`, `AskWrite` |
-| **`Shell`** | `Run(ctx, script)`, `Explain(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetNetworkMode(mode)`, `BackgroundJobs()`, `WaitBackground()`, `Reset()`, `Close()` |
+| **`PathGuard`** | `Check(FileRequest) CheckResult`, `CheckDirChange(dir)`, `AddRule`, `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `SetTempWriteAllowed` |
+| **`Classifier`** | `Classify(argv) (CommandCategory, string)`, `IsAlwaysReadOnly(argv)`, `SetCategory(prefix, cat)` |
+| **`Shell`** | `Run(ctx, script)`, `Inspect(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetAllowWrite(bool)`, `SetNetworkMode(mode)`, `BackgroundJobs()`, `WaitBackground()`, `Reset()`, `Close()` |
 | **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `BackgroundJobs`, `Stdout`/`Stderr` (`Text`, `Truncated`, `ArtifactPath`), `Err` |
+
+### Programmable Hooks (`agsh.Config`)
+
+| Hook | Field on `agsh.Config` | Purpose |
+| :--- | :--- | :--- |
+| `BeforeRun` / `BeforeExec` / `BeforeFile` / `BeforeDir` | `BeforeRun`, `BeforeExec`, `BeforeFile`, `BeforeDir` | Binary host guard hooks (`nil` allows; returned `error` blocks and unwraps via `BlockError`) |
+| `agsh.BuiltinRegistry` (`agsh.BuiltinFunc`) | `Builtins` | Register pure-Go in-process commands participating in POSIX pipes and redirections |
+| `*agsh.PathGuard` / `*agsh.Classifier` | `PathGuard`, `Classifier` | Workspace path boundaries and objective command risk classification |
+| `agsh.Sandbox` (`agsh.SandboxProfile`) | `Sandbox.Backend` | Custom OS/process isolation backend (`Capabilities`, `WrapCommand`) |
+| `agsh.AuditSink` (`AuditFunc`, `MultiAuditSink`) | `Audit` | Structured execution & file audit consumer (fan out multiple sinks with `agsh.MultiAuditSink`) |
+
+> When embedding `agsh` inside `axle.Open`, `workspace.AgshConfig` also accepts `Builtins`, `Rules`, `PathRules`, `Audit`, and `SandboxBackend` directly via `axle.Config.Workspace.Shell`.

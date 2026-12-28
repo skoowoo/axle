@@ -73,16 +73,20 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runt
 		return "", err
 	}
 
+	headerMeta := make(map[string]any, len(meta.Meta)+3)
+	for k, v := range meta.Meta {
+		headerMeta[k] = v
+	}
+	headerMeta["sessionId"] = sessionID
+	headerMeta["cwd"] = meta.Cwd
+	headerMeta["model"] = meta.Model
+
 	header := runtime.Record{
 		ID:        uuid.NewString(),
 		Seq:       1,
 		Kind:      runtime.RecordMeta,
 		CreatedAt: time.Now(),
-		Meta: map[string]any{
-			"sessionId": sessionID,
-			"cwd":       meta.Cwd,
-			"model":     meta.Model,
-		},
+		Meta:      headerMeta,
 	}
 	if err := s.appendUnlocked(sessionID, header); err != nil {
 		return "", err

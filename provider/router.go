@@ -396,16 +396,30 @@ func (r *Router) Alias(alias, target string) {
 
 func (r *Router) ID() string { return "router" }
 
+// ResolveProviderID returns the underlying provider ID that handles spec
+// (resolving aliases and default models so thinking-signature attribution stays
+// accurate even for bare or aliased model names).
+func (r *Router) ResolveProviderID(spec string) string {
+	p, _, err := r.Resolve(spec)
+	if err != nil || p == nil {
+		return ""
+	}
+	return p.ID()
+}
+
 func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	spec = strings.TrimSpace(spec)
-	if (spec == "" || spec == "default") && r.defaultModel != "" {
-		spec = r.defaultModel
-	}
 	if target, ok := r.aliases[spec]; ok {
 		spec = target
+	}
+	if (spec == "" || spec == "default") && r.defaultModel != "" {
+		spec = r.defaultModel
+		if target, ok := r.aliases[spec]; ok {
+			spec = target
+		}
 	}
 	provID, modelID, ok := strings.Cut(spec, "/")
 	if !ok {
@@ -496,7 +510,7 @@ func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map
 				}
 			}
 			for j := range list {
-				if !strings.Contains(list[j].ID, "/") {
+				if !strings.HasPrefix(list[j].ID, provID+"/") {
 					list[j].ID = provID + "/" + list[j].ID
 				}
 				list[j].Provider = provID

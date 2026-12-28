@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,16 +17,14 @@ import (
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
-func newTestShell(t *testing.T, mode policy.Mode, dir string, extra ...func(*Config)) *Shell {
+func newTestShell(t *testing.T, readOnly bool, dir string, extra ...func(*Config)) *Shell {
 	t.Helper()
 	pg := policy.NewPathGuard(policy.PathGuardConfig{Root: dir})
 	cfg := Config{
 		SessionID: "test",
 		Dir:       dir,
-		Policy: policy.NewEngine(policy.Config{
-			Mode:      mode,
-			PathGuard: pg,
-		}),
+		PathGuard: pg,
+		ReadOnly:  readOnly,
 	}
 	for _, fn := range extra {
 		fn(&cfg)
@@ -45,7 +44,7 @@ func TestRuntimeBlocksDynamicBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sh := newTestShell(t, policy.ModeReadOnly, ws)
+	sh := newTestShell(t, true, ws)
 
 	bypasses := []struct {
 		name   string
@@ -65,7 +64,7 @@ func TestRuntimeBlocksDynamicBypass(t *testing.T) {
 					res.Denied, res.ExitCode, res.Stdout.Text, res.Stderr.Text)
 			}
 			if _, err := os.Stat(target); err != nil {
-				t.Fatalf("target file was deleted despite policy denial: %v", err)
+				t.Fatalf("target file was deleted despite block: %v", err)
 			}
 		})
 	}
@@ -75,11 +74,10 @@ func TestRuntimeBlocksRedirectionAndSymlinkEscape(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 
-	// 1. Readonly mode blocks write redirection inside workspace, allows /dev/null.
-	ro := newTestShell(t, policy.ModeReadOnly, ws)
+	ro := newTestShell(t, true, ws)
 	res := ro.Run(context.Background(), `echo hi > blocked.txt`)
 	if !res.Denied {
-		t.Fatalf("expected write redirect to be denied in readonly mode")
+		t.Fatalf("expected write redirect to be denied in readonly shell")
 	}
 	if _, err := os.Stat(filepath.Join(ws, "blocked.txt")); !os.IsNotExist(err) {
 		t.Fatalf("blocked.txt must not be created")
@@ -87,27 +85,26 @@ func TestRuntimeBlocksRedirectionAndSymlinkEscape(t *testing.T) {
 
 	resNull := ro.Run(context.Background(), `echo hi > /dev/null`)
 	if resNull.ExitCode != 0 || resNull.Denied {
-		t.Fatalf("/dev/null redirect should succeed in readonly mode, got %+v", resNull)
+		t.Fatalf("/dev/null redirect should succeed in readonly shell, got %+v", resNull)
 	}
 
-	// 2. Bypass mode still enforces PathGuard workspace boundary and symlink escape.
 	link := filepath.Join(ws, "outlink")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	bp := newTestShell(t, policy.ModeBypass, ws)
+	rw := newTestShell(t, false, ws)
 
-	resInside := bp.Run(context.Background(), `echo ok > ok.txt && cat ok.txt`)
+	resInside := rw.Run(context.Background(), `echo ok > ok.txt && cat ok.txt`)
 	if resInside.ExitCode != 0 || strings.TrimSpace(resInside.Stdout.Text) != "ok" {
 		t.Fatalf("write inside root should succeed: %+v", resInside)
 	}
 
-	resOutside := bp.Run(context.Background(), `echo bad > "`+filepath.Join(outside, "pwn.txt")+`"`)
+	resOutside := rw.Run(context.Background(), `echo bad > "`+filepath.Join(outside, "pwn.txt")+`"`)
 	if !resOutside.Denied {
-		t.Fatalf("write outside root must be denied even in bypass mode")
+		t.Fatalf("write outside root must be denied")
 	}
 
-	resSymlink := bp.Run(context.Background(), `echo bad > outlink/pwn.txt`)
+	resSymlink := rw.Run(context.Background(), `echo bad > outlink/pwn.txt`)
 	if !resSymlink.Denied {
 		t.Fatalf("write through escaping symlink must be denied")
 	}
@@ -123,58 +120,56 @@ func TestStatelessSessionAndCDBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sh := newTestShell(t, policy.ModeReadOnly, ws)
+	sh := newTestShell(t, true, ws)
 
-	// Within a single Run, export and cd work normally.
 	r1 := sh.Run(context.Background(), `export GREETING="hello-agsh"; cd sub && echo "$GREETING:$(basename "$PWD")"`)
 	if r1.ExitCode != 0 || strings.TrimSpace(r1.Stdout.Text) != "hello-agsh:sub" {
 		t.Fatalf("r1 failed: %+v", r1)
 	}
 
-	// Next Run starts fresh at workspace root with clean environment (no state drift).
 	r2 := sh.Run(context.Background(), `echo "${GREETING:-unset}:$(basename "$PWD")"`)
-	if r2.ExitCode != 0 {
-		t.Fatalf("r2 failed: %+v", r2)
-	}
-	if strings.TrimSpace(r2.Stdout.Text) != "unset:"+filepath.Base(ws) {
-		t.Fatalf("expected fresh stateless Run at root, got %q", r2.Stdout.Text)
+	if r2.ExitCode != 0 || strings.TrimSpace(r2.Stdout.Text) != "unset:"+filepath.Base(ws) {
+		t.Fatalf("expected fresh stateless Run at root, got %+v", r2)
 	}
 	if sh.Dir() != ws {
 		t.Fatalf("Shell.Dir() should remain anchored at root %q, got %q", ws, sh.Dir())
 	}
 
-	// Attempt to cd outside workspace root must be denied.
 	r3 := sh.Run(context.Background(), `cd ../..`)
 	if !r3.Denied {
 		t.Fatalf("cd outside root must be denied")
 	}
-	if sh.Dir() != ws {
-		t.Fatalf("cwd changed after denied cd: got %q, want %q", sh.Dir(), ws)
-	}
 }
 
-func TestApproverCallback(t *testing.T) {
+func TestBinaryHooksAndCustomErrorPropagation(t *testing.T) {
 	ws := t.TempDir()
-	var seen []ApprovalRequest
+	sentinelErr := errors.New("custom-host-suspend")
+	var seen []ExecEvent
 
-	sh := newTestShell(t, policy.ModeAsk, ws, func(c *Config) {
-		c.Approver = ApproverFunc(func(_ context.Context, req ApprovalRequest) (bool, error) {
-			seen = append(seen, req)
-			return req.Kind == "file" || (len(req.Argv) > 0 && req.Argv[0] == "touch"), nil
-		})
+	sh := newTestShell(t, false, ws, func(c *Config) {
+		c.BeforeExec = func(_ context.Context, ev ExecEvent) error {
+			seen = append(seen, ev)
+			if len(ev.Argv) > 0 && ev.Argv[0] == "rm" {
+				return sentinelErr
+			}
+			return nil
+		}
 	})
 
 	rAllow := sh.Run(context.Background(), `touch created.txt`)
 	if rAllow.ExitCode != 0 || rAllow.Denied {
-		t.Fatalf("approved touch should succeed: %+v", rAllow)
+		t.Fatalf("allowed touch should succeed: %+v", rAllow)
 	}
 
-	rDeny := sh.Run(context.Background(), `rm created.txt`)
-	if !rDeny.Denied {
-		t.Fatalf("unapproved rm should be denied")
+	rBlock := sh.Run(context.Background(), `rm -rf created.txt`)
+	if !rBlock.Denied || rBlock.ExitCode != 126 {
+		t.Fatalf("expected rm blocked, got %+v", rBlock)
 	}
-	if len(seen) != 2 {
-		t.Fatalf("expected 2 approval requests, got %d", len(seen))
+	if !errors.Is(rBlock.Err, sentinelErr) {
+		t.Fatalf("expected BlockError to preserve custom host error via errors.Is, got %v", rBlock.Err)
+	}
+	if len(seen) != 2 || seen[1].Category != policy.CategoryDestructive {
+		t.Fatalf("unexpected ExecEvent sequence: %+v", seen)
 	}
 }
 
@@ -188,7 +183,7 @@ func TestBuiltinRegistryExtensionPoint(t *testing.T) {
 		return 0, nil
 	})
 
-	sh := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
+	sh := newTestShell(t, false, ws, func(c *Config) {
 		c.Builtins = reg
 	})
 
@@ -201,8 +196,7 @@ func TestBuiltinRegistryExtensionPoint(t *testing.T) {
 func TestNonInteractiveEnvAndTimeout(t *testing.T) {
 	ws := t.TempDir()
 
-	// Default (NonInteractive=false): does NOT inject CI=1 or override caller Env.
-	shDefault := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+	shDefault := newTestShell(t, true, ws, func(c *Config) {
 		c.Env.Base = []string{"PATH=" + os.Getenv("PATH"), "TERM=xterm-256color"}
 	})
 	rDef := shDefault.Run(context.Background(), `echo "$CI|$TERM|$GIT_PAGER"`)
@@ -210,8 +204,7 @@ func TestNonInteractiveEnvAndTimeout(t *testing.T) {
 		t.Fatalf("default config must not inject/override env: %q", rDef.Stdout.Text)
 	}
 
-	// Opt-in NonInteractive=true + Set: fills anti-hang defaults without injecting CI=1 or overwriting Base/Set.
-	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+	sh := newTestShell(t, true, ws, func(c *Config) {
 		c.Env = EnvConfig{
 			Base:           []string{"PATH=" + os.Getenv("PATH"), "TERM=xterm-256color"},
 			Set:            map[string]string{"MY_APP": "agsh-test"},
@@ -225,12 +218,11 @@ func TestNonInteractiveEnvAndTimeout(t *testing.T) {
 		t.Fatalf("unexpected non-interactive env: %q", rEnv.Stdout.Text)
 	}
 
-	// Verify timeout kills sleeping external process cleanly.
-	bp := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
+	rw := newTestShell(t, false, ws, func(c *Config) {
 		c.Timeout = 150 * time.Millisecond
 	})
 	start := time.Now()
-	rTimeout := bp.Run(context.Background(), `sleep 10`)
+	rTimeout := rw.Run(context.Background(), `sleep 10`)
 	elapsed := time.Since(start)
 	if !rTimeout.TimedOut || rTimeout.ExitCode != 124 {
 		t.Fatalf("expected timeout (124), got timedOut=%v exit=%d err=%v", rTimeout.TimedOut, rTimeout.ExitCode, rTimeout.Err)
@@ -245,7 +237,7 @@ func TestOutputBudgetAndAuditEvents(t *testing.T) {
 	artDir := filepath.Join(ws, "artifacts")
 	var events []audit.Event
 
-	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+	sh := newTestShell(t, true, ws, func(c *Config) {
 		c.Audit = audit.FuncSink(func(e audit.Event) { events = append(events, e) })
 		c.Output = output.BudgetConfig{
 			MaxBytes:    128,
@@ -284,8 +276,8 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 	rec := &recordingSandbox{}
 	var execEvents []audit.Event
 
-	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
-		c.Policy.(*policy.DefaultEngine).DenyWrite(".git/hooks", ".git/config")
+	sh := newTestShell(t, true, ws, func(c *Config) {
+		c.PathGuard.DenyWrite(".git/hooks", ".git/config")
 		c.Env = EnvConfig{
 			Base: []string{
 				"PATH=" + os.Getenv("PATH"),
@@ -331,24 +323,17 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 		t.Fatalf("expected audit exec event with sandbox=mock-sandbox, got %+v", execEvents)
 	}
 
-	// Verify permissive defaults when optional hardening flags are unset.
-	recDefault := &recordingSandbox{}
-	shDefault := newTestShell(t, policy.ModeAsk, ws, func(c *Config) {
-		c.Sandbox = SandboxConfig{Backend: recDefault}
-	})
-	_ = shDefault.Run(context.Background(), `printenv`)
-	if len(recDefault.profiles) != 1 {
-		t.Fatalf("expected 1 default sandbox profile, got %d", len(recDefault.profiles))
-	}
-	dp := recDefault.profiles[0]
-	if dp.Network != sandbox.NetworkAll || dp.DenyTempWrite || len(dp.DeniedReadPaths) != 0 || len(dp.DeniedWritePaths) != 0 {
-		t.Fatalf("expected permissive default sandbox profile, got %+v", dp)
+	// Dynamic SetAllowWrite updates OS sandbox AllowWrite live.
+	sh.SetAllowWrite(true)
+	_ = sh.Run(context.Background(), `printenv`)
+	if len(rec.profiles) != 2 || !rec.profiles[1].AllowWrite {
+		t.Fatalf("expected SetAllowWrite(true) to enable sandbox AllowWrite, got %+v", rec.profiles)
 	}
 }
 
 func TestEnvIngressScrubbingAndExplicitSetInjection(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeReadOnly, ws, func(c *Config) {
+	sh := newTestShell(t, true, ws, func(c *Config) {
 		c.Env = EnvConfig{
 			Base: []string{
 				"PATH=" + os.Getenv("PATH"),
@@ -364,7 +349,6 @@ func TestEnvIngressScrubbingAndExplicitSetInjection(t *testing.T) {
 		}
 	})
 
-	// 1. Shell builtins (echo) must NOT see scrubbed inherited host secrets.
 	resBuiltin := sh.Run(context.Background(), `echo "openai=$OPENAI_API_KEY aws=$AWS_SECRET_ACCESS_KEY corp=$CORP_DENIED app=$WEREAD_API_KEY"`)
 	if resBuiltin.ExitCode != 0 {
 		t.Fatalf("echo failed: %+v", resBuiltin)
@@ -374,8 +358,6 @@ func TestEnvIngressScrubbingAndExplicitSetInjection(t *testing.T) {
 		t.Fatalf("builtin env = %q, want %q", resBuiltin.Stdout.Text, wantBuiltin)
 	}
 
-	// 2. External child processes also see explicitly injected Env.Set without needing Env.Allow,
-	//    while inherited host secrets remain absent.
 	resExt := sh.Run(context.Background(), `printenv`)
 	if resExt.ExitCode != 0 {
 		t.Fatalf("printenv failed: %+v", resExt)

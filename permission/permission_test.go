@@ -8,7 +8,6 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/workspace"
 )
 
 func TestModePolicyAndDenyOnAsk(t *testing.T) {
@@ -184,86 +183,135 @@ func TestPermissionInspectHelpers(t *testing.T) {
 	}
 }
 
-func TestAgshPolicyUnifiesFileToolsWithAgshBoundaries(t *testing.T) {
+func TestUnifiedEngineFileToolsAndModeSwitching(t *testing.T) {
 	cwd := t.TempDir()
-	fc := workspace.DefaultAgshFileConfig()
-	eng, err := fc.BuildPolicy(cwd, "")
+	fc, _ := permission.Preset(permission.ModeStandard)
+	eng, err := fc.BuildEngine(cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := permission.NewAgshPolicy(eng, cwd)
 	ctx := context.Background()
 
-	// Normal workspace edit/write is allowed autonomously under default agsh baseline.
-	v, _ := pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "edit"})
+	// Normal workspace edit/write is allowed autonomously under standard preset.
+	v, _ := eng.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "edit"})
 	if v.Action != runtime.PermissionAllow {
 		t.Fatalf("expected workspace edit allowed, got %+v", v)
 	}
 
 	// .git/config and .git/hooks writes are hard-denied for edit/write tools too.
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":".git/config"}`)}, runtime.ToolSpec{Name: "write"})
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":".git/config"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionDeny {
 		t.Fatalf("expected .git/config write denied, got %+v", v)
 	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
 	if v.Action != runtime.PermissionDeny {
 		t.Fatalf("expected .git/hooks edit denied, got %+v", v)
 	}
 
 	// Outside workspace writes are denied.
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"/etc/hosts"}`)}, runtime.ToolSpec{Name: "write"})
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"/etc/hosts"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionDeny {
 		t.Fatalf("expected outside write denied, got %+v", v)
 	}
 
-	// Destructive MCP tools ask under standard baseline, and allow after switching to permissive.
+	// Destructive MCP tools ask under standard preset, and allow after switching to permissive.
 	destSpec := runtime.ToolSpec{Name: "github__delete", Meta: map[string]any{"destructiveHint": true}}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
 	if v.Action != runtime.PermissionAsk {
 		t.Fatalf("expected destructive MCP tool to ask in standard mode, got %+v", v)
 	}
-	if err := permission.ApplyModeToEngine(eng, permission.ModePermissive); err != nil {
+	if err := eng.ApplyMode(permission.ModePermissive); err != nil {
 		t.Fatal(err)
 	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "github__delete"}, destSpec)
 	if v.Action != runtime.PermissionAllow {
 		t.Fatalf("expected destructive MCP tool allowed in permissive mode, got %+v", v)
 	}
-	if err := permission.ApplyModeToEngine(eng, permission.ModeStandard); err != nil {
+	if err := eng.ApplyMode(permission.ModeStandard); err != nil {
 		t.Fatal(err)
 	}
 
 	// Switching the live engine to supervised asks on normal workspace writes while keeping .git/hooks denied.
-	if err := permission.ApplyModeToEngine(eng, permission.ModeSupervised); err != nil {
+	if err := eng.ApplyMode(permission.ModeSupervised); err != nil {
 		t.Fatal(err)
 	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionAsk {
-		t.Fatalf("expected supervised agsh policy to ask on workspace write, got %+v", v)
+		t.Fatalf("expected supervised policy to ask on workspace write, got %+v", v)
 	}
-	v, _ = pol.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
+	v, _ = eng.Evaluate(ctx, runtime.ToolCall{Name: "edit", Input: json.RawMessage(`{"path":".git/hooks/pre-commit"}`)}, runtime.ToolSpec{Name: "edit"})
 	if v.Action != runtime.PermissionDeny {
-		t.Fatalf("expected .git/hooks edit to remain denied in safe mode, got %+v", v)
+		t.Fatalf("expected .git/hooks edit to remain denied in supervised mode, got %+v", v)
 	}
 
 	// Readonly FileConfig denies writes uniformly for edit/write.
-	roEng, err := (agsh.FileConfig{Mode: "readonly", Path: agsh.PathFileConfig{Root: "."}}).BuildPolicy(cwd, "")
+	roFC, _ := permission.Preset(permission.ModeReadOnly)
+	roEng, err := roFC.BuildEngine(cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	roPol := permission.NewAgshPolicy(roEng, cwd)
-	v, _ = roPol.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
+	v, _ = roEng.Evaluate(ctx, runtime.ToolCall{Name: "write", Input: json.RawMessage(`{"path":"main.go"}`)}, runtime.ToolSpec{Name: "write"})
 	if v.Action != runtime.PermissionDeny {
-		t.Fatalf("expected readonly agsh policy to deny write, got %+v", v)
+		t.Fatalf("expected readonly policy to deny write, got %+v", v)
 	}
 
-	// IsReadOnlyToolCallWithEngine honors custom command.classify entries on the live agsh engine.
+	// IsReadOnlyToolCallWithEngine honors custom command.classify entries on the live engine.
 	customCls := agsh.DefaultClassifier().Set("myinspect", agsh.CategoryReadOnly)
-	customEng := agsh.NewEngine(agsh.PolicyConfig{Mode: agsh.ModeAsk, Classifier: customCls})
+	customEng := permission.NewEngine(permission.EngineConfig{Classifier: customCls})
 	if permission.IsReadOnlyToolCall("bash", json.RawMessage(`{"command":"myinspect --json"}`)) {
 		t.Fatalf("default engine should not treat unknown myinspect as read-only")
 	}
 	if !permission.IsReadOnlyToolCallWithEngine(customEng, "bash", json.RawMessage(`{"command":"myinspect --json"}`)) {
 		t.Fatalf("expected IsReadOnlyToolCallWithEngine to honor custom readonly classifier")
+	}
+}
+
+func TestSubAgentPresetLocksDownAskAndSandbox(t *testing.T) {
+	fc := permission.SubAgentPreset("/opt/docs")
+	if len(fc.Command.Ask) != 0 || len(fc.Command.AskCategories) != 0 || len(fc.Path.AskWrite) != 0 {
+		t.Fatalf("expected SubAgentPreset to upgrade all Ask rules to Deny: %+v", fc)
+	}
+	if !fc.Path.RestrictReads || fc.Sandbox.Network != "none" || !fc.Sandbox.DenyTempWrite {
+		t.Fatalf("expected SubAgentPreset sandbox lockdown: path=%+v sandbox=%+v", fc.Path, fc.Sandbox)
+	}
+	if len(fc.Path.AllowRead) != 1 || fc.Path.AllowRead[0] != "/opt/docs" {
+		t.Fatalf("unexpected AllowRead: %+v", fc.Path.AllowRead)
+	}
+}
+
+func TestEngineRemovePathRuleSymmetric(t *testing.T) {
+	ws := t.TempDir()
+	fc, _ := permission.Preset(permission.ModeStandard)
+	eng, err := fc.BuildEngine(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng.AddPathRule(
+		permission.PathRule{Name: "ask-cfg", Action: runtime.PermissionAsk, Op: agsh.FileWrite, Path: "config.yaml"},
+		permission.PathRule{Name: "deny-secret", Action: runtime.PermissionDeny, Op: agsh.FileReadAny, Path: "secret.txt"},
+	)
+	if dec := eng.EvalFile(agsh.FileRequest{Path: "config.yaml", Op: agsh.FileWrite, Cwd: ws}); dec.Action != runtime.PermissionAsk {
+		t.Fatalf("expected Ask before RemovePathRule, got %+v", dec)
+	}
+	if dec := eng.EvalFile(agsh.FileRequest{Path: "secret.txt", Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected Deny before RemovePathRule, got %+v", dec)
+	}
+
+	if !eng.RemovePathRule("ask-cfg") {
+		t.Fatal("expected RemovePathRule(ask-cfg) to return true")
+	}
+	if !eng.RemovePathRule("deny-secret") {
+		t.Fatal("expected RemovePathRule(deny-secret) to return true")
+	}
+	if eng.RemovePathRule("nonexistent") {
+		t.Fatal("expected RemovePathRule(nonexistent) to return false")
+	}
+
+	if dec := eng.EvalFile(agsh.FileRequest{Path: "config.yaml", Op: agsh.FileWrite, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected Allow after removing Ask path rule, got %+v", dec)
+	}
+	if dec := eng.EvalFile(agsh.FileRequest{Path: "secret.txt", Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected Allow after removing Deny path rule, got %+v", dec)
 	}
 }

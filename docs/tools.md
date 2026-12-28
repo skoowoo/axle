@@ -104,7 +104,7 @@ func (StageTools) Tools(ctx context.Context, step int, meta map[string]any) ([]r
 
 ```go
 // With axle.Open (recommended):
-h, err := axle.Open(ctx, axle.Config{Router: routerCfg},
+h, err := axle.Open(ctx, axle.Config{Model: axle.ModelConfig{Router: routerCfg}},
     mcpclient.WithServers([]mcpclient.ServerConfig{
         {
             Name:    "docs",

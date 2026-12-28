@@ -45,15 +45,15 @@ func main() {
 
 	ctx := context.Background()
 	h, err := axle.Open(ctx, axle.Config{
-		Router:           routerCfg,
-		DisableWorkspace: true,
-		Instructions:     "You are a concise travel assistant. Use get_weather before giving weather advice.",
-		Tools:            []axle.Tool{weatherTool},
-		Sink: axle.EventSinkFunc(func(ev axle.Event) {
+		Model:     axle.ModelConfig{Router: routerCfg},
+		Prompt:    axle.PromptConfig{Instructions: "You are a concise travel assistant. Use get_weather before giving weather advice."},
+		Tools:     axle.ToolsConfig{Static: []axle.Tool{weatherTool}},
+		Workspace: axle.WorkspaceConfig{Disable: true},
+		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
 			if ev.Type == axle.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
-		}),
+		})},
 	})
 	if err != nil {
 		log.Fatal(err)

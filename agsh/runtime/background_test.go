@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,7 +49,7 @@ func waitForProcessDead(t *testing.T, pid int, timeout time.Duration) {
 
 func TestBackgroundJobsStatelessOSProcessLifecycle(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
+	sh := newTestShell(t, false, ws, func(c *Config) {
 		// Short per-Run timeout proves background jobs outlive individual Run deadlines.
 		c.Timeout = 150 * time.Millisecond
 	})
@@ -122,7 +123,7 @@ func TestBackgroundJobsStatelessOSProcessLifecycle(t *testing.T) {
 
 func TestBackgroundKillConfinedToOwnedJobs(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeBypass, ws)
+	sh := newTestShell(t, false, ws)
 	defer sh.Close()
 
 	// Attempting to signal an unrelated host PID (our own test process) via builtin kill must fail.
@@ -134,7 +135,7 @@ func TestBackgroundKillConfinedToOwnedJobs(t *testing.T) {
 
 func TestBackgroundSameScriptDollarBangKillAndWait(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeBypass, ws)
+	sh := newTestShell(t, false, ws)
 	defer sh.Close()
 
 	// Within the same Run, $! (mvdan/sh virtual ID "g1") still works with kill & wait,
@@ -154,7 +155,7 @@ func TestBackgroundSameScriptDollarBangKillAndWait(t *testing.T) {
 
 func TestShellConcurrentRunResetAndClose(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeBypass, ws)
+	sh := newTestShell(t, false, ws)
 
 	// Start a background job, then Reset() concurrently with Runs and verify cleanup.
 	r1 := sh.Run(context.Background(), `sleep 30 &`)
@@ -204,7 +205,7 @@ func TestShellConcurrentRunResetAndClose(t *testing.T) {
 func TestBackgroundJobsNohupSandboxAndCloseCleanup(t *testing.T) {
 	ws := t.TempDir()
 	sb := sandbox.Auto()
-	sh := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
+	sh := newTestShell(t, false, ws, func(c *Config) {
 		c.Sandbox = SandboxConfig{
 			Backend: sb,
 			Network: sandbox.NetworkLocalhost,
@@ -247,19 +248,25 @@ func TestBackgroundJobsNohupSandboxAndCloseCleanup(t *testing.T) {
 	}
 }
 
-func TestBackgroundJobLateApprovalFailsClosed(t *testing.T) {
+func TestBackgroundJobLateHookFailsClosedViaForegroundContext(t *testing.T) {
 	ws := t.TempDir()
-	var approvals atomic.Int32
-	sh := newTestShell(t, policy.ModeAsk, ws, func(c *Config) {
-		c.Approver = ApproverFunc(func(context.Context, ApprovalRequest) (bool, error) {
-			approvals.Add(1)
-			return true, nil
-		})
+	var prompted atomic.Int32
+	sh := newTestShell(t, false, ws, func(c *Config) {
+		c.BeforeExec = func(ctx context.Context, ev ExecEvent) error {
+			if ev.Category == policy.CategoryReadOnly {
+				return nil
+			}
+			_, release, ok := ForegroundContext(ctx)
+			if !ok {
+				return errors.New("background command cannot prompt after foreground finished")
+			}
+			defer release()
+			prompted.Add(1)
+			return nil
+		}
 	})
 	defer sh.Close()
 
-	// Sleep briefly in background so the foreground Run finishes BEFORE the
-	// dynamic unapproved mutating command executes.
 	res := sh.Run(context.Background(), `(sleep 0.08; touch late-blocked.txt) > late.log 2>&1 &`)
 	if res.ExitCode != 0 {
 		t.Fatalf("launch bg subshell failed: %+v", res)
@@ -270,14 +277,14 @@ func TestBackgroundJobLateApprovalFailsClosed(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(ws, "late-blocked.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected late unapproved background command to fail closed, but late-blocked.txt was created")
 	}
-	if got := approvals.Load(); got != 0 {
-		t.Fatalf("expected 0 late approval prompts after foreground Run returned, got %d", got)
+	if got := prompted.Load(); got != 0 {
+		t.Fatalf("expected 0 late prompts after foreground Run returned, got %d", got)
 	}
 }
 
 func TestBackgroundVirtualJobIDExternalHint(t *testing.T) {
 	ws := t.TempDir()
-	sh := newTestShell(t, policy.ModeBypass, ws)
+	sh := newTestShell(t, false, ws)
 	defer sh.Close()
 
 	// 1. Before any background job is started, failing external commands with "g1" emit no hint.

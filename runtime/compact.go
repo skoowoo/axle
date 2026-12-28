@@ -40,11 +40,26 @@ func (e *Agent) buildCompactState(ctx context.Context, req compactRequest, prefi
 		Records:               prefix,
 		StepsSinceLastCompact: stepsSinceCompact(req.records),
 		Meta:                  req.meta,
+		Stream:                e.compactionStreamFunc(req.sessionID, req.step),
 	}, nil
 }
 
+// compactionStreamFunc builds a StreamFunc that routes compaction model calls
+// through the Agent's current Provider, ModelInterceptors, and RetryPolicy.
+func (e *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
+	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+		e.mu.RLock()
+		prov := e.provider
+		e.mu.RUnlock()
+		if prov == nil {
+			return nil, errors.New("axle: provider is not configured")
+		}
+		return e.openStreamWithRetry(ctx, sessionID, step, e.wrapModelStream(prov.Stream), req)
+	}
+}
+
 func (e *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record, *Usage, error) {
-	if (e.compactTrigger == nil && e.compactor == nil) || len(req.records) == 0 {
+	if e.compactTrigger == nil || e.compactor == nil || len(req.records) == 0 {
 		return req.records, nil, nil
 	}
 
@@ -72,11 +87,7 @@ func (e *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 		}
 	}
 
-	if e.compactTrigger == nil || e.compactor == nil {
-		return req.records, nil, nil
-	}
-
-	effectiveKeepFrom := selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	effectiveKeepFrom := e.selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
 	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		return req.records, nil, nil
@@ -96,7 +107,7 @@ func (e *Agent) forceCompact(ctx context.Context, req compactRequest, reason str
 	if e.compactor == nil || len(req.records) == 0 {
 		return req.records, nil, nil
 	}
-	effectiveKeepFrom := selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	effectiveKeepFrom := e.selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
 	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		// Nothing before tail; compact everything up to the current records.
@@ -179,28 +190,45 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if err != nil {
 		return "", err
 	}
+	if activeCheckpoint(records) != nil {
+		return "", ErrSessionSuspended
+	}
 	if e.compactor == nil {
 		return "", errors.New("axle: compactor is not configured")
 	}
-	keepFrom := selectCompactTail(records, "", e.ContextWindow())
+	resolvedModel := e.resolveModel(model)
+	keepFrom := e.selectCompactTail(records, "", e.ContextWindow())
 	prefix := recordsBefore(records, keepFrom)
 	if len(prefix) == 0 {
 		prefix = records
 		keepFrom = ""
 	}
-	out, err := e.compactor.Compact(ctx, CompactState{
-		SessionID:     sessionID,
-		Model:         model,
-		ContextWindow: e.ContextWindow(),
-		Records:       prefix,
-	})
+	cState, err := e.buildCompactState(ctx, compactRequest{
+		store:     store,
+		sessionID: sessionID,
+		model:     resolvedModel,
+		records:   records,
+	}, prefix)
 	if err != nil {
 		return "", err
 	}
+	e.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Status: "manual"})
+	out, err := e.compactor.Compact(ctx, cState)
+	if err != nil {
+		kind, retryable := ClassifyError(err)
+		e.emit(ctx, Event{Type: EventError, SessionID: sessionID, Error: "compact failed: " + err.Error(), ErrorKind: kind, Retryable: retryable})
+		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "failed"})
+		return "", err
+	}
+	if out.Usage != nil && out.Usage.Total() > 0 {
+		u := *out.Usage
+		e.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Usage: &u})
+	}
 	if strings.TrimSpace(out.Summary) == "" {
+		e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "skipped"})
 		return "", errors.New("axle: compactor returned empty summary")
 	}
-	_, err = appendRecord(ctx, store, sessionID, records, Record{
+	records, err = appendRecord(ctx, store, sessionID, records, Record{
 		ID:        uuid.NewString(),
 		Kind:      RecordCompact,
 		Summary:   out.Summary,
@@ -208,6 +236,22 @@ func (e *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 		CreatedAt: time.Now(),
 		Meta:      out.Meta,
 	})
+	var compactInfo *CompactInfo
+	endStatus := "compacted"
+	if err != nil {
+		endStatus = "failed"
+	} else {
+		afterTokens := 0
+		if afterMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
+			afterTokens = e.tokenEstimator.Estimate(SystemPrompt{}, afterMsgs, Usage{})
+		}
+		compactInfo = &CompactInfo{
+			BeforeTokens: cState.EstimatedTokens,
+			AfterTokens:  afterTokens,
+			KeepFrom:     keepFrom,
+		}
+	}
+	e.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: endStatus, Compact: compactInfo})
 	return out.Summary, err
 }
 
@@ -271,7 +315,7 @@ func selectPruneCutoff(eff []Record, keepFrom string) string {
 
 // selectCompactTail picks a RoleUser boundary for KeepFrom so recent turns stay verbatim
 // after compaction (~15% of contextWindow, aligned to clean user turn boundaries).
-func selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
+func (e *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
 	if explicitKeepFrom != "" {
 		return explicitKeepFrom
 	}
@@ -290,6 +334,10 @@ func selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int)
 	if budget <= 0 {
 		budget = 16_000
 	}
+	estimator := e.tokenEstimator
+	if estimator == nil {
+		estimator = TokenEstimatorFunc(DefaultTokenEstimator)
+	}
 	// Walk backwards over user turns while remaining within tail token budget.
 	chosen := userIndices[len(userIndices)-1]
 	tokens := 0
@@ -302,7 +350,7 @@ func selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int)
 		turnTokens := 0
 		for j := from; j < to; j++ {
 			if active[j].Kind == RecordMessage && active[j].Message != nil {
-				turnTokens += DefaultTokenEstimator(SystemPrompt{}, []Message{*active[j].Message}, Usage{})
+				turnTokens += estimator.Estimate(SystemPrompt{}, []Message{*active[j].Message}, Usage{})
 			}
 		}
 		if tokens+turnTokens > budget && ui < len(userIndices)-1 {

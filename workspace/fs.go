@@ -23,7 +23,6 @@ type FS interface {
 	Stat(path string) (fs.FileInfo, error)
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm fs.FileMode) error
-	Walk(root string, fn func(path string, isDir bool) error) error
 }
 
 type ExecRequest struct {
@@ -124,6 +123,14 @@ func realRoot(p string) string {
 }
 
 func (l *LocalFS) Resolve(p string) (string, error) {
+	return l.resolveForOp(p, agsh.FileRead)
+}
+
+func (l *LocalFS) resolveForWrite(p string) (string, error) {
+	return l.resolveForOp(p, agsh.FileWrite)
+}
+
+func (l *LocalFS) resolveForOp(p string, op agsh.FileOp) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return "", errors.New("empty path")
@@ -136,18 +143,26 @@ func (l *LocalFS) Resolve(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if op == agsh.FileWrite && inAnyRoot(real, l.readOnlyDirs) && !inAnyRoot(real, l.allowDirs) {
+		return "", fmt.Errorf("path %q is in a read-only directory", p)
+	}
 	if l.pathGuard != nil {
-		dec, explicit := l.pathGuard.Eval(agsh.FileRequest{Path: real, Op: agsh.FileRead, Cwd: l.cwd})
-		if dec.Action == agsh.Deny {
-			return "", errors.New(dec.Reason)
+		chk := l.pathGuard.Check(agsh.FileRequest{Path: real, Op: op, Cwd: l.cwd})
+		if !chk.Allowed {
+			return "", errors.New(chk.Reason)
 		}
-		if explicit && dec.Action == agsh.Allow {
+		if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) {
 			return real, nil
 		}
-		wdec, wExplicit := l.pathGuard.Eval(agsh.FileRequest{Path: real, Op: agsh.FileWrite, Cwd: l.cwd})
-		if wExplicit && wdec.Action == agsh.Allow {
-			return real, nil
+	}
+	if op == agsh.FileWrite {
+		if !inAnyRoot(real, l.allowDirs) {
+			if inAnyRoot(real, l.readOnlyDirs) {
+				return "", fmt.Errorf("path %q is in a read-only directory", p)
+			}
+			return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
 		}
+		return real, nil
 	}
 	if !l.isAllowed(real) {
 		return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
@@ -188,12 +203,15 @@ func (l *LocalFS) isAllowed(abs string) bool {
 }
 
 func (l *LocalFS) isWritable(abs string) bool {
+	if inAnyRoot(abs, l.readOnlyDirs) && !inAnyRoot(abs, l.allowDirs) {
+		return false
+	}
 	if l.pathGuard != nil {
-		dec, explicit := l.pathGuard.Eval(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: l.cwd})
-		if dec.Action == agsh.Deny {
+		res := l.pathGuard.Check(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: l.cwd})
+		if !res.Allowed {
 			return false
 		}
-		if explicit && dec.Action == agsh.Allow {
+		if res.Explicit || l.pathGuard.IsAllowedTempPath(abs) {
 			return true
 		}
 	}
@@ -236,25 +254,18 @@ func (l *LocalFS) ReadFile(p string) ([]byte, error) {
 }
 
 func (l *LocalFS) WriteFile(p string, data []byte, perm fs.FileMode) error {
-	abs, err := l.Resolve(p)
+	abs, err := l.resolveForWrite(p)
 	if err != nil {
 		return err
-	}
-	if !l.isWritable(abs) {
-		return fmt.Errorf("path %q is in a read-only directory", p)
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	if resolved, err := l.Resolve(p); err != nil {
+	resolved, err := l.resolveForWrite(p)
+	if err != nil {
 		return err
-	} else {
-		if !l.isWritable(resolved) {
-			return fmt.Errorf("path %q is in a read-only directory", p)
-		}
-		abs = resolved
 	}
-	return writeFileAtomic(abs, data, perm)
+	return writeFileAtomic(resolved, data, perm)
 }
 
 func writeFileAtomic(abs string, data []byte, perm fs.FileMode) error {
@@ -284,71 +295,6 @@ func writeFileAtomic(abs string, data []byte, perm fs.FileMode) error {
 		return os.Rename(tmpName, abs)
 	}
 	return nil
-}
-
-func (l *LocalFS) Walk(root string, fn func(path string, isDir bool) error) error {
-	if strings.TrimSpace(root) == "" {
-		root = l.cwd
-	}
-	abs, err := l.Resolve(root)
-	if err != nil {
-		return err
-	}
-	ig := &ignorer{}
-	l.loadParentIgnores(ig, abs)
-	return filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			real, rerr := filepath.EvalSymlinks(p)
-			if rerr != nil || !l.isAllowed(real) {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
-		if l.pathGuard != nil {
-			if dec, _ := l.pathGuard.Eval(agsh.FileRequest{Path: p, Op: agsh.FileRead, Cwd: l.cwd}); dec.Action == agsh.Deny {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == ".DS_Store" {
-				return filepath.SkipDir
-			}
-		}
-		ig.sync(p)
-		if p != abs && ig.ignored(p, d.IsDir()) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			ig.pushDir(p)
-		}
-		return fn(p, d.IsDir())
-	})
-}
-
-func (l *LocalFS) loadParentIgnores(ig *ignorer, walkRoot string) {
-	var dirs []string
-	for dir := filepath.Dir(walkRoot); l.isAllowed(dir); dir = filepath.Dir(dir) {
-		dirs = append(dirs, dir)
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		ig.pushDir(dirs[i])
-	}
 }
 
 // MemFS is an in-memory FS implementation for deterministic tests and dry-runs.
@@ -432,27 +378,6 @@ func (m *MemFS) Snapshot() map[string]string {
 		out[k] = string(v)
 	}
 	return out
-}
-
-func (m *MemFS) Walk(root string, fn func(path string, isDir bool) error) error {
-	prefix := "/"
-	if strings.TrimSpace(root) != "" {
-		prefix = filepath.Clean("/" + strings.TrimPrefix(root, "/"))
-	}
-	m.mu.RLock()
-	paths := make([]string, 0, len(m.files))
-	for k := range m.files {
-		if prefix == "/" || k == prefix || strings.HasPrefix(k, prefix+"/") {
-			paths = append(paths, k)
-		}
-	}
-	m.mu.RUnlock()
-	for _, p := range paths {
-		if err := fn(p, false); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 type memInfo struct {

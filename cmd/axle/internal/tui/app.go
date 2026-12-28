@@ -27,6 +27,7 @@ type Config struct {
 	Bridge          *Bridge
 	ContextRecorder *prompt.ContextRecorder
 	Cwd             string
+	NoWorkspace     bool
 	SessionID       string
 	Model           string
 	Reasoning       runtime.ReasoningEffort
@@ -106,7 +107,9 @@ func (a *App) Init() tea.Cmd {
 
 func (a *App) banner() string {
 	loc := ShortenHome(a.cfg.Cwd)
-	if loc == "" {
+	if a.cfg.NoWorkspace {
+		loc = "no workspace"
+	} else if loc == "" {
 		loc = "temp workspace"
 	}
 	return fmt.Sprintf("%s  %s  %s",
@@ -165,6 +168,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case sessionsLoadedMsg:
+		if msg.Err != nil {
+			return a, a.println(a.theme.Warning.Render("· failed to list sessions: " + msg.Err.Error()))
+		}
 		if msg.Open {
 			a.openSessionPicker(msg.Sessions)
 		}

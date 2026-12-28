@@ -12,8 +12,9 @@ func BenchmarkShellRunBuiltinEcho(b *testing.B) {
 	ws := b.TempDir()
 	pg := policy.NewPathGuard(policy.PathGuardConfig{Root: ws})
 	sh, err := New(Config{
-		Dir:    ws,
-		Policy: policy.NewEngine(policy.Config{Mode: policy.ModeReadOnly, PathGuard: pg}),
+		Dir:       ws,
+		PathGuard: pg,
+		ReadOnly:  true,
 	})
 	if err != nil {
 		b.Fatal(err)
@@ -41,7 +42,6 @@ func BenchmarkShellRunRegisteredGoBuiltin(b *testing.B) {
 	sh, err := New(Config{
 		Dir:      ws,
 		Builtins: reg,
-		Policy:   policy.NewEngine(policy.Config{Mode: policy.ModeBypass}),
 	})
 	if err != nil {
 		b.Fatal(err)

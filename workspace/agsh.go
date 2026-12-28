@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,148 +18,55 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// AgshConfig configures the agsh shell execution engine inside axle.
+// AgshConfig configures Axle's shell execution engine (agsh) and its unified
+// permission.Engine.
+//
+// All fields normalize cleanly onto a single permission.FileConfig before
+// compiling — no fields are ever silently discarded.
 type AgshConfig struct {
-	// FileConfig, when non-nil, compiles a declarative agsh JSON policy (command, path,
-	// env, sandbox, output, audit) as the single source of truth for execution boundaries.
-	FileConfig        *agsh.FileConfig
+	// FileConfig, when non-nil, provides the base declarative policy & shell config.
+	// When nil, starts from permission.Preset(Mode) (default: ModeStandard, or ModeReadOnly if ReadOnly is true).
+	FileConfig        *permission.FileConfig
+	Mode              permission.Mode // preset used when FileConfig is nil, or layered onto FileConfig when both are set
+	ReadOnly          bool            // convenience shorthand for ModeReadOnly
 	DefaultCwd        string
 	ExtraReadableDirs []string
 	ExtraWritableDirs []string
-	Mode              agsh.Mode       // defaults to ModeAsk when ModeSet is false and ReadOnly is false
-	ModeSet           bool            // true when Mode was explicitly configured
-	ReadOnly          bool            // convenience shorthand for ModeReadOnly
-	Rules             []agsh.Rule     // optional explicit command prefix rules
-	PathRules         []agsh.PathRule // optional explicit filesystem path rules (appended after default .git/hooks guard)
-	Approver          agsh.Approver
+	Rules             []permission.Rule     // optional explicit command permission rules (Allow/Ask/Deny)
+	PathRules         []permission.PathRule // optional explicit path permission rules (Allow/Ask/Deny)
+	Builtins          *agsh.BuiltinRegistry // optional pure-Go in-process commands exposed inside bash scripts
+	Approver          runtime.Approver      // Axle's unified Approver (called directly on PermissionAsk)
 	RestrictReads     bool
-	Sandbox           string // "auto" (default) | "strict" | "seatbelt" | "landlock" | "off"
-	Network           string // "" (auto: "none" when ReadOnly else "all") | "none" | "localhost" | "all"
+	Sandbox           string       // "auto" (default) | "strict" | "seatbelt" | "landlock" | "off"
+	SandboxBackend    agsh.Sandbox // optional custom OS sandbox backend (takes precedence over Sandbox)
+	Network           string       // "" (auto: "none" when ReadOnly else "all") | "none" | "localhost" | "all"
 	ScrubEnv          bool
 	PassEnv           []string
 	BaseEnv           []string
 	DefaultTimeout    time.Duration
 	OutputLimit       int
 	ArtifactDir       string
-	AuditLog          string
+	AuditLog          string         // optional JSONL audit file path (opened and closed by AgshExec)
+	Audit             agsh.AuditSink // optional programmatic AuditSink (composed with AuditLog when both are set)
 }
 
-// DefaultAgshFileConfig returns axle's default 8/10 autonomous workspace security baseline
-// (permission.ModeStandard) shared by Headless, TUI, and ACP when no .axle/agsh.json or
-// ~/.config/axle/agsh.json exists:
-//   - Allows workspace reads/writes, scripts (python/node/sh), network tools (curl/wget),
-//     custom binaries, and single-file rm under OS sandbox + PathGuard containment.
-//   - Keeps OS sandbox RestrictReads=false so standard toolchains (go, cargo, node, python,
-//     git) work frictionlessly while kernel-enforcing workspace write containment and
-//     sensitive-path read denies (~/.ssh, ~/.aws, ~/.config/axle, Keychains, etc.).
-//   - Hard-denies privilege escalation, system destruction, catastrophic recursive rm targets,
-//     writes outside workspace, .axle/agsh.json, .git/hooks, .git/config, and host credentials.
-//   - Marks destructive operations (rm -r/-rf, git reset --hard, git restore ., git clean -f,
-//     git push --force, etc.) and external publishing (git push, npm/docker/cargo publish) as Ask
-//     so interactive clients confirm them and Headless fails closed.
-func DefaultAgshFileConfig() agsh.FileConfig {
-	fc, _ := permission.FileConfig(permission.ModeStandard)
-	return fc
-}
-
-// SubAgentAgshFileConfig returns the autonomous, zero-approval agsh policy for
-// isolated sub-agents:
-//   - Upgrades all Ask rules and AskCategories (destructive commands, git push,
-//     package publishing) into hard Deny so sub-agents never prompt for approval.
-//   - Confines writes strictly to the sub-agent's ephemeral temporary workspace.
-//   - Confines reads (RestrictReads: true) to the temporary workspace plus any
-//     explicitly attached read-only host paths, while continuing to deny sensitive paths.
-//   - Disables outbound network access by default ("none"); callers may override
-//     Sandbox.Network when a sub-agent explicitly needs network access.
-func SubAgentAgshFileConfig(allowReadPaths ...string) agsh.FileConfig {
-	fc := DefaultAgshFileConfig()
-	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
-	fc.Command.AskCategories = nil
-	fc.Command.Deny = append(fc.Command.Deny, fc.Command.Ask...)
-	fc.Command.Ask = nil
-	fc.Path.RestrictReads = true
-	if len(allowReadPaths) > 0 {
-		fc.Path.AllowRead = append([]string(nil), allowReadPaths...)
-	}
-	fc.Path.DenyWrite = append(fc.Path.DenyWrite, fc.Path.AskWrite...)
-	fc.Path.AskWrite = nil
-	fc.Sandbox.Network = "none"
-	fc.Sandbox.DenyTempWrite = true
-	return fc
-}
-
-// DescribeAgshMode is a host/UI helper returning the user-facing restriction level
-// label for a compiled agsh mode and optional FileConfig: readonly, supervised,
-// standard, permissive, allowlist, or bypass.
-func DescribeAgshMode(mode agsh.Mode, fc *agsh.FileConfig) string {
-	switch mode {
-	case agsh.ModeReadOnly:
-		return string(permission.ModeReadOnly)
-	case agsh.ModeAsk:
-		return string(permission.ModeSupervised)
-	case agsh.ModeBypass:
-		if fc != nil {
-			if hasAgshAskGuardrails(*fc) {
-				return string(permission.ModeStandard)
-			}
-			if hasAgshGuardrails(*fc) {
-				return string(permission.ModePermissive)
-			}
-		}
-		return "bypass"
-	default:
-		return mode.String()
-	}
-}
-
-// DescribeAgshFileConfig is a host/UI helper returning the user-facing policy label
-// for a declarative FileConfig.
-func DescribeAgshFileConfig(fc agsh.FileConfig) string {
-	mode := agsh.ModeAsk
-	if raw := strings.TrimSpace(fc.Mode); raw != "" {
-		if parsed, ok := agsh.ParseMode(raw); ok {
-			mode = parsed
-		} else {
-			return raw
-		}
-	}
-	return DescribeAgshMode(mode, &fc)
-}
-
-func hasAgshAskGuardrails(fc agsh.FileConfig) bool {
-	return len(fc.Command.Ask) > 0 ||
-		len(fc.Command.AskCategories) > 0 ||
-		len(fc.Path.AskRead) > 0 ||
-		len(fc.Path.AskWrite) > 0
-}
-
-func hasAgshGuardrails(fc agsh.FileConfig) bool {
-	return fc.Command.DenyCatastrophicRM ||
-		len(fc.Command.Deny) > 0 ||
-		len(fc.Command.DenyCategories) > 0 ||
-		fc.Path.DenySensitivePaths ||
-		len(fc.Path.DenyWrite) > 0 ||
-		len(fc.Path.DenyRead) > 0 ||
-		hasAgshAskGuardrails(fc)
-}
-
-// AgshExec is axle's built-in env.Exec powered by the independent agsh
-// shell engine (mvdan.cc/sh/v3/interp + post-expansion runtime policy +
-// Approver + PathGuard + OS sandbox + ANSI sanitization & output budgeting).
+// AgshExec is axle's built-in workspace.Exec powered by the independent agsh
+// shell kernel + Axle's unified permission.Engine hooks.
 type AgshExec struct {
 	cfg              AgshConfig
 	cwd              string
-	mode             agsh.Mode
-	pol              agsh.PolicyEngine
-	pathGuard        *agsh.PathGuard
+	pol              *permission.Engine
 	osSandbox        agsh.Sandbox
 	baseNetMode      agsh.NetworkMode
 	netMode          atomic.Uint32
+	allowWrite       atomic.Bool
 	denyTempWrite    bool
 	denyCacheWrite   bool
 	envCfg           agsh.EnvConfig
-	approver         agsh.Approver
+	builtins         *agsh.BuiltinRegistry
+	approver         runtime.Approver
 	auditSink        agsh.AuditSink
+	ownedAudit       io.Closer
 	outCfg           agsh.OutputConfig
 	ownedArtifactDir string
 
@@ -167,8 +74,8 @@ type AgshExec struct {
 	shell   *agsh.Shell
 }
 
-// NewAgshExec validates cfg and pre-compiles policy, PathGuard, and OS sandbox
-// probes once so individual Run calls stay fast and concurrent-safe.
+// NewAgshExec validates cfg, compiles the single permission.Engine + PathGuard +
+// OS sandbox config once, and returns a concurrent-safe AgshExec.
 func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	cwd := strings.TrimSpace(cfg.DefaultCwd)
 	if cwd == "" {
@@ -184,131 +91,48 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	}
 	absCwd = filepath.Clean(absCwd)
 
+	// 1. Resolve base FileConfig cleanly from explicit FileConfig or Mode preset.
+	var fc permission.FileConfig
 	if cfg.FileConfig != nil {
-		return newAgshExecFromFileConfig(cfg, absCwd)
-	}
-
-	sbName := strings.TrimSpace(cfg.Sandbox)
-	if sbName == "" {
-		sbName = "auto"
-	}
-	sb, err := agsh.ResolveSandbox(sbName)
-	if err != nil {
-		return nil, fmt.Errorf("agsh exec: %w", err)
-	}
-
-	mode := agsh.ModeAsk
-	if cfg.ReadOnly {
-		mode = agsh.ModeReadOnly
-	} else if cfg.ModeSet {
-		mode = cfg.Mode
-	}
-
-	var netMode agsh.NetworkMode
-	if strings.TrimSpace(cfg.Network) != "" {
-		nm, ok := agsh.ParseNetworkMode(cfg.Network)
-		if !ok {
-			return nil, fmt.Errorf("agsh exec: invalid network mode %q", cfg.Network)
-		}
-		netMode = nm
-	} else if mode == agsh.ModeReadOnly {
-		netMode = agsh.NetworkNone
+		fc = *cfg.FileConfig
 	} else {
-		netMode = agsh.NetworkAll
-	}
-
-	// Defense-in-depth: block shell write redirections into .git/hooks and .git/config
-	// by default (external binaries remain governed by OS sandbox / command policy).
-	// Callers can append additional rules via AgshConfig.PathRules.
-	pathRules := []agsh.PathRule{
-		{
-			Name:   "deny:write:.git/hooks",
-			Action: agsh.Deny,
-			Op:     agsh.FileWrite,
-			Path:   ".git/hooks",
-			Reason: "writing to .git/hooks is denied",
-		},
-		{
-			Name:   "deny:write:.git/config",
-			Action: agsh.Deny,
-			Op:     agsh.FileWrite,
-			Path:   ".git/config",
-			Reason: "writing to .git/config is denied",
-		},
-	}
-	if len(cfg.PathRules) > 0 {
-		pathRules = append(pathRules, cfg.PathRules...)
-	}
-	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
-		Root:          absCwd,
-		RestrictReads: cfg.RestrictReads,
-		ReadableExtra: cfg.ExtraReadableDirs,
-		WritableExtra: cfg.ExtraWritableDirs,
-		Rules:         pathRules,
-	})
-
-	pol := agsh.NewEngine(agsh.PolicyConfig{
-		Mode:      mode,
-		Rules:     cfg.Rules,
-		PathGuard: pg,
-	})
-
-	var sink agsh.AuditSink
-	if strings.TrimSpace(cfg.AuditLog) != "" {
-		s, err := agsh.OpenAuditFile(cfg.AuditLog)
-		if err != nil {
-			return nil, fmt.Errorf("agsh exec: open audit log: %w", err)
+		mode := cfg.Mode
+		if cfg.ReadOnly {
+			mode = permission.ModeReadOnly
+		} else if mode == "" {
+			mode = permission.ModeStandard
 		}
-		sink = s
+		preset, ok := permission.Preset(mode)
+		if !ok {
+			return nil, fmt.Errorf("agsh exec: unknown permission mode %q", mode)
+		}
+		fc = preset
 	}
 
-	limit := cfg.OutputLimit
-	if limit <= 0 {
-		limit = defaultExecOutputLimit
+	// 2. Apply explicit programmatic AgshConfig overrides on top of fc.
+	if cfg.ReadOnly {
+		fc.Command.Default = string(runtime.PermissionDeny)
+		fc.Path.DefaultWrite = string(runtime.PermissionDeny)
+		fc.Command.AllowCategories = appendIfMissing(fc.Command.AllowCategories, "readonly")
 	}
-	artDir := strings.TrimSpace(cfg.ArtifactDir)
-	var ownedArtDir string
-	if artDir == "" && limit > 0 {
-		ownedArtDir = ephemeralArtifactDirPath()
-		artDir = ownedArtDir
-		pg.AllowRead(ownedArtDir)
+	if cfg.RestrictReads {
+		fc.Path.RestrictReads = true
 	}
-	outCfg := agsh.OutputConfig{
-		MaxBytes:    limit,
-		ArtifactDir: artDir,
-		Sanitize:    true,
+	if sb := strings.TrimSpace(cfg.Sandbox); sb != "" {
+		fc.Sandbox.Backend = sb
+	}
+	if net := strings.TrimSpace(cfg.Network); net != "" {
+		fc.Sandbox.Network = net
+	}
+	if cfg.ScrubEnv {
+		fc.Env.DenySensitive = true
+	}
+	if len(cfg.PassEnv) > 0 {
+		fc.Env.Allow = append(append([]string(nil), fc.Env.Allow...), cfg.PassEnv...)
 	}
 
-	if cfg.DefaultTimeout <= 0 {
-		cfg.DefaultTimeout = 2 * time.Minute
-	}
-
-	exec := &AgshExec{
-		cfg:         cfg,
-		cwd:         absCwd,
-		mode:        mode,
-		pol:         pol,
-		pathGuard:   pg,
-		osSandbox:   sb,
-		baseNetMode: netMode,
-		envCfg: agsh.EnvConfig{
-			DenySensitive: cfg.ScrubEnv,
-			Allow:         cfg.PassEnv,
-		},
-		approver:         cfg.Approver,
-		auditSink:        sink,
-		outCfg:           outCfg,
-		ownedArtifactDir: ownedArtDir,
-	}
-	if mode == agsh.ModeReadOnly && strings.TrimSpace(cfg.Network) == "" {
-		exec.baseNetMode = agsh.NetworkAll
-	}
-	exec.netMode.Store(uint32(netMode))
-	return exec, nil
-}
-
-func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error) {
-	rtCfg, eng, err := cfg.FileConfig.BuildConfig(absCwd, "")
+	// 3. Build single unified permission.Engine and shell runtime config.
+	eng, err := fc.BuildEngine(absCwd)
 	if err != nil {
 		return nil, fmt.Errorf("agsh exec: %w", err)
 	}
@@ -318,19 +142,40 @@ func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error)
 	if len(cfg.ExtraWritableDirs) > 0 {
 		eng.AllowWrite(cfg.ExtraWritableDirs...)
 	}
-	// Always protect workspace-local policy file against self-modification.
-	eng.AddPathRule(agsh.PathRule{
-		Name:   "deny:write:.axle/agsh.json",
-		Action: agsh.Deny,
-		Op:     agsh.FileWrite,
-		Path:   ".axle/agsh.json",
-		Reason: "modifying .axle/agsh.json is denied",
-	})
+	// Always protect workspace-local policy file and git hooks/config against self-modification.
+	eng.AddPathRule(
+		permission.PathRule{
+			Name:   "deny:write:.axle/agsh.json",
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileWrite,
+			Path:   ".axle/agsh.json",
+			Reason: "modifying .axle/agsh.json is denied",
+		},
+		permission.PathRule{
+			Name:   "deny:write:.git/hooks",
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileWrite,
+			Path:   ".git/hooks",
+			Reason: "writing to .git/hooks is denied",
+		},
+		permission.PathRule{
+			Name:   "deny:write:.git/config",
+			Action: runtime.PermissionDeny,
+			Op:     agsh.FileWrite,
+			Path:   ".git/config",
+			Reason: "writing to .git/config is denied",
+		},
+	)
 	if len(cfg.Rules) > 0 {
 		eng.AddRule(cfg.Rules...)
 	}
 	if len(cfg.PathRules) > 0 {
 		eng.AddPathRule(cfg.PathRules...)
+	}
+
+	rtCfg, err := fc.BuildShellConfig(absCwd, eng)
+	if err != nil {
+		return nil, fmt.Errorf("agsh exec: %w", err)
 	}
 
 	timeout := rtCfg.Timeout
@@ -363,41 +208,75 @@ func newAgshExecFromFileConfig(cfg AgshConfig, absCwd string) (*AgshExec, error)
 		outCfg.Sanitize = true
 	}
 
+	sb := rtCfg.Sandbox.Backend
+	if cfg.SandboxBackend != nil {
+		sb = cfg.SandboxBackend
+	}
+
+	var ownedAudit io.Closer
+	fileSink := rtCfg.Audit
+	if fileSink != nil {
+		ownedAudit = fileSink
+	} else if strings.TrimSpace(cfg.AuditLog) != "" {
+		s, err := agsh.OpenAuditFile(cfg.AuditLog)
+		if err != nil {
+			return nil, fmt.Errorf("agsh exec: open audit log: %w", err)
+		}
+		fileSink = s
+		ownedAudit = s
+	}
+	sink := composeAuditSinks(fileSink, cfg.Audit)
+
 	baseNet := rtCfg.Sandbox.Network
-	if eng.Mode() == agsh.ModeReadOnly && baseNet == agsh.NetworkNone {
+	if eng.IsReadOnly() && baseNet == agsh.NetworkNone {
 		baseNet = agsh.NetworkAll
 	}
 	exec := &AgshExec{
 		cfg:              cfg,
 		cwd:              rtCfg.Dir,
-		mode:             eng.Mode(),
 		pol:              eng,
-		pathGuard:        eng.PathGuard(),
-		osSandbox:        rtCfg.Sandbox.Backend,
+		osSandbox:        sb,
 		baseNetMode:      baseNet,
 		denyTempWrite:    rtCfg.Sandbox.DenyTempWrite,
 		denyCacheWrite:   rtCfg.Sandbox.DenyCacheWrite,
 		envCfg:           rtCfg.Env,
+		builtins:         cfg.Builtins,
 		approver:         cfg.Approver,
-		auditSink:        rtCfg.Audit,
+		auditSink:        sink,
+		ownedAudit:       ownedAudit,
 		outCfg:           outCfg,
 		ownedArtifactDir: ownedArtDir,
 	}
+	exec.allowWrite.Store(!eng.IsReadOnly())
 	exec.netMode.Store(uint32(rtCfg.Sandbox.Network))
+	// When both FileConfig and an explicit Mode are supplied, layer Mode onto the
+	// compiled Engine and sandbox posture while preserving custom FileConfig rules.
+	if cfg.FileConfig != nil && cfg.Mode != "" {
+		if err := exec.ApplyMode(cfg.Mode); err != nil {
+			_ = exec.Close()
+			return nil, fmt.Errorf("agsh exec: %w", err)
+		}
+	}
 	return exec, nil
 }
 
-// ApplyMode updates the live agsh engine and OS sandbox network posture to match
-// one of axle's four restriction levels while preserving custom rules and PathGuard.
+// ApplyMode updates the live permission.Engine, shell AllowWrite posture, and
+// OS sandbox network posture to match one of Axle's four presets while
+// preserving custom rules, session approvals, and PathGuard boundaries.
 func (a *AgshExec) ApplyMode(mode permission.Mode) error {
 	if a == nil {
 		return nil
 	}
-	if err := permission.ApplyModeToEngine(a.Engine(), mode); err != nil {
+	if err := a.pol.ApplyMode(mode); err != nil {
 		return err
 	}
+	allowWrite := mode != permission.ModeReadOnly
+	a.allowWrite.Store(allowWrite)
+	if pg := a.PathGuard(); pg != nil {
+		pg.SetTempWriteAllowed(allowWrite && !a.denyTempWrite)
+	}
 	nextNet := a.baseNetMode
-	if mode == permission.ModeReadOnly {
+	if !allowWrite {
 		nextNet = agsh.NetworkNone
 	}
 	a.netMode.Store(uint32(nextNet))
@@ -405,53 +284,30 @@ func (a *AgshExec) ApplyMode(mode permission.Mode) error {
 	sh := a.shell
 	a.shellMu.Unlock()
 	if sh != nil {
+		sh.SetAllowWrite(allowWrite)
 		sh.SetNetworkMode(nextNet)
 	}
 	return nil
 }
 
-// Engine returns the underlying mutable *agsh.DefaultEngine when present.
-func (a *AgshExec) Engine() *agsh.DefaultEngine {
-	if a == nil {
-		return nil
-	}
-	eng, _ := a.pol.(*agsh.DefaultEngine)
-	return eng
-}
-
-// Policy returns the underlying compiled agsh PolicyEngine.
-func (a *AgshExec) Policy() agsh.PolicyEngine {
+// Policy returns the underlying live *permission.Engine.
+func (a *AgshExec) Policy() *permission.Engine {
 	if a == nil {
 		return nil
 	}
 	return a.pol
 }
 
-// PolicyMode returns the baseline mode of the underlying agsh PolicyEngine.
-func (a *AgshExec) PolicyMode() agsh.Mode {
-	if a == nil {
-		return agsh.ModeAsk
-	}
-	return a.policyMode()
-}
-
-// PathGuard returns the compiled PathGuard governing filesystem boundaries.
+// PathGuard returns the shared agsh.PathGuard compiled for this executor.
 func (a *AgshExec) PathGuard() *agsh.PathGuard {
-	if a == nil {
+	if a == nil || a.pol == nil {
 		return nil
 	}
-	return a.pathGuard
+	return a.pol.PathGuard()
 }
 
-// SandboxCapabilities reports the resolved OS sandbox capabilities backing this executor.
-func (a *AgshExec) SandboxCapabilities() agsh.Capabilities {
-	if a == nil || a.osSandbox == nil {
-		return agsh.NoopSandbox{}.Capabilities()
-	}
-	return a.osSandbox.Capabilities()
-}
-
-// ArtifactDir returns the directory where oversized command outputs spill (empty if disabled).
+// ArtifactDir returns the active output artifact directory (including any ephemeral
+// temp directory created by AgshExec), or "" if output spilling is disabled.
 func (a *AgshExec) ArtifactDir() string {
 	if a == nil {
 		return ""
@@ -459,27 +315,22 @@ func (a *AgshExec) ArtifactDir() string {
 	return a.outCfg.ArtifactDir
 }
 
-// IsReadOnlyCommand reports whether command is pure read-only under the
-// current agsh policy, making it safe for concurrent execution.
-func (a *AgshExec) IsReadOnlyCommand(command string) bool {
-	if a == nil || strings.TrimSpace(command) == "" {
-		return false
-	}
-	return agsh.IsReadOnlyScript(a.pol, command, a.cwd)
-}
-
-// ToolDescription returns a compact, factual description of the backing agsh
-// shell runtime for direct use in BashTool.Spec().Description.
-func (a *AgshExec) ToolDescription() string {
+// EnvironmentInfo returns a factual snapshot of this executor's active runtime,
+// sandbox posture, and output budget.
+func (a *AgshExec) EnvironmentInfo() agsh.EnvironmentInfo {
 	if a == nil {
-		return ""
+		return agsh.EnvironmentInfo{}
+	}
+	sbCaps := (agsh.NoopSandbox{}).Capabilities()
+	if a.osSandbox != nil {
+		sbCaps = a.osSandbox.Capabilities()
 	}
 	info := agsh.EnvironmentInfo{
 		Shell:             "agsh",
 		Dialect:           "POSIX/Bash subset (mvdan.cc/sh/v3)",
 		Stateful:          false,
-		ReadOnly:          a.PolicyMode() == agsh.ModeReadOnly,
-		Sandbox:           a.SandboxCapabilities(),
+		ReadOnly:          !a.allowWrite.Load(),
+		Sandbox:           sbCaps,
 		Network:           agsh.NetworkMode(a.netMode.Load()).String(),
 		AllowTempWrite:    !a.denyTempWrite,
 		AllowCacheWrite:   !a.denyCacheWrite,
@@ -488,16 +339,32 @@ func (a *AgshExec) ToolDescription() string {
 		OutputMaxBytes:    a.outCfg.MaxBytes,
 		ArtifactSpill:     strings.TrimSpace(a.outCfg.ArtifactDir) != "",
 	}
-	if a.pathGuard != nil {
-		info.RestrictReads = a.pathGuard.RestrictReads()
-		info.SensitiveProtected = len(a.pathGuard.DeniedReadPaths()) > 0
+	if pg := a.PathGuard(); pg != nil {
+		info.RestrictReads = pg.RestrictReads()
+		info.SensitiveProtected = len(pg.DeniedReadPaths()) > 0
 	}
-	return info.FormatToolDescription()
+	if a.builtins != nil {
+		info.Builtins = a.builtins.Names()
+	}
+	return info
 }
 
-// Close stops the top-level agsh Shell manager (and all surviving background OS
-// process groups), removes any executor-owned ephemeral artifact spill directory,
-// and flushes the audit sink.
+// ToolDescription implements ExecToolDescriber.
+func (a *AgshExec) ToolDescription() string {
+	return a.EnvironmentInfo().FormatToolDescription()
+}
+
+// IsReadOnlyCommand implements ExecReadOnlyClassifier so BashTool can dispatch
+// pure read-only shell commands concurrently while keeping mutations sequential.
+func (a *AgshExec) IsReadOnlyCommand(command string) bool {
+	if a == nil || a.pol == nil {
+		return false
+	}
+	return agsh.IsReadOnlyScript(a.pol.Classifier(), command)
+}
+
+// Close releases background processes, owned artifact directories, and any
+// executor-owned audit file sink. Safe to call multiple times.
 func (a *AgshExec) Close() error {
 	if a == nil {
 		return nil
@@ -505,7 +372,8 @@ func (a *AgshExec) Close() error {
 	a.shellMu.Lock()
 	sh := a.shell
 	a.shell = nil
-	sink := a.auditSink
+	ownedAudit := a.ownedAudit
+	a.ownedAudit = nil
 	a.auditSink = nil
 	artDir := a.ownedArtifactDir
 	a.ownedArtifactDir = ""
@@ -519,18 +387,12 @@ func (a *AgshExec) Close() error {
 			firstErr = err
 		}
 	}
-	if sink != nil {
-		if err := sink.Close(); err != nil && firstErr == nil {
+	if ownedAudit != nil {
+		if err := ownedAudit.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
-}
-
-func ephemeralArtifactDirPath() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return filepath.Join(os.TempDir(), "axle-agsh-out-"+hex.EncodeToString(b[:]))
 }
 
 // Run executes req.Command via agsh and translates the structured result to ExecResult.
@@ -555,7 +417,7 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		dir = filepath.Clean(absDir)
 	}
 
-	useManaged := strings.TrimSpace(req.Cwd) == "" && len(req.Env) == 0
+	useManaged := (strings.TrimSpace(req.Cwd) == "" || dir == a.cwd) && len(req.Env) == 0
 
 	var (
 		sh  *agsh.Shell
@@ -619,6 +481,9 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		}
 		return out, context.DeadlineExceeded
 	}
+	if se, ok := runtime.AsSuspendError(res.Err); ok {
+		return out, se
+	}
 	if ctx.Err() != nil && res.Err != nil {
 		if out.ExitCode == 0 {
 			out.ExitCode = -1
@@ -651,12 +516,18 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 		sink = borrowedAuditSink{a.auditSink}
 	}
 
+	hooks := permission.NewShellHooks(a.pol, a.approver, sink)
+
 	return agsh.New(agsh.Config{
-		Dir:           dir,
-		Policy:        a.pol,
-		Approver:      a.approver,
-		BatchApproval: a.approver != nil,
-		Env:           envCfg,
+		Dir:        dir,
+		PathGuard:  a.PathGuard(),
+		Classifier: a.pol.Classifier(),
+		ReadOnly:   !a.allowWrite.Load(),
+		BeforeRun:  hooks.BeforeRun,
+		BeforeExec: hooks.BeforeExec,
+		BeforeFile: hooks.BeforeFile,
+		Env:        envCfg,
+		Builtins:   a.builtins,
 		Sandbox: agsh.SandboxConfig{
 			Backend:        a.osSandbox,
 			Network:        agsh.NetworkMode(a.netMode.Load()),
@@ -669,105 +540,28 @@ func (a *AgshExec) newShell(dir string, extraEnv []string, timeout time.Duration
 	})
 }
 
-// borrowedAuditSink delegates Log calls to the AgshExec-owned AuditSink while
-// keeping Close a no-op so ephemeral or persistent Shell.Close never closes
-// the shared sink prematurely or twice.
-type borrowedAuditSink struct {
-	agsh.AuditSink
+func composeAuditSinks(fileSink, custom agsh.AuditSink) agsh.AuditSink {
+	if fileSink == nil && custom == nil {
+		return nil
+	}
+	return agsh.MultiAuditSink(fileSink, custom)
 }
+
+type borrowedAuditSink struct{ agsh.AuditSink }
 
 func (borrowedAuditSink) Close() error { return nil }
 
-func (a *AgshExec) policyMode() agsh.Mode {
-	if m, ok := a.pol.(interface{ Mode() agsh.Mode }); ok {
-		return m.Mode()
-	}
-	return a.mode
+func ephemeralArtifactDirPath() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return filepath.Join(os.TempDir(), "axle-agsh-out-"+hex.EncodeToString(b[:]))
 }
 
-// BridgeAgshApprover is an assembly helper forwarding agsh post-expansion and batch
-// pre-flight approval requests to axle's runtime.Approver (honoring per-run
-// RunInput.Approver overrides and Resume-approved calls via ctx), attaching structured
-// policy metadata in ToolCall.Meta so downstream UIs never have to re-parse display strings.
-func BridgeAgshApprover(fallback runtime.Approver) agsh.Approver {
-	return agsh.ApproverFunc(func(ctx context.Context, req agsh.ApprovalRequest) (bool, error) {
-		if runtime.IsApprovedCall(ctx) {
-			return true, nil
-		}
-		app := fallback
-		if runAp, ok := runtime.RunApproverFromContext(ctx); ok {
-			app = runAp
-		}
-		if app == nil {
-			return false, nil
-		}
-		dangerous := req.Decision.Category == agsh.CategoryDestructive
-		meta := map[string]any{
-			"agsh_structured": true,
-			"dangerous":       dangerous,
-		}
-		var display string
-		switch req.Kind {
-		case "batch":
-			display = req.Script
-			if len(req.SubItems) > 0 {
-				meta["batch_items"] = req.SubItems
-			}
-			if !dangerous && len(req.Scopes) > 0 {
-				keys := make([]string, len(req.Scopes))
-				for i, s := range req.Scopes {
-					keys[i] = "bash:" + s
-				}
-				meta["scope_keys"] = keys
-				if len(req.Scopes) == 1 {
-					meta["scope_key"] = keys[0]
-					meta["scope_label"] = req.Scopes[0]
-				}
-			}
-		case "file":
-			display = fmt.Sprintf("> %s", req.Path)
-		default:
-			display = formatArgvForDisplay(req.Argv)
-			if !dangerous && req.Decision.Scope != "" {
-				key := "bash:" + req.Decision.Scope
-				meta["scope_key"] = key
-				meta["scope_label"] = req.Decision.Scope
-				meta["scope_keys"] = []string{key}
-			}
-		}
-		payload, _ := json.Marshal(struct {
-			Command string `json:"command"`
-		}{Command: display})
-		reason := req.Decision.Reason
-		if reason == "" {
-			reason = "shell operation requires approval"
-		}
-		ok, err := app.Approve(ctx, runtime.ToolCall{
-			Name:  "bash",
-			Input: payload,
-			Meta:  meta,
-		}, reason)
-		if err != nil {
-			if rej, isRej := runtime.AsUserRejectionError(err); isRej {
-				return false, &agsh.RejectionError{Reason: rej.Reason}
-			}
-			return false, err
-		}
-		return ok, nil
-	})
-}
-
-func formatArgvForDisplay(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	parts := make([]string, len(argv))
-	for i, a := range argv {
-		if a == "" || strings.ContainsAny(a, " \t\n\"'$`|&;<>()\\") {
-			parts[i] = fmt.Sprintf("%q", a)
-		} else {
-			parts[i] = a
+func appendIfMissing(list []string, item string) []string {
+	for _, x := range list {
+		if strings.EqualFold(x, item) {
+			return list
 		}
 	}
-	return strings.Join(parts, " ")
+	return append(append([]string(nil), list...), item)
 }

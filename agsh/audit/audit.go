@@ -4,6 +4,7 @@ package audit
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -68,6 +69,48 @@ func (f FuncSink) Log(e Event) {
 	}
 }
 func (FuncSink) Close() error { return nil }
+
+// MultiSink fans out audit events to multiple Sinks and closes all of them.
+func MultiSink(sinks ...Sink) Sink {
+	var list []Sink
+	for _, s := range sinks {
+		if s == nil {
+			continue
+		}
+		if _, ok := s.(NopSink); ok {
+			continue
+		}
+		list = append(list, s)
+	}
+	switch len(list) {
+	case 0:
+		return NopSink{}
+	case 1:
+		return list[0]
+	default:
+		return &multiSink{sinks: list}
+	}
+}
+
+type multiSink struct {
+	sinks []Sink
+}
+
+func (m *multiSink) Log(e Event) {
+	for _, s := range m.sinks {
+		s.Log(e)
+	}
+}
+
+func (m *multiSink) Close() error {
+	var errs []error
+	for _, s := range m.sinks {
+		if err := s.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // JSONLSink writes newline-delimited JSON events to an io.Writer or file.
 type JSONLSink struct {

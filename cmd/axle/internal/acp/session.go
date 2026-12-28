@@ -77,9 +77,15 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	}
 	cwd := strings.TrimSpace(p.Cwd)
 	if cwd == "" {
-		cwd, _ = os.Getwd()
+		if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
+			wd = cleanAbsPath(wd)
+			if !isBroadRootDir(wd) {
+				cwd = wd
+			}
+		}
+	} else {
+		cwd = cleanAbsPath(cwd)
 	}
-	cwd = cleanAbsPath(cwd)
 
 	cfg := SessionConfig{
 		SessionID:         sid,
@@ -138,6 +144,14 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
+	}
+	// Guarantee a single mode-switching path per session: use the host-registered
+	// Harness setter when provided, or fall back once at creation for bare Agents.
+	if modeSetter == nil && ag != nil {
+		modeSetter = func(m permission.Mode) error {
+			ag.SetPermissionPolicy(permission.NewModePolicy(m))
+			return nil
+		}
 	}
 
 	var records []runtime.Record
@@ -410,14 +424,10 @@ func (s *Server) handleSetConfigOption(ctx context.Context, msg rpcMessage) {
 
 	// Apply permission mode before committing state so a failed setter leaves cfg unchanged.
 	modeChanged := cfg.PermissionMode != "" && cfg.PermissionMode != prevMode
-	if modeChanged {
-		if setter != nil {
-			if err := setter(cfg.PermissionMode); err != nil {
-				s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
-				return
-			}
-		} else if ag != nil {
-			ag.SetPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode))
+	if modeChanged && setter != nil {
+		if err := setter(cfg.PermissionMode); err != nil {
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
+			return
 		}
 	}
 
@@ -474,7 +484,6 @@ func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rp
 		return SessionConfig{}, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"}
 	}
 	sess.mu.Lock()
-	ag := sess.ag
 	setter := sess.modeSetter
 	sess.mu.Unlock()
 
@@ -482,8 +491,6 @@ func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rp
 		if err := setter(mode); err != nil {
 			return SessionConfig{}, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
 		}
-	} else if ag != nil {
-		ag.SetPermissionPolicy(permission.NewModePolicy(mode))
 	}
 
 	sess.mu.Lock()
@@ -544,4 +551,17 @@ func cleanAbsPath(p string) string {
 		return filepath.Clean(abs)
 	}
 	return filepath.Clean(p)
+}
+
+func isBroadRootDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if clean == filepath.Clean(home) {
+			return true
+		}
+	}
+	return false
 }

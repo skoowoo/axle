@@ -1,102 +1,12 @@
-// Package policy provides fast, deterministic command and path security policies
-// for agsh, supporting both static AST pre-analysis and zero-allocation runtime
-// argv/file-open enforcement.
+// Package policy provides fast, deterministic shell fact classification,
+// AST script inspection, and binary filesystem boundary guards for agsh.
+//
+// Policy workflow actions (such as Allow/Ask/Deny or human approval prompts)
+// belong in the embedding host/agent, which plugs into agsh runtime hooks
+// (BeforeRun, BeforeExec, BeforeFile, BeforeDir).
 package policy
 
 import "strings"
-
-// Action is the policy verdict for a command or filesystem operation.
-type Action uint8
-
-const (
-	// Allow permits the operation immediately.
-	Allow Action = iota
-	// Ask requires explicit approval (via an Approver) before proceeding.
-	Ask
-	// Deny blocks the operation unconditionally.
-	Deny
-)
-
-func (a Action) String() string {
-	switch a {
-	case Allow:
-		return "allow"
-	case Ask:
-		return "ask"
-	case Deny:
-		return "deny"
-	default:
-		return "unknown"
-	}
-}
-
-// MarshalJSON encodes Action as a lowercase JSON string.
-func (a Action) MarshalJSON() ([]byte, error) {
-	return []byte(`"` + a.String() + `"`), nil
-}
-
-// UnmarshalJSON decodes a lowercase JSON string into Action.
-func (a *Action) UnmarshalJSON(data []byte) error {
-	s := strings.Trim(string(data), `"`)
-	switch s {
-	case "allow":
-		*a = Allow
-	case "ask":
-		*a = Ask
-	case "deny":
-		*a = Deny
-	default:
-		*a = Deny
-	}
-	return nil
-}
-
-// Mode controls the baseline execution posture.
-type Mode uint8
-
-const (
-	// ModeReadOnly allows only strictly read-only commands and read-only file opens;
-	// every mutation, write redirection, or unknown command is denied.
-	ModeReadOnly Mode = iota
-	// ModeAsk allows read-only commands and read-only file opens automatically,
-	// and requires approval (Ask) for mutating or unclassified operations.
-	ModeAsk
-	// ModeAllowlist denies everything unless explicitly matched by an Allow rule.
-	ModeAllowlist
-	// ModeBypass allows all operations unless matched by an explicit Deny rule.
-	ModeBypass
-)
-
-func (m Mode) String() string {
-	switch m {
-	case ModeReadOnly:
-		return "readonly"
-	case ModeAsk:
-		return "ask"
-	case ModeAllowlist:
-		return "allowlist"
-	case ModeBypass:
-		return "bypass"
-	default:
-		return "unknown"
-	}
-}
-
-// ParseMode parses a case-insensitive mode name.
-func ParseMode(s string) (Mode, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "readonly", "read-only", "ro":
-		return ModeReadOnly, true
-	case "ask", "safe", "default":
-		return ModeAsk, true
-	case "allowlist", "allow-list", "strict":
-		return ModeAllowlist, true
-	case "bypass", "yolo", "unrestricted":
-		return ModeBypass, true
-	default:
-		return ModeReadOnly, false
-	}
-}
 
 // CommandCategory classifies the semantic risk of a single resolved command argv.
 type CommandCategory uint8
@@ -127,6 +37,26 @@ func (c CommandCategory) String() string {
 	}
 }
 
+// ParseCommandCategory parses a case-insensitive command category name.
+func ParseCommandCategory(s string) (CommandCategory, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "readonly", "read-only":
+		return CategoryReadOnly, true
+	case "mutating":
+		return CategoryMutating, true
+	case "destructive":
+		return CategoryDestructive, true
+	case "network":
+		return CategoryNetwork, true
+	case "exec_wrapper", "exec-wrapper":
+		return CategoryExecWrapper, true
+	case "unknown":
+		return CategoryUnknown, true
+	default:
+		return CategoryUnknown, false
+	}
+}
+
 // MarshalJSON encodes CommandCategory as a lowercase JSON string.
 func (c CommandCategory) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + c.String() + `"`), nil
@@ -135,34 +65,16 @@ func (c CommandCategory) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes a lowercase JSON string into CommandCategory.
 func (c *CommandCategory) UnmarshalJSON(data []byte) error {
 	s := strings.Trim(string(data), `"`)
-	switch s {
-	case "readonly":
-		*c = CategoryReadOnly
-	case "mutating":
-		*c = CategoryMutating
-	case "destructive":
-		*c = CategoryDestructive
-	case "network":
-		*c = CategoryNetwork
-	case "exec_wrapper":
-		*c = CategoryExecWrapper
-	default:
+	if parsed, ok := ParseCommandCategory(s); ok {
+		*c = parsed
+	} else {
 		*c = CategoryUnknown
 	}
 	return nil
 }
 
-// Decision is the structured outcome of a policy evaluation.
-type Decision struct {
-	Action   Action          `json:"action"`
-	Category CommandCategory `json:"category,omitempty"`
-	Reason   string          `json:"reason,omitempty"`
-	Rule     string          `json:"rule,omitempty"`
-	Scope    string          `json:"scope,omitempty"`
-}
-
 // CommandRequest describes a resolved command invocation (post-expansion at runtime,
-// or extracted statically during Explain).
+// or extracted statically during Inspect).
 type CommandRequest struct {
 	Argv []string
 	Cwd  string
@@ -210,16 +122,9 @@ func (op FileOp) String() string {
 	}
 }
 
-// FileRequest describes a filesystem access from Open/ReadDir/Stat handlers or static explain.
+// FileRequest describes a filesystem access from Open/ReadDir/Stat handlers or static inspection.
 type FileRequest struct {
 	Path string // absolute path, or relative path resolved against Cwd / PathGuard root
 	Op   FileOp
 	Cwd  string
-}
-
-// Engine evaluates both command executions and shell-level file accesses.
-// Implementations must be safe for concurrent use.
-type Engine interface {
-	EvalCommand(req CommandRequest) Decision
-	EvalFile(req FileRequest) Decision
 }

@@ -68,8 +68,12 @@ type SummaryCompactor struct {
 }
 
 func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactState) (runtime.CompactOutput, error) {
-	if c.Provider == nil {
-		return runtime.CompactOutput{}, errors.New("compactor: provider is required")
+	streamFn := state.Stream
+	if c.Provider != nil {
+		streamFn = c.Provider.Stream
+	}
+	if streamFn == nil {
+		return runtime.CompactOutput{}, errors.New("compactor: provider or stream function is required")
 	}
 	model := c.Model
 	if model == "" {
@@ -152,7 +156,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 	if maxOut <= 0 {
 		maxOut = 2048
 	}
-	stream, err := c.Provider.Stream(ctx, runtime.ModelRequest{
+	stream, err := streamFn(ctx, runtime.ModelRequest{
 		SessionID: state.SessionID,
 		Model:     model,
 		System: runtime.SystemPrompt{

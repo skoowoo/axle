@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +16,28 @@ import (
 )
 
 const defaultKillGrace = 2 * time.Second
+
+// ExecEvent describes a post-expansion command about to execute.
+type ExecEvent struct {
+	Argv           []string
+	Cwd            string
+	Category       policy.CommandCategory
+	CategoryReason string
+}
+
+// FileEvent describes a shell-level filesystem access (redirection, source, stat, readdir).
+type FileEvent struct {
+	Path          string
+	Op            policy.FileOp
+	Cwd           string
+	ExplicitAllow bool // true when PathGuard matched an explicit allow rule
+}
+
+// DirEvent describes a cd/pushd directory change.
+type DirEvent struct {
+	Target string
+	Cwd    string
+}
 
 // EnvConfig controls shell environment inheritance, explicit variable overrides,
 // anti-hang defaults, and child-process variable allow/deny filtering.
@@ -56,9 +79,10 @@ type SandboxConfig struct {
 }
 
 // Config configures a Shell instance.
-// Zero values follow a permissive "mechanism, not forced policy" posture:
-// no forced timeout, no output truncation, no env overrides, full sandbox
-// network access, and no hardcoded sensitive-path denials unless opted in.
+// Zero values follow a pure "mechanism, not business policy" posture:
+// workspace boundary via PathGuard (anchored at Dir), no forced timeout,
+// no output truncation, no env overrides, and binary host hooks (nil = allow,
+// non-nil error = block).
 type Config struct {
 	// SessionID identifies this shell session in audit events.
 	SessionID string
@@ -68,15 +92,24 @@ type Config struct {
 	// (equivalent to /dev/null) is used so commands never block waiting for a TTY.
 	Stdin io.Reader
 
-	// Policy evaluates commands and shell-level file accesses (and carries PathGuard
-	// for workspace root and path allow/ask/deny rules).
-	// If nil, defaults to policy.ModeAsk with a PathGuard anchored at Dir.
-	Policy policy.Engine
-	// Approver handles policy.Ask verdicts at runtime. Defaults to DenyApprover.
-	Approver Approver
-	// BatchApproval enables pre-flight batch approval in ModeAsk for static scripts
-	// containing multiple Ask operations, preventing partial side effects on rejection.
-	BatchApproval bool
+	// PathGuard enforces hard workspace containment and sensitive-path boundaries
+	// (also synchronized with OS sandboxes). If nil, defaults to a PathGuard
+	// anchored at Dir.
+	PathGuard *policy.PathGuard
+	// Classifier categorizes commands for ExecEvent, audit logs, and IsReadOnlyScript.
+	// Defaults to policy.DefaultClassifier().
+	Classifier *policy.Classifier
+	// ReadOnly starts the shell with writes disabled (both shell redirections and
+	// OS sandbox AllowWrite=false). Toggleable live via Shell.SetAllowWrite.
+	ReadOnly bool
+
+	// Binary host hooks: return nil to allow, or any error to block execution
+	// (preserving the error verbatim on Result.Err).
+	BeforeRun  func(ctx context.Context, script, cwd string) (context.Context, error)
+	BeforeExec func(ctx context.Context, ev ExecEvent) error
+	BeforeFile func(ctx context.Context, ev FileEvent) error
+	BeforeDir  func(ctx context.Context, ev DirEvent) error
+
 	// Env controls environment inheritance, overrides, and child-process filtering.
 	Env EnvConfig
 	// Sandbox configures optional OS-level sandboxing.

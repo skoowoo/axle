@@ -7,75 +7,57 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/skoowoo/axle/agsh/policy"
 )
 
-// FileConfig is the declarative JSON policy schema used by the agsh CLI
-// and optionally by hosts that explicitly choose to parse or construct a
-// declarative policy in Go. agsh.New never reads config files automatically.
+// FileConfig is the declarative JSON runtime/sandbox configuration schema used
+// by the standalone agsh CLI. agsh.New never reads config files automatically.
 type FileConfig struct {
-	Mode     string            `json:"mode"`
-	Cwd      string            `json:"cwd"`
-	Timeout  string            `json:"timeout"`
-	Command  CommandFileConfig `json:"command"`
-	Path     PathFileConfig    `json:"path"`
-	Env      EnvFileConfig     `json:"env"`
-	Sandbox  SandboxFileConfig `json:"sandbox"`
-	Output   OutputFileConfig  `json:"output"`
-	AuditLog string            `json:"audit_log"`
-}
-
-type CommandFileConfig struct {
-	Allow              []string          `json:"allow"`
-	Deny               []string          `json:"deny"`
-	Ask                []string          `json:"ask"`
-	AllowCategories    []string          `json:"allow_categories"`
-	DenyCategories     []string          `json:"deny_categories"`
-	AskCategories      []string          `json:"ask_categories"`
-	Classify           map[string]string `json:"classify"`
-	DenyCatastrophicRM bool              `json:"deny_catastrophic_rm"`
+	Cwd      string            `json:"cwd,omitempty"`
+	Timeout  string            `json:"timeout,omitempty"`
+	ReadOnly bool              `json:"read_only,omitempty"`
+	Path     PathFileConfig    `json:"path,omitempty"`
+	Env      EnvFileConfig     `json:"env,omitempty"`
+	Sandbox  SandboxFileConfig `json:"sandbox,omitempty"`
+	Output   OutputFileConfig  `json:"output,omitempty"`
+	AuditLog string            `json:"audit_log,omitempty"`
 }
 
 type PathFileConfig struct {
-	Root               string   `json:"root"`
-	RestrictReads      bool     `json:"restrict_reads"`
-	AllowRead          []string `json:"allow_read"`
-	AllowWrite         []string `json:"allow_write"`
-	DenyRead           []string `json:"deny_read"`
-	DenyWrite          []string `json:"deny_write"`
-	AskRead            []string `json:"ask_read"`
-	AskWrite           []string `json:"ask_write"`
-	DenySensitivePaths bool     `json:"deny_sensitive_paths"`
+	Root               string   `json:"root,omitempty"`
+	RestrictReads      bool     `json:"restrict_reads,omitempty"`
+	AllowRead          []string `json:"allow_read,omitempty"`
+	AllowWrite         []string `json:"allow_write,omitempty"`
+	DenyRead           []string `json:"deny_read,omitempty"`
+	DenyWrite          []string `json:"deny_write,omitempty"`
+	DenySensitivePaths bool     `json:"deny_sensitive_paths,omitempty"`
 }
 
 type EnvFileConfig struct {
-	NonInteractive bool              `json:"non_interactive"`
-	DenySensitive  bool              `json:"deny_sensitive"`
-	Allow          []string          `json:"allow"`
-	Deny           []string          `json:"deny"`
-	Set            map[string]string `json:"set"`
+	NonInteractive bool              `json:"non_interactive,omitempty"`
+	DenySensitive  bool              `json:"deny_sensitive,omitempty"`
+	Allow          []string          `json:"allow,omitempty"`
+	Deny           []string          `json:"deny,omitempty"`
+	Set            map[string]string `json:"set,omitempty"`
 }
 
 type SandboxFileConfig struct {
-	Backend        string `json:"backend"`
-	Network        string `json:"network"`
-	DenyTempWrite  bool   `json:"deny_temp_write"`
-	DenyCacheWrite bool   `json:"deny_cache_write"`
+	Backend        string `json:"backend,omitempty"`
+	Network        string `json:"network,omitempty"`
+	DenyTempWrite  bool   `json:"deny_temp_write,omitempty"`
+	DenyCacheWrite bool   `json:"deny_cache_write,omitempty"`
 }
 
 type OutputFileConfig struct {
-	MaxBytes      int    `json:"max_bytes"`
-	MaxLines      int    `json:"max_lines"`
-	ArtifactDir   string `json:"artifact_dir"`
-	MaxSpillBytes int64  `json:"max_spill_bytes"`
-	Sanitize      bool   `json:"sanitize"`
-	DisableMarker bool   `json:"disable_marker"`
+	MaxBytes      int    `json:"max_bytes,omitempty"`
+	MaxLines      int    `json:"max_lines,omitempty"`
+	ArtifactDir   string `json:"artifact_dir,omitempty"`
+	MaxSpillBytes int64  `json:"max_spill_bytes,omitempty"`
+	Sanitize      bool   `json:"sanitize,omitempty"`
+	DisableMarker bool   `json:"disable_marker,omitempty"`
 }
 
-// ParseConfig strictly decodes JSON config bytes into a FileConfig (rejecting unknown fields).
+// ParseConfig strictly decodes JSON config bytes into a FileConfig.
 func ParseConfig(data []byte) (FileConfig, error) {
 	var cfg FileConfig
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -87,7 +69,6 @@ func ParseConfig(data []byte) (FileConfig, error) {
 }
 
 // LoadConfigFile explicitly reads and parses a JSON config file from path.
-// SDK callers are never required to use disk config files; agsh.New never calls this automatically.
 func LoadConfigFile(path string) (FileConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -100,249 +81,137 @@ func LoadConfigFile(path string) (FileConfig, error) {
 	return cfg, nil
 }
 
-var configFileMu sync.Mutex
-
-// MutateConfigFile loads path (or initializes a default config if missing), applies fn,
-// and atomically writes the formatted JSON back to path.
-func MutateConfigFile(path string, fn func(cfg *FileConfig)) error {
-	configFileMu.Lock()
-	defer configFileMu.Unlock()
-
-	var cfg FileConfig
-	raw, err := os.ReadFile(path)
-	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		cfg, err = ParseConfig(raw)
-		if err != nil {
-			return fmt.Errorf("parse agsh config %q: %w", path, err)
-		}
-	} else if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read agsh config %q: %w", path, err)
-	}
-
-	fn(&cfg)
-
-	out, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal agsh config: %w", err)
-	}
-	out = append(out, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".agsh-*.json.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
-// ResolveDir resolves the effective working directory, preferring cwdOverride
-// over fc.Cwd and falling back to os.Getwd().
+// ResolveDir resolves the effective working directory from cwdOverride,
+// FileConfig.Cwd, or os.Getwd().
 func (fc FileConfig) ResolveDir(cwdOverride string) (string, error) {
 	dir := strings.TrimSpace(cwdOverride)
 	if dir == "" {
 		dir = strings.TrimSpace(fc.Cwd)
 	}
 	if dir == "" {
-		return os.Getwd()
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve cwd: %w", err)
+		}
 	}
-	return filepath.Abs(dir)
+	dir = ExpandHome(dir)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("abs cwd %q: %w", dir, err)
+	}
+	return filepath.Clean(abs), nil
 }
 
-// BuildPolicy compiles the command and path sections of fc into a *DefaultEngine.
-// modeOverride, if non-empty, overrides fc.Mode.
-func (fc FileConfig) BuildPolicy(dir, modeOverride string) (*DefaultEngine, error) {
-	modeStr := fc.Mode
-	if modeOverride != "" {
-		modeStr = modeOverride
-	}
-	if modeStr == "" {
-		modeStr = "ask"
-	}
-	mode, ok := policy.ParseMode(modeStr)
-	if !ok {
-		return nil, fmt.Errorf("invalid mode %q (want readonly|safe|allowlist|bypass)", modeStr)
-	}
-
+// BuildPathGuard compiles PathFileConfig into a *PathGuard anchored at dir.
+func (fc FileConfig) BuildPathGuard(dir string, readOnly bool) *PathGuard {
 	root := strings.TrimSpace(fc.Path.Root)
-	switch root {
-	case "":
+	if root == "" {
 		root = dir
-	case "-":
-		root = ""
-	default:
+	} else {
+		root = ExpandHome(root)
 		if !filepath.IsAbs(root) && dir != "" {
 			root = filepath.Join(dir, root)
 		}
 	}
 
 	var pathRules []PathRule
-	addPathRules := func(action Action, op FileOp, list []string) {
+	add := func(deny bool, op FileOp, list []string) {
 		for _, p := range list {
-			pathRules = append(pathRules, PathRule{Action: action, Op: op, Path: p})
+			pathRules = append(pathRules, PathRule{Deny: deny, Op: op, Path: p})
 		}
 	}
 	if fc.Path.DenySensitivePaths {
-		addPathRules(Deny, FileAny, DefaultSensitivePaths())
+		add(true, FileAny, DefaultSensitivePaths())
 	}
-	addPathRules(Deny, FileReadAny, fc.Path.DenyRead)
-	addPathRules(Deny, FileWrite, fc.Path.DenyWrite)
-	addPathRules(Ask, FileReadAny, fc.Path.AskRead)
-	addPathRules(Ask, FileWrite, fc.Path.AskWrite)
-	addPathRules(Allow, FileReadAny, fc.Path.AllowRead)
-	addPathRules(Allow, FileWrite, fc.Path.AllowWrite)
+	add(true, FileReadAny, fc.Path.DenyRead)
+	add(true, FileWrite, fc.Path.DenyWrite)
+	add(false, FileReadAny, fc.Path.AllowRead)
+	add(false, FileWrite, fc.Path.AllowWrite)
 
-	var writableExtra []string
-	if root != "" && !fc.Sandbox.DenyTempWrite && mode != policy.ModeReadOnly {
-		writableExtra = append(writableExtra, "/tmp")
-		if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
-			writableExtra = append(writableExtra, tmp)
-		}
-	}
-
-	var pg *PathGuard
-	if root != "" || len(pathRules) > 0 || fc.Path.RestrictReads || len(writableExtra) > 0 {
-		pg = NewPathGuard(PathGuardConfig{
-			Root:          root,
-			RestrictReads: fc.Path.RestrictReads,
-			WritableExtra: writableExtra,
-			Rules:         pathRules,
-		})
-	}
-
-	var cls *Classifier
-	if len(fc.Command.Classify) > 0 {
-		cls = DefaultClassifier().Clone()
-		for cmd, catStr := range fc.Command.Classify {
-			cat, ok := parseFileCategory(catStr)
-			if !ok {
-				return nil, fmt.Errorf("invalid classify category %q for %q", catStr, cmd)
-			}
-			cls.Set(cmd, cat)
-		}
-	}
-
-	var rules []Rule
-	if fc.Command.DenyCatastrophicRM {
-		rules = append(rules, Rule{
-			Name:   "deny:catastrophic-rm",
-			Action: Deny,
-			Match: func(req CommandRequest) bool {
-				return policy.IsCatastrophicRM(req.Argv)
-			},
-			Reason: "catastrophic recursive rm target denied",
-		})
-	}
-	for _, p := range fc.Command.Deny {
-		rules = append(rules, Rule{Action: Deny, Prefix: p})
-	}
-	for _, p := range fc.Command.Ask {
-		rules = append(rules, Rule{Action: Ask, Prefix: p})
-	}
-	for _, p := range fc.Command.Allow {
-		rules = append(rules, Rule{Action: Allow, Prefix: p})
-	}
-	addCatRules := func(action Action, list []string) error {
-		for _, s := range list {
-			cat, ok := parseFileCategory(s)
-			if !ok {
-				return fmt.Errorf("invalid %s category %q", action.String(), s)
-			}
-			rules = append(rules, Rule{Action: action, Category: cat})
-		}
+	if root == "" && len(pathRules) == 0 && !fc.Path.RestrictReads {
 		return nil
 	}
-	if err := addCatRules(Deny, fc.Command.DenyCategories); err != nil {
-		return nil, err
-	}
-	if err := addCatRules(Ask, fc.Command.AskCategories); err != nil {
-		return nil, err
-	}
-	if err := addCatRules(Allow, fc.Command.AllowCategories); err != nil {
-		return nil, err
-	}
-
-	return NewEngine(PolicyConfig{
-		Mode:       mode,
-		Rules:      rules,
-		Classifier: cls,
-		PathGuard:  pg,
-	}), nil
+	return NewPathGuard(PathGuardConfig{
+		Root:           root,
+		RestrictReads:  fc.Path.RestrictReads,
+		AllowTempWrite: !readOnly && !fc.Sandbox.DenyTempWrite,
+		Rules:          pathRules,
+	})
 }
 
-// BuildConfig compiles fc into a ready-to-use runtime Config and *DefaultEngine.
-// Callers may attach Approver, Builtins, StreamStdout/Stderr, or mutate the returned
-// engine before calling agsh.New(cfg). If fc.AuditLog is set, the returned Config.Audit
-// is opened and closed when Shell.Close() is called.
-func (fc FileConfig) BuildConfig(cwdOverride, modeOverride string) (Config, *DefaultEngine, error) {
+// BuildConfig compiles FileConfig into a runtime Config ready for agsh.New.
+func (fc FileConfig) BuildConfig(cwdOverride string, readOnlyOverride bool) (Config, error) {
+	return fc.BuildConfigWithPathGuard(cwdOverride, readOnlyOverride, nil)
+}
+
+// BuildConfigWithPathGuard compiles FileConfig into a runtime Config using pg
+// when non-nil (avoiding redundant PathGuard compilation when the host already
+// built one via BuildPathGuard).
+func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverride bool, pg *PathGuard) (Config, error) {
 	dir, err := fc.ResolveDir(cwdOverride)
 	if err != nil {
-		return Config{}, nil, err
+		return Config{}, err
 	}
-	eng, err := fc.BuildPolicy(dir, modeOverride)
-	if err != nil {
-		return Config{}, nil, err
-	}
+	readOnly := fc.ReadOnly || readOnlyOverride
 
 	var timeout time.Duration
-	if ts := strings.TrimSpace(fc.Timeout); ts != "" {
-		timeout, err = time.ParseDuration(ts)
-		if err != nil {
-			return Config{}, nil, fmt.Errorf("invalid timeout %q: %w", ts, err)
+	if s := strings.TrimSpace(fc.Timeout); s != "" {
+		d, perr := time.ParseDuration(s)
+		if perr != nil {
+			return Config{}, fmt.Errorf("invalid timeout %q: %w", s, perr)
 		}
+		timeout = d
 	}
 
-	sbName := strings.TrimSpace(fc.Sandbox.Backend)
-	if sbName == "" {
-		sbName = "auto"
-	}
-	sb, err := ResolveSandbox(sbName)
-	if err != nil {
-		return Config{}, nil, err
+	var sb Sandbox
+	if name := strings.TrimSpace(fc.Sandbox.Backend); name != "" {
+		resolved, rerr := ResolveSandbox(name)
+		if rerr != nil {
+			return Config{}, rerr
+		}
+		sb = resolved
 	}
 
 	netMode := NetworkAll
-	if ns := strings.TrimSpace(fc.Sandbox.Network); ns != "" {
-		nm, ok := ParseNetworkMode(ns)
+	if s := strings.TrimSpace(fc.Sandbox.Network); s != "" {
+		nm, ok := ParseNetworkMode(s)
 		if !ok {
-			return Config{}, nil, fmt.Errorf("invalid sandbox.network %q (want all|localhost|none)", ns)
+			return Config{}, fmt.Errorf("invalid sandbox.network %q (want all, localhost, or none)", s)
 		}
 		netMode = nm
+	} else if readOnly {
+		netMode = NetworkNone
 	}
 
-	var sink AuditSink
-	if ap := strings.TrimSpace(fc.AuditLog); ap != "" {
-		s, err := OpenAuditFile(ap)
-		if err != nil {
-			return Config{}, nil, fmt.Errorf("open audit log %q: %w", ap, err)
+	var aud AuditSink
+	if p := strings.TrimSpace(fc.AuditLog); p != "" {
+		s, oerr := OpenAuditFile(ExpandHome(p))
+		if oerr != nil {
+			return Config{}, fmt.Errorf("open audit_log %q: %w", p, oerr)
 		}
-		sink = s
+		aud = s
 	}
 
-	cfg := Config{
-		Dir:    dir,
-		Policy: eng,
+	var artDir string
+	if p := strings.TrimSpace(fc.Output.ArtifactDir); p != "" {
+		artDir = ExpandHome(p)
+		if !filepath.IsAbs(artDir) {
+			artDir = filepath.Join(dir, artDir)
+		}
+	}
+
+	if pg == nil {
+		pg = fc.BuildPathGuard(dir, readOnly)
+	}
+	if artDir != "" && pg != nil {
+		pg.AllowRead(artDir)
+	}
+
+	return Config{
+		Dir:       dir,
+		PathGuard: pg,
+		ReadOnly:  readOnly,
 		Env: EnvConfig{
 			Set:            fc.Env.Set,
 			NonInteractive: fc.Env.NonInteractive,
@@ -356,33 +225,15 @@ func (fc FileConfig) BuildConfig(cwdOverride, modeOverride string) (Config, *Def
 			DenyTempWrite:  fc.Sandbox.DenyTempWrite,
 			DenyCacheWrite: fc.Sandbox.DenyCacheWrite,
 		},
-		Audit:   sink,
-		Timeout: timeout,
+		Audit: aud,
 		Output: OutputConfig{
 			MaxBytes:      fc.Output.MaxBytes,
 			MaxLines:      fc.Output.MaxLines,
-			ArtifactDir:   fc.Output.ArtifactDir,
+			ArtifactDir:   artDir,
 			MaxSpillBytes: fc.Output.MaxSpillBytes,
 			Sanitize:      fc.Output.Sanitize,
 			DisableMarker: fc.Output.DisableMarker,
 		},
-	}
-	return cfg, eng, nil
-}
-
-func parseFileCategory(s string) (CommandCategory, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "readonly", "read-only":
-		return CategoryReadOnly, true
-	case "mutating":
-		return CategoryMutating, true
-	case "destructive":
-		return CategoryDestructive, true
-	case "network":
-		return CategoryNetwork, true
-	case "exec_wrapper", "exec-wrapper":
-		return CategoryExecWrapper, true
-	default:
-		return CategoryUnknown, false
-	}
+		Timeout: timeout,
+	}, nil
 }

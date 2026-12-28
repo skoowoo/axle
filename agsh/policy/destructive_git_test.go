@@ -94,50 +94,44 @@ func TestDestructiveGitClassificationAndScope(t *testing.T) {
 	}
 }
 
-func TestExplainRedirectDecisionJSONAndFormat(t *testing.T) {
-	eng := NewEngine(Config{Mode: ModeAsk})
-
-	readExp := Explain(eng, "cat < input.txt", "/repo")
-	b, err := json.Marshal(readExp)
+func TestInspectRedirectsAndPathGuard(t *testing.T) {
+	readIns := Inspect(DefaultClassifier(), "cat < input.txt")
+	b, err := json.Marshal(readIns)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(b), `"decision":{"action":""}`) {
-		t.Fatalf("read redirect should omit empty decision in JSON: %s", b)
+	if !strings.Contains(string(b), `"input.txt"`) {
+		t.Fatalf("expected input.txt redirect in JSON: %s", b)
 	}
 
-	writeExp := Explain(eng, "echo hi > out.txt", "/repo")
-	if len(writeExp.Redirects) != 1 || writeExp.Redirects[0].Decision == nil || writeExp.Redirects[0].Decision.Action != Ask {
-		t.Fatalf("expected write redirect Ask decision, got %+v", writeExp.Redirects)
+	writeIns := Inspect(DefaultClassifier(), "echo hi > out.txt")
+	if len(writeIns.Redirects) != 1 || !writeIns.Redirects[0].Write || writeIns.Redirects[0].Target != "out.txt" {
+		t.Fatalf("expected write redirect out.txt, got %+v", writeIns.Redirects)
 	}
-	formatted := FormatExplanation(writeExp)
-	if !strings.Contains(formatted, "redir[0]: ask") {
-		t.Fatalf("FormatExplanation should include redirect decision:\n%s", formatted)
+	formatted := FormatInspection(writeIns)
+	if !strings.Contains(formatted, "redir[0]: > out.txt (write)") {
+		t.Fatalf("FormatInspection missing write redirect:\n%s", formatted)
 	}
 
-	// Relative redirect targets must resolve against cwd under PathGuard.
+	// Relative paths must resolve against cwd under PathGuard.
 	pg := NewPathGuard(PathGuardConfig{
 		Root: "/repo",
 		Rules: []PathRule{
-			{Action: Deny, Op: FileWrite, Path: ".git/config"},
-			{Action: Allow, Op: FileWrite, Path: "."},
+			{Deny: true, Op: FileWrite, Path: ".git/config"},
+			{Deny: false, Op: FileWrite, Path: "."},
 		},
 	})
-	pgEng := NewEngine(Config{Mode: ModeBypass, PathGuard: pg})
-	if exp := Explain(pgEng, "echo hi > out.txt", "/repo"); exp.Overall != Allow {
-		t.Fatalf("expected relative in-workspace write allowed, got %+v", exp)
+	if chk := pg.Check(FileRequest{Path: "out.txt", Op: FileWrite, Cwd: "/repo"}); !chk.Allowed {
+		t.Fatalf("expected relative in-workspace write allowed, got %+v", chk)
 	}
-	if exp := Explain(pgEng, "echo hi > out.txt", "."); exp.Overall != Allow {
-		t.Fatalf("expected relative cwd '.' in-workspace write allowed, got %+v", exp)
+	if chk := pg.Check(FileRequest{Path: "out.txt", Op: FileWrite, Cwd: "sub"}); !chk.Allowed {
+		t.Fatalf("expected relative cwd 'sub' in-workspace write allowed, got %+v", chk)
 	}
-	if exp := Explain(pgEng, "echo hi > out.txt", "sub"); exp.Overall != Allow {
-		t.Fatalf("expected relative cwd 'sub' in-workspace write allowed, got %+v", exp)
+	if chk := pg.Check(FileRequest{Path: ".git/config", Op: FileWrite, Cwd: "/repo"}); chk.Allowed || !strings.Contains(chk.Rule, ".git/config") {
+		t.Fatalf("expected relative .git/config write denied by rule, got %+v", chk)
 	}
-	if exp := Explain(pgEng, "echo bad > .git/config", "/repo"); exp.Overall != Deny || len(exp.Redirects) == 0 || exp.Redirects[0].Decision == nil || !strings.Contains(exp.Redirects[0].Decision.Rule, ".git/config") {
-		t.Fatalf("expected relative .git/config write denied by rule, got %+v", exp)
-	}
-	if exp := Explain(pgEng, "echo bad > /etc/hosts", "/repo"); exp.Overall != Deny {
-		t.Fatalf("expected outside workspace write denied, got %+v", exp)
+	if chk := pg.Check(FileRequest{Path: "/etc/hosts", Op: FileWrite, Cwd: "/repo"}); chk.Allowed {
+		t.Fatalf("expected outside workspace write denied, got %+v", chk)
 	}
 }
 

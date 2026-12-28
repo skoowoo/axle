@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
@@ -36,7 +35,7 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 		Shell:             "agsh",
 		Dialect:           "POSIX/Bash subset (mvdan.cc/sh/v3)",
 		Stateful:          false,
-		ReadOnly:          s.policyMode() == policy.ModeReadOnly,
+		ReadOnly:          !s.allowWrite.Load(),
 		Network:           sandbox.NetworkMode(s.networkMode.Load()).String(),
 		AllowTempWrite:    !s.denyTempWrite,
 		AllowCacheWrite:   !s.denyCacheWrite,
@@ -50,9 +49,9 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 	} else {
 		info.Sandbox = sandbox.Noop{}.Capabilities()
 	}
-	if pg := s.currentPathGuard(); pg != nil {
-		info.RestrictReads = pg.RestrictReads()
-		info.SensitiveProtected = len(pg.DeniedReadPaths()) > 0
+	if s.pathGuard != nil {
+		info.RestrictReads = s.pathGuard.RestrictReads()
+		info.SensitiveProtected = len(s.pathGuard.DeniedReadPaths()) > 0
 	}
 	if s.builtins != nil {
 		info.Builtins = s.builtins.Names()

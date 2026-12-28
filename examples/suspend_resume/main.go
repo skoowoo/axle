@@ -75,13 +75,11 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hA, err := axle.Open(ctx, axle.Config{
-		Provider:         procAProv,
-		Model:            "demo/model",
-		DisableWorkspace: true,
-		SessionDir:       sessionDir,
-		Tools:            []axle.Tool{publishTool},
-		PermissionMode:   axle.ModeSupervised,    // non-read-only tool triggers Ask
-		Approver:         axle.SuspendApprover(), // suspend instead of blocking a goroutine
+		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
+		Tools:     axle.ToolsConfig{Static: []axle.Tool{publishTool}},
+		Workspace: axle.WorkspaceConfig{Disable: true},
+		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: axle.SuspendApprover()},
+		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -113,13 +111,11 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hB, err := axle.Open(ctx, axle.Config{
-		Provider:         procBProv,
-		Model:            "demo/model",
-		DisableWorkspace: true,
-		SessionDir:       sessionDir,
-		Tools:            []axle.Tool{publishTool},
-		PermissionMode:   axle.ModeSupervised,
-		Approver:         axle.SuspendApprover(),
+		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
+		Tools:     axle.ToolsConfig{Static: []axle.Tool{publishTool}},
+		Workspace: axle.WorkspaceConfig{Disable: true},
+		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: axle.SuspendApprover()},
+		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -164,12 +160,11 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hA, err := axle.Open(ctx, axle.Config{
-		Provider:         procAProv,
-		Model:            "demo/model",
-		DisableWorkspace: true,
-		SessionDir:       sessionDir,
-		Tools:            []axle.Tool{deployTool},
-		PermissionMode:   axle.ModePermissive, // tool itself decides to suspend, no approval needed
+		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
+		Tools:     axle.ToolsConfig{Static: []axle.Tool{deployTool}},
+		Workspace: axle.WorkspaceConfig{Disable: true},
+		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
+		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -202,12 +197,11 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hB, err := axle.Open(ctx, axle.Config{
-		Provider:         procBProv,
-		Model:            "demo/model",
-		DisableWorkspace: true,
-		SessionDir:       sessionDir,
-		Tools:            []axle.Tool{deployTool},
-		PermissionMode:   axle.ModePermissive,
+		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
+		Tools:     axle.ToolsConfig{Static: []axle.Tool{deployTool}},
+		Workspace: axle.WorkspaceConfig{Disable: true},
+		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
+		Session:   axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err

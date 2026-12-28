@@ -2,17 +2,19 @@
 
 Axle's permission model is built on **two orthogonal dimensions**:
 
-1. **Restriction Level (`PermissionMode` / `agsh.FileConfig` / `PermissionPolicy`)** defines the autonomous fence (`Allow`), soft fence (`Ask`), and hard red lines (`Deny`).
+1. **Permission Policy (`permission.Engine` / `permission.FileConfig` / `PermissionMode` / `PermissionPolicy`)** defines the autonomous fence (`Allow`), soft fence (`Ask`), and hard red lines (`Deny`) using one vocabulary (`runtime.PermissionAction`).
 2. **Approval Behavior (`runtime.Approver`)** decides what happens when an action hits a soft fence (`Ask`): if `Approver` is set, prompt or suspend for human confirmation; if `Approver` is `nil`, fail closed (`Deny`). Hard red lines and OS kernel sandbox blocks always fail closed and can never be bypassed by approval.
 
 ```text
 PermissionPolicy > Workspace.Shell > PermissionMode (default: standard)
 ```
 
-- **Command policy (Shell AST + post-expansion `argv`)**: Governed by `agsh` command rules (`Mode`, `Allow`/`Ask`/`Deny`, `DenyCatastrophicRM`).
+- **Mechanism vs. Policy separation**:
+  - **`agsh/`** is the pure shell execution, OS sandbox, binary `PathGuard`, and objective fact layer (`Classifier`, `Inspect`, `NormalizeCommandArgv`, binary hooks `BeforeRun`/`BeforeExec`/`BeforeFile`/`BeforeDir`) — it has zero concept of modes, `Allow`/`Ask`/`Deny`, or human approvals.
+  - **`permission/`** is the single unified rule engine (`*permission.Engine`, `permission.FileConfig`) and approval bridge (`permission.NewShellHooks`) driving all tools (`read`/`edit`/`write`/`bash`/MCP/custom) through `runtime.PermissionAction` and `runtime.Approver`.
 - **Path boundaries**: Enforced by the OS kernel sandbox (Seatbelt / Landlock) for child processes and by `agsh.PathGuard` for host-process I/O (`LocalFS` `read`/`edit`/`write`, shell redirections, `cd`) — no best-effort user-space `argv` path guessing.
-- **Custom Go & MCP tools**: Governed by `PermissionMode` or `PermissionPolicyFunc`.
-- **Approval UX**: Governed solely by `Approver` (blocking prompt, cross-process suspend, or unattended fail-closed when `nil`).
+- **Custom Go & MCP tools**: Governed by `permission.Engine` (`PermissionMode` preset) or layered `Safety.Policies` (`PermissionPolicyFunc`).
+- **Approval UX**: Governed solely by `runtime.Approver` (blocking prompt, cross-process suspend, or unattended fail-closed when `nil`).
 
 ---
 
@@ -25,7 +27,7 @@ PermissionPolicy > Workspace.Shell > PermissionMode (default: standard)
 | Terminal prompt / IM approval card | `Config.Approver` (`ApproverFunc` / `SuspendApprover()`) |
 | Unattended fail-closed execution | Omit `Approver` (or wrap with `permission.DenyOnAsk(pol)`) |
 | Custom rules for Go or MCP tools | `Config.PermissionPolicy` (`PermissionPolicyFunc`) |
-| Fine-grained paths, shell rules, strict read isolation, or no-network sandbox | `Config.Workspace.Shell` (`agsh.FileConfig`, optionally starting from `permission.FileConfig(mode)`) |
+| Fine-grained paths, shell rules, strict read isolation, or no-network sandbox | `Config.Workspace.Shell` (`permission.FileConfig`, optionally starting from `permission.Preset(mode)`) |
 
 ---
 
@@ -46,7 +48,7 @@ Switch levels live at runtime (e.g., from an IDE or ACP client):
 err := h.SetPermissionMode(permission.ModeReadOnly)
 ```
 
-This atomically updates the agent's policy, prompt mode hint, backing `agsh` engine rules, and OS sandbox network posture while preserving custom rules, session approvals, and PathGuard boundaries.
+This atomically updates the agent's policy, prompt mode hint, live `*permission.Engine` defaults/preset rules, and OS sandbox posture (`AllowWrite`, `Network`) while preserving custom rules, session approvals, and PathGuard boundaries.
 
 ---
 
@@ -80,43 +82,48 @@ Pair `runtime.SuspendApprover()` with a persistent `SessionDir` (or `SessionStor
 
 ### Custom Tool & MCP Rules (`PermissionPolicy`)
 
-Wrap a base policy with `runtime.PermissionPolicyFunc` to gate custom Go or MCP tools by name, arguments, or metadata (such as `destructiveHint`):
+Layer custom Go or MCP tool rules ahead of Axle's `Mode`/`agsh` baseline via `Safety.Policies` — return `axle.PermissionPass` (`""`) for calls you do not govern so `agsh` guardrails stay intact and survive `h.SetPermissionMode(...)`:
 
 ```go
-base := permission.NewModePolicy(permission.ModeSupervised)
-
-PermissionPolicy: runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-	if strings.HasPrefix(call.Name, "github__list_") {
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	}
-	if dest, _ := spec.Meta["destructiveHint"].(bool); dest {
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive MCP call denied"}, nil
-	}
-	return base.Evaluate(ctx, call, spec)
-}),
+Safety: axle.SafetyConfig{
+	Mode: axle.ModeStandard,
+	Policies: []axle.PermissionPolicy{
+		axle.PermissionPolicyFunc(func(ctx context.Context, call axle.ToolCall, spec axle.ToolSpec) (axle.PermissionDecision, error) {
+			if strings.HasPrefix(call.Name, "github__list_") {
+				return axle.PermissionDecision{Action: axle.PermissionAllow}, nil
+			}
+			if dest, _ := spec.Meta["destructiveHint"].(bool); dest {
+				return axle.PermissionDecision{Action: axle.PermissionDeny, Reason: "destructive MCP call denied"}, nil
+			}
+			return axle.PermissionDecision{Action: axle.PermissionPass}, nil
+		}),
+	},
+}
 ```
 
-> To keep `agsh` workspace file boundaries alongside custom tool rules, compile your `agsh.FileConfig` first and use `permission.NewAgshPolicy(eng, cwd)` as `base`.
+> Use `Safety.Policy` (singular) only when you want to completely replace the built-in `Mode`/`agsh` policy.
 
 ### Fine-Grained Path, Shell & OS Sandbox Controls (`Workspace.Shell`)
 
-Start from any built-in level via `permission.FileConfig(mode)` (or `workspace.DefaultAgshFileConfig()`), customize any field (for example enabling strict OS kernel read isolation `RestrictReads: true`, disabling network `Network: "none"`, or turning off sandboxing in a container `Backend: "off"`), and pass it via `Workspace.Shell`:
+Start from any built-in preset via `permission.Preset(mode)`, customize any field (for example enabling strict OS kernel read isolation `RestrictReads: true`, disabling network `Network: "none"`, or turning off sandboxing in a container `Backend: "off"`), and pass it via `Workspace.Shell`:
 
 ```go
-fc, _ := permission.FileConfig(permission.ModeStandard)
+fc, _ := permission.Preset(permission.ModeStandard)
 fc.Sandbox.Network = "none"                            // "none" | "localhost" | "all"
 fc.Path.RestrictReads = true                           // opt into OS kernel strict read isolation
 fc.Path.DenyRead = append(fc.Path.DenyRead, "secrets/")
 fc.Command.Allow = append(fc.Command.Allow, "git push")
 
 h, err := axle.Open(ctx, axle.Config{
-	Router: routerCfg,
-	Cwd:    "/path/to/repo",
-	Workspace: &axle.WorkspaceConfig{
+	Model: axle.ModelConfig{Router: routerCfg},
+	Workspace: axle.WorkspaceConfig{
+		Cwd:   "/path/to/repo",
 		Shell: &workspace.AgshConfig{FileConfig: &fc},
 	},
 })
 ```
+
+Inspect or hot-update the live unified engine at runtime via `h.PolicyEngine()` (e.g. `AllowCommand`, `AllowWrite`, `AddRule`).
 
 ---
 
@@ -125,19 +132,42 @@ h, err := axle.Open(ctx, axle.Config{
 Sub-agents (`axle.NewSubAgentTool`) are structurally locked down for autonomous, low-harm work:
 - **Zero approval**: All `Ask` decisions become `Deny` (`permission.DenyOnAsk`), `ask_user` is stripped, and `Suspend` is forbidden.
 - **No nesting**: Sub-agents can never spawn nested sub-agents.
-- **Isolated temp workspace**: Uses `workspace.SubAgentAgshFileConfig()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes limited to the ephemeral temp dir (`DenyTempWrite: true`), OS kernel reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
+- **Isolated temp workspace**: Uses `permission.SubAgentPreset()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes limited to the ephemeral temp dir (`DenyTempWrite: true`), OS kernel reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
 
 ---
 
 ## 6. Declarative Policy Files & CLI Mode Override (CLI / TUI / ACP)
 
-When running the CLI, TUI, or ACP server, `agsh` loads policy JSON in precedence order:
+When running the CLI, TUI, or ACP server, Axle loads declarative `permission.FileConfig` JSON in precedence order:
 
 1. `--shell-config <path>`
 2. `<cwd>/.axle/agsh.json` (project policy)
 3. `~/.config/axle/agsh.json` (user policy)
-4. Built-in `standard` 8/10 baseline (`permission.FileConfig(permission.ModeStandard)`)
+4. Built-in `standard` preset (`permission.Preset(permission.ModeStandard)`)
 
-In the CLI, `--permission-mode readonly|supervised|standard|permissive` overrides the restriction level (and OS sandbox network posture) directly on the command line while preserving any custom rules loaded from an `agsh.json` file.
+Declarative `agsh.json` files express policy directly via `command.default` (`allow|ask|deny`), `path.default_write` (`allow|ask|deny`), and explicit rule lists — there is no separate shell mode vocabulary to translate:
+
+```json
+{
+  "timeout": "2m",
+  "command": {
+    "default": "allow",
+    "allow": ["go test", "go build"],
+    "ask": ["git push", "npm publish"],
+    "ask_categories": ["destructive"],
+    "deny": ["sudo", "dd"],
+    "deny_catastrophic_rm": true
+  },
+  "path": {
+    "root": ".",
+    "default_write": "allow",
+    "deny_write": [".git/hooks", ".git/config"],
+    "deny_sensitive_paths": true
+  },
+  "sandbox": { "backend": "auto", "network": "all" }
+}
+```
+
+In the CLI, `--permission-mode readonly|supervised|standard|permissive` applies one of the four built-in presets (and updates OS sandbox write/network posture) while preserving any custom rules loaded from an `agsh.json` file.
 
 See [CLI & Headless Integration Guide](./cli.md) and [`agsh` Documentation](./agsh.md).

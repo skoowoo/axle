@@ -254,21 +254,27 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
 	}
 	switch decision.Action {
+	case PermissionAllow:
+		return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
 	case PermissionDeny:
 		msg := decision.Reason
 		if msg == "" {
 			msg = "tool call denied by policy"
 		}
 		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
-	case PermissionAsk:
-		if InSubAgent(ctx) {
-			msg := decision.Reason
-			if msg == "" {
-				msg = "requires interactive approval"
+	case PermissionAsk, PermissionPass:
+		reason := decision.Reason
+		if reason == "" {
+			if decision.Action == PermissionPass {
+				reason = "no permission policy matched"
+			} else {
+				reason = "requires interactive approval"
 			}
-			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + msg, IsError: true}), nil
 		}
-		ok, aerr := ap.Approve(ctx, call, decision.Reason)
+		if InSubAgent(ctx) {
+			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + reason, IsError: true}), nil
+		}
+		ok, aerr := ap.Approve(ctx, call, reason)
 		if aerr != nil {
 			if se, isSusp := AsSuspendError(aerr); isSusp {
 				return ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
@@ -281,19 +287,31 @@ func (e *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 		if !ok {
 			return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
 		}
+		return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+	default:
+		msg := fmt.Sprintf("invalid permission action %q", decision.Action)
+		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
 	}
-
-	return e.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
 }
 
 func (e *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
 	started := time.Now()
-	e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-
 	t, ok := toolMap[call.Name]
 	if !ok {
+		e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 		return e.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
+	spec := t.Spec()
+	if len(spec.Meta) > 0 || spec.ReadOnly {
+		merged := make(map[string]any, len(spec.Meta)+len(call.Meta)+1)
+		maps.Copy(merged, spec.Meta)
+		if spec.ReadOnly {
+			merged["readOnly"] = true
+		}
+		maps.Copy(merged, call.Meta)
+		call.Meta = merged
+	}
+	e.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 	return e.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, call, usageAcc)
 }
 

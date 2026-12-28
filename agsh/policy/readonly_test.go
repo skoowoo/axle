@@ -1,11 +1,9 @@
 package policy
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestIsReadOnlyScript(t *testing.T) {
-	eng := NewEngine(Config{Mode: ModeAsk})
+	cls := DefaultClassifier()
 
 	allowCases := []string{
 		"ls -la",
@@ -18,7 +16,7 @@ func TestIsReadOnlyScript(t *testing.T) {
 		"command -v go",
 	}
 	for _, sc := range allowCases {
-		if !IsReadOnlyScript(eng, sc, ".") {
+		if !IsReadOnlyScript(cls, sc) {
 			t.Errorf("expected %q to be classified read-only", sc)
 		}
 	}
@@ -45,14 +43,14 @@ func TestIsReadOnlyScript(t *testing.T) {
 		"eval 'ls'",
 	}
 	for _, sc := range rejectCases {
-		if IsReadOnlyScript(eng, sc, ".") {
+		if IsReadOnlyScript(cls, sc) {
 			t.Errorf("expected %q NOT to be classified read-only", sc)
 		}
 	}
 
-	// Explicit deny overrides read-only eligibility.
-	denyEng := NewEngine(Config{Mode: ModeAsk}).Deny("cat")
-	if IsReadOnlyScript(denyEng, "cat foo.txt", ".") {
-		t.Errorf("explicitly denied command must not be read-only eligible")
+	// Custom classifier override marks cat as mutating -> not read-only eligible.
+	mutCls := DefaultClassifier().Clone().Set("cat", CategoryMutating)
+	if IsReadOnlyScript(mutCls, "cat foo.txt") {
+		t.Errorf("overridden mutating command must not be read-only eligible")
 	}
 }

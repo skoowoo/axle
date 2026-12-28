@@ -8,25 +8,25 @@ import (
 
 // IsReadOnlyScript reports whether script is syntactically valid, side-effect-free,
 // does not mutate shell state (cwd, variables, functions, aliases, background jobs),
-// and consists exclusively of commands permitted as CategoryReadOnly by engine.
-//
-// Such scripts are safe to execute concurrently on a cloned/snapshot runner while
-// preserving strict sequential ordering for any state-mutating script.
-func IsReadOnlyScript(engine Engine, script string, cwd string) bool {
-	if engine == nil || strings.TrimSpace(script) == "" {
+// and consists exclusively of commands classified as CategoryReadOnly by cls.
+func IsReadOnlyScript(cls *Classifier, script string) bool {
+	if strings.TrimSpace(script) == "" {
 		return false
 	}
 	file, err := ParseScript(script)
 	if err != nil {
 		return false
 	}
-	return IsReadOnlyFile(engine, file, cwd)
+	return IsReadOnlyFile(cls, file)
 }
 
 // IsReadOnlyFile is the pre-parsed variant of IsReadOnlyScript.
-func IsReadOnlyFile(engine Engine, file *syntax.File, cwd string) bool {
-	if engine == nil || file == nil || len(file.Stmts) == 0 {
+func IsReadOnlyFile(cls *Classifier, file *syntax.File) bool {
+	if file == nil || len(file.Stmts) == 0 {
 		return false
+	}
+	if cls == nil {
+		cls = DefaultClassifier()
 	}
 
 	ok := true
@@ -111,7 +111,6 @@ func IsReadOnlyFile(engine Engine, file *syntax.File, cwd string) bool {
 				return false
 			}
 			if isPureReadOnlyBuiltin(base, argv[1:]) {
-				// Verify no dynamic args on flag-sensitive builtins (e.g. command).
 				if dynamic && base == "command" {
 					ok = false
 					return false
@@ -119,12 +118,12 @@ func IsReadOnlyFile(engine Engine, file *syntax.File, cwd string) bool {
 				return true
 			}
 
-			dec := engine.EvalCommand(CommandRequest{Argv: argv, Cwd: cwd})
-			if dec.Action != Allow || dec.Category != CategoryReadOnly {
+			cat, _ := cls.Classify(argv)
+			if cat != CategoryReadOnly {
 				ok = false
 				return false
 			}
-			if dynamic && !isAlwaysReadOnlyForEngine(engine, argv[0]) {
+			if dynamic && !cls.IsAlwaysReadOnly(argv[0]) {
 				ok = false
 				return false
 			}

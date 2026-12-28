@@ -86,7 +86,9 @@ func RunTyped[T any](ctx context.Context, ag *Agent, in RunInput, opts ...TypedO
 		if in.ResponseFormat.Name != "" {
 			rf.Name = in.ResponseFormat.Name
 		}
-		rf.Strict = in.ResponseFormat.Strict
+		if len(in.ResponseFormat.Schema) > 0 {
+			rf.Strict = in.ResponseFormat.Strict
+		}
 	}
 
 	schemaGuidance := fmt.Sprintf(

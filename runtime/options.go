@@ -57,13 +57,9 @@ func WithPromptComposer(pc PromptComposer) Option {
 	return func(a *Agent) { a.promptComposer = pc }
 }
 
-// WithProjectContext overrides how project context (default: AGENTS.md in cwd)
-// is loaded. Pass nil to disable automatic disk project-context loading.
+// WithProjectContext sets how project context is loaded (nil disables loading).
 func WithProjectContext(src ProjectContextSource) Option {
-	return func(a *Agent) {
-		a.projectContext = src
-		a.projectContextSet = true
-	}
+	return func(a *Agent) { a.projectContext = src }
 }
 
 func WithHistoryView(hv HistoryView) Option {
@@ -173,25 +169,20 @@ func WithMaxSteps(n int) Option {
 	return func(a *Agent) { a.maxSteps = n }
 }
 
-// WithMaxTotalTokens appends a cumulative token budget StopCondition.
+// WithMaxTotalTokens sets a cumulative token budget StopCondition (<= 0 disables).
 // The limit is also enforced live across any sub-agents invoked during a run.
 func WithMaxTotalTokens(limit int) Option {
 	return func(a *Agent) {
-		if limit > 0 {
-			if a.maxTotalTokens == 0 || limit < a.maxTotalTokens {
-				a.maxTotalTokens = limit
-			}
-			a.stopConditions = append(a.stopConditions, MaxTotalTokens(limit))
+		if limit < 0 {
+			limit = 0
 		}
+		a.maxTotalTokens = limit
 	}
 }
 
 // WithToolTimeout sets a per-tool execution timeout safety net (default 5m; <= 0 disables).
 func WithToolTimeout(d time.Duration) Option {
-	return func(a *Agent) {
-		a.toolTimeout = d
-		a.toolTimeoutSet = true
-	}
+	return func(a *Agent) { a.toolTimeout = d }
 }
 
 // WithMaxToolConcurrency bounds how many read-only tools execute concurrently in one step (default 8).
@@ -206,10 +197,7 @@ func WithMaxToolConcurrency(n int) Option {
 // WithDoomLoopLimit stops a run if the exact same failing tool call repeats n consecutive times
 // (default 3; <= 0 disables doom-loop detection).
 func WithDoomLoopLimit(n int) Option {
-	return func(a *Agent) {
-		a.doomLoopLimit = n
-		a.doomLoopSet = true
-	}
+	return func(a *Agent) { a.doomLoopLimit = n }
 }
 
 func WithSessionStore(store SessionStore) Option {

@@ -99,24 +99,3 @@ func (d denyFS) WriteFile(path string, data []byte, perm fs.FileMode) error {
 	}
 	return d.inner.WriteFile(path, data, perm)
 }
-
-func (d denyFS) Walk(root string, fn func(path string, isDir bool) error) error {
-	if strings.TrimSpace(root) != "" {
-		if _, err := d.Resolve(root); err != nil {
-			return err
-		}
-	}
-	return d.inner.Walk(root, func(path string, isDir bool) error {
-		abs, err := d.inner.Resolve(path)
-		if err != nil {
-			abs = path
-		}
-		if d.denied(abs) {
-			if isDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		return fn(path, isDir)
-	})
-}

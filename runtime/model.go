@@ -18,14 +18,45 @@ type modelCallOutcome struct {
 	TTFTMs     int64
 }
 
-func resolveProviderID(providerID, modelSpec string) string {
-	if prov, _, ok := strings.Cut(modelSpec, "/"); ok && prov != "" {
-		return prov
+type providerIDResolver interface {
+	ResolveProviderID(modelSpec string) string
+}
+
+func resolveProviderID(prov Provider, modelSpec string) string {
+	if r, ok := prov.(providerIDResolver); ok {
+		if id := r.ResolveProviderID(modelSpec); id != "" {
+			return id
+		}
 	}
-	if providerID != "" && providerID != "router" {
-		return providerID
+	if prefix, _, ok := strings.Cut(modelSpec, "/"); ok && prefix != "" {
+		return prefix
+	}
+	if prov != nil {
+		if id := prov.ID(); id != "" && id != "router" {
+			return id
+		}
 	}
 	return ""
+}
+
+func (e *Agent) wrapModelStream(base StreamFunc) StreamFunc {
+	fn := base
+	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
+		fn = e.modelInterceptors[i](fn)
+	}
+	return fn
+}
+
+func (e *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
+	for attempt := 0; ; attempt++ {
+		stream, err := streamFn(ctx, req)
+		if err == nil {
+			return stream, nil
+		}
+		if !e.waitRetry(ctx, sessionID, step, attempt, err) {
+			return nil, err
+		}
+	}
 }
 
 func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
@@ -34,13 +65,10 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 	e.mu.RUnlock()
 
 	effectiveModel := req.Model
-	streamFn := StreamFunc(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
+	streamFn := e.wrapModelStream(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
 		effectiveModel = r.Model
 		return prov.Stream(ctx, r)
 	})
-	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
-		streamFn = e.modelInterceptors[i](streamFn)
-	}
 
 	for attempt := 0; ; attempt++ {
 		effectiveModel = req.Model
@@ -52,7 +80,7 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			continue
 		}
 
-		sigProvider := resolveProviderID(prov.ID(), effectiveModel)
+		sigProvider := resolveProviderID(prov, effectiveModel)
 		out, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
 		_ = stream.Close()
 		if serr == nil {

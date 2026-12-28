@@ -3,6 +3,7 @@ package mcpclient
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
@@ -21,11 +22,14 @@ func WithServers(servers []ServerConfig, opts ConnectOptions, onReady ...func(*M
 		mcpOpts := opts
 		if mcpOpts.OnProgress == nil && oc.Sink() != nil {
 			sink := oc.Sink()
+			var emitMu sync.Mutex
 			mcpOpts.OnProgress = func(server string, progress, total float64, message string) {
 				status := fmt.Sprintf("mcp:%s %.0f/%.0f", server, progress, total)
 				if message != "" {
 					status += " " + message
 				}
+				emitMu.Lock()
+				defer emitMu.Unlock()
 				sink.Emit(runtime.Event{Type: runtime.EventStatus, Status: status})
 			}
 		}

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 )
 
@@ -27,12 +27,12 @@ func TestSaveAgshAllowRoundTrip(t *testing.T) {
 		t.Fatalf("SaveAgshAllow edit: %v", err)
 	}
 
-	fc, err := agsh.LoadConfigFile(agshPath)
+	fc, err := permission.LoadConfigFile(agshPath)
 	if err != nil {
 		t.Fatalf("LoadConfigFile: %v", err)
 	}
-	if fc.Mode != "ask" || fc.Path.Root != "." {
-		t.Fatalf("unexpected defaults: mode=%q root=%q", fc.Mode, fc.Path.Root)
+	if fc.Command.Default != "allow" || fc.Path.DefaultWrite != "allow" || fc.Path.Root != "." || !fc.Command.DenyCatastrophicRM || !fc.Path.DenySensitivePaths {
+		t.Fatalf("expected standard baseline preserved: cmdDefault=%q writeDefault=%q root=%q catRM=%v sensitive=%v", fc.Command.Default, fc.Path.DefaultWrite, fc.Path.Root, fc.Command.DenyCatastrophicRM, fc.Path.DenySensitivePaths)
 	}
 	if len(fc.Command.Allow) != 2 || fc.Command.Allow[0] != "go build" || fc.Command.Allow[1] != "go test" {
 		t.Fatalf("unexpected command.allow: %+v", fc.Command.Allow)

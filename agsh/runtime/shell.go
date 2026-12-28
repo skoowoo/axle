@@ -61,10 +61,10 @@ func (sw *swapWriter) Write(p []byte) (int, error) {
 	return sw.w.Write(p)
 }
 
-// Shell is a two-layer, policy-enforced POSIX/Bash execution manager:
+// Shell is a two-layer, sandboxed POSIX/Bash execution manager:
 //
-//  1. Management layer (Shell): holds compiled Policy, PathGuard, Sandbox,
-//     Audit, and the OS background-process registry + lifecycle context.
+//  1. Management layer (Shell): holds PathGuard, Classifier, binary hooks,
+//     OS Sandbox, Audit, and the OS background-process registry + lifecycle context.
 //     Closing Shell terminates and reaps all surviving background process groups.
 //  2. Ephemeral execution layer (Run): each Run creates a fresh stateless
 //     interpreter anchored at Config.Dir with a clean environment. Foreground
@@ -87,10 +87,14 @@ type Shell struct {
 	jobs     *bgRegistry
 	auditMu  sync.Mutex
 
-	policy            policy.Engine
 	pathGuard         *policy.PathGuard
-	approver          Approver
-	batchApproval     bool
+	classifier        *policy.Classifier
+	allowWrite        atomic.Bool
+	manageTempWrite   bool
+	beforeRun         func(ctx context.Context, script, cwd string) (context.Context, error)
+	beforeExec        func(ctx context.Context, ev ExecEvent) error
+	beforeFile        func(ctx context.Context, ev FileEvent) error
+	beforeDir         func(ctx context.Context, ev DirEvent) error
 	sandbox           sandbox.Sandbox
 	sandboxName       string
 	networkMode       atomic.Uint32
@@ -124,22 +128,23 @@ func New(cfg Config) (*Shell, error) {
 	}
 	absDir = filepath.Clean(absDir)
 
-	var pg *policy.PathGuard
-	pol := cfg.Policy
-	if pol == nil {
-		pg = policy.NewPathGuard(policy.PathGuardConfig{Root: absDir})
-		pol = policy.NewEngine(policy.Config{
-			Mode:      policy.ModeAsk,
-			PathGuard: pg,
+	pg := cfg.PathGuard
+	manageTempWrite := false
+	if pg == nil {
+		manageTempWrite = !cfg.Sandbox.DenyTempWrite
+		pg = policy.NewPathGuard(policy.PathGuardConfig{
+			Root:           absDir,
+			AllowTempWrite: !cfg.ReadOnly && !cfg.Sandbox.DenyTempWrite,
 		})
-	} else if eng, ok := pol.(*policy.DefaultEngine); ok {
-		pg = eng.PathGuard()
+	} else {
+		manageTempWrite = pg.TempWriteAllowed() && !cfg.Sandbox.DenyTempWrite
 	}
 
-	approver := cfg.Approver
-	if approver == nil {
-		approver = DenyApprover{}
+	cls := cfg.Classifier
+	if cls == nil {
+		cls = policy.DefaultClassifier()
 	}
+
 	sb := cfg.Sandbox.Backend
 	if sb == nil {
 		sb = sandbox.Noop{}
@@ -194,10 +199,13 @@ func New(cfg Config) (*Shell, error) {
 		jobsCtx:           jobsCtx,
 		stopJobs:          stopJobs,
 		jobs:              newBgRegistry(),
-		policy:            pol,
 		pathGuard:         pg,
-		approver:          approver,
-		batchApproval:     cfg.BatchApproval,
+		classifier:        cls,
+		manageTempWrite:   manageTempWrite,
+		beforeRun:         cfg.BeforeRun,
+		beforeExec:        cfg.BeforeExec,
+		beforeFile:        cfg.BeforeFile,
+		beforeDir:         cfg.BeforeDir,
 		sandbox:           sb,
 		sandboxName:       sbName,
 		denyTempWrite:     cfg.Sandbox.DenyTempWrite,
@@ -211,12 +219,13 @@ func New(cfg Config) (*Shell, error) {
 		streamStderr:      cfg.StreamStderr,
 		timeout:           cfg.Timeout,
 	}
+	s.allowWrite.Store(!cfg.ReadOnly)
 	s.networkMode.Store(uint32(cfg.Sandbox.Network))
 	return s, nil
 }
 
 // IsReadOnlyScript reports whether script is pure read-only under the shell's
-// policy and safe for concurrent execution alongside other read-only scripts.
+// classifier and safe for concurrent execution alongside other read-only scripts.
 func (s *Shell) IsReadOnlyScript(script string) bool {
 	if strings.TrimSpace(script) == "" {
 		return false
@@ -225,7 +234,12 @@ func (s *Shell) IsReadOnlyScript(script string) bool {
 	if err != nil {
 		return false
 	}
-	return policy.IsReadOnlyFile(s.policy, file, s.dir)
+	return policy.IsReadOnlyFile(s.classifier, file)
+}
+
+// Inspect statically analyzes script without executing anything.
+func (s *Shell) Inspect(script string) policy.Inspection {
+	return policy.Inspect(s.classifier, script)
 }
 
 // Run parses and executes script in a fresh stateless interpreter anchored at
@@ -270,17 +284,33 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		bgCollector: bgCollector,
 	})
 
-	if s.batchApproval {
-		preApproved, polErr := s.preflightBatchApproval(runCtx, script, s.dir)
-		if polErr != nil {
+	if s.beforeRun != nil {
+		nextCtx, hookErr := s.beforeRun(runCtx, script, s.dir)
+		if hookErr != nil {
+			blk := wrapBlockError("run", script, hookErr)
 			res.ExitCode = 126
 			res.Denied = true
-			res.DenyReason = polErr.Error()
-			res.Err = polErr
+			res.DenyReason = blk.Error()
+			res.Err = blk
 			res.DurationMs = time.Since(start).Milliseconds()
+			code := res.ExitCode
+			s.logAudit(runCtx, audit.Event{
+				Kind:   audit.KindRunStart,
+				Cwd:    s.dir,
+				Script: script,
+			})
+			s.logAudit(runCtx, audit.Event{
+				Kind:       audit.KindRunEnd,
+				Cwd:        res.Cwd,
+				ExitCode:   &code,
+				DurationMs: res.DurationMs,
+				Reason:     res.DenyReason,
+			})
 			return res
 		}
-		runCtx = withPreApproved(runCtx, preApproved)
+		if nextCtx != nil {
+			runCtx = nextCtx
+		}
 	}
 
 	outW := output.NewBudgetWriter(s.outCfg)
@@ -318,7 +348,7 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		interp.StdIO(s.stdin, runStdout, runStderr),
 		interp.BackgroundContext(jobsCtx),
 		interp.CallHandler(s.callGuard),
-		interp.ExecHandler(s.agshJobBuiltinMiddleware(s.policyExecMiddleware(s.builtinExecMiddleware(s.execExternal)))),
+		interp.ExecHandler(s.execGuardMiddleware(s.agshJobBuiltinMiddleware(s.builtinExecMiddleware(s.execExternal)))),
 		interp.OpenHandler(s.openGuard),
 		interp.ReadDirHandler2(s.readDirGuard),
 		interp.StatHandler(s.statGuard),
@@ -347,8 +377,6 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	var bgDone chan struct{}
 	if expectedBg > 0 {
 		bgDone = make(chan struct{})
-		// Register on bgWG while still holding lifeMu.RLock so Close/Reset
-		// cannot invoke bgWG.Wait concurrently with Add(1).
 		s.bgWG.Add(1)
 		go func() {
 			defer s.bgWG.Done()
@@ -359,8 +387,6 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 	s.lifeMu.RUnlock()
 
 	if expectedBg > 0 {
-		// Wait briefly (typically 1-5ms) for launched background external commands
-		// to call cmd.Start() and record their real OS PIDs before returning Result.
 		select {
 		case <-bgCollector.ready():
 		case <-bgDone:
@@ -394,11 +420,11 @@ func (s *Shell) classifyRunError(runCtx context.Context, runErr error, res *Resu
 		return
 	}
 	res.Err = runErr
-	var polErr *PolicyError
-	if errors.As(runErr, &polErr) {
+	var blkErr *BlockError
+	if errors.As(runErr, &blkErr) {
 		res.ExitCode = 126
 		res.Denied = true
-		res.DenyReason = polErr.Error()
+		res.DenyReason = blkErr.Error()
 		return
 	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -413,15 +439,28 @@ func (s *Shell) classifyRunError(runCtx context.Context, runErr error, res *Resu
 	}
 }
 
-// Explain statically analyzes script against the Shell's policy engine without
-// executing anything.
-func (s *Shell) Explain(script string) policy.Explanation {
-	return policy.Explain(s.policy, script, s.dir)
-}
-
 // Dir returns the Shell's anchored working directory (immutable across Runs).
 func (s *Shell) Dir() string {
 	return s.dir
+}
+
+// PathGuard returns the Shell's active filesystem PathGuard.
+func (s *Shell) PathGuard() *policy.PathGuard {
+	return s.pathGuard
+}
+
+// SetAllowWrite dynamically toggles shell & OS sandbox write posture (and /tmp
+// write allowance on PathGuard when enabled) for future commands.
+func (s *Shell) SetAllowWrite(allow bool) {
+	s.allowWrite.Store(allow)
+	if s.pathGuard != nil && s.manageTempWrite {
+		s.pathGuard.SetTempWriteAllowed(allow && !s.denyTempWrite)
+	}
+}
+
+// AllowWrite reports whether writes are currently enabled on this Shell.
+func (s *Shell) AllowWrite() bool {
+	return s.allowWrite.Load()
 }
 
 // SetNetworkMode dynamically updates the OS sandbox network posture for future
@@ -466,18 +505,9 @@ func (s *Shell) Reset() {
 	if oldStop != nil {
 		oldStop()
 	}
-	// All in-flight Runs have exited because we hold lifeMu.Lock, so Wait and
-	// reset cannot race with any Run registering new background jobs.
 	s.bgWG.Wait()
 	s.jobs.reset()
 	s.lifeMu.Unlock()
-}
-
-func (s *Shell) policyMode() policy.Mode {
-	if m, ok := s.policy.(interface{ Mode() policy.Mode }); ok {
-		return m.Mode()
-	}
-	return policy.ModeAsk
 }
 
 func countBackgroundStmts(file *syntax.File) int {
@@ -540,16 +570,16 @@ func (s *Shell) makeBuiltinIO(hc interp.HandlerContext) builtin.IO {
 }
 
 func (s *Shell) logAudit(ctx context.Context, e audit.Event) {
-	s.auditMu.Lock()
-	aud := s.audit
-	s.auditMu.Unlock()
-	if aud == nil {
+	if s.audit == nil {
 		return
 	}
-	if _, isNop := aud.(audit.NopSink); isNop {
-		return
-	}
+	e.Time = time.Now().UTC()
 	e.SessionID = s.sessionID
 	e.RunID = getRunID(ctx)
-	aud.Log(e)
+	s.auditMu.Lock()
+	aud := s.audit
+	if aud != nil {
+		aud.Log(e)
+	}
+	s.auditMu.Unlock()
 }

@@ -45,7 +45,7 @@
 ```
 
 - `runtime/` is a pure orchestration kernel with zero UI, CLI, or OS dependencies.
-- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a single-import, minimal-dependency Go SDK; optional capabilities like `mcpclient` plug in via `axle.Option`.
+- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a single-import, minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`); optional external packages like `mcpclient` plug in via `axle.Option`.
 - `cmd/axle/` is a separate Go module isolating `internal/{cli,tui,acp,config}` and all CLI/TUI dependencies from SDK consumers.
 - File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `agsh/`, sharing one `agsh.PathGuard` + `permission/` boundary.
 
@@ -68,21 +68,23 @@ import (
 
 func main() {
 	h, err := axle.Open(context.Background(), axle.Config{
-		Router: axle.RouterConfig{
-			DeepSeek: axle.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+		Model: axle.ModelConfig{
+			Router: axle.RouterConfig{
+				DeepSeek: axle.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+			},
 		},
-		Sink: axle.EventSinkFunc(func(ev axle.Event) {
+		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
 			if ev.Type == axle.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
-		}),
+		})},
 	})
 	if err != nil {
 		panic(err)
 	}
 	defer h.Close()
 
-	if _, err := h.RunText(context.Background(), "demo", "Introduce yourself in one sentence."); err != nil {
+	if _, err := h.Session("demo").RunText(context.Background(), "Introduce yourself in one sentence."); err != nil {
 		panic(err)
 	}
 }
@@ -143,7 +145,7 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 
 | Guide | Topics |
 | :--- | :--- |
-| [Go SDK Embedding Guide](./docs/embed.md) | `axle.Open`, long-lived servers, tools/skills/MCP, structured output, sub-agents, steering, suspend/resume |
+| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
 | [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSONL, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
 | [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
 | [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |

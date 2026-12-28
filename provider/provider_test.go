@@ -1172,3 +1172,126 @@ func TestNormalizedReasoningCodecs(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterSlashModelRoundTripAliasAndProviderID(t *testing.T) {
+	ctx := context.Background()
+	compat := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		ProviderID: "compat",
+		BaseURL:    "http://127.0.0.1:1",
+		Models: []runtime.ModelInfo{
+			{ID: "meta-llama/Llama-3.3-70B", Label: "Llama 3.3"},
+		},
+	})
+	anth := provider.NewAnthropic(provider.AnthropicConfig{APIKey: "k"})
+	r := provider.NewRouter("compat", compat, anth)
+	r.Alias("fast", "anthropic/claude-haiku-4-5")
+	r.Alias("default", "anthropic/claude-sonnet-4-6")
+
+	models, _ := r.ListModelsReport(ctx)
+	foundSlash := false
+	for _, m := range models {
+		if m.ID == "compat/meta-llama/Llama-3.3-70B" {
+			foundSlash = true
+			p, modelID, err := r.Resolve(m.ID)
+			if err != nil || p.ID() != "compat" || modelID != "meta-llama/Llama-3.3-70B" {
+				t.Fatalf("slash model round-trip failed: p=%v model=%q err=%v", p, modelID, err)
+			}
+		}
+	}
+	if !foundSlash {
+		t.Fatalf("expected compat/meta-llama/Llama-3.3-70B in ListModelsReport, got %+v", models)
+	}
+
+	if got := r.ResolveProviderID("fast"); got != "anthropic" {
+		t.Fatalf("ResolveProviderID(fast) = %q, want anthropic", got)
+	}
+	if p, modelID, err := r.Resolve("default"); err != nil || p.ID() != "anthropic" || modelID != "claude-sonnet-4-6" {
+		t.Fatalf("Alias(default) failed: p=%v model=%q err=%v", p, modelID, err)
+	}
+}
+
+func TestOpenAIStrictSchemaUsageWatermarkAndGeminiRefInlining(t *testing.T) {
+	// 1. OpenAI strict schema normalizes additionalProperties:false + required + nullable optional fields.
+	rawSchema := json.RawMessage(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type": "object",
+		"properties": {
+			"action": {"type": "string"},
+			"note": {"type": "string"}
+		},
+		"required": ["action"]
+	}`)
+	enc, err := (provider.OpenAICodec{ProviderID: "deepseek", Dialect: provider.DialectOpenAI}).EncodeRequest(runtime.ModelRequest{
+		Model:          "gpt-5",
+		Messages:       []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+		ResponseFormat: &runtime.ResponseFormat{Name: "out", Schema: rawSchema, Strict: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenAI EncodeRequest: %v", err)
+	}
+	var oaiBody map[string]any
+	if err := json.Unmarshal(enc.Body, &oaiBody); err != nil {
+		t.Fatal(err)
+	}
+	rf := oaiBody["response_format"].(map[string]any)["json_schema"].(map[string]any)["schema"].(map[string]any)
+	if rf["additionalProperties"] != false {
+		t.Fatalf("expected additionalProperties=false, got %v", rf["additionalProperties"])
+	}
+	if _, hasSchema := rf["$schema"]; hasSchema {
+		t.Fatal("expected $schema stripped")
+	}
+	reqList, _ := rf["required"].([]any)
+	if len(reqList) != 2 {
+		t.Fatalf("expected all properties in required under strict mode, got %v", reqList)
+	}
+
+	// 2. OpenAI stream deduplicates cumulative usage chunks and attributes errors to ProviderID.
+	sse := "" +
+		"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n" +
+		"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n" +
+		"data: {\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\",\"code\":429}}\n\n"
+	st := (provider.OpenAICodec{ProviderID: "deepseek", Dialect: provider.DialectDeepSeek}).DecodeStream(io.NopCloser(strings.NewReader(sse)))
+	var total runtime.Usage
+	var streamErr error
+	for {
+		ev, nerr := st.Next()
+		if nerr != nil {
+			streamErr = nerr
+			break
+		}
+		if ev.Type == runtime.ModelEventUsage && ev.Usage != nil {
+			total.Add(*ev.Usage)
+		}
+	}
+	if total.InputTokens != 100 || total.OutputTokens != 25 {
+		t.Fatalf("cumulative usage double-counted: got %+v, want in=100 out=25", total)
+	}
+	if streamErr == nil || !strings.Contains(streamErr.Error(), "deepseek") {
+		t.Fatalf("expected error attributed to deepseek, got %v", streamErr)
+	}
+
+	// 3. Gemini schema inlines $defs/$ref before stripping $defs.
+	nestedSchema := json.RawMessage(`{
+		"type": "object",
+		"$defs": {
+			"Item": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+		},
+		"properties": {
+			"item": {"$ref": "#/$defs/Item"}
+		}
+	}`)
+	gemEnc, err := (provider.GeminiCodec{}).EncodeRequest(runtime.ModelRequest{
+		Model:          "gemini-2.5-pro",
+		Messages:       []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+		ResponseFormat: &runtime.ResponseFormat{Name: "out", Schema: nestedSchema, Strict: true},
+	})
+	if err != nil {
+		t.Fatalf("Gemini EncodeRequest: %v", err)
+	}
+	if strings.Contains(string(gemEnc.Body), `"$ref"`) || strings.Contains(string(gemEnc.Body), `"$defs"`) {
+		t.Fatalf("expected Gemini schema to inline $ref and strip $defs, got: %s", string(gemEnc.Body))
+	}
+	if !strings.Contains(string(gemEnc.Body), `"id"`) {
+		t.Fatalf("expected inlined Item.id field in Gemini schema, got: %s", string(gemEnc.Body))
+	}
+}

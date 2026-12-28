@@ -90,6 +90,92 @@ func (c *Classifier) SetFunc(cmd string, fn ClassifyFunc) *Classifier {
 	return c
 }
 
+// NormalizeCommandArgv strips leading global/group flags before subcommands for
+// common CLI tools (git, docker, npm, cargo, kubectl) so prefix matchers cannot
+// be bypassed by flags like `git -C repo push` or `docker --context x exec`.
+// Returns nil when argv needs no normalization.
+func NormalizeCommandArgv(argv []string) []string {
+	if len(argv) < 2 {
+		return nil
+	}
+	base := commandBaseName(argv[0])
+	switch base {
+	case "git":
+		idx := firstSubcommandIndex("git", argv[1:])
+		if idx <= 0 {
+			return nil
+		}
+		out := make([]string, 0, 1+len(argv[1+idx:]))
+		out = append(out, argv[0])
+		out = append(out, argv[1+idx:]...)
+		return out
+	case "docker":
+		sub, rest := dockerSubcommand(argv[1:])
+		if sub == "" {
+			return nil
+		}
+		out := []string{argv[0], sub}
+		switch sub {
+		case "compose", "container", "image", "volume", "network", "system", "builder", "buildx", "context", "manifest", "plugin", "secret", "config", "service", "stack", "swarm", "node":
+			act, actRest := dockerActionWithArgs(rest)
+			if act != "" {
+				out = append(out, act)
+				out = append(out, actRest...)
+				return out
+			}
+		}
+		out = append(out, rest...)
+		return out
+	case "npm", "pnpm", "yarn", "cargo", "kubectl":
+		args := argv[1:]
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				return nil
+			}
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "--prefix", "-C", "--manifest-path", "--context", "-n", "--namespace", "--kubeconfig", "--cluster", "--user":
+					i++
+				}
+				continue
+			}
+			if i == 0 {
+				return nil
+			}
+			out := make([]string, 0, 1+len(args[i:]))
+			out = append(out, argv[0])
+			out = append(out, args[i:]...)
+			return out
+		}
+	}
+	return nil
+}
+
+// CommandBaseName extracts the lowercased basename of an executable path/name.
+func CommandBaseName(arg string) string {
+	return commandBaseName(arg)
+}
+
+// IsAlwaysReadOnly reports whether cmd (by basename) is unconditionally read-only
+// regardless of dynamic arguments under c.
+func (c *Classifier) IsAlwaysReadOnly(cmd string) bool {
+	base := commandBaseName(cmd)
+	if c != nil {
+		if _, hasFn := c.funcs[base]; hasFn {
+			return false
+		}
+		if cat, ok := c.categories[base]; ok {
+			return cat == CategoryReadOnly
+		}
+		if !c.useBuiltins {
+			return false
+		}
+	}
+	_, ok := alwaysReadOnlyCommands[base]
+	return ok
+}
+
 // Classify performs a semantic classification of an already-expanded argv slice.
 func (c *Classifier) Classify(argv []string) (CommandCategory, string) {
 	if len(argv) == 0 || argv[0] == "" {
@@ -1255,7 +1341,7 @@ var alwaysReadOnlyCommands = map[string]struct{}{
 	"pwd": {}, "cd": {}, "pushd": {}, "popd": {}, "whoami": {}, "id": {}, "groups": {}, "uname": {}, "arch": {}, "uptime": {}, "nproc": {}, "getconf": {},
 	"which": {}, "whereis": {}, "type": {},
 	"du": {}, "df": {}, "free": {}, "lsblk": {}, "lscpu": {}, "vm_stat": {},
-	"ps": {}, "pgrep": {}, "lsof": {},
+	"ps": {}, "pgrep": {}, "lsof": {}, "jobs": {}, "wait": {},
 	"echo": {}, "printf": {}, "true": {}, "false": {}, "test": {}, "[": {}, "expr": {}, "seq": {}, "yes": {},
 	"jq": {}, "yq": {}, "xq": {},
 	"md5": {}, "md5sum": {}, "sha1sum": {}, "sha256sum": {}, "sha512sum": {}, "shasum": {}, "cksum": {}, "b2sum": {},

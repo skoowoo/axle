@@ -76,7 +76,6 @@ type Agent struct {
 	modelInterceptors  []ModelInterceptor
 	promptComposer     PromptComposer
 	projectContext     ProjectContextSource
-	projectContextSet  bool
 	historyView        HistoryView
 	tokenEstimator     TokenEstimator
 	compactTrigger     CompactTrigger
@@ -92,10 +91,8 @@ type Agent struct {
 	maxSteps           int
 	maxTotalTokens     int
 	toolTimeout        time.Duration
-	toolTimeoutSet     bool
 	maxToolConcurrency int
 	doomLoopLimit      int
-	doomLoopSet        bool
 	sessions           SessionStore
 	skillSources       []SkillSource
 	sinks              []EventSink
@@ -183,6 +180,14 @@ func (e *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	if err != nil {
 		return "", err
 	}
+	if len(srcRecs) == 0 {
+		return "", fmt.Errorf("axle: session %q not found", sourceSessionID)
+	}
+	if target := strings.TrimSpace(newSessionID); target != "" {
+		if existing, lerr := e.sessions.Load(ctx, target); lerr == nil && len(existing) > 0 {
+			return "", fmt.Errorf("axle: target session %q already exists", target)
+		}
+	}
 	cut := len(srcRecs)
 	actualAt := ""
 	if strings.TrimSpace(atRecordID) != "" {
@@ -251,6 +256,9 @@ func (e *Agent) fillDefaults() {
 	var conds []StopCondition
 	if e.maxSteps > 0 {
 		conds = append(conds, MaxSteps(e.maxSteps))
+	}
+	if e.maxTotalTokens > 0 {
+		conds = append(conds, MaxTotalTokens(e.maxTotalTokens))
 	}
 	conds = append(conds, e.stopConditions...)
 	if len(conds) == 0 {

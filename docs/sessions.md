@@ -124,36 +124,37 @@ if err != nil {
 }
 
 h, err := axle.Open(ctx, axle.Config{
-	Router:         routerCfg,
-	Cwd:            cwd,
-	SessionStore:   store, // Or set SessionDir: "/path/to/sessions" directly
-	PermissionMode: axle.ModeSupervised,
+	Model:     axle.ModelConfig{Router: routerCfg},
+	Workspace: axle.WorkspaceConfig{Cwd: cwd},
+	Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised},
+	Session:   axle.SessionConfig{Store: store}, // Or set Dir: "/path/to/sessions" directly
 })
 if err != nil {
 	return err
 }
 defer h.Close()
 
+// Bind a reusable handle to one conversation (empty ID auto-generates a UUID)
+s := h.Session("trip-plan-01")
+
 // 1. Multi-turn continuous conversation
-res, err := h.Agent.Run(ctx, runtime.RunInput{
-	SessionID: "trip-plan-01",
-	Blocks:    []runtime.ContentBlock{runtime.TextBlock("Help me plan a 5-day Kyoto itinerary")},
-})
+res, err := s.RunText(ctx, "Help me plan a 5-day Kyoto itinerary")
 
 // 2. Manually trigger L2 rolling compaction (retains a verbatim recent tail window)
-summary, err := h.Agent.Compact(ctx, res.SessionID, "")
+summary, err := s.Compact(ctx, "")
 
 // 3. Fork an independent session from the latest (or a specific) record ID
-forkID, err := h.Agent.Fork(ctx, res.SessionID, "", "")
+forked, err := s.Fork(ctx, "", "")
 
 // 4. Load session history records
-records, err := h.Agent.LoadSession(ctx, res.SessionID)
+records, err := s.History(ctx)
 
 // 5. Delete a session and reclaim unreferenced content-addressed blobs
 if err := store.Delete(res.SessionID); err != nil {
 	return err
 }
 gcReport, err := store.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
+_ = forked
 ```
 
 > `axle.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `SessionDir` and `SessionStore` keeps sessions in memory only.
@@ -182,11 +183,11 @@ compactor := &session.SummaryCompactor{
 }
 
 h, err := axle.Open(ctx, axle.Config{
-	Router:     routerCfg,
-	SessionDir: sessionDir,
-	AgentOptions: []axle.AgentOption{
-		runtime.WithCompactTrigger(session.ThresholdTrigger(0.75)),
-		runtime.WithCompactor(compactor),
+	Model: axle.ModelConfig{Router: routerCfg},
+	Session: axle.SessionConfig{
+		Dir:            sessionDir,
+		CompactTrigger: session.ThresholdTrigger(0.75),
+		Compactor:      compactor,
 	},
 })
 if err != nil {

@@ -48,6 +48,7 @@ func (m *Manager) RemoteTools() []runtime.Tool {
 func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig, sendProgressToken bool) ([]runtime.Tool, error) {
 	cursor := ""
 	var discovered []runtime.Tool
+	seenExposed := map[string]int{}
 	callTimeout := cfg.effectiveTimeout(defaultCallTimeout)
 
 	for {
@@ -61,19 +62,33 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 			}
 			schemaBytes := normalizeToolSchema(t.InputSchema)
 			exposedName := sanitizeToolName(cfg.Name, t.Name)
-			destructive := t.Annotations != nil && t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint
+			if prevIdx, dup := seenExposed[exposedName]; dup {
+				// Disambiguate colliding sanitized names (e.g. get.user vs get/user)
+				// deterministically via short hash suffix.
+				if prev, ok := discovered[prevIdx].(*remoteTool); ok {
+					prev.exposedName = disambiguateToolName(cfg.Name, prev.remoteName, prev.exposedName)
+					seenExposed[prev.exposedName] = prevIdx
+				}
+				exposedName = disambiguateToolName(cfg.Name, t.Name, exposedName)
+			}
+			seenExposed[exposedName] = len(discovered)
+
+			// Per MCP specification, destructiveHint defaults to true whenever a tool
+			// is not explicitly annotated readOnlyHint=true and destructiveHint=false.
+			explicitReadOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint
+			explicitDestructiveFalse := t.Annotations != nil && t.Annotations.DestructiveHint != nil && !*t.Annotations.DestructiveHint
+			explicitDestructiveTrue := t.Annotations != nil && t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint
+			destructive := explicitDestructiveTrue || (!explicitReadOnly && !explicitDestructiveFalse)
 			// Never mark a destructive tool as read-only even if a server sets both hints.
-			readOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint && !destructive
+			readOnly := explicitReadOnly && !explicitDestructiveTrue
 			meta := map[string]any{
-				"mcp_server": cfg.Name,
-				"mcp_tool":   t.Name,
+				"mcp_server":      cfg.Name,
+				"mcp_tool":        t.Name,
+				"destructiveHint": destructive,
 			}
 			if t.Annotations != nil {
 				if t.Annotations.Title != "" {
 					meta["title"] = t.Annotations.Title
-				}
-				if t.Annotations.DestructiveHint != nil {
-					meta["destructiveHint"] = *t.Annotations.DestructiveHint
 				}
 				if t.Annotations.OpenWorldHint != nil {
 					meta["openWorldHint"] = *t.Annotations.OpenWorldHint
@@ -118,11 +133,6 @@ func sanitizeToolName(serverName, remoteName string) string {
 		return strings.Trim(b.String(), "_")
 	}
 
-	raw := remoteName
-	if serverName != "" && !strings.HasPrefix(remoteName, serverName+"__") {
-		raw = serverName + "__" + remoteName
-	}
-
 	srv := cleanPart(serverName)
 	tool := cleanPart(remoteName)
 	if tool == "" {
@@ -135,9 +145,21 @@ func sanitizeToolName(serverName, remoteName string) string {
 	if len(name) <= maxToolNameLen {
 		return name
 	}
+	return disambiguateToolName(serverName, remoteName, name)
+}
+
+func disambiguateToolName(serverName, remoteName, sanitized string) string {
+	raw := remoteName
+	if serverName != "" && !strings.HasPrefix(remoteName, serverName+"__") {
+		raw = serverName + "__" + remoteName
+	}
 	sum := sha256.Sum256([]byte(raw))
 	suffix := "_" + hex.EncodeToString(sum[:4])
-	return name[:maxToolNameLen-len(suffix)] + suffix
+	base := sanitized
+	if maxBase := maxToolNameLen - len(suffix); len(base) > maxBase {
+		base = base[:maxBase]
+	}
+	return base + suffix
 }
 
 func toolAllowed(cfg ServerConfig, name string) bool {

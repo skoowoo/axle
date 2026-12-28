@@ -81,7 +81,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
-			Content:    fmt.Sprintf("path %q is a directory; list it with bash (e.g. ls)", in.Path),
+			Content:    fmt.Sprintf("path %q is a directory; specify a file path", in.Path),
 			IsError:    true,
 		}, nil
 	}
@@ -100,6 +100,7 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if mime := workspace.SniffImageMIME(head); mime != "" {
 		summary := fmt.Sprintf("[image %s, %d bytes]", mime, info.Size())
 		var blocks []runtime.ContentBlock
+		isErr := false
 		if info.Size() <= maxReadImageBytes {
 			rest, rerr := io.ReadAll(io.LimitReader(f, maxReadImageBytes-int64(len(head))+1))
 			if rerr == nil && int64(len(head)+len(rest)) <= maxReadImageBytes {
@@ -110,11 +111,16 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 				}
 			}
 		}
+		if len(blocks) == 0 {
+			summary = fmt.Sprintf("[image %s, %d bytes: exceeds inline limit of %d bytes; content omitted]", mime, info.Size(), maxReadImageBytes)
+			isErr = true
+		}
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       "read",
 			Content:    summary,
 			Blocks:     blocks,
+			IsError:    isErr,
 			Locations:  []runtime.Location{{Path: resolved, Action: "read"}},
 		}, nil
 	}
@@ -411,6 +417,9 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
 	})
+	if _, isSusp := runtime.AsSuspendError(err); isSusp {
+		return runtime.ToolResult{}, err
+	}
 	if err != nil && !res.TimedOut && res.Stdout == "" && res.Stderr == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: err.Error(), IsError: true}, nil
 	}

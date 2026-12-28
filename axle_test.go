@@ -3,11 +3,13 @@ package axle
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
@@ -94,19 +96,15 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 
 	var sawEnd bool
 	h, err := Open(context.Background(), Config{
-		Provider:         prov,
-		Model:            "stub/test",
-		DisableWorkspace: true,
-		Tools:            []Tool{lookupTool},
-		PermissionMode:   ModeSupervised,
-		Sink: EventSinkFunc(func(ev Event) {
+		Model:     ModelConfig{Provider: prov, Name: "stub/test"},
+		Tools:     ToolsConfig{Static: []Tool{lookupTool}},
+		Workspace: WorkspaceConfig{Disable: true},
+		Safety:    SafetyConfig{Mode: ModeSupervised, MaxSteps: 8},
+		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == EventRunEnd && ev.StopReason == StopEndTurn {
 				sawEnd = true
 			}
-		}),
-		AgentOptions: []AgentOption{
-			WithMaxSteps(8),
-		},
+		})},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -182,11 +180,10 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		Skills:         []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}},
-		PermissionMode: permission.ModePermissive,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}}},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety:    SafetyConfig{Mode: permission.ModePermissive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -223,10 +220,9 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            t.TempDir(),
-		PermissionMode: permission.ModePermissive,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: t.TempDir()},
+		Safety:    SafetyConfig{Mode: permission.ModePermissive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,11 +262,10 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		Skills:         []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}},
-		PermissionMode: permission.ModePermissive,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}}},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety:    SafetyConfig{Mode: permission.ModePermissive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -319,15 +314,14 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		PermissionMode: permission.ModePermissive,
-		Workspace: &WorkspaceConfig{
+		Model: ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{
+			Cwd: cwd,
 			WrapFS: func(fs workspace.FS) workspace.FS {
 				return denyFS{inner: fs, deny: secret}
 			},
 		},
+		Safety: SafetyConfig{Mode: permission.ModePermissive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -380,15 +374,11 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		Skills:         []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}},
-		PermissionMode: permission.ModePermissive,
-		Workspace: &WorkspaceConfig{
-			DisableProjectContext: true,
-		},
-		AgentOptions: []runtime.Option{runtime.WithMaxSteps(5)},
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Prompt:    PromptConfig{DisableProjectContext: true},
+		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety:    SafetyConfig{Mode: permission.ModePermissive, MaxSteps: 5},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -419,10 +409,9 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Provider:         prov,
-		Model:            "mock/test",
-		DisableWorkspace: true,
-		Instructions:     "Pure business agent.",
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Prompt:    PromptConfig{Instructions: "Pure business agent."},
+		Workspace: WorkspaceConfig{Disable: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -442,11 +431,9 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	// Explicitly passing Cwd still injects <environment> even when workspace tools are disabled.
 	customCwd := t.TempDir()
 	h2, err := Open(context.Background(), Config{
-		Provider:         prov,
-		Model:            "mock/test",
-		Cwd:              customCwd,
-		DisableWorkspace: true,
-		Instructions:     "Custom workspace agent.",
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Prompt:    PromptConfig{Instructions: "Custom workspace agent."},
+		Workspace: WorkspaceConfig{Cwd: customCwd, Disable: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -521,10 +508,6 @@ func (d denyFS) WriteFile(path string, data []byte, perm os.FileMode) error {
 	return d.inner.WriteFile(path, data, perm)
 }
 
-func (d denyFS) Walk(root string, fn func(path string, isDir bool) error) error {
-	return d.inner.Walk(root, fn)
-}
-
 var errDenied = errString("denied")
 
 type errString string
@@ -557,10 +540,9 @@ func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		PermissionMode: permission.ModeReadOnly,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety:    SafetyConfig{Mode: permission.ModeReadOnly},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -600,14 +582,15 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Model:          "mock/test",
-		Cwd:            cwd,
-		PermissionMode: permission.ModeSupervised,
-		Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
-			approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
-			return true, nil
-		}),
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety: SafetyConfig{
+			Mode: permission.ModeSupervised,
+			Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
+				approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
+				return true, nil
+			}),
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -658,13 +641,14 @@ func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *t
 	// 8/10 agsh baseline: normal workspace writes run autonomously, while destructive
 	// operations (rm -rf) prompt exactly once via the bridged Approver.
 	h, err := Open(context.Background(), Config{
-		Provider: prov,
-		Model:    "mock/test",
-		Cwd:      cwd,
-		Approver: runtime.ApproverFunc(func(_ context.Context, _ runtime.ToolCall, _ string) (bool, error) {
-			prompts++
-			return true, nil
-		}),
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety: SafetyConfig{
+			Approver: runtime.ApproverFunc(func(_ context.Context, _ runtime.ToolCall, _ string) (bool, error) {
+				prompts++
+				return true, nil
+			}),
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -708,8 +692,7 @@ func TestOpenEmptyCwdCreatesAndCleansUpIsolatedTempWorkspace(t *testing.T) {
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Provider: prov,
-		Model:    "mock/test",
+		Model: ModelConfig{Provider: prov, Name: "mock/test"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -739,14 +722,13 @@ func TestOpenEmptyCwdCreatesAndCleansUpIsolatedTempWorkspace(t *testing.T) {
 	}
 }
 
-func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
+func TestSetPermissionModeSyncsPolicyEngine(t *testing.T) {
 	cwd := t.TempDir()
-	fc := workspace.DefaultAgshFileConfig()
+	fc, _ := permission.Preset(permission.ModeStandard)
 	h, err := Open(context.Background(), Config{
-		Provider: &scriptedProvider{},
-		Model:    "mock/test",
-		Cwd:      cwd,
-		Workspace: &WorkspaceConfig{
+		Model: ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
+		Workspace: WorkspaceConfig{
+			Cwd:   cwd,
 			Shell: &workspace.AgshConfig{FileConfig: &fc},
 		},
 	})
@@ -755,39 +737,73 @@ func TestSetPermissionModeSyncsAgshEngine(t *testing.T) {
 	}
 	defer h.Close()
 
-	eng := h.AgshEngine()
+	eng := h.PolicyEngine()
 	if eng == nil {
-		t.Fatal("expected live agsh engine")
+		t.Fatal("expected live policy engine")
 	}
 	if err := h.SetPermissionMode(permission.ModeReadOnly); err != nil {
 		t.Fatalf("SetPermissionMode(readonly): %v", err)
 	}
-	if got := eng.Mode().String(); got != "readonly" {
-		t.Fatalf("agsh mode = %q, want readonly", got)
+	if !eng.IsReadOnly() || eng.DefaultCommand() != runtime.PermissionDeny || eng.DefaultWrite() != runtime.PermissionDeny {
+		t.Fatalf("readonly defaults = (%v, %v, ro=%v), want (deny, deny, true)", eng.DefaultCommand(), eng.DefaultWrite(), eng.IsReadOnly())
 	}
 	if err := h.SetPermissionMode(permission.ModeSupervised); err != nil {
 		t.Fatalf("SetPermissionMode(supervised): %v", err)
 	}
-	if got := eng.Mode().String(); got != "ask" {
-		t.Fatalf("agsh mode = %q, want ask", got)
+	if eng.DefaultCommand() != runtime.PermissionAsk || eng.DefaultWrite() != runtime.PermissionAsk {
+		t.Fatalf("supervised defaults = (%v, %v), want (ask, ask)", eng.DefaultCommand(), eng.DefaultWrite())
 	}
 	if err := h.SetPermissionMode(permission.ModePermissive); err != nil {
 		t.Fatalf("SetPermissionMode(permissive): %v", err)
 	}
-	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != agsh.Allow {
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != runtime.PermissionAllow {
 		t.Fatalf("permissive mode should allow rm -rf sub, got %+v", dec)
 	}
-	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"sudo", "ls"}, Cwd: cwd}); dec.Action != agsh.Deny {
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"sudo", "ls"}, Cwd: cwd}); dec.Action != runtime.PermissionDeny {
 		t.Fatalf("permissive mode should keep sudo denied, got %+v", dec)
 	}
 	if err := h.SetPermissionMode(permission.ModeStandard); err != nil {
 		t.Fatalf("SetPermissionMode(standard): %v", err)
 	}
-	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != agsh.Ask {
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "sub"}, Cwd: cwd}); dec.Action != runtime.PermissionAsk {
 		t.Fatalf("standard mode should restore destructive ask on rm -rf sub, got %+v", dec)
 	}
 	if err := h.SetPermissionMode("invalid"); err == nil {
 		t.Fatal("expected invalid permission mode to fail")
+	}
+}
+
+func TestOpenLayersSafetyModeOverShellFileConfig(t *testing.T) {
+	cwd := t.TempDir()
+	fc, _ := permission.Preset(permission.ModeStandard)
+	fc.Command.Allow = append(fc.Command.Allow, "customtool")
+
+	h, err := Open(context.Background(), Config{
+		Model: ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
+		Workspace: WorkspaceConfig{
+			Cwd:   cwd,
+			Shell: &workspace.AgshConfig{FileConfig: &fc},
+		},
+		Safety: SafetyConfig{Mode: permission.ModeReadOnly},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	eng := h.PolicyEngine()
+	if eng == nil {
+		t.Fatal("expected live policy engine")
+	}
+	if !eng.IsReadOnly() || eng.DefaultCommand() != runtime.PermissionDeny || eng.DefaultWrite() != runtime.PermissionDeny {
+		t.Fatalf("expected Safety.Mode=readonly layered onto FileConfig at Open, got cmd=%v write=%v ro=%v",
+			eng.DefaultCommand(), eng.DefaultWrite(), eng.IsReadOnly())
+	}
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"customtool", "run"}, Cwd: cwd}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected custom FileConfig allow rule preserved under Mode overlay, got %+v", dec)
+	}
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "a.txt"}, Cwd: cwd}); dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected mutating command denied under ModeReadOnly overlay, got %+v", dec)
 	}
 }
 
@@ -829,12 +845,13 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 
 	// Single long-lived Harness opened with an interactive Approver (would allow if called).
 	h, err := Open(context.Background(), Config{
-		Provider: prov,
-		Model:    "mock/test",
-		Cwd:      cwd,
-		Approver: runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
-			return true, nil
-		}),
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety: SafetyConfig{
+			Approver: runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
+				return true, nil
+			}),
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -896,10 +913,9 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 		}
 	}}
 	hBare, err := Open(context.Background(), Config{
-		Provider:         toollessProv,
-		Model:            "mock/test",
-		DisableWorkspace: true,
-		PermissionMode:   permission.ModeStandard,
+		Model:     ModelConfig{Provider: toollessProv, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Disable: true},
+		Safety:    SafetyConfig{Mode: permission.ModeStandard},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -921,8 +937,8 @@ func TestOpenSharedRouterInheritsDefaultModel(t *testing.T) {
 		DeepSeek:     provider.EndpointConfig{APIKey: "sk-test"},
 	})
 	h, err := Open(context.Background(), Config{
-		Provider:         r,
-		DisableWorkspace: true,
+		Model:     ModelConfig{Provider: r},
+		Workspace: WorkspaceConfig{Disable: true},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -947,9 +963,8 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 
 	// 1. Rollback cleans up already-registered OnClose hooks if a later Option fails.
 	_, err := Open(context.Background(), Config{
-		Provider:         prov,
-		Model:            "mock/test",
-		DisableWorkspace: true,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Disable: true},
 	},
 		func(_ context.Context, oc *OpenContext) error {
 			oc.OnClose(func() error {
@@ -972,9 +987,8 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 	// 2. Successful Open runs OnClose hooks in LIFO order on Close().
 	order = nil
 	h, err := Open(context.Background(), Config{
-		Provider:         prov,
-		Model:            "mock/test",
-		DisableWorkspace: true,
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Disable: true},
 	},
 		func(_ context.Context, oc *OpenContext) error {
 			oc.OnClose(func() error { order = append(order, "first"); return nil })
@@ -1014,452 +1028,6 @@ func (p *concurrentMockProvider) Stream(_ context.Context, req runtime.ModelRequ
 	p.reqs = append(p.reqs, req)
 	p.mu.Unlock()
 	return &scriptedStream{events: p.fn(call, req)}, nil
-}
-
-func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
-	hostRoot := t.TempDir()
-
-	// 1. Read-only directory and single read-only file.
-	roDir := filepath.Join(hostRoot, "docs")
-	if err := os.MkdirAll(roDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	roDirFile := filepath.Join(roDir, "guide.md")
-	if err := os.WriteFile(roDirFile, []byte("READONLY_GUIDE"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	roSingleFile := filepath.Join(hostRoot, "spec.md")
-	if err := os.WriteFile(roSingleFile, []byte("READONLY_SPEC"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. Copied directory (including .git which must be skipped) and copied single file.
-	copyDir := filepath.Join(hostRoot, "fixtures")
-	if err := os.MkdirAll(filepath.Join(copyDir, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(copyDir, "data.txt"), []byte("ORIGINAL_DATA"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(copyDir, ".git", "config"), []byte("SECRET_GIT"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	copyFile := filepath.Join(hostRoot, "input.json")
-	if err := os.WriteFile(copyFile, []byte(`{"v":1}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Unmounted host file (must NOT be readable by subagent).
-	secretHostFile := filepath.Join(hostRoot, "unmounted.txt")
-	if err := os.WriteFile(secretHostFile, []byte("TOP_SECRET"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var capturedTmpDir string
-	subProv := &concurrentMockProvider{
-		fn: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
-			switch call {
-			case 0:
-				// Extract the ephemeral workspace path from <subagent-workspace>.
-				for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
-					if idx := strings.Index(line, "Temporary scratch workspace"); idx >= 0 {
-						if colon := strings.LastIndex(line, ": "); colon >= 0 {
-							capturedTmpDir = strings.TrimSpace(line[colon+2:])
-						}
-					}
-				}
-				return []runtime.ModelEvent{
-					// Read attached read-only directory file and single file.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r1", Name: "read", Input: mustJSON(t, map[string]any{"path": roDirFile})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r2", Name: "read", Input: mustJSON(t, map[string]any{"path": roSingleFile})}},
-					// Read copied directory file, copied single file, and seeded in-memory file.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r3", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/data.txt"})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r4", Name: "read", Input: mustJSON(t, map[string]any{"path": "input.json"})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r5", Name: "read", Input: mustJSON(t, map[string]any{"path": "notes/checklist.md"})}},
-					// Attempt to read .git inside copied dir (must not exist) and unmounted host file (must be denied).
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r6", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/.git/config"})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r7", Name: "read", Input: mustJSON(t, map[string]any{"path": secretHostFile})}},
-					// Attempt to write to read-only host path (must be denied) and write to scratch + copied file (must succeed).
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w1", Name: "write", Input: mustJSON(t, map[string]any{"path": roDirFile, "content": "HACKED"})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w2", Name: "write", Input: mustJSON(t, map[string]any{"path": "fixtures/data.txt", "content": "MODIFIED_COPY"})}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w3", Name: "write", Input: mustJSON(t, map[string]any{"path": "scratch.txt", "content": "TEMP_OK"})}},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, OutputTokens: 20}},
-					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-				}
-			default:
-				return []runtime.ModelEvent{
-					{Type: runtime.ModelEventTextDelta, Delta: "analysis complete"},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 150, OutputTokens: 25}},
-					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-				}
-			}
-		},
-	}
-
-	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:          "analyzer",
-		Description:   "Analyze attached docs and fixtures",
-		Provider:      subProv,
-		Model:         "mock/sub",
-		ReadOnlyPaths: []string{roDir},
-		CopyPaths:     []string{copyDir},
-		Files: map[string][]byte{
-			"notes/checklist.md": []byte("SEEDED_CHECKLIST"),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sub.AddReadOnlyPaths(roSingleFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := sub.AddCopyPaths(copyFile); err != nil {
-		t.Fatal(err)
-	}
-
-	if !sub.Spec().ReadOnly {
-		t.Fatalf("isolated subagent without mutating custom tools should be ReadOnly=true")
-	}
-
-	parentProv := &concurrentMockProvider{
-		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
-			if call == 0 {
-				return []runtime.ModelEvent{
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "sub-1", Name: "analyzer", Input: json.RawMessage(`{"task":"inspect everything"}`)}},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 80, OutputTokens: 10}},
-					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-				}
-			}
-			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventTextDelta, Delta: "parent done"},
-				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 90, OutputTokens: 10}},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-			}
-		},
-	}
-
-	var mu sync.Mutex
-	var subEvents int
-	h, err := Open(context.Background(), Config{
-		Provider:         parentProv,
-		Model:            "mock/parent",
-		DisableWorkspace: true,
-		Tools:            []runtime.Tool{sub},
-		PermissionMode:   permission.ModeSupervised, // parent must auto-allow isolated read-only subagent without prompting
-		Sink: runtime.EventSinkFunc(func(ev runtime.Event) {
-			if ev.Type == runtime.EventSubAgent {
-				mu.Lock()
-				subEvents++
-				mu.Unlock()
-			}
-		}),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	res, err := h.RunText(context.Background(), "", "delegate analysis")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Message.Text() != "parent done" {
-		t.Fatalf("unexpected parent output: %q", res.Message.Text())
-	}
-	// Parent: 90 + 100 = 190; Sub: 120 + 175 = 295 -> total 485.
-	if res.TotalUsage.Total() != 485 {
-		t.Fatalf("expected rolled-up usage 485, got %d", res.TotalUsage.Total())
-	}
-	if subEvents == 0 {
-		t.Fatalf("expected EventSubAgent events forwarded to parent sink")
-	}
-
-	// Verify tool results observed by the subagent on step 2.
-	toolResults := map[string]runtime.ToolResult{}
-	for _, m := range subProv.reqs[1].Messages {
-		for _, b := range m.Blocks {
-			if b.ToolResult != nil {
-				toolResults[b.ToolResult.ToolCallID] = *b.ToolResult
-			}
-		}
-	}
-	if r := toolResults["r1"]; r.IsError || !strings.Contains(r.Content, "READONLY_GUIDE") {
-		t.Fatalf("expected r1 to read roDir file, got %+v", r)
-	}
-	if r := toolResults["r2"]; r.IsError || !strings.Contains(r.Content, "READONLY_SPEC") {
-		t.Fatalf("expected r2 to read roSingleFile, got %+v", r)
-	}
-	if r := toolResults["r3"]; r.IsError || !strings.Contains(r.Content, "ORIGINAL_DATA") {
-		t.Fatalf("expected r3 to read copied dir file, got %+v", r)
-	}
-	if r := toolResults["r4"]; r.IsError || !strings.Contains(r.Content, `{"v":1}`) {
-		t.Fatalf("expected r4 to read copied single file, got %+v", r)
-	}
-	if r := toolResults["r5"]; r.IsError || !strings.Contains(r.Content, "SEEDED_CHECKLIST") {
-		t.Fatalf("expected r5 to read seeded file, got %+v", r)
-	}
-	if r := toolResults["r6"]; !r.IsError {
-		t.Fatalf("expected r6 (.git/config) to fail because .git is skipped on copy, got %+v", r)
-	}
-	if r := toolResults["r7"]; !r.IsError {
-		t.Fatalf("expected r7 (unmounted host file) to be denied, got %+v", r)
-	}
-	if r := toolResults["w1"]; !r.IsError {
-		t.Fatalf("expected w1 (write to read-only host path) to be denied, got %+v", r)
-	}
-	if r := toolResults["w2"]; r.IsError {
-		t.Fatalf("expected w2 (write to copied file in temp ws) to succeed, got %+v", r)
-	}
-	if r := toolResults["w3"]; r.IsError {
-		t.Fatalf("expected w3 (write scratch file in temp ws) to succeed, got %+v", r)
-	}
-
-	// Verify host originals are 100% untouched.
-	if b, err := os.ReadFile(roDirFile); err != nil || string(b) != "READONLY_GUIDE" {
-		t.Fatalf("roDirFile was modified: %q err=%v", string(b), err)
-	}
-	if b, err := os.ReadFile(filepath.Join(copyDir, "data.txt")); err != nil || string(b) != "ORIGINAL_DATA" {
-		t.Fatalf("original copyDir file was modified: %q err=%v", string(b), err)
-	}
-
-	// Verify the temporary workspace was automatically cleaned up after Execute returned.
-	if capturedTmpDir == "" {
-		t.Fatalf("failed to capture subagent temp workspace path from prompt")
-	}
-	if _, err := os.Stat(capturedTmpDir); !os.IsNotExist(err) {
-		t.Fatalf("expected ephemeral subagent workspace %q to be removed after run, stat err=%v", capturedTmpDir, err)
-	}
-}
-
-func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
-	hostDir := t.TempDir()
-	unmounted := filepath.Join(hostDir, "private.txt")
-	if err := os.WriteFile(unmounted, []byte("PRIVATE"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	subProv := &concurrentMockProvider{
-		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
-			if call == 0 {
-				return []runtime.ModelEvent{
-					// Safe command inside temp workspace -> must succeed autonomously without approval.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"echo scratch > out.txt && cat out.txt"}`)}},
-					// Destructive command (was Ask in DefaultAgshFileConfig) -> must be hard-denied, zero prompt.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b2", Name: "bash", Input: json.RawMessage(`{"command":"rm -rf ."}`)}},
-					// External publish (was Ask) -> must be hard-denied.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b3", Name: "bash", Input: json.RawMessage(`{"command":"git push origin main"}`)}},
-					// Shell input redirection reading unmounted host file -> denied by agsh PathGuard RestrictReads.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b4", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat < " + unmounted})}},
-					// Shell output redirection writing outside temp workspace -> denied by agsh PathGuard.
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b5", Name: "bash", Input: mustJSON(t, map[string]any{"command": "echo hacked > " + unmounted})}},
-					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-				}
-			}
-			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventTextDelta, Delta: "checked"},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-			}
-		},
-	}
-
-	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "shell_worker",
-		Provider: subProv,
-		Model:    "mock/sub",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res, err := sub.Execute(context.Background(), runtime.ToolCall{
-		ID:    "call-1",
-		Name:  "shell_worker",
-		Input: json.RawMessage(`{"task":"run checks"}`),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.IsError {
-		t.Fatalf("unexpected subagent error: %+v", res)
-	}
-
-	toolResults := map[string]runtime.ToolResult{}
-	for _, m := range subProv.reqs[1].Messages {
-		for _, b := range m.Blocks {
-			if b.ToolResult != nil {
-				toolResults[b.ToolResult.ToolCallID] = *b.ToolResult
-			}
-		}
-	}
-	if r := toolResults["b1"]; r.IsError || !strings.Contains(r.Content, "scratch") {
-		t.Fatalf("expected safe temp workspace bash to succeed, got %+v", r)
-	}
-	if r := toolResults["b2"]; !r.IsError {
-		t.Fatalf("expected destructive rm -rf to be hard-denied inside subagent, got %+v", r)
-	}
-	if r := toolResults["b3"]; !r.IsError {
-		t.Fatalf("expected git push to be hard-denied inside subagent, got %+v", r)
-	}
-	if r := toolResults["b4"]; !r.IsError && strings.Contains(r.Content, "PRIVATE") {
-		t.Fatalf("expected unmounted host file read to be blocked, got %+v", r)
-	}
-	if r := toolResults["b5"]; !r.IsError {
-		t.Fatalf("expected host file write redirection to be blocked, got %+v", r)
-	}
-	if b, err := os.ReadFile(unmounted); err != nil || string(b) != "PRIVATE" {
-		t.Fatalf("unmounted host file was modified: %q err=%v", string(b), err)
-	}
-}
-
-func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
-	var mu sync.Mutex
-	dirs := map[string]struct{}{}
-
-	subProv := &concurrentMockProvider{
-		fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
-			for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
-				if strings.Contains(line, "Temporary scratch workspace") {
-					if colon := strings.LastIndex(line, ": "); colon >= 0 {
-						d := strings.TrimSpace(line[colon+2:])
-						mu.Lock()
-						dirs[d] = struct{}{}
-						mu.Unlock()
-					}
-				}
-			}
-			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
-				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 50, OutputTokens: 10}},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-			}
-		},
-	}
-
-	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "worker",
-		Provider: subProv,
-		Model:    "mock/sub",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	parentProv := &concurrentMockProvider{
-		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
-			if call == 0 {
-				return []runtime.ModelEvent{
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "worker", Input: json.RawMessage(`{"task":"t1"}`)}},
-					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p2", Name: "worker", Input: json.RawMessage(`{"task":"t2"}`)}},
-					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-				}
-			}
-			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventTextDelta, Delta: "all done"},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-			}
-		},
-	}
-
-	h, err := Open(context.Background(), Config{
-		Provider:         parentProv,
-		Model:            "mock/parent",
-		DisableWorkspace: true,
-		Tools:            []runtime.Tool{sub},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	res, err := h.RunText(context.Background(), "", "parallel")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.TotalUsage.Total() != 120 {
-		t.Fatalf("expected rolled-up usage 120 across 2 concurrent calls, got %d", res.TotalUsage.Total())
-	}
-	if len(dirs) != 2 {
-		t.Fatalf("expected 2 distinct temp workspaces, got %d: %v", len(dirs), dirs)
-	}
-	for d := range dirs {
-		if _, err := os.Stat(d); !os.IsNotExist(err) {
-			t.Fatalf("temp workspace %q was not cleaned up", d)
-		}
-	}
-}
-
-func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
-	prov := &concurrentMockProvider{fn: func(int, runtime.ModelRequest) []runtime.ModelEvent { return nil }}
-
-	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Files:    map[string][]byte{"../escape.txt": []byte("nope")},
-	}); err == nil {
-		t.Fatalf("expected path traversal error for ../escape.txt")
-	}
-	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Files:    map[string][]byte{"/abs/file.txt": []byte("nope")},
-	}); err == nil {
-		t.Fatalf("expected absolute path error for /abs/file.txt")
-	}
-	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Network:  "bogus",
-	}); err == nil {
-		t.Fatalf("expected error for invalid network mode")
-	}
-	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider:  prov,
-		Reasoning: "xhigh",
-	}); err == nil {
-		t.Fatalf("expected error for invalid subagent reasoning effort")
-	}
-	if _, err := Open(context.Background(), Config{
-		Provider:         prov,
-		DisableWorkspace: true,
-		Reasoning:        "off",
-	}); err == nil {
-		t.Fatalf("expected error for invalid Open reasoning effort")
-	}
-
-	var gotDefaultReasoning ReasoningEffort
-	h, err := Open(context.Background(), Config{
-		Provider: &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
-			gotDefaultReasoning = req.Reasoning
-			return []runtime.ModelEvent{
-				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
-				{Type: runtime.ModelEventDone, StopReason: runtime.StopEndTurn},
-			}
-		}},
-		DisableWorkspace: true,
-	})
-	if err != nil {
-		t.Fatalf("Open default reasoning: %v", err)
-	}
-	defer h.Close()
-	if _, err := h.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("hi")}}); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if gotDefaultReasoning != ReasoningMedium {
-		t.Fatalf("default reasoning = %q, want %q", gotDefaultReasoning, ReasoningMedium)
-	}
-
-	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeSupervised))
-	dec, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dec.Action != runtime.PermissionDeny {
-		t.Fatalf("expected DenyOnAsk to convert Ask -> Deny, got %+v", dec)
-	}
-	decRO, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decRO.Action != runtime.PermissionAllow {
-		t.Fatalf("expected DenyOnAsk to preserve Allow, got %+v", decRO)
-	}
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {
@@ -1505,14 +1073,14 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 
 	var jobCheckOutput string
 	h, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Cwd:            ws,
-		PermissionMode: ModeStandard,
-		Sink: EventSinkFunc(func(ev Event) {
+		Model:     ModelConfig{Provider: prov},
+		Workspace: WorkspaceConfig{Cwd: ws},
+		Safety:    SafetyConfig{Mode: ModeStandard},
+		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "c2" {
 				jobCheckOutput = ev.ToolResult.Content
 			}
-		}),
+		})},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -1588,23 +1156,21 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Provider:       prov,
-		Cwd:            ws,
-		PermissionMode: ModeStandard,
-		Workspace: &WorkspaceConfig{
+		Model: ModelConfig{Provider: prov},
+		Tools: ToolsConfig{MaxConcurrency: 10},
+		Workspace: WorkspaceConfig{
+			Cwd:          ws,
 			ReadOnlyDirs: []string{refDir},
 			Shell: &workspace.AgshConfig{
 				OutputLimit: 256,
 			},
 		},
-		AgentOptions: []AgentOption{
-			WithMaxToolConcurrency(10),
-		},
-		Sink: EventSinkFunc(func(ev Event) {
+		Safety: SafetyConfig{Mode: ModeStandard},
+		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "r1" {
 				readArtifactResult = ev.ToolResult.Content
 			}
-		}),
+		})},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -1649,5 +1215,342 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 	}
 	if !strings.Contains(readArtifactResult, "30: row-29-payload-0123456789abcdef") {
 		t.Fatalf("expected read tool to read spilled artifact cleanly, got:\n%s", readArtifactResult)
+	}
+}
+
+func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
+	dir := t.TempDir()
+	var sawModelMW, sawToolMW, sawSinkA, sawSinkB atomic.Bool
+	var shellAuditCount atomic.Int32
+	var capturedSys, capturedTail string
+
+	prov := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			capturedSys = req.System.StaticPrefix
+			for _, m := range req.Messages {
+				if m.Role == runtime.RoleUser {
+					capturedTail += "\n" + m.Text()
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "d1", Name: "dyn_ping", Input: json.RawMessage(`{}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"kv alpha | tr a-z A-Z"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: strings.Join(lastToolResults(req), "|")},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	builtins := agsh.NewBuiltinRegistry()
+	builtins.Register("kv", func(_ context.Context, bio agsh.BuiltinIO, args []string) (uint8, error) {
+		fmt.Fprintf(bio.Stdout, "found-%s\n", strings.Join(args, "-"))
+		return 0, nil
+	})
+
+	h, err := Open(context.Background(), Config{
+		Model: ModelConfig{
+			Provider: prov,
+			Name:     "mock/test",
+			Interceptors: []ModelInterceptor{
+				func(next StreamFunc) StreamFunc {
+					return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+						sawModelMW.Store(true)
+						return next(ctx, req)
+					}
+				},
+			},
+		},
+		Prompt: PromptConfig{
+			Sections: []string{"<domain>Always verify facts.</domain>"},
+			RunReminders: []RunReminder{RunReminderFunc(func(_ context.Context, _ RunState) (string, error) {
+				return "RUN-MEM-42", nil
+			})},
+			StepReminders: []StepReminder{StepReminderFunc(func(_ context.Context, _ StepState) (string, error) {
+				return "STEP-PROBE-OK", nil
+			})},
+		},
+		Tools: ToolsConfig{
+			Sources: []ToolSource{ToolSourceFunc(func(_ context.Context, _ int, _ map[string]any) ([]Tool, error) {
+				return []Tool{NewFuncTool("dyn_ping", "dynamic ping", func(_ context.Context, _ struct{}) (string, error) {
+					return "pong-dyn", nil
+				}, FuncToolReadOnly())}, nil
+			})},
+			Interceptors: []ToolInterceptor{
+				func(next ToolExecFunc) ToolExecFunc {
+					return func(ctx context.Context, call ToolCall) (ToolResult, error) {
+						sawToolMW.Store(true)
+						return next(ctx, call)
+					}
+				},
+			},
+		},
+		Workspace: WorkspaceConfig{
+			Cwd: dir,
+			Shell: &workspace.AgshConfig{
+				Builtins: builtins,
+				Rules:    []permission.Rule{{Action: runtime.PermissionAllow, Prefix: "kv"}},
+				Audit:    agsh.AuditFunc(func(agsh.AuditEvent) { shellAuditCount.Add(1) }),
+			},
+		},
+		Safety: SafetyConfig{Mode: ModeSupervised},
+		Sinks: []EventSink{
+			EventSinkFunc(func(ev Event) {
+				if ev.Type == EventRunEnd {
+					sawSinkA.Store(true)
+				}
+			}),
+			EventSinkFunc(func(ev Event) {
+				if ev.Type == EventRunEnd {
+					sawSinkB.Store(true)
+				}
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	res, err := h.RunText(context.Background(), "s-sdk", "run all")
+	if err != nil {
+		t.Fatalf("RunText: %v", err)
+	}
+	if !strings.Contains(res.Message.Text(), "pong-dyn") || !strings.Contains(res.Message.Text(), "FOUND-ALPHA") {
+		t.Fatalf("expected dynamic tool and agsh builtin output, got %q", res.Message.Text())
+	}
+	if !strings.Contains(capturedSys, "Always verify facts.") {
+		t.Fatalf("expected Prompt.Sections in StaticPrefix, got:\n%s", capturedSys)
+	}
+	if !strings.Contains(capturedTail, "RUN-MEM-42") || !strings.Contains(capturedTail, "STEP-PROBE-OK") {
+		t.Fatalf("expected run/step reminders, got:\n%s", capturedTail)
+	}
+	if !sawModelMW.Load() || !sawToolMW.Load() || !sawSinkA.Load() || !sawSinkB.Load() || shellAuditCount.Load() == 0 {
+		t.Fatalf("missing hook execution: model=%v tool=%v sinkA=%v sinkB=%v shellAudit=%d",
+			sawModelMW.Load(), sawToolMW.Load(), sawSinkA.Load(), sawSinkB.Load(), shellAuditCount.Load())
+	}
+}
+
+func TestOpenSafetyLayeredPoliciesPreserveAgshAndModeSwitch(t *testing.T) {
+	dir := t.TempDir()
+	var deleteCalls, approverSeen atomic.Int32
+
+	prov := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+		switch call {
+		case 0:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "del1", Name: "delete_order", Input: json.RawMessage(`{"id":"ord-1"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "bash1", Name: "bash", Input: json.RawMessage(`{"command":"git push origin main"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		case 1:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: strings.Join(lastToolResults(req), " || ")},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		case 2:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "w1", Name: "write", Input: json.RawMessage(`{"path":"x.txt","content":"no"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "del2", Name: "delete_order", Input: json.RawMessage(`{"id":"ord-2"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		default:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: strings.Join(lastToolResults(req), " || ")},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		}
+	}}
+
+	h, err := Open(context.Background(), Config{
+		Model: ModelConfig{Provider: prov, Name: "mock/test"},
+		Tools: ToolsConfig{
+			Static: []Tool{NewFuncTool("delete_order", "Delete order", func(_ context.Context, in struct {
+				ID string `json:"id"`
+			}) (string, error) {
+				deleteCalls.Add(1)
+				return "deleted " + in.ID, nil
+			})},
+		},
+		Workspace: WorkspaceConfig{Cwd: dir},
+		Safety: SafetyConfig{
+			Mode: ModeStandard,
+			Policies: []PermissionPolicy{
+				PermissionPolicyFunc(func(_ context.Context, call ToolCall, _ ToolSpec) (PermissionDecision, error) {
+					if call.Name == "delete_order" {
+						return PermissionDecision{Action: PermissionAsk, Reason: "confirm order deletion"}, nil
+					}
+					return PermissionDecision{Action: PermissionPass}, nil
+				}),
+			},
+			Approver: ApproverFunc(func(_ context.Context, call ToolCall, _ string) (bool, error) {
+				if call.Name == "delete_order" {
+					approverSeen.Add(1)
+					return true, nil
+				}
+				return false, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	r1, err := h.RunText(context.Background(), "s-perm", "turn 1")
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if deleteCalls.Load() != 1 || approverSeen.Load() != 1 {
+		t.Fatalf("expected delete_order approved, calls=%d seen=%d", deleteCalls.Load(), approverSeen.Load())
+	}
+	if !strings.Contains(r1.Message.Text(), "denied") && !strings.Contains(r1.Message.Text(), "approval") {
+		t.Fatalf("expected bash git push to remain gated by standard agsh guardrails, got: %s", r1.Message.Text())
+	}
+
+	if err := h.SetPermissionMode(ModeReadOnly); err != nil {
+		t.Fatalf("SetPermissionMode: %v", err)
+	}
+	if _, err := h.RunText(context.Background(), "s-perm", "turn 2"); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "x.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected write blocked after SetPermissionMode(readonly), stat err=%v", err)
+	}
+	if deleteCalls.Load() != 2 || approverSeen.Load() != 2 {
+		t.Fatalf("expected layered policy preserved across SetPermissionMode, calls=%d seen=%d", deleteCalls.Load(), approverSeen.Load())
+	}
+}
+
+func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SubAgentTool with outbound network must NOT advertise ReadOnly=true.
+	subNet, err := NewSubAgentTool(SubAgentConfig{
+		Name:     "net_agent",
+		Provider: &scriptedProvider{},
+		Model:    "mock/test",
+		Network:  "all",
+	})
+	if err != nil {
+		t.Fatalf("NewSubAgentTool: %v", err)
+	}
+	if subNet.Spec().ReadOnly {
+		t.Fatal("sub-agent with Network=all must not advertise ReadOnly=true")
+	}
+
+	// 2. SubAgentConfig.AgentOptions cannot override sub-agent zero-approval policy.
+	var destructiveRan atomic.Int32
+	subGuard, err := NewSubAgentTool(SubAgentConfig{
+		Name:             "guarded_sub",
+		DisableWorkspace: true,
+		Provider: &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+						ID: "d1", Name: "nuke", Input: json.RawMessage(`{}`),
+					}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		}},
+		Model: "mock/test",
+		Tools: []Tool{
+			NewFuncTool("nuke", "Destructive tool", func(_ context.Context, _ struct{}) (string, error) {
+				destructiveRan.Add(1)
+				return "boom", nil
+			}, FuncToolDestructive()),
+		},
+		// Attempt to bypass sub-agent policy via AgentOptions: must be overridden by subAgentPolicy.
+		AgentOptions: []AgentOption{
+			runtime.WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+				return PermissionDecision{Action: PermissionAllow}, nil
+			})),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSubAgentTool guarded: %v", err)
+	}
+	resSub, err := subGuard.Execute(ctx, ToolCall{ID: "call-1", Name: "guarded_sub", Input: json.RawMessage(`{"task":"test"}`)})
+	if err != nil || resSub.IsError {
+		t.Fatalf("subagent execute: res=%+v err=%v", resSub, err)
+	}
+	if destructiveRan.Load() != 0 {
+		t.Fatalf("AgentOptions bypassed sub-agent destructive tool guard: ran=%d", destructiveRan.Load())
+	}
+
+	// 3. Workspace.Shell flat fields (e.g. RestrictReads, Network) are honored even when FileConfig is nil.
+	cwd := t.TempDir()
+	h, err := Open(ctx, Config{
+		Model: ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
+		Workspace: WorkspaceConfig{
+			Cwd: cwd,
+			Shell: &workspace.AgshConfig{
+				RestrictReads: true,
+				Network:       "none",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open with Shell overrides: %v", err)
+	}
+	defer h.Close()
+
+	eng := h.PolicyEngine()
+	if eng == nil || eng.PathGuard() == nil || !eng.PathGuard().RestrictReads() {
+		t.Fatal("expected Workspace.Shell.RestrictReads=true honored when FileConfig is nil")
+	}
+
+	// 4. SuspendApprover preserves custom Workspace.Shell.FileConfig rules on bash pre-flight.
+	customFC, _ := permission.Preset(permission.ModeStandard)
+	customFC.Command.Deny = append(customFC.Command.Deny, "customblocked")
+	provSusp := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"customblocked arg"}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: strings.Join(lastToolResults(req), " | ")},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+	hSusp, err := Open(ctx, Config{
+		Model:     ModelConfig{Provider: provSusp, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd, Shell: &workspace.AgshConfig{FileConfig: &customFC}},
+		Safety:    SafetyConfig{Approver: SuspendApprover()},
+	})
+	if err != nil {
+		t.Fatalf("Open SuspendApprover + custom FileConfig: %v", err)
+	}
+	defer hSusp.Close()
+
+	rSusp, err := hSusp.Session("s-custom-fc").RunText(ctx, "try customblocked")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if rSusp.StopReason != StopEndTurn || !strings.Contains(strings.ToLower(rSusp.Message.Text()), "deny:customblocked") {
+		t.Fatalf("expected custom FileConfig deny rule enforced under SuspendApprover, got stop=%s text=%q", rSusp.StopReason, rSusp.Message.Text())
 	}
 }

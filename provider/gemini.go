@@ -145,16 +145,41 @@ func sanitizeGeminiSchema(raw json.RawMessage) any {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil
 	}
-	return cleanGeminiNode(parsed)
+	defs := extractSchemaDefs(parsed)
+	return cleanGeminiNode(parsed, defs, map[string]bool{})
 }
 
-func cleanGeminiNode(v any) any {
+func extractSchemaDefs(root any) map[string]any {
+	m, ok := root.(map[string]any)
+	if !ok {
+		return nil
+	}
+	defs := map[string]any{}
+	for _, key := range []string{"$defs", "definitions"} {
+		if sub, ok := m[key].(map[string]any); ok {
+			for name, def := range sub {
+				defs["#/"+key+"/"+name] = def
+			}
+		}
+	}
+	return defs
+}
+
+func cleanGeminiNode(v any, defs map[string]any, visiting map[string]bool) any {
 	switch x := v.(type) {
 	case map[string]any:
+		if ref, ok := x["$ref"].(string); ok && len(defs) > 0 {
+			if target, found := defs[ref]; found && !visiting[ref] {
+				visiting[ref] = true
+				resolved := cleanGeminiNode(target, defs, visiting)
+				delete(visiting, ref)
+				return resolved
+			}
+		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
 			switch k {
-			case "$schema", "$id", "additionalProperties", "default", "title", "$defs", "definitions", "examples":
+			case "$schema", "$id", "$ref", "additionalProperties", "default", "title", "$defs", "definitions", "examples":
 				continue
 			case "type":
 				// Handle JSON Schema nullable union like ["string", "null"].
@@ -175,14 +200,14 @@ func cleanGeminiNode(v any) any {
 				}
 				out[k] = val
 			default:
-				out[k] = cleanGeminiNode(val)
+				out[k] = cleanGeminiNode(val, defs, visiting)
 			}
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = cleanGeminiNode(item)
+			out[i] = cleanGeminiNode(item, defs, visiting)
 		}
 		return out
 	default:
