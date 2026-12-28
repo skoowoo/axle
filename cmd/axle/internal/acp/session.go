@@ -61,7 +61,7 @@ type configOptionIn struct {
 func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind sessionOpenKind) {
 	var p sessionOpenParams
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sid := p.SessionID
@@ -70,7 +70,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	}
 	if sid == "" {
 		if kind != sessionNew {
-			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: "sessionId is required"})
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "sessionId is required"})
 			return
 		}
 		sid = uuid.NewString()
@@ -79,16 +79,12 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	if cwd != "" {
-		if abs, err := filepath.Abs(cwd); err == nil {
-			cwd = filepath.Clean(abs)
-		}
-	}
+	cwd = cleanAbsPath(cwd)
 
 	cfg := SessionConfig{
 		SessionID:         sid,
 		Cwd:               cwd,
-		Model:             p.Meta.Model,
+		Model:             strings.TrimSpace(p.Meta.Model),
 		Reasoning:         runtime.DefaultReasoning,
 		PermissionMode:    permission.Mode(p.Meta.PermissionMode),
 		Instructions:      strings.TrimSpace(p.Meta.Instructions),
@@ -97,10 +93,13 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		MCPServers:        p.MCPServers,
 		ApprovalMode:      p.Meta.ApprovalMode,
 	}
+	if cfg.Model == "" && s.defaultModel != "" {
+		cfg.Model = s.defaultModel
+	}
 	if p.Meta.Reasoning != "" {
 		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
 		if !ok {
-			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
 			return
 		}
 		cfg.Reasoning = parsed
@@ -113,7 +112,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		cfg.Instructions = applySystemPrompt(p.SystemPrompt.Mode, text)
 	}
 	if err := s.applyConfigOptions(&cfg, p.ConfigOptions, true); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 
@@ -133,15 +132,37 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		modeSetter = fn
 	}
 
+	alreadyActive := s.getSession(sid) != nil
+
 	ag, cleanup, err := s.factory(ctx, cfg)
 	if err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 
+	var records []runtime.Record
+	if kind == sessionLoad || kind == sessionResume {
+		records, err = ag.LoadSession(ctx, sid)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
+			return
+		}
+		if !alreadyActive && len(records) == 0 {
+			if cleanup != nil {
+				cleanup()
+			}
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "session not found: " + sid})
+			return
+		}
+	}
+
+	var prevCleanup func()
 	s.sessMu.Lock()
 	if prev, ok := s.sessions[sid]; ok {
-		s.closeSessionLocked(prev)
+		prevCleanup = s.detachSession(prev)
 	}
 	s.sessions[sid] = &activeSession{
 		cfg:          cfg,
@@ -151,14 +172,14 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		modeSetter:   modeSetter,
 	}
 	s.sessMu.Unlock()
+	if prevCleanup != nil {
+		prevCleanup()
+	}
 
 	if kind == sessionLoad {
 		replay := p.Meta.Replay == nil || *p.Meta.Replay
 		if replay {
-			if err := s.replaySession(ctx, ag, sid); err != nil {
-				s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
-				return
-			}
+			s.replayRecords(sid, records)
 		}
 	}
 
@@ -193,33 +214,41 @@ func (s *Server) handleSessionList(ctx context.Context, msg rpcMessage) {
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 
+	wantCwd := cleanAbsPath(strings.TrimSpace(p.Cwd))
+
 	var infos []SessionInfo
+	seen := map[string]struct{}{}
 	if s.admin != nil {
-		list, err := s.admin.ListSessions(ctx, p.Cwd)
+		list, err := s.admin.ListSessions(ctx, wantCwd)
 		if err != nil {
-			s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 			return
 		}
-		infos = list
-	} else {
-		s.sessMu.Lock()
-		for id, sess := range s.sessions {
-			sess.mu.Lock()
-			infos = append(infos, SessionInfo{SessionID: id, Cwd: sess.cfg.Cwd, AdditionalDirectories: sess.cfg.ExtraWritableDirs})
-			sess.mu.Unlock()
+		for _, info := range list {
+			seen[info.SessionID] = struct{}{}
+			infos = append(infos, info)
 		}
-		s.sessMu.Unlock()
 	}
 
-	wantCwd := strings.TrimSpace(p.Cwd)
-	if wantCwd != "" {
-		if abs, err := filepath.Abs(wantCwd); err == nil {
-			wantCwd = filepath.Clean(abs)
+	// Merge active in-memory sessions not yet persisted to the store.
+	s.sessMu.Lock()
+	for id, sess := range s.sessions {
+		if _, ok := seen[id]; ok {
+			continue
 		}
+		sess.mu.Lock()
+		infos = append(infos, SessionInfo{
+			SessionID:             id,
+			Cwd:                   sess.cfg.Cwd,
+			AdditionalDirectories: append([]string(nil), sess.cfg.ExtraWritableDirs...),
+		})
+		sess.mu.Unlock()
 	}
+	s.sessMu.Unlock()
+
 	out := make([]map[string]any, 0, len(infos))
 	for _, info := range infos {
-		if wantCwd != "" && info.Cwd != "" && filepath.Clean(info.Cwd) != wantCwd {
+		if wantCwd != "" && (info.Cwd == "" || cleanAbsPath(info.Cwd) != wantCwd) {
 			continue
 		}
 		item := map[string]any{
@@ -245,15 +274,23 @@ func (s *Server) handleSessionClose(msg rpcMessage) {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
+	if p.SessionID == "" {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "sessionId is required"})
+		return
+	}
+	var cleanup func()
 	s.sessMu.Lock()
 	if sess, ok := s.sessions[p.SessionID]; ok {
-		s.closeSessionLocked(sess)
+		cleanup = s.detachSession(sess)
 		delete(s.sessions, p.SessionID)
 	}
 	s.sessMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 	s.reply(msg.ID, map[string]any{}, nil)
 }
 
@@ -262,75 +299,87 @@ func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
+	if p.SessionID == "" {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "sessionId is required"})
+		return
+	}
+	var cleanup func()
 	s.sessMu.Lock()
 	if sess, ok := s.sessions[p.SessionID]; ok {
-		s.closeSessionLocked(sess)
+		cleanup = s.detachSession(sess)
 		delete(s.sessions, p.SessionID)
 	}
 	s.sessMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 	if s.admin != nil {
 		if err := s.admin.DeleteSession(ctx, p.SessionID); err != nil && !os.IsNotExist(err) {
-			s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 			return
 		}
 	}
 	s.reply(msg.ID, map[string]any{}, nil)
 }
 
-func (s *Server) handleSessionOptions(ctx context.Context, msg rpcMessage) {
-	cfg := SessionConfig{PermissionMode: permission.ModeStandard}
-	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
-}
-
-func (s *Server) handleSetModel(msg rpcMessage) {
+func (s *Server) handleSetModel(ctx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID string `json:"sessionId"`
 		ModelID   string `json:"modelId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
+		return
+	}
+	p.ModelID = strings.TrimSpace(p.ModelID)
+	if p.ModelID == "" {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "modelId is required"})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()
 	sess.cfg.Model = p.ModelID
+	cfg := sess.cfg
 	ag := sess.ag
 	sess.mu.Unlock()
-	s.syncModelContextWindow(context.Background(), ag, p.ModelID)
+	s.syncModelContextWindow(ctx, ag, p.ModelID)
+	s.emitConfigOptionUpdate(ctx, p.SessionID, cfg)
 	s.reply(msg.ID, map[string]any{}, nil)
 }
 
-func (s *Server) handleSetMode(msg rpcMessage) {
+func (s *Server) handleSetMode(ctx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID string `json:"sessionId"`
 		ModeID    string `json:"modeId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
-	if err := s.setPermissionMode(p.SessionID, p.ModeID); err != nil {
-		s.reply(msg.ID, nil, err)
+	cfg, rpcErr := s.setPermissionMode(p.SessionID, p.ModeID)
+	if rpcErr != nil {
+		s.reply(msg.ID, nil, rpcErr)
 		return
 	}
 	s.notify("session/update", map[string]any{
 		"sessionId": p.SessionID,
 		"update": map[string]any{
 			"sessionUpdate": "current_mode_update",
-			"modeId":        p.ModeID,
+			"modeId":        string(cfg.PermissionMode),
 		},
 	})
+	s.emitConfigOptionUpdate(ctx, p.SessionID, cfg)
 	s.reply(msg.ID, map[string]any{}, nil)
 }
 
-func (s *Server) handleSetConfigOption(msg rpcMessage) {
+func (s *Server) handleSetConfigOption(ctx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID string          `json:"sessionId"`
 		ConfigID  string          `json:"configId"`
@@ -338,42 +387,50 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 		Value     json.RawMessage `json:"value"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()
 	cfg := sess.cfg
-	sess.mu.Unlock()
-	prevModel := cfg.Model
-	prevMode := cfg.PermissionMode
-	if err := s.applyConfigOptions(&cfg, []configOptionIn{{ConfigID: p.ConfigID, Type: p.Type, Value: p.Value}}, false); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
-		return
-	}
-	sess.mu.Lock()
-	sess.cfg.Model = cfg.Model
-	sess.cfg.Reasoning = cfg.Reasoning
-	sess.cfg.PermissionMode = cfg.PermissionMode
 	ag := sess.ag
 	setter := sess.modeSetter
 	sess.mu.Unlock()
-	if cfg.Model != "" && cfg.Model != prevModel {
-		s.syncModelContextWindow(context.Background(), ag, cfg.Model)
+
+	prevModel := cfg.Model
+	prevMode := cfg.PermissionMode
+	if err := s.applyConfigOptions(&cfg, []configOptionIn{{ConfigID: p.ConfigID, Type: p.Type, Value: p.Value}}, false); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
+		return
 	}
-	if cfg.PermissionMode != "" && cfg.PermissionMode != prevMode {
+
+	// Apply permission mode before committing state so a failed setter leaves cfg unchanged.
+	modeChanged := cfg.PermissionMode != "" && cfg.PermissionMode != prevMode
+	if modeChanged {
 		if setter != nil {
 			if err := setter(cfg.PermissionMode); err != nil {
-				s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+				s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 				return
 			}
 		} else if ag != nil {
 			ag.SetPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode))
 		}
+	}
+
+	sess.mu.Lock()
+	sess.cfg.Model = cfg.Model
+	sess.cfg.Reasoning = cfg.Reasoning
+	sess.cfg.PermissionMode = cfg.PermissionMode
+	sess.mu.Unlock()
+
+	if cfg.Model != "" && cfg.Model != prevModel {
+		s.syncModelContextWindow(ctx, ag, cfg.Model)
+	}
+	if modeChanged {
 		s.notify("session/update", map[string]any{
 			"sessionId": p.SessionID,
 			"update": map[string]any{
@@ -382,7 +439,17 @@ func (s *Server) handleSetConfigOption(msg rpcMessage) {
 			},
 		})
 	}
-	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(context.Background(), cfg)}, nil)
+	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
+}
+
+func (s *Server) emitConfigOptionUpdate(ctx context.Context, sessionID string, cfg SessionConfig) {
+	s.notify("session/update", map[string]any{
+		"sessionId": sessionID,
+		"update": map[string]any{
+			"sessionUpdate": "config_option_update",
+			"configOptions": s.configOptions(ctx, cfg),
+		},
+	})
 }
 
 func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, modelID string) {
@@ -397,30 +464,33 @@ func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, 
 	}
 }
 
-func (s *Server) setPermissionMode(sessionID, modeID string) *rpcError {
+func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rpcError) {
 	mode, ok := permission.ParseMode(modeID)
 	if !ok {
-		return &rpcError{Code: -32602, Message: "unknown mode: " + modeID}
+		return SessionConfig{}, &rpcError{Code: errCodeInvalidParams, Message: "unknown mode: " + modeID}
 	}
 	sess := s.getSession(sessionID)
 	if sess == nil {
-		return &rpcError{Code: -32004, Message: "unknown session"}
+		return SessionConfig{}, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"}
 	}
 	sess.mu.Lock()
-	sess.cfg.PermissionMode = mode
 	ag := sess.ag
 	setter := sess.modeSetter
 	sess.mu.Unlock()
+
 	if setter != nil {
 		if err := setter(mode); err != nil {
-			return &rpcError{Code: -32602, Message: err.Error()}
+			return SessionConfig{}, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
 		}
-		return nil
-	}
-	if ag != nil {
+	} else if ag != nil {
 		ag.SetPermissionPolicy(permission.NewModePolicy(mode))
 	}
-	return nil
+
+	sess.mu.Lock()
+	sess.cfg.PermissionMode = mode
+	cfg := sess.cfg
+	sess.mu.Unlock()
+	return cfg, nil
 }
 
 func (s *Server) sessionStateResult(ctx context.Context, cfg SessionConfig) map[string]any {
@@ -463,4 +533,15 @@ func applySystemPrompt(mode, text string) string {
 		return text
 	}
 	return strings.TrimSpace(prompt.DefaultBaseInstructions + "\n\n" + text)
+}
+
+func cleanAbsPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
 }

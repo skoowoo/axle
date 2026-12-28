@@ -9,11 +9,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID string) error {
-	records, err := ag.LoadSession(ctx, sessionID)
-	if err != nil {
-		return err
-	}
+func (s *Server) replayRecords(sessionID string, records []runtime.Record) {
 	caps := s.clientCaps()
 	for _, rec := range records {
 		if rec.Kind == runtime.RecordCompact && strings.TrimSpace(rec.Summary) != "" {
@@ -45,14 +41,31 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 		switch msg.Role {
 		case runtime.RoleUser:
 			for _, b := range msg.Blocks {
-				if b.Type == runtime.BlockText && b.Text != "" {
-					s.notify("session/update", map[string]any{
-						"sessionId": sessionID,
-						"update": map[string]any{
-							"sessionUpdate": "user_message_chunk",
-							"content":       map[string]any{"type": "text", "text": b.Text},
-						},
-					})
+				switch b.Type {
+				case runtime.BlockText:
+					if b.Text != "" {
+						s.notify("session/update", map[string]any{
+							"sessionId": sessionID,
+							"update": map[string]any{
+								"sessionUpdate": "user_message_chunk",
+								"content":       map[string]any{"type": "text", "text": b.Text},
+							},
+						})
+					}
+				case runtime.BlockImage:
+					if b.ImageData != "" {
+						s.notify("session/update", map[string]any{
+							"sessionId": sessionID,
+							"update": map[string]any{
+								"sessionUpdate": "user_message_chunk",
+								"content": map[string]any{
+									"type":     "image",
+									"mimeType": b.MimeType,
+									"data":     b.ImageData,
+								},
+							},
+						})
+					}
 				}
 			}
 		case runtime.RoleAssistant:
@@ -90,7 +103,7 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 								"toolCallId":    b.ToolCall.ID,
 								"title":         title,
 								"kind":          kind,
-								"status":        "completed",
+								"status":        "in_progress",
 								"rawInput":      rawInput,
 							},
 						})
@@ -114,8 +127,8 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 						{"type": "content", "content": map[string]any{"type": "text", "text": b.ToolResult.Content}},
 					},
 				}
-				if len(b.ToolResult.Locations) > 0 {
-					update["locations"] = b.ToolResult.Locations
+				if locs := acpLocations(b.ToolResult.Locations); len(locs) > 0 {
+					update["locations"] = locs
 				}
 				s.notify("session/update", map[string]any{
 					"sessionId": sessionID,
@@ -124,12 +137,13 @@ func (s *Server) replaySession(ctx context.Context, ag *runtime.Agent, sessionID
 			}
 		}
 	}
-	return nil
 }
 
 func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 	return runtime.EventSinkFunc(func(ev runtime.Event) {
-		s.notify(extEvent, ev)
+		if s.clientCaps().axleEvents {
+			s.notify(extEvent, ev)
+		}
 		switch ev.Type {
 		case runtime.EventTextDelta:
 			s.notify("session/update", map[string]any{
@@ -178,8 +192,8 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 						{"type": "content", "content": map[string]any{"type": "text", "text": ev.ToolResult.Content}},
 					},
 				}
-				if len(ev.ToolResult.Locations) > 0 {
-					update["locations"] = ev.ToolResult.Locations
+				if locs := acpLocations(ev.ToolResult.Locations); len(locs) > 0 {
+					update["locations"] = locs
 				}
 				s.notify("session/update", map[string]any{
 					"sessionId": sessionID,
@@ -255,6 +269,24 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 			s.emitNotice(sessionID, "warning", "Session suspended", suspendedText(ev.PendingAction))
 		}
 	})
+}
+
+func acpLocations(locs []runtime.Location) []map[string]any {
+	if len(locs) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(locs))
+	for _, loc := range locs {
+		if loc.Path == "" {
+			continue
+		}
+		item := map[string]any{"path": loc.Path}
+		if loc.Line > 0 {
+			item["line"] = loc.Line
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func (s *Server) emitNotice(sessionID, severity, title, description string) {
@@ -362,14 +394,25 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 		}
 		if json.Unmarshal(call.Input, &in) == nil {
 			if cmd := strings.Join(strings.Fields(in.Command), " "); cmd != "" {
-				if len(cmd) > 80 {
-					// UTF-8 safe truncation to <= 80 bytes.
-					runes := []rune(cmd)
-					if len(runes) > 77 {
-						cmd = string(runes[:77]) + "..."
-					}
+				// Truncate to at most 80 runes (UTF-8 safe).
+				if runes := []rune(cmd); len(runes) > 80 {
+					cmd = string(runes[:77]) + "..."
 				}
 				title = "Run: " + cmd
+			}
+		}
+	case "subagent":
+		kind = "other"
+		var in struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal(call.Input, &in) == nil {
+			switch {
+			case strings.TrimSpace(in.Description) != "":
+				title = "Sub-agent: " + strings.TrimSpace(in.Description)
+			case strings.TrimSpace(in.Name) != "":
+				title = "Sub-agent: " + strings.TrimSpace(in.Name)
 			}
 		}
 	default:
@@ -407,14 +450,15 @@ func suspendedText(p *runtime.PendingAction) string {
 
 func (s *Server) newApprover(sessionID string) runtime.Approver {
 	return runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, reason string) (bool, error) {
-		id := fmt.Sprintf(`"perm-%d"`, s.nextReqID.Add(1))
+		reqID := fmt.Sprintf("perm-%d", s.nextReqID.Add(1))
+		key := rpcIDKeyString(reqID)
 		ch := make(chan rpcMessage, 1)
 		s.pendingMu.Lock()
-		s.pending[id] = ch
+		s.pending[key] = ch
 		s.pendingMu.Unlock()
 		defer func() {
 			s.pendingMu.Lock()
-			delete(s.pending, id)
+			delete(s.pending, key)
 			s.pendingMu.Unlock()
 		}()
 
@@ -423,7 +467,7 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 		title, kind := acpToolTitleAndKind(&call)
 		s.writeJSON(rpcMessage{
 			JSONRPC: "2.0",
-			ID:      json.RawMessage(id),
+			ID:      mustMarshal(reqID),
 			Method:  "session/request_permission",
 			Params: mustMarshal(map[string]any{
 				"sessionId": sessionID,
@@ -431,6 +475,7 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 					"toolCallId": call.ID,
 					"title":      title,
 					"kind":       kind,
+					"status":     "pending",
 					"rawInput":   rawInput,
 				},
 				"options": []map[string]string{
@@ -444,6 +489,8 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
+		case <-s.stdinClosed:
+			return false, context.Canceled
 		case resp := <-ch:
 			if resp.Error != nil {
 				return false, nil
@@ -456,6 +503,9 @@ func (s *Server) newApprover(sessionID string) runtime.Approver {
 				} `json:"outcome"`
 			}
 			_ = json.Unmarshal(b, &out)
+			if out.Outcome.Outcome == "cancelled" {
+				return false, context.Canceled
+			}
 			return out.Outcome.Outcome == "selected" && strings.HasPrefix(out.Outcome.OptionID, "allow"), nil
 		}
 	})

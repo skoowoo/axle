@@ -91,13 +91,13 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 		}),
 	}
 	models := s.listModels(ctx)
-	if cfg.Model != "" || len(models) > 0 {
+	effectiveModel := cfg.Model
+	if effectiveModel == "" {
+		effectiveModel = s.defaultModel
+	}
+	if effectiveModel != "" || len(models) > 0 {
 		choices := make([][2]string, 0, len(models)+1)
 		seen := map[string]struct{}{}
-		if cfg.Model != "" {
-			choices = append(choices, [2]string{cfg.Model, cfg.Model})
-			seen[cfg.Model] = struct{}{}
-		}
 		for _, m := range models {
 			if m.ID == "" {
 				continue
@@ -112,7 +112,12 @@ func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[str
 			choices = append(choices, [2]string{m.ID, label})
 			seen[m.ID] = struct{}{}
 		}
-		current := cfg.Model
+		if effectiveModel != "" {
+			if _, ok := seen[effectiveModel]; !ok {
+				choices = append([][2]string{{effectiveModel, effectiveModel}}, choices...)
+			}
+		}
+		current := effectiveModel
 		if current == "" && len(choices) > 0 {
 			current = choices[0][0]
 		}
@@ -140,19 +145,29 @@ func selectOption(id, name, category, current string, choices [][2]string) map[s
 
 func (s *Server) listModels(ctx context.Context) []runtime.ModelInfo {
 	s.modelMu.Lock()
-	defer s.modelMu.Unlock()
 	if s.cachedModels != nil {
-		return s.cachedModels
+		cached := s.cachedModels
+		s.modelMu.Unlock()
+		return cached
 	}
-	if s.models == nil {
-		s.cachedModels = []runtime.ModelInfo{}
-		return s.cachedModels
+	lister := s.models
+	s.modelMu.Unlock()
+
+	if lister == nil {
+		return nil
 	}
-	list, err := s.models(ctx)
-	if err != nil || list == nil {
-		s.cachedModels = []runtime.ModelInfo{}
-		return s.cachedModels
+	list, err := lister(ctx)
+	if err != nil {
+		return nil
 	}
-	s.cachedModels = list
-	return s.cachedModels
+	if list == nil {
+		list = []runtime.ModelInfo{}
+	}
+	s.modelMu.Lock()
+	if s.cachedModels == nil {
+		s.cachedModels = list
+	}
+	cached := s.cachedModels
+	s.modelMu.Unlock()
+	return cached
 }

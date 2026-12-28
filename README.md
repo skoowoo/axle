@@ -112,13 +112,32 @@ axle -p "Analyze runtime/loop.go" --session-id review-42
 axle -p "Now list the concurrency risks" --session-id review-42
 axle -p "Draft a release note" --no-workspace --no-session
 
-# Interactive TUI, live models, and ACP server
+# Interactive TUI and live models
 axle                               # Interactive TUI (type / to browse commands)
 axle models                        # List live available models
-axle acp                           # Run as ACP v1 server over stdio
 ```
 
 > Local config (`~/.config/axle/config.toml`, overridable via `AXLE_CONFIG`) and default skill-directory scanning exist only in the CLI, never in `axle.Open`.
+
+## ACP Quickstart
+
+`axle acp` exposes Axle over **ACP v1** (newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`, diagnostics on `stderr`) — the recommended integration protocol for IDEs and non-Go applications (Python, TypeScript, Rust, etc.).
+
+```sh
+# Start the stdio ACP server
+axle acp
+```
+
+Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/prompt`):
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/path/to/workspace"}}
+{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"<from session/new>","prompt":[{"type":"text","text":"Summarize this repo"}]}}
+```
+
+- Streams incremental `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `usage_update`) and interactive `session/request_permission` prompts.
+- See the [ACP Integration Guide](./docs/acp.md) for the full wire contract, host architecture, and `_local.axle/*` extensions, or inspect the end-to-end reference stdio client in [cmd/axle/acp_client_test.go](./cmd/axle/acp_client_test.go).
 
 ## Documentation
 
@@ -126,10 +145,10 @@ axle acp                           # Run as ACP v1 server over stdio
 | :--- | :--- |
 | [Go SDK Embedding Guide](./docs/embed.md) | `axle.Open`, long-lived servers, tools/skills/MCP, structured output, sub-agents, steering, suspend/resume |
 | [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSONL, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
+| [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
 | [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
 | [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context debugging |
 | [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `NewFuncTool` / `NewTypedTool`, overrides, dynamic `ToolSource`, MCP, interceptors |
 | [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, L1/L2/L3 compaction, `recall_history`, blob GC, custom stores |
 | [Providers & Routing](./docs/providers.md) | Built-in providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
-| [ACP Integration](./docs/acp.md) | ACP v1 stdio server, standard methods, events, and `_local.axle/*` extensions |
 | [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |

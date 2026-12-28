@@ -603,13 +603,17 @@ func newACPCmd() *cobra.Command {
 						}}
 					}
 				}
+				model := sc.Model
+				if model == "" {
+					model = cfg.DefaultModel
+				}
 				rt, err := BuildHarness(ctx, HarnessParams{
 					Version:           Version,
 					Config:            cfg,
 					Cwd:               sc.Cwd,
 					ExtraDirs:         sc.ExtraWritableDirs,
 					SkillsDirs:        sc.SkillsDirs,
-					Model:             sc.Model,
+					Model:             model,
 					Reasoning:         sc.Reasoning,
 					PermissionMode:    sc.PermissionMode,
 					Shell:             shellCfg,
@@ -657,11 +661,16 @@ func newACPCmd() *cobra.Command {
 				return rt.Agent, func() { _ = rt.Close() }, nil
 			}
 			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
+			srv.SetDefaultModel(cfg.DefaultModel)
 			if store, err := axlecfg.OpenSessionStore(cfg); err == nil {
 				srv.SetSessionAdmin(acpSessionAdmin{store: store})
 			}
 			router := BuildRouter(cfg)
-			srv.SetModelLister(router.ListModels)
+			srv.SetModelLister(func(ctx context.Context) ([]runtime.ModelInfo, error) {
+				listCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				return router.ListModels(listCtx)
+			})
 			return srv.Serve(cmd.Context())
 		},
 	}

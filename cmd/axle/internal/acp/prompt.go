@@ -25,7 +25,7 @@ type promptBlock struct {
 	} `json:"resource"`
 }
 
-func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
+func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID string        `json:"sessionId"`
 		Prompt    []promptBlock `json:"prompt"`
@@ -38,21 +38,13 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
-		return
-	}
-	sess := s.getSession(p.SessionID)
-	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session: " + p.SessionID})
+		s.releaseRun(sess, runSeq)
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 
 	blocks := contentBlocks(p.Prompt)
 	sess.mu.Lock()
-	runCtx := sess.runCtx
-	if runCtx == nil {
-		runCtx = ctx
-	}
 	model := sess.cfg.Model
 	if p.Meta.Model != "" {
 		model = p.Meta.Model
@@ -62,7 +54,8 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
 		if !ok {
 			sess.mu.Unlock()
-			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			s.releaseRun(sess, runSeq)
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
 			return
 		}
 		reasoning = parsed
@@ -83,8 +76,9 @@ func (s *Server) handlePrompt(ctx context.Context, msg rpcMessage) {
 	}
 
 	res, err := ag.Run(runCtx, in)
-	s.markIdle(p.SessionID)
-	s.replyRun(msg.ID, runCtx, res, err)
+	wasCancelled := runCtx.Err() != nil || errors.Is(err, context.Canceled)
+	s.releaseRun(sess, runSeq)
+	s.replyRun(msg.ID, wasCancelled, res, err)
 }
 
 func (s *Server) handleCancel(msg rpcMessage) {
@@ -104,26 +98,26 @@ func (s *Server) handleCancel(msg rpcMessage) {
 	}
 }
 
-func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *runtime.RunResult, err error) {
+func (s *Server) replyRun(id json.RawMessage, wasCancelled bool, res *runtime.RunResult, err error) {
 	if err != nil {
-		if runCtx != nil && runCtx.Err() != nil {
-			s.reply(id, map[string]any{"stopReason": "cancelled"}, nil)
+		if wasCancelled {
+			s.reply(id, map[string]any{"stopReason": runtime.StopCancelled}, nil)
 			return
 		}
 		if errors.Is(err, runtime.ErrSessionSuspended) {
 			s.reply(id, map[string]any{
-				"stopReason": "end_turn",
+				"stopReason": runtime.StopEndTurn,
 				"_meta": map[string]any{
-					"local.axle/stopReason": "suspended",
+					"local.axle/stopReason": runtime.StopSuspended,
 				},
 			}, nil)
 			return
 		}
-		s.reply(id, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(id, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 	if res == nil {
-		s.reply(id, map[string]any{"stopReason": "end_turn"}, nil)
+		s.reply(id, map[string]any{"stopReason": runtime.StopEndTurn}, nil)
 		return
 	}
 	meta := map[string]any{
@@ -143,16 +137,16 @@ func (s *Server) replyRun(id json.RawMessage, runCtx context.Context, res *runti
 
 func mapStopReason(reason string) string {
 	switch reason {
-	case "cancelled":
+	case runtime.StopCancelled:
 		return "cancelled"
-	case "max_steps":
+	case runtime.StopMaxSteps:
 		return "max_turn_requests"
-	case "max_tokens", "token_budget":
+	case runtime.StopMaxTokens, runtime.StopTokenBudget:
 		return "max_tokens"
-	case "refusal":
+	case runtime.StopRefusal:
 		return "refusal"
 	default:
-		return "end_turn"
+		return runtime.StopEndTurn
 	}
 }
 

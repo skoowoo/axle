@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -513,5 +516,257 @@ func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *test
 	}
 	if !strings.Contains(raw, `"sessionUpdate":"current_mode_update"`) || !strings.Contains(raw, `"modeId":"readonly"`) {
 		t.Fatalf("expected current_mode_update notification on mode config change, got:\n%s", raw)
+	}
+}
+
+func TestACPSequentialPromptsDoNotCancelNextRun(t *testing.T) {
+	c := startACP(t, echoFactory, nil)
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.waitContains(`"id":1`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-seq"}}}`)
+	c.waitContains(`"id":2`)
+
+	for i := 3; i < 15; i++ {
+		c.write(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":"sess-seq","prompt":[{"type":"text","text":"msg-%d"}]}}`, i, i))
+		line := c.waitContains(fmt.Sprintf(`"id":%d`, i))
+		if !strings.Contains(line, `"stopReason":"end_turn"`) {
+			t.Fatalf("prompt %d did not complete with end_turn: %s", i, line)
+		}
+	}
+}
+
+func TestACPEOFDuringPermissionWaitDoesNotDeadlock(t *testing.T) {
+	memFS := workspace.NewMemFS(nil)
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithApprover(cfg.Approver),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+	c := startACP(t, factory, nil)
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-eof","permissionMode":"supervised"}}}`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-eof","prompt":[{"type":"text","text":"write"}]}}`)
+	c.waitContains(`"method":"session/request_permission"`)
+
+	// Simulate client crash / EOF without answering permission or cancelling context.
+	_ = c.in.Close()
+	select {
+	case err := <-c.done:
+		if err != nil {
+			t.Fatalf("Serve returned error on EOF: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		c.cancel()
+		t.Fatal("Serve deadlocked on EOF while waiting for session/request_permission")
+	}
+}
+
+func TestACPCloseDuringRunningPromptDefersCleanup(t *testing.T) {
+	started := make(chan struct{})
+	runFinished := atomic.Bool{}
+	cleanupCalled := make(chan bool, 1)
+
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+				close(started)
+				<-ctx.Done()
+				time.Sleep(30 * time.Millisecond)
+				runFinished.Store(true)
+				return nil, ctx.Err()
+			})),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		cleanup := func() {
+			cleanupCalled <- runFinished.Load()
+		}
+		return ag, cleanup, err
+	}
+
+	c := startACP(t, factory, nil)
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-close-busy"}}}`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-close-busy","prompt":[{"type":"text","text":"block"}]}}`)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt did not start")
+	}
+	c.write(`{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"sess-close-busy"}}`)
+	c.waitContains(`"id":4`)
+
+	select {
+	case finishedBeforeCleanup := <-cleanupCalled:
+		if !finishedBeforeCleanup {
+			t.Fatal("cleanup was invoked before running prompt finished")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred cleanup was never invoked")
+	}
+}
+
+type funcProvider func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error)
+
+func (funcProvider) ID() string                                              { return "fn" }
+func (funcProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
+func (f funcProvider) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	return f(ctx, req)
+}
+
+func TestACPLoadAndResumeNonExistentReturn32002AndCleanup(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleanups atomic.Int32
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(echoProvider{}),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		return ag, func() { cleanups.Add(1) }, err
+	}
+	raw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"missing-load","cwd":"/tmp"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"missing-resume","cwd":"/tmp"}}`,
+	)
+	if strings.Count(raw, `"code":-32002`) != 2 {
+		t.Fatalf("expected two -32002 session not found errors, got:\n%s", raw)
+	}
+	if cleanups.Load() != 2 {
+		t.Fatalf("expected failed load/resume to invoke cleanup twice, got %d", cleanups.Load())
+	}
+}
+
+func TestACPPermissionCancelledStopsRun(t *testing.T) {
+	memFS := workspace.NewMemFS(nil)
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithApprover(cfg.Approver),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+	c := startACP(t, factory, nil)
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-perm-cancel","permissionMode":"supervised"}}}`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-perm-cancel","prompt":[{"type":"text","text":"write"}]}}`)
+	line := c.waitContains(`"method":"session/request_permission"`)
+	if !strings.Contains(line, `"status":"pending"`) {
+		t.Fatalf("expected pending status on request_permission toolCall: %s", line)
+	}
+	var req map[string]any
+	if err := json.Unmarshal([]byte(line), &req); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := json.Marshal(req["id"])
+	c.write(`{"jsonrpc":"2.0","id":` + string(id) + `,"result":{"outcome":{"outcome":"cancelled"}}}`)
+	reply := c.waitContains(`"id":3`)
+	if !strings.Contains(reply, `"stopReason":"cancelled"`) {
+		t.Fatalf("expected stopReason=cancelled after cancelled permission, got: %s", reply)
+	}
+	if len(memFS.Snapshot()) != 0 {
+		t.Fatalf("expected cancelled permission to skip write, files=%v", memFS.Snapshot())
+	}
+}
+
+func TestACPAxleEventsOptInAndLocationsFormat(t *testing.T) {
+	memFS := workspace.NewMemFS(nil)
+	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+
+	// Default: _local.axle/session/event is NOT emitted.
+	defaultRaw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-no-ext"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-no-ext","prompt":[{"type":"text","text":"write"}]}}`,
+	)
+	if strings.Contains(defaultRaw, `"method":"_local.axle/session/event"`) {
+		t.Fatalf("expected _local.axle/session/event disabled by default, got:\n%s", defaultRaw)
+	}
+	if strings.Contains(defaultRaw, `"locations":[{`) && strings.Contains(defaultRaw, `"action":`) {
+		t.Fatalf("expected ACP tool_call_update locations to omit non-standard action field, got:\n%s", defaultRaw)
+	}
+
+	// Opt-in: clientCapabilities._meta["local.axle/events"] = true enables raw events.
+	optInRaw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"local.axle/events":true}}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-ext"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-ext","prompt":[{"type":"text","text":"write"}]}}`,
+	)
+	if !strings.Contains(optInRaw, `"method":"_local.axle/session/event"`) {
+		t.Fatalf("expected _local.axle/session/event when opted in, got:\n%s", optInRaw)
+	}
+}
+
+func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) {
+	var seenModel string
+	var failNext atomic.Bool
+	factory := func(_ context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
+		seenModel = sc.Model
+		if sc.RegisterModeSetter != nil {
+			sc.RegisterModeSetter(func(m permission.Mode) error {
+				if failNext.Load() {
+					return errors.New("mode rejected")
+				}
+				return nil
+			})
+		}
+		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(sc.Sink))
+		return ag, nil, err
+	}
+
+	failNext.Store(true)
+	var out bytes.Buffer
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-def","permissionMode":"supervised"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"sess-def","modeId":"readonly"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"sess-def","configId":"reasoning","value":"high"}}`,
+	}, "\n") + "\n"
+	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(input), &out)
+	srv.SetDefaultModel("openai/gpt-5")
+	if err := srv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if seenModel != "openai/gpt-5" {
+		t.Fatalf("expected default model openai/gpt-5 passed to factory, got %q", seenModel)
+	}
+	raw := out.String()
+	if !strings.Contains(raw, "mode rejected") {
+		t.Fatalf("expected mode rejected error, got:\n%s", raw)
+	}
+	// After rejected set_mode, subsequent set_config_option response must still report mode=supervised.
+	var id4Line string
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.Contains(line, `"id":4`) {
+			id4Line = line
+		}
+	}
+	if !strings.Contains(id4Line, `"id":"mode"`) || !strings.Contains(id4Line, `"currentValue":"supervised"`) {
+		t.Fatalf("expected failed set_mode to preserve supervised mode, id=4 line:\n%s", id4Line)
 	}
 }

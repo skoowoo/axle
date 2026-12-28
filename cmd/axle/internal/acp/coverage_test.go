@@ -37,26 +37,25 @@ func serveACP(t *testing.T, factory acp.SessionFactory, lines ...string) string 
 	return out.String()
 }
 
-func TestACPSessionListCloseDeleteAndOptions(t *testing.T) {
+func TestACPSessionListCloseDelete(t *testing.T) {
 	raw := serveACP(t, echoFactory,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/options","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/tmp","additionalDirectories":["/opt/shared"],"_meta":{"sessionId":"sess-admin"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"session/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"sess-admin"}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess-admin","prompt":[{"type":"text","text":"after close"}]}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-del"}}}`,
-		`{"jsonrpc":"2.0","id":8,"method":"session/delete","params":{"sessionId":"sess-del"}}`,
-		`{"jsonrpc":"2.0","id":9,"method":"session/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","additionalDirectories":["/opt/shared"],"_meta":{"sessionId":"sess-admin"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"sess-admin"}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"sess-admin","prompt":[{"type":"text","text":"after close"}]}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-del"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"session/delete","params":{"sessionId":"sess-del"}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"session/list","params":{}}`,
 	)
 	if !strings.Contains(raw, `"configOptions"`) || !strings.Contains(raw, `"id":"mode"`) {
-		t.Fatalf("expected session/options config, got: %s", raw)
+		t.Fatalf("expected session/new configOptions, got: %s", raw)
 	}
 	if !strings.Contains(raw, `"sessionId":"sess-admin"`) {
 		t.Fatalf("expected listed session, got: %s", raw)
 	}
-	if !strings.Contains(raw, `unknown session: sess-admin`) {
-		t.Fatalf("expected prompt after close to fail, got: %s", raw)
+	if !strings.Contains(raw, `"code":-32002`) || !strings.Contains(raw, `unknown session: sess-admin`) {
+		t.Fatalf("expected prompt after close to fail with -32002, got: %s", raw)
 	}
 	var lastList []map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
@@ -64,7 +63,7 @@ func TestACPSessionListCloseDeleteAndOptions(t *testing.T) {
 		if json.Unmarshal([]byte(line), &msg) != nil {
 			continue
 		}
-		if id, _ := msg["id"].(float64); id != 9 {
+		if id, _ := msg["id"].(float64); id != 8 {
 			continue
 		}
 		result, _ := msg["result"].(map[string]any)
@@ -433,7 +432,7 @@ func TestACPAdminListDeleteAndModelLister(t *testing.T) {
 	var out bytes.Buffer
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/options","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"active-1"}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cwd":"/tmp"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"session/delete","params":{"sessionId":"persisted"}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"session/list","params":{}}`,

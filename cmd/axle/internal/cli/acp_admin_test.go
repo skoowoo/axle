@@ -20,16 +20,19 @@ func TestACPSessionAdminListAndDelete(t *testing.T) {
 	if _, err := store.OpenOrCreate(ctx, "sess-b", runtime.SessionMeta{Cwd: "/tmp/b"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.OpenOrCreate(ctx, "sess-empty", runtime.SessionMeta{Cwd: ""}); err != nil {
+		t.Fatal(err)
+	}
 
 	admin := acpSessionAdmin{store: store}
 	all, err := admin.ListSessions(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != 2 {
+	if len(all) != 3 {
 		t.Fatalf("list = %+v", all)
 	}
-	filtered, err := admin.ListSessions(ctx, "/tmp/a")
+	filtered, err := admin.ListSessions(ctx, "/tmp/a/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +46,7 @@ func TestACPSessionAdminListAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(left) != 1 || left[0].SessionID != "sess-b" {
+	if len(left) != 2 {
 		t.Fatalf("after delete = %+v", left)
 	}
 }

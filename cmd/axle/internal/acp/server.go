@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -13,15 +14,16 @@ import (
 )
 
 type Server struct {
-	version  string
-	factory  SessionFactory
-	admin    SessionAdmin
-	models   ModelLister
-	in       io.Reader
-	out      io.Writer
-	writeMu  sync.Mutex
-	sessMu   sync.Mutex
-	sessions map[string]*activeSession
+	version      string
+	defaultModel string
+	factory      SessionFactory
+	admin        SessionAdmin
+	models       ModelLister
+	in           io.Reader
+	out          io.Writer
+	writeMu      sync.Mutex
+	sessMu       sync.Mutex
+	sessions     map[string]*activeSession
 
 	capsMu sync.RWMutex
 	caps   clientCaps
@@ -29,20 +31,23 @@ type Server struct {
 	modelMu      sync.Mutex
 	cachedModels []runtime.ModelInfo
 
-	nextReqID atomic.Int64
-	pendingMu sync.Mutex
-	pending   map[string]chan rpcMessage
-	wg        sync.WaitGroup
+	nextReqID      atomic.Int64
+	pendingMu      sync.Mutex
+	pending        map[string]chan rpcMessage
+	stdinClosed    chan struct{}
+	stdinCloseOnce sync.Once
+	wg             sync.WaitGroup
 }
 
 func NewServer(version string, factory SessionFactory, in io.Reader, out io.Writer) *Server {
 	return &Server{
-		version:  version,
-		factory:  factory,
-		in:       in,
-		out:      out,
-		sessions: map[string]*activeSession{},
-		pending:  map[string]chan rpcMessage{},
+		version:     version,
+		factory:     factory,
+		in:          in,
+		out:         out,
+		sessions:    map[string]*activeSession{},
+		pending:     map[string]chan rpcMessage{},
+		stdinClosed: make(chan struct{}),
 	}
 }
 
@@ -50,14 +55,32 @@ func (s *Server) SetSessionAdmin(admin SessionAdmin) { s.admin = admin }
 
 func (s *Server) SetModelLister(lister ModelLister) { s.models = lister }
 
+func (s *Server) SetDefaultModel(model string) { s.defaultModel = strings.TrimSpace(model) }
+
+func (s *Server) closeStdin() {
+	s.stdinCloseOnce.Do(func() {
+		close(s.stdinClosed)
+	})
+}
+
 func (s *Server) Serve(ctx context.Context) error {
-	defer s.closeAll()
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	var scanErr error
+	defer func() {
+		s.closeStdin()
+		if ctx.Err() != nil || scanErr != nil {
+			serveCancel()
+		}
+		s.wg.Wait()
+		serveCancel()
+		s.closeAll()
+	}()
 
 	sc := bufio.NewScanner(s.in)
 	sc.Buffer(make([]byte, 0, 64*1024), 16<<20)
 	for sc.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if serveCtx.Err() != nil {
+			return serveCtx.Err()
 		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -68,12 +91,12 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.writeJSON(rpcMessage{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error:   &rpcError{Code: -32700, Message: "parse error"},
+				Error:   &rpcError{Code: errCodeParse, Message: "parse error"},
 			})
 			continue
 		}
 		if msg.Method == "" && len(msg.ID) > 0 {
-			key := string(msg.ID)
+			key := rpcIDKey(msg.ID)
 			s.pendingMu.Lock()
 			ch := s.pending[key]
 			delete(s.pending, key)
@@ -84,21 +107,13 @@ func (s *Server) Serve(ctx context.Context) error {
 			continue
 		}
 		if s.isLongRunning(msg.Method) {
-			if !s.claimRun(ctx, msg) {
-				continue
-			}
-			s.wg.Add(1)
-			go func(m rpcMessage) {
-				defer s.wg.Done()
-				defer s.releaseRun(m)
-				s.handleMessage(ctx, m)
-			}(msg)
+			s.dispatchLongRunning(serveCtx, msg)
 			continue
 		}
-		s.handleMessage(ctx, msg)
+		s.handleMessage(serveCtx, msg)
 	}
-	s.wg.Wait()
-	return sc.Err()
+	scanErr = sc.Err()
+	return scanErr
 }
 
 func (s *Server) isLongRunning(method string) bool {
@@ -110,32 +125,112 @@ func (s *Server) isLongRunning(method string) bool {
 	}
 }
 
-func (s *Server) closeAll() {
-	s.sessMu.Lock()
-	defer s.sessMu.Unlock()
-	for _, sess := range s.sessions {
-		s.closeSessionLocked(sess)
+func (s *Server) dispatchLongRunning(ctx context.Context, msg rpcMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
 	}
-	s.sessions = map[string]*activeSession{}
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
+		return
+	}
+	if p.SessionID == "" {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "sessionId is required"})
+		return
+	}
+	sess := s.getSession(p.SessionID)
+	if sess == nil {
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session: " + p.SessionID})
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	sess.mu.Lock()
+	if sess.busy || sess.closing {
+		sess.mu.Unlock()
+		cancel()
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: "session is busy"})
+		return
+	}
+	sess.runSeq++
+	seq := sess.runSeq
+	sess.busy = true
+	sess.runCtx = runCtx
+	sess.cancelFn = cancel
+	sess.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.releaseRun(sess, seq)
+		switch msg.Method {
+		case "session/prompt":
+			s.handlePrompt(sess, seq, runCtx, msg)
+		case extResume:
+			s.handleAxleResume(sess, seq, runCtx, msg)
+		}
+	}()
 }
 
-func (s *Server) closeSessionLocked(sess *activeSession) {
+func (s *Server) releaseRun(sess *activeSession, seq uint64) {
 	if sess == nil {
 		return
 	}
+	var cleanup func()
 	sess.mu.Lock()
-	if sess.cancelFn != nil {
-		sess.cancelFn()
+	if sess.runSeq == seq && sess.busy {
+		if sess.cancelFn != nil {
+			sess.cancelFn()
+		}
+		sess.busy = false
+		sess.runCtx = nil
+		sess.cancelFn = nil
+		if sess.closing && sess.cleanup != nil {
+			cleanup = sess.cleanup
+			sess.cleanup = nil
+		}
 	}
-	sess.busy = false
-	sess.runCtx = nil
-	sess.cancelFn = nil
-	cleanup := sess.cleanup
-	sess.cleanup = nil
 	sess.mu.Unlock()
 	if cleanup != nil {
 		cleanup()
 	}
+}
+
+func (s *Server) closeAll() {
+	s.sessMu.Lock()
+	cleanups := make([]func(), 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		if fn := s.detachSession(sess); fn != nil {
+			cleanups = append(cleanups, fn)
+		}
+	}
+	s.sessions = map[string]*activeSession{}
+	s.sessMu.Unlock()
+	for _, fn := range cleanups {
+		fn()
+	}
+}
+
+// detachSession marks sess closing, cancels any active run, and returns cleanup
+// immediately if the session is idle. If a run is still active, cleanup is
+// deferred to releaseRun once the run finishes so resources are never closed
+// concurrently with Agent.Run.
+func (s *Server) detachSession(sess *activeSession) func() {
+	if sess == nil {
+		return nil
+	}
+	var cleanup func()
+	sess.mu.Lock()
+	sess.closing = true
+	if sess.cancelFn != nil {
+		sess.cancelFn()
+	}
+	if !sess.busy {
+		cleanup = sess.cleanup
+		sess.cleanup = nil
+		sess.runCtx = nil
+		sess.cancelFn = nil
+	}
+	sess.mu.Unlock()
+	return cleanup
 }
 
 func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
@@ -154,24 +249,18 @@ func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
 		s.handleSessionClose(msg)
 	case "session/delete":
 		s.handleSessionDelete(ctx, msg)
-	case "session/options":
-		s.handleSessionOptions(ctx, msg)
 	case "session/set_model":
-		s.handleSetModel(msg)
+		s.handleSetModel(ctx, msg)
 	case "session/set_mode":
-		s.handleSetMode(msg)
+		s.handleSetMode(ctx, msg)
 	case "session/set_config_option":
-		s.handleSetConfigOption(msg)
-	case "session/prompt":
-		s.handlePrompt(ctx, msg)
+		s.handleSetConfigOption(ctx, msg)
 	case "session/cancel":
 		s.handleCancel(msg)
 	case extSteer:
 		s.handleSteer(msg, false)
 	case extFollow:
 		s.handleSteer(msg, true)
-	case extResume:
-		s.handleAxleResume(ctx, msg)
 	case extPending:
 		s.handlePending(ctx, msg)
 	case extCancel:
@@ -186,7 +275,7 @@ func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {
 		s.handleMCP(msg)
 	default:
 		if len(msg.ID) > 0 {
-			s.reply(msg.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + msg.Method})
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeMethodNotFound, Message: "method not found: " + msg.Method})
 		}
 	}
 }
@@ -199,6 +288,7 @@ func (s *Server) handleInitialize(msg rpcMessage) {
 				Compaction json.RawMessage `json:"compaction"`
 				Notices    json.RawMessage `json:"notices"`
 			} `json:"session"`
+			Meta map[string]any `json:"_meta"`
 		} `json:"clientCapabilities"`
 	}
 	_ = json.Unmarshal(msg.Params, &p)
@@ -207,6 +297,9 @@ func (s *Server) handleInitialize(msg rpcMessage) {
 	if p.ClientCapabilities.Session != nil {
 		caps.compaction = advertised(p.ClientCapabilities.Session.Compaction)
 		caps.notices = advertised(p.ClientCapabilities.Session.Notices)
+	}
+	if v, ok := p.ClientCapabilities.Meta["local.axle/events"].(bool); ok && v {
+		caps.axleEvents = true
 	}
 	s.capsMu.Lock()
 	s.caps = caps
@@ -234,13 +327,13 @@ func (s *Server) handleInitialize(msg rpcMessage) {
 				"delete":                map[string]any{},
 				"resume":                map[string]any{},
 				"close":                 map[string]any{},
-				"options":               map[string]any{},
 				"additionalDirectories": map[string]any{},
 				"systemPrompt": map[string]any{
 					"mode": map[string]any{"override": map[string]any{}},
 				},
 			},
 			"_meta": map[string]any{
+				"local.axle/events":  true,
 				"local.axle/steer":   true,
 				"local.axle/resume":  true,
 				"local.axle/compact": true,
@@ -265,65 +358,6 @@ func (s *Server) clientCaps() clientCaps {
 	s.capsMu.RLock()
 	defer s.capsMu.RUnlock()
 	return s.caps
-}
-
-func (s *Server) claimRun(ctx context.Context, msg rpcMessage) bool {
-	var p struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(msg.Params, &p); err != nil || p.SessionID == "" {
-		return true
-	}
-	sess := s.getSession(p.SessionID)
-	if sess == nil {
-		return true
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.busy {
-		cancel()
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: "session is busy"})
-		return false
-	}
-	sess.busy = true
-	sess.runCtx = runCtx
-	sess.cancelFn = cancel
-	return true
-}
-
-func (s *Server) markIdle(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	sess := s.getSession(sessionID)
-	if sess == nil {
-		return
-	}
-	sess.mu.Lock()
-	sess.busy = false
-	sess.mu.Unlock()
-}
-
-func (s *Server) releaseRun(msg rpcMessage) {
-	var p struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(msg.Params, &p); err != nil || p.SessionID == "" {
-		return
-	}
-	sess := s.getSession(p.SessionID)
-	if sess == nil {
-		return
-	}
-	sess.mu.Lock()
-	if sess.cancelFn != nil {
-		sess.cancelFn()
-	}
-	sess.busy = false
-	sess.runCtx = nil
-	sess.cancelFn = nil
-	sess.mu.Unlock()
 }
 
 func (s *Server) getSession(id string) *activeSession {
@@ -356,4 +390,17 @@ func (s *Server) writeJSON(v any) {
 func mustMarshal(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+func rpcIDKey(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		return "s:" + str
+	}
+	return string(trimmed)
+}
+
+func rpcIDKeyString(id string) string {
+	return "s:" + id
 }

@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/skoowoo/axle/runtime"
@@ -15,12 +16,12 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 		Message   string        `json:"message"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	blocks := contentBlocks(p.Prompt)
@@ -28,7 +29,7 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 		blocks = []runtime.ContentBlock{runtime.TextBlock(p.Message)}
 	}
 	if len(blocks) == 0 {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: "prompt or message is required"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: "prompt or message is required"})
 		return
 	}
 	var ok bool
@@ -40,7 +41,7 @@ func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
 	s.reply(msg.ID, map[string]any{"accepted": ok}, nil)
 }
 
-func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
+func (s *Server) handleAxleResume(sess *activeSession, runSeq uint64, runCtx context.Context, msg rpcMessage) {
 	var p struct {
 		SessionID  string              `json:"sessionId"`
 		Token      string              `json:"token"`
@@ -53,19 +54,11 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
-		return
-	}
-	sess := s.getSession(p.SessionID)
-	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.releaseRun(sess, runSeq)
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess.mu.Lock()
-	runCtx := sess.runCtx
-	if runCtx == nil {
-		runCtx = ctx
-	}
 	ag := sess.ag
 	sess.mu.Unlock()
 
@@ -73,7 +66,8 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 	if p.Meta.Reasoning != "" {
 		parsed, ok := runtime.ParseReasoningEffort(p.Meta.Reasoning)
 		if !ok {
-			s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
+			s.releaseRun(sess, runSeq)
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: fmt.Sprintf("unknown reasoning %q (want none|low|medium|high|max)", p.Meta.Reasoning)})
 			return
 		}
 		resumeReasoning = parsed
@@ -88,8 +82,9 @@ func (s *Server) handleAxleResume(ctx context.Context, msg rpcMessage) {
 		Reasoning:  resumeReasoning,
 		Reminder:   p.Meta.Instructions,
 	})
-	s.markIdle(p.SessionID)
-	s.replyRun(msg.ID, runCtx, res, err)
+	wasCancelled := runCtx.Err() != nil || errors.Is(err, context.Canceled)
+	s.releaseRun(sess, runSeq)
+	s.replyRun(msg.ID, wasCancelled, res, err)
 }
 
 func (s *Server) handlePending(ctx context.Context, msg rpcMessage) {
@@ -97,17 +92,17 @@ func (s *Server) handlePending(ctx context.Context, msg rpcMessage) {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	pending, err := sess.ag.PendingAction(ctx, p.SessionID)
 	if err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 	s.reply(msg.ID, map[string]any{"pending": pending}, nil)
@@ -119,16 +114,16 @@ func (s *Server) handleCancelPending(ctx context.Context, msg rpcMessage) {
 		Reason    string `json:"reason"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	if err := sess.ag.CancelPending(ctx, p.SessionID, p.Reason); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 	s.reply(msg.ID, map[string]any{}, nil)
@@ -140,12 +135,12 @@ func (s *Server) handleCompact(ctx context.Context, msg rpcMessage) {
 		Model     string `json:"model"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()
@@ -154,15 +149,15 @@ func (s *Server) handleCompact(ctx context.Context, msg rpcMessage) {
 		model = sess.cfg.Model
 	}
 	ag := sess.ag
-	busy := sess.busy
+	busy := sess.busy || sess.closing
 	sess.mu.Unlock()
 	if busy {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: "session is busy"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: "session is busy"})
 		return
 	}
 	summary, err := ag.Compact(ctx, p.SessionID, model)
 	if err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 	s.reply(msg.ID, map[string]any{"summary": summary}, nil)
@@ -175,12 +170,12 @@ func (s *Server) handleFork(ctx context.Context, msg rpcMessage) {
 		NewSessionID string `json:"newSessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()
@@ -188,7 +183,7 @@ func (s *Server) handleFork(ctx context.Context, msg rpcMessage) {
 	sess.mu.Unlock()
 	newID, err := ag.Fork(ctx, p.SessionID, p.AtRecordID, p.NewSessionID)
 	if err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32000, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
 	}
 	s.reply(msg.ID, map[string]any{"sessionId": newID, "forkedFrom": p.SessionID}, nil)
@@ -199,12 +194,12 @@ func (s *Server) handleSkills(ctx context.Context, msg rpcMessage) {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()
@@ -222,12 +217,12 @@ func (s *Server) handleMCP(msg rpcMessage) {
 		SessionID string `json:"sessionId"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 		return
 	}
 	sess := s.getSession(p.SessionID)
 	if sess == nil {
-		s.reply(msg.ID, nil, &rpcError{Code: -32004, Message: "unknown session"})
+		s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"})
 		return
 	}
 	sess.mu.Lock()

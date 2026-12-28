@@ -13,6 +13,14 @@ import (
 const ProtocolVersion = 1
 
 const (
+	errCodeParse           = -32700
+	errCodeMethodNotFound  = -32601
+	errCodeInvalidParams   = -32602
+	errCodeServer          = -32000
+	errCodeSessionNotFound = -32002
+)
+
+const (
 	extSteer   = "_local.axle/session/steer"
 	extFollow  = "_local.axle/session/follow_up"
 	extResume  = "_local.axle/session/resume"
@@ -162,6 +170,7 @@ type ModelLister func(ctx context.Context) ([]runtime.ModelInfo, error)
 type clientCaps struct {
 	compaction bool
 	notices    bool
+	axleEvents bool
 }
 
 type activeSession struct {
@@ -172,6 +181,8 @@ type activeSession struct {
 	mcpInspector func() []MCPServerInfo
 	modeSetter   func(permission.Mode) error
 	busy         bool
+	closing      bool
+	runSeq       uint64
 	runCtx       context.Context
 	cancelFn     context.CancelFunc
 }
