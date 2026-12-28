@@ -17,19 +17,20 @@ import (
 // --- Runtime ---
 
 type (
-	Shell           = runtime.Shell
-	Config          = runtime.Config
-	EnvConfig       = runtime.EnvConfig
-	SandboxConfig   = runtime.SandboxConfig
-	EnvironmentInfo = runtime.EnvironmentInfo
-	Result          = runtime.Result
-	Approver        = runtime.Approver
-	ApproverFunc    = runtime.ApproverFunc
-	ApprovalRequest = runtime.ApprovalRequest
-	AllowApprover   = runtime.AllowApprover
-	DenyApprover    = runtime.DenyApprover
-	PolicyError     = runtime.PolicyError
-	RejectionError  = runtime.RejectionError
+	Shell             = runtime.Shell
+	Config            = runtime.Config
+	EnvConfig         = runtime.EnvConfig
+	SandboxConfig     = runtime.SandboxConfig
+	EnvironmentInfo   = runtime.EnvironmentInfo
+	BackgroundJobInfo = runtime.BackgroundJobInfo
+	Result            = runtime.Result
+	Approver          = runtime.Approver
+	ApproverFunc      = runtime.ApproverFunc
+	ApprovalRequest   = runtime.ApprovalRequest
+	AllowApprover     = runtime.AllowApprover
+	DenyApprover      = runtime.DenyApprover
+	PolicyError       = runtime.PolicyError
+	RejectionError    = runtime.RejectionError
 )
 
 // AsRejectionError extracts a *RejectionError from err when present.

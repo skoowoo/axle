@@ -12,7 +12,7 @@
 - **Minimal & fast**: Single Go binary, zero third-party LLM SDK bloat, fast cold starts.
 - **Pluggable in Go**: Swap prompts, tools, permissions, compaction, session stores, or wire protocols via small interfaces.
 - **Open protocols**: Native MCP (HTTP / SSE / Stdio), on-demand Agent Skills, and ACP v1 (JSON-RPC 2.0).
-- **Safe by default**: Unified workspace & shell guardrails powered by [`agsh`](./agsh/README.md) (PathGuard + shell AST + OS sandbox).
+- **Safe by default**: Unified workspace & shell guardrails powered by [`agsh`](./docs/agsh.md) (PathGuard + shell AST + OS sandbox).
 - **Long-horizon sessions**: Append-only JSONL + content-addressed `blobs/`, independent `Fork`, and L1/L2/L3 compaction with on-demand `recall_history`.
 
 ## Architecture
@@ -132,4 +132,4 @@ axle acp                           # Run as ACP v1 server over stdio
 | [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, L1/L2/L3 compaction, `recall_history`, blob GC, custom stores |
 | [Providers & Routing](./docs/providers.md) | Built-in providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
 | [ACP Integration](./docs/acp.md) | ACP v1 stdio server, standard methods, events, and `_local.axle/*` extensions |
-| [`agsh` Agent Shell](./agsh/README.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |
+| [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |

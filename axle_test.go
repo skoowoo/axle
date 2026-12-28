@@ -1640,11 +1640,9 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 		}
 	}
 
-	// agsh contract lives directly on Tools -> bash Description.
-	for _, want := range []string{"agsh", "POSIX/Bash subset", "virtual job ID", "overflow spills to readable file"} {
-		if !strings.Contains(bashDesc, want) {
-			t.Fatalf("bash tool description missing %q:\n%s", want, bashDesc)
-		}
+	// bash ToolSpec.Description stays minimal without leaking internal agsh implementation details.
+	if bashDesc != "Execute a shell command in the workspace." {
+		t.Fatalf("unexpected bash tool description: %q", bashDesc)
 	}
 	if spilledPath == "" {
 		t.Fatalf("expected bash output to spill to an artifact path")

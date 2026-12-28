@@ -225,4 +225,20 @@ func TestBashToolMetadataTimeoutAndOptionalInterfaces(t *testing.T) {
 	if err != nil || res3.IsError || res3.Content != "ok\n" {
 		t.Fatalf("expected clean stdout on fast success, got res=%+v err=%v", res3, err)
 	}
+
+	// Background jobs surface real OS PIDs cleanly.
+	exec.res = workspace.ExecResult{
+		ExitCode: 0,
+		BackgroundJobs: []workspace.BackgroundJob{
+			{Job: 1, PID: 42424, Command: "sleep 30"},
+		},
+	}
+	res4, err := bt.Execute(context.Background(), runtime.ToolCall{
+		ID:    "b4",
+		Name:  "bash",
+		Input: json.RawMessage(`{"command":"sleep 30 &"}`),
+	})
+	if err != nil || res4.IsError || res4.Content != "[background: %1 pid=42424]" {
+		t.Fatalf("unexpected background job output: res=%+v err=%v", res4, err)
+	}
 }

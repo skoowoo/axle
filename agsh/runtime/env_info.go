@@ -5,15 +5,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skoowoo/axle/agsh/policy"
 	"github.com/skoowoo/axle/agsh/sandbox"
 )
 
 // EnvironmentInfo is a compact, cache-stable snapshot of the shell runtime's
-// dialect, sandbox posture, and resource limits.
+// dialect, sandbox posture, and resource limits (for SDK diagnostics and tool descriptions).
 type EnvironmentInfo struct {
 	Shell              string               `json:"shell"`
 	Dialect            string               `json:"dialect"`
 	Stateful           bool                 `json:"stateful"`
+	ReadOnly           bool                 `json:"read_only"`
 	Sandbox            sandbox.Capabilities `json:"sandbox"`
 	Network            string               `json:"network"`
 	RestrictReads      bool                 `json:"restrict_reads"`
@@ -33,7 +35,8 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 	info := EnvironmentInfo{
 		Shell:             "agsh",
 		Dialect:           "POSIX/Bash subset (mvdan.cc/sh/v3)",
-		Stateful:          true,
+		Stateful:          false,
+		ReadOnly:          s.policyMode() == policy.ModeReadOnly,
 		Network:           sandbox.NetworkMode(s.networkMode.Load()).String(),
 		AllowTempWrite:    !s.denyTempWrite,
 		AllowCacheWrite:   !s.denyCacheWrite,
@@ -57,77 +60,19 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 	return info
 }
 
-// FormatToolDescription renders EnvironmentInfo as a compact, factual description
-// suitable for direct use as a bash tool's specification description.
+// FormatToolDescription renders a minimal, standard shell tool description,
+// surfacing only hard planning constraints (read-only mode or disabled network)
+// without leaking internal runtime implementation details.
 func (info EnvironmentInfo) FormatToolDescription() string {
-	var lines []string
-
-	stateDesc := "stateful: cwd, variables, functions, and '&' background jobs persist across calls and stop on session close"
-	if !info.Stateful {
-		stateDesc = "ephemeral: shell state resets after each call"
+	var notes []string
+	if info.ReadOnly {
+		notes = append(notes, "read-only")
 	}
-	lines = append(lines, fmt.Sprintf("Execute shell commands in the workspace via %s (%s, %s).", info.Shell, info.Dialect, stateDesc))
-
-	lines = append(lines, "Differences vs GNU bash: non-interactive (stdin=/dev/null, no ~/.bashrc, no fg/bg/coproc/enable -f); $! is a virtual job ID (e.g. g1, not an OS PID; manage via jobs/wait/kill %1).")
-
-	var limits []string
-	if info.Sandbox.Enforcing {
-		var sb []string
-		sb = append(sb, "network="+info.Network)
-		if info.RestrictReads {
-			sb = append(sb, "reads restricted")
-		}
-		if info.AllowTempWrite && info.AllowCacheWrite {
-			sb = append(sb, "writes=workspace+tmp/cache")
-		} else if info.AllowTempWrite {
-			sb = append(sb, "writes=workspace+tmp")
-		} else if info.AllowCacheWrite {
-			sb = append(sb, "writes=workspace+cache")
-		} else {
-			sb = append(sb, "writes=workspace-only")
-		}
-		if info.SensitiveProtected || info.ScrubSensitiveEnv {
-			sb = append(sb, "secrets blocked")
-		}
-		limits = append(limits, fmt.Sprintf("sandbox=%s enforcing (%s)", info.Sandbox.Name, strings.Join(sb, ", ")))
+	if info.Sandbox.Enforcing && info.Network == sandbox.NetworkNone.String() {
+		notes = append(notes, "network disabled")
 	}
-	if info.OutputMaxBytes > 0 {
-		outDesc := formatByteLimit(info.OutputMaxBytes) + "/stream"
-		if info.ArtifactSpill {
-			outDesc += " (overflow spills to readable file)"
-		}
-		limits = append(limits, "output "+outDesc)
+	if len(notes) == 0 {
+		return "Execute a shell command in the workspace."
 	}
-	if info.DefaultTimeout > 0 {
-		limits = append(limits, "timeout "+formatDurationCompact(info.DefaultTimeout))
-	}
-	if len(info.Builtins) > 0 {
-		limits = append(limits, "builtins="+strings.Join(info.Builtins, ","))
-	}
-	if len(limits) > 0 {
-		lines = append(lines, "Runtime: "+strings.Join(limits, "; ")+".")
-	}
-
-	return strings.Join(lines, "\n")
-}
-
-func formatByteLimit(n int) string {
-	switch {
-	case n >= 1<<20 && n%(1<<20) == 0:
-		return fmt.Sprintf("%d MiB", n/(1<<20))
-	case n >= 1<<10 && n%(1<<10) == 0:
-		return fmt.Sprintf("%d KiB", n/(1<<10))
-	default:
-		return fmt.Sprintf("%d bytes", n)
-	}
-}
-
-func formatDurationCompact(d time.Duration) string {
-	if d%time.Minute == 0 && d >= time.Minute {
-		return fmt.Sprintf("%dm", int(d/time.Minute))
-	}
-	if d%time.Second == 0 && d >= time.Second {
-		return fmt.Sprintf("%ds", int(d/time.Second))
-	}
-	return d.String()
+	return fmt.Sprintf("Execute a shell command in the workspace (%s).", strings.Join(notes, "; "))
 }

@@ -320,6 +320,7 @@ func NewRootCmd() *cobra.Command {
 				Config:            cfg,
 				Cwd:               resolvedCwd,
 				DisableWorkspace:  noWorkspace,
+				DisableSession:    noSession,
 				ExtraDirs:         extraDirs,
 				SkillsDirs:        skillsDirs,
 				Model:             model,

@@ -25,8 +25,9 @@ import (
 type runMetaKey struct{}
 
 type runMeta struct {
-	runID string
-	fgCtx context.Context
+	runID       string
+	fgCtx       context.Context
+	bgCollector *runBgCollector
 }
 
 func withRunMeta(ctx context.Context, meta runMeta) context.Context {
@@ -45,6 +46,20 @@ func getFgCtx(ctx context.Context) context.Context {
 		return m.fgCtx
 	}
 	return nil
+}
+
+func getBgCollector(ctx context.Context) *runBgCollector {
+	if m, ok := ctx.Value(runMetaKey{}).(runMeta); ok {
+		return m.bgCollector
+	}
+	return nil
+}
+
+// isBackgroundExec reports whether ctx belongs to a detached background job
+// (derived via context.WithoutCancel from the originating foreground runCtx).
+func isBackgroundExec(ctx context.Context) bool {
+	fgCtx := getFgCtx(ctx)
+	return fgCtx != nil && ctx.Done() != fgCtx.Done()
 }
 
 // boundApprovalContext bounds an interactive approval to the originating
@@ -98,8 +113,23 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 			}
 		}
 
-	case "alias":
-		s.hasAliases.Store(true)
+	case "jobs":
+		out := make([]string, len(args))
+		copy(out, args)
+		out[0] = internalJobsCmd
+		return out, nil
+
+	case "kill":
+		out := make([]string, len(args))
+		copy(out, args)
+		out[0] = internalKillCmd
+		return out, nil
+
+	case "wait":
+		out := make([]string, len(args))
+		copy(out, args)
+		out[0] = internalWaitCmd
+		return out, nil
 
 	case "enable":
 		// Block loading dynamic shared libraries into the shell process.
@@ -300,23 +330,51 @@ func (s *Shell) execExternal(ctx context.Context, args []string) error {
 	// Configure process-group isolation on the final wrapped command so Cancel
 	// signals the actual running sandbox/child process group (-pgid).
 	cleanupPG := configureProcessGroup(ctx, cmd, defaultKillGrace)
-	err = cmd.Run()
+	err = cmd.Start()
+	if err != nil {
+		cleanupPG()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fmt.Fprintf(hc.Stderr, "agsh: %v\n", err)
+		return interp.ExitStatus(126)
+	}
+
+	var job *bgJob
+	if isBackgroundExec(ctx) && cmd.Process != nil {
+		pid := cmd.Process.Pid
+		job = s.jobs.register(getRunID(ctx), pid, pid, formatArgv(args))
+		if col := getBgCollector(ctx); col != nil {
+			col.add(job)
+		}
+	}
+
+	err = cmd.Wait()
 	cleanupPG()
 	if err == nil {
+		if job != nil {
+			s.jobs.markDone(job, 0, false)
+		}
 		return nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		if s.hasBgJobs.Load() && len(args) > 1 {
-			if jobID, ok := findVirtualJobIDArg(args[1:]); ok {
-				fmt.Fprintf(hc.Stderr, "agsh: hint: %q is an agsh shell job ID from $!, not an OS PID; use shell builtins (jobs, wait, kill %%1, kill $!) or capture $$ inside the background command (e.g. sh -c 'echo $$ > app.pid; ...' &)\n", jobID)
+		code, signaled := exitStatusFromExecError(exitErr)
+		if job != nil {
+			s.jobs.markDone(job, code, signaled)
+			if job.killed.Load() {
+				return interp.Fatal(code, context.Canceled)
 			}
 		}
-		code := exitErr.ExitCode()
-		if code < 0 {
-			code = 128
+		if s.jobs.hasJobs() && len(args) > 1 {
+			if jobID, ok := findVirtualJobIDArg(args[1:]); ok {
+				fmt.Fprintf(hc.Stderr, "agsh: hint: %q is an agsh virtual job ID from $!, not an OS PID; use `jobs -p` or the reported [background: pid=...] for the real OS PID, or manage via shell builtins (jobs, wait, kill %%1, kill $!)\n", jobID)
+			}
 		}
 		return interp.ExitStatus(uint8(code))
+	}
+	if job != nil {
+		s.jobs.markDone(job, 1, false)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()

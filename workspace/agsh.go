@@ -42,7 +42,6 @@ type AgshConfig struct {
 	OutputLimit       int
 	ArtifactDir       string
 	AuditLog          string
-	Stateful          bool
 }
 
 // DefaultAgshFileConfig returns axle's default 8/10 autonomous workspace security baseline
@@ -164,8 +163,8 @@ type AgshExec struct {
 	outCfg           agsh.OutputConfig
 	ownedArtifactDir string
 
-	statefulMu sync.Mutex
-	statefulSh *agsh.Shell
+	shellMu sync.Mutex
+	shell   *agsh.Shell
 }
 
 // NewAgshExec validates cfg and pre-compiles policy, PathGuard, and OS sandbox
@@ -402,9 +401,9 @@ func (a *AgshExec) ApplyMode(mode permission.Mode) error {
 		nextNet = agsh.NetworkNone
 	}
 	a.netMode.Store(uint32(nextNet))
-	a.statefulMu.Lock()
-	sh := a.statefulSh
-	a.statefulMu.Unlock()
+	a.shellMu.Lock()
+	sh := a.shell
+	a.shellMu.Unlock()
 	if sh != nil {
 		sh.SetNetworkMode(nextNet)
 	}
@@ -460,17 +459,11 @@ func (a *AgshExec) ArtifactDir() string {
 	return a.outCfg.ArtifactDir
 }
 
-// IsReadOnlyCommand reports whether command is pure read-only and shell-state-preserving
-// under the current agsh policy, making it safe for concurrent execution.
+// IsReadOnlyCommand reports whether command is pure read-only under the
+// current agsh policy, making it safe for concurrent execution.
 func (a *AgshExec) IsReadOnlyCommand(command string) bool {
 	if a == nil || strings.TrimSpace(command) == "" {
 		return false
-	}
-	a.statefulMu.Lock()
-	sh := a.statefulSh
-	a.statefulMu.Unlock()
-	if sh != nil {
-		return sh.IsReadOnlyScript(command)
 	}
 	return agsh.IsReadOnlyScript(a.pol, command, a.cwd)
 }
@@ -484,7 +477,8 @@ func (a *AgshExec) ToolDescription() string {
 	info := agsh.EnvironmentInfo{
 		Shell:             "agsh",
 		Dialect:           "POSIX/Bash subset (mvdan.cc/sh/v3)",
-		Stateful:          a.cfg.Stateful,
+		Stateful:          false,
+		ReadOnly:          a.PolicyMode() == agsh.ModeReadOnly,
 		Sandbox:           a.SandboxCapabilities(),
 		Network:           agsh.NetworkMode(a.netMode.Load()).String(),
 		AllowTempWrite:    !a.denyTempWrite,
@@ -501,20 +495,21 @@ func (a *AgshExec) ToolDescription() string {
 	return info.FormatToolDescription()
 }
 
-// Close stops any persistent shell (and its background jobs), removes any
-// executor-owned ephemeral artifact spill directory, and flushes the audit sink.
+// Close stops the top-level agsh Shell manager (and all surviving background OS
+// process groups), removes any executor-owned ephemeral artifact spill directory,
+// and flushes the audit sink.
 func (a *AgshExec) Close() error {
 	if a == nil {
 		return nil
 	}
-	a.statefulMu.Lock()
-	sh := a.statefulSh
-	a.statefulSh = nil
+	a.shellMu.Lock()
+	sh := a.shell
+	a.shell = nil
 	sink := a.auditSink
 	a.auditSink = nil
 	artDir := a.ownedArtifactDir
 	a.ownedArtifactDir = ""
-	a.statefulMu.Unlock()
+	a.shellMu.Unlock()
 	var firstErr error
 	if sh != nil {
 		firstErr = sh.Close()
@@ -560,19 +555,19 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		dir = filepath.Clean(absDir)
 	}
 
-	useStateful := a.cfg.Stateful && strings.TrimSpace(req.Cwd) == "" && len(req.Env) == 0
+	useManaged := strings.TrimSpace(req.Cwd) == "" && len(req.Env) == 0
 
 	var (
 		sh  *agsh.Shell
 		err error
 	)
-	if useStateful {
-		a.statefulMu.Lock()
-		if a.statefulSh == nil {
-			a.statefulSh, err = a.newShell(a.cwd, nil, 0)
+	if useManaged {
+		a.shellMu.Lock()
+		if a.shell == nil {
+			a.shell, err = a.newShell(a.cwd, nil, 0)
 		}
-		sh = a.statefulSh
-		a.statefulMu.Unlock()
+		sh = a.shell
+		a.shellMu.Unlock()
 		if err != nil {
 			return ExecResult{}, err
 		}
@@ -606,10 +601,14 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		Truncated:    res.Stdout.Truncated || res.Stderr.Truncated,
 		ArtifactPath: artPath,
 	}
-	if useStateful && res.Cwd != "" {
-		cleanCwd := filepath.Clean(res.Cwd)
-		if cleanCwd != a.cwd && cleanCwd != realRoot(a.cwd) {
-			out.Cwd = cleanCwd
+	if len(res.BackgroundJobs) > 0 {
+		out.BackgroundJobs = make([]BackgroundJob, len(res.BackgroundJobs))
+		for i, j := range res.BackgroundJobs {
+			out.BackgroundJobs[i] = BackgroundJob{
+				Job:     j.Job,
+				PID:     j.PID,
+				Command: j.Command,
+			}
 		}
 	}
 

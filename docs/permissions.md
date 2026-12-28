@@ -140,4 +140,4 @@ When running the CLI, TUI, or ACP server, `agsh` loads policy JSON in precedence
 
 In the CLI, `--permission-mode readonly|supervised|standard|permissive` overrides the restriction level (and OS sandbox network posture) directly on the command line while preserving any custom rules loaded from an `agsh.json` file.
 
-See [CLI & Headless Integration Guide](./cli.md) and [`agsh` Documentation](../agsh/README.md).
+See [CLI & Headless Integration Guide](./cli.md) and [`agsh` Documentation](./agsh.md).

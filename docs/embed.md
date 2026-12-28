@@ -320,4 +320,4 @@ See [`examples/custom_compactor/main.go`](../examples/custom_compactor/main.go) 
 
 ## Related Guides
 
-[Permissions & Security](./permissions.md) · [Prompt Management](./prompts.md) · [Tools & Extensions](./tools.md) · [Sessions & Compaction](./sessions.md) · [Providers & Routing](./providers.md) · [ACP Integration](./acp.md)
+[Permissions & Security](./permissions.md) · [Prompt Management](./prompts.md) · [Tools & Extensions](./tools.md) · [Sessions & Compaction](./sessions.md) · [Providers & Routing](./providers.md) · [ACP Integration](./acp.md) · [`agsh` Agent Shell](./agsh.md)

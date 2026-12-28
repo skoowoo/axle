@@ -232,3 +232,90 @@ func TestLoopDoomLoopWarningReminder(t *testing.T) {
 		t.Fatalf("expected no doom-loop warning at 1/3, got %q", got)
 	}
 }
+
+func TestConsecutiveToolErrorsGentleReminder(t *testing.T) {
+	failTool := &dynamicClassifierTool{
+		name: "flaky",
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			return ToolResult{ToolCallID: call.ID, Name: "flaky", Content: "still broken", IsError: true}, nil
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "f1", Name: "flaky", Input: json.RawMessage(`{"x":1}`)}}, {Type: ModelEventDone, StopReason: "tool_use"}},
+			{{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "f2", Name: "flaky", Input: json.RawMessage(`{"x":2}`)}}, {Type: ModelEventDone, StopReason: "tool_use"}},
+			{{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "f3", Name: "flaky", Input: json.RawMessage(`{"x":3}`)}}, {Type: ModelEventDone, StopReason: "tool_use"}},
+			{{Type: ModelEventTextDelta, Delta: "switched approach"}, {Type: ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+
+	var capturedReqs []ModelRequest
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(failTool),
+		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+			return PermissionDecision{Action: PermissionAllow}, nil
+		})),
+		WithModelInterceptors(func(next StreamFunc) StreamFunc {
+			return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+				capturedReqs = append(capturedReqs, req)
+				return next(ctx, req)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("fix")}})
+	if err != nil || res.StopReason != StopEndTurn {
+		t.Fatalf("expected clean end_turn, got res=%+v err=%v", res, err)
+	}
+	step4Msg := capturedReqs[3].Messages[len(capturedReqs[3].Messages)-1].Text()
+	if !strings.Contains(step4Msg, "Consecutive failure notice: tool calls have failed 3 steps in a row") {
+		t.Fatalf("expected consecutive failure reminder on step 4, got:\n%s", step4Msg)
+	}
+}
+
+func TestCallModelRecordsInterceptorEffectiveModelAndSignatureProvider(t *testing.T) {
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventThoughtDelta, Delta: "reasoning", Signature: "anth-sig-1"},
+				{Type: ModelEventTextDelta, Delta: "done"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("deepseek/deepseek-flash"),
+		WithModelInterceptors(func(next StreamFunc) StreamFunc {
+			return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+				req.Model = "anthropic/claude-opus-4-5"
+				return next(ctx, req)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ag.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("hi")}})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Message.Model != "anthropic/claude-opus-4-5" {
+		t.Fatalf("expected Message.Model=%q, got %q", "anthropic/claude-opus-4-5", res.Message.Model)
+	}
+	var sigProv string
+	for _, b := range res.Message.Blocks {
+		if b.Type == BlockThought {
+			sigProv = b.SignatureProvider
+		}
+	}
+	if sigProv != "anthropic" {
+		t.Fatalf("expected SignatureProvider=%q, got %q", "anthropic", sigProv)
+	}
+}

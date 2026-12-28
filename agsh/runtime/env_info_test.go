@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,7 +53,7 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 	defer sh.Close()
 
 	info := sh.EnvironmentInfo()
-	if info.Shell != "agsh" || !info.Stateful || !info.ScrubSensitiveEnv {
+	if info.Shell != "agsh" || info.Stateful || info.ReadOnly || !info.ScrubSensitiveEnv {
 		t.Fatalf("unexpected EnvironmentInfo: %+v", info)
 	}
 	if info.Network != "localhost" || !info.ArtifactSpill {
@@ -64,19 +63,16 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 		t.Fatalf("expected sorted builtins [atool ztool], got %v", info.Builtins)
 	}
 
-	text := info.FormatToolDescription()
-	for _, want := range []string{
-		"agsh",
-		"POSIX/Bash subset",
-		"virtual job ID",
-		"32 KiB/stream",
-		"overflow spills to readable file",
-		"timeout 2m",
-		"builtins=atool,ztool",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("FormatToolDescription missing %q:\n%s", want, text)
-		}
+	if got := info.FormatToolDescription(); got != "Execute a shell command in the workspace." {
+		t.Fatalf("unexpected normal FormatToolDescription: %q", got)
+	}
+
+	roInfo := info
+	roInfo.ReadOnly = true
+	roInfo.Sandbox.Enforcing = true
+	roInfo.Network = "none"
+	if got := roInfo.FormatToolDescription(); got != "Execute a shell command in the workspace (read-only; network disabled)." {
+		t.Fatalf("unexpected readonly FormatToolDescription: %q", got)
 	}
 }
 
@@ -119,17 +115,14 @@ func TestShellConcurrentReadOnlyExecutionAndWriteBarrier(t *testing.T) {
 		Dir:      ws,
 		Policy:   eng,
 		Builtins: reg,
+		Env: EnvConfig{
+			Set: map[string]string{"SHARED_VAR": "hello-concurrent"},
+		},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer sh.Close()
-
-	// Mutate shell state first so concurrent read-only snapshots inherit it.
-	rInit := sh.Run(context.Background(), "export SHARED_VAR=hello-concurrent")
-	if rInit.ExitCode != 0 {
-		t.Fatalf("init export failed: %+v", rInit)
-	}
 
 	if !sh.IsReadOnlyScript("roprobe 1") {
 		t.Fatalf("expected roprobe 1 to be read-only")

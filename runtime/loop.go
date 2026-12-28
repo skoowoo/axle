@@ -267,7 +267,7 @@ func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
 			toolMap[sp.Name] = t
 		}
 
-		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, repeatFailCount, specs, meta, userRecID)
+		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, repeatFailCount, consecutiveToolErrors, specs, meta, userRecID)
 		if err != nil {
 			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
@@ -478,6 +478,7 @@ func (e *Agent) prepareContext(
 	records []Record,
 	lastUsage Usage,
 	repeatFailCount int,
+	consecutiveToolErrors int,
 	tools []ToolSpec,
 	meta map[string]any,
 	keepFrom string,
@@ -524,6 +525,8 @@ func (e *Agent) prepareContext(
 	}
 	if doomReminder := doomLoopWarningReminder(repeatFailCount, e.doomLoopLimit); doomReminder != "" {
 		reminderParts = append(reminderParts, doomReminder)
+	} else if consecutiveToolErrors >= 3 && consecutiveToolErrors%3 == 0 {
+		reminderParts = append(reminderParts, fmt.Sprintf("Consecutive failure notice: tool calls have failed %d steps in a row. Pause to check the root cause and consider a different approach before retrying.", consecutiveToolErrors))
 	}
 	var reminder string
 	if len(reminderParts) > 0 {
@@ -665,14 +668,18 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 	e.mu.RLock()
 	prov := e.provider
 	e.mu.RUnlock()
-	streamFn := StreamFunc(prov.Stream)
+
+	effectiveModel := req.Model
+	streamFn := StreamFunc(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
+		effectiveModel = r.Model
+		return prov.Stream(ctx, r)
+	})
 	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
 		streamFn = e.modelInterceptors[i](streamFn)
 	}
 
-	sigProvider := resolveProviderID(prov.ID(), req.Model)
-
 	for attempt := 0; ; attempt++ {
+		effectiveModel = req.Model
 		stream, err := streamFn(ctx, req)
 		if err != nil {
 			if !e.waitRetry(ctx, sessionID, step, attempt, err) {
@@ -681,7 +688,8 @@ func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			continue
 		}
 
-		msg, usage, stopReason, ttftMs, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, req.Model, sigProvider)
+		sigProvider := resolveProviderID(prov.ID(), effectiveModel)
+		msg, usage, stopReason, ttftMs, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
 		_ = stream.Close()
 		if serr == nil {
 			return msg, usage, stopReason, ttftMs, nil

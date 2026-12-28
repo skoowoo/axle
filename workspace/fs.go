@@ -33,15 +33,22 @@ type ExecRequest struct {
 	Env     []string
 }
 
+type BackgroundJob struct {
+	Job     int
+	PID     int
+	Command string
+}
+
 type ExecResult struct {
-	Stdout       string
-	Stderr       string
-	ExitCode     int
-	Cwd          string        // populated when a stateful shell's working directory differs from workspace root
-	TimedOut     bool          // true when execution hit its deadline (partial stdout/stderr preserved)
-	Timeout      time.Duration // effective deadline when TimedOut is true
-	Truncated    bool          // true when stdout or stderr exceeded output budget
-	ArtifactPath string        // path to full spilled output artifact when available
+	Stdout         string
+	Stderr         string
+	ExitCode       int
+	Cwd            string          // optional working directory trailer when a custom Exec changes cwd
+	TimedOut       bool            // true when execution hit its deadline (partial stdout/stderr preserved)
+	Timeout        time.Duration   // effective deadline when TimedOut is true
+	Truncated      bool            // true when stdout or stderr exceeded output budget
+	ArtifactPath   string          // path to full spilled output artifact when available
+	BackgroundJobs []BackgroundJob // real OS background processes started during this command
 }
 
 type Exec interface {

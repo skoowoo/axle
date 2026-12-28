@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // dispatchTools partitions calls into contiguous read-only waves executed
@@ -377,7 +378,11 @@ func toolBatchErrorSignature(calls []ToolCall, blocks []ContentBlock) (bool, str
 		}
 		errMsg := b.ToolResult.TextContent()
 		if len(errMsg) > 200 {
-			errMsg = errMsg[:200]
+			cut := 200
+			for cut > 0 && !utf8.RuneStart(errMsg[cut]) {
+				cut--
+			}
+			errMsg = errMsg[:cut]
 		}
 		parts = append(parts, b.ToolResult.Name+"|"+input+"|"+errMsg)
 	}

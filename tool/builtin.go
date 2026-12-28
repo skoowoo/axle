@@ -355,7 +355,7 @@ type BashTool struct {
 }
 
 func (t *BashTool) Spec() runtime.ToolSpec {
-	desc := "Execute shell commands in the workspace (searching, git, builds, tests, scripts). Shell state (working directory, variables, functions, and '&' background jobs) persists across calls."
+	desc := "Execute a shell command in the workspace."
 	if t != nil && t.Exec != nil {
 		if d, ok := t.Exec.(workspace.ExecToolDescriber); ok {
 			if custom := strings.TrimSpace(d.ToolDescription()); custom != "" {
@@ -440,8 +440,18 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 		meta = append(meta, fmt.Sprintf("exit: %d", res.ExitCode))
 	}
 
-	if sb.Len() == 0 && len(meta) == 0 {
+	if sb.Len() == 0 && len(meta) == 0 && len(res.BackgroundJobs) == 0 {
 		fmt.Fprintf(&sb, "(exit code %d)", res.ExitCode)
+	}
+	if len(res.BackgroundJobs) > 0 {
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+		bgParts := make([]string, len(res.BackgroundJobs))
+		for i, j := range res.BackgroundJobs {
+			bgParts[i] = fmt.Sprintf("%%%d pid=%d", j.Job, j.PID)
+		}
+		fmt.Fprintf(&sb, "[background: %s]", strings.Join(bgParts, ", "))
 	}
 	if len(meta) > 0 {
 		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {

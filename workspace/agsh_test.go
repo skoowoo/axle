@@ -126,7 +126,7 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 	}
 }
 
-func TestAgshExecStatefulMode(t *testing.T) {
+func TestAgshExecStatelessIsolation(t *testing.T) {
 	ws := t.TempDir()
 	sub := filepath.Join(ws, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
@@ -137,24 +137,26 @@ func TestAgshExecStatefulMode(t *testing.T) {
 		DefaultCwd: ws,
 		Mode:       agsh.ModeBypass,
 		ModeSet:    true,
-		Stateful:   true,
 	})
 	if err != nil {
 		t.Fatalf("NewAgshExec: %v", err)
 	}
 	defer exec.Close()
 
-	res1, err := exec.Run(context.Background(), ExecRequest{Command: "export AX_VAL=42; cd sub"})
-	if err != nil || res1.ExitCode != 0 {
+	res1, err := exec.Run(context.Background(), ExecRequest{Command: `export AX_VAL=42; cd sub && echo "$AX_VAL:$(basename "$PWD")"`})
+	if err != nil || res1.ExitCode != 0 || strings.TrimSpace(res1.Stdout) != "42:sub" {
 		t.Fatalf("run1 failed: res=%+v err=%v", res1, err)
 	}
-	res2, err := exec.Run(context.Background(), ExecRequest{Command: `echo "$AX_VAL:$(basename "$PWD")"`})
-	if err != nil || res2.ExitCode != 0 || strings.TrimSpace(res2.Stdout) != "42:sub" {
-		t.Fatalf("state not preserved: res=%+v err=%v", res2, err)
+	if res1.Cwd != "" {
+		t.Fatalf("expected empty ExecResult.Cwd in stateless mode, got %q", res1.Cwd)
+	}
+	res2, err := exec.Run(context.Background(), ExecRequest{Command: `echo "${AX_VAL:-unset}:$(basename "$PWD")"`})
+	if err != nil || res2.ExitCode != 0 || strings.TrimSpace(res2.Stdout) != "unset:"+filepath.Base(ws) {
+		t.Fatalf("expected stateless isolation across calls: res=%+v err=%v", res2, err)
 	}
 }
 
-func TestAgshExecStatefulCloseWithAuditLog(t *testing.T) {
+func TestAgshExecCloseWithAuditLog(t *testing.T) {
 	ws := t.TempDir()
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 
@@ -162,7 +164,6 @@ func TestAgshExecStatefulCloseWithAuditLog(t *testing.T) {
 		DefaultCwd: ws,
 		Mode:       agsh.ModeBypass,
 		ModeSet:    true,
-		Stateful:   true,
 		AuditLog:   auditPath,
 	})
 	if err != nil {
@@ -422,29 +423,31 @@ func TestLocalFSWithAgshPathGuard(t *testing.T) {
 	}
 }
 
-func TestAgshExecBackgroundJobsStatefulAndEphemeral(t *testing.T) {
+func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 	ws := t.TempDir()
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 
-	// 1. Stateful AgshExec preserves background jobs across Run calls, propagates ApplyMode,
-	//    and cleanly terminates leftover jobs and flushes audit log on Close.
+	// 1. Two-layer AgshExec runs commands statelessly while preserving OS background
+	//    jobs across Run calls, propagating ApplyMode, and cleaning up on Close.
 	exec, err := NewAgshExec(AgshConfig{
 		DefaultCwd:     ws,
 		Mode:           agsh.ModeBypass,
 		ModeSet:        true,
-		Stateful:       true,
 		AuditLog:       auditPath,
 		DefaultTimeout: 200 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("NewAgshExec stateful: %v", err)
+		t.Fatalf("NewAgshExec: %v", err)
 	}
 
 	r1, err := exec.Run(context.Background(), ExecRequest{
-		Command: `sh -c 'echo srv-up; sleep 30' > srv.log 2>&1 & SRV=$!`,
+		Command: `sh -c 'echo srv-up; sleep 30' > srv.log 2>&1 &`,
 	})
 	if err != nil || r1.ExitCode != 0 {
 		t.Fatalf("start bg failed: res=%+v err=%v", r1, err)
+	}
+	if len(r1.BackgroundJobs) != 1 || r1.BackgroundJobs[0].PID <= 0 {
+		t.Fatalf("expected 1 OS background job with real PID, got %+v", r1.BackgroundJobs)
 	}
 	time.Sleep(250 * time.Millisecond)
 
@@ -453,64 +456,42 @@ func TestAgshExecBackgroundJobsStatefulAndEphemeral(t *testing.T) {
 		t.Fatalf("expected running background job and log output, got res=%+v err=%v", r2, err)
 	}
 
-	// ApplyMode dynamically updates the live stateful shell's policy/network posture.
+	// ApplyMode dynamically updates the live shell manager's policy/network posture.
 	if err := exec.ApplyMode(permission.ModeReadOnly); err != nil {
 		t.Fatalf("ApplyMode(readonly): %v", err)
 	}
 	if rRO, err := exec.Run(context.Background(), ExecRequest{Command: `echo x > blocked.txt`}); err != nil || rRO.ExitCode != 126 {
-		t.Fatalf("expected readonly mode to block writes on live stateful shell, got res=%+v err=%v", rRO, err)
+		t.Fatalf("expected readonly mode to block writes on live shell, got res=%+v err=%v", rRO, err)
 	}
 
 	if err := exec.Close(); err != nil {
-		t.Fatalf("stateful Close: %v", err)
+		t.Fatalf("Close: %v", err)
 	}
 	if data, err := os.ReadFile(auditPath); err != nil || len(data) == 0 {
 		t.Fatalf("expected non-empty audit log after Close, err=%v len=%d", err, len(data))
 	}
 
-	// Verify stateful cwd drift populates ExecResult.Cwd only when diverging from workspace root.
+	// 2. Per-call Cwd override uses a one-off shell without closing shared auditSink.
 	sub := filepath.Join(ws, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cwdExec, err := NewAgshExec(AgshConfig{
-		DefaultCwd: ws,
-		Mode:       agsh.ModeBypass,
-		ModeSet:    true,
-		Stateful:   true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cwdExec.Close()
-	if rHome, err := cwdExec.Run(context.Background(), ExecRequest{Command: `pwd`}); err != nil || rHome.Cwd != "" {
-		t.Fatalf("expected empty ExecResult.Cwd when at workspace root, got %q err=%v", rHome.Cwd, err)
-	}
-	if rSub, err := cwdExec.Run(context.Background(), ExecRequest{Command: `cd sub && pwd`}); err != nil || !strings.HasSuffix(rSub.Cwd, "/sub") {
-		t.Fatalf("expected ExecResult.Cwd ending in /sub after cd sub, got %q err=%v", rSub.Cwd, err)
-	}
-	if rBack, err := cwdExec.Run(context.Background(), ExecRequest{Command: `cd ..`}); err != nil || rBack.Cwd != "" {
-		t.Fatalf("expected empty ExecResult.Cwd after returning to workspace root, got %q err=%v", rBack.Cwd, err)
-	}
-
-	// 2. Non-stateful (ephemeral) AgshExec closes its per-call shell without closing shared auditSink.
 	auditPath2 := filepath.Join(t.TempDir(), "audit2.jsonl")
-	ephem, err := NewAgshExec(AgshConfig{
+	overrideExec, err := NewAgshExec(AgshConfig{
 		DefaultCwd: ws,
 		Mode:       agsh.ModeBypass,
 		ModeSet:    true,
-		Stateful:   false,
 		AuditLog:   auditPath2,
 	})
 	if err != nil {
-		t.Fatalf("NewAgshExec ephemeral: %v", err)
+		t.Fatalf("NewAgshExec override: %v", err)
 	}
-	defer ephem.Close()
-	if rA, err := ephem.Run(context.Background(), ExecRequest{Command: `sleep 30 & echo one`}); err != nil || rA.ExitCode != 0 {
-		t.Fatalf("ephemeral run 1 failed: res=%+v err=%v", rA, err)
+	defer overrideExec.Close()
+	if rA, err := overrideExec.Run(context.Background(), ExecRequest{Command: `pwd`, Cwd: sub}); err != nil || rA.ExitCode != 0 || !strings.HasSuffix(strings.TrimSpace(rA.Stdout), "/sub") {
+		t.Fatalf("override run 1 failed: res=%+v err=%v", rA, err)
 	}
-	if rB, err := ephem.Run(context.Background(), ExecRequest{Command: `echo two`}); err != nil || rB.ExitCode != 0 || strings.TrimSpace(rB.Stdout) != "two" {
-		t.Fatalf("ephemeral run 2 failed: res=%+v err=%v", rB, err)
+	if rB, err := overrideExec.Run(context.Background(), ExecRequest{Command: `echo two`}); err != nil || rB.ExitCode != 0 || strings.TrimSpace(rB.Stdout) != "two" {
+		t.Fatalf("run 2 after override failed: res=%+v err=%v", rB, err)
 	}
 }
 
@@ -520,7 +501,6 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		DefaultCwd:  ws,
 		Mode:        agsh.ModeBypass,
 		ModeSet:     true,
-		Stateful:    true,
 		OutputLimit: 256,
 	})
 	if err != nil {
@@ -531,12 +511,18 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 		t.Fatalf("expected ephemeral ArtifactDir configured by default")
 	}
 
-	// ToolDescription and IsReadOnlyCommand expose accurate runtime capabilities.
-	desc := exec.ToolDescription()
-	for _, want := range []string{"agsh", "POSIX/Bash subset", "virtual job ID", "overflow spills to readable file"} {
-		if !strings.Contains(desc, want) {
-			t.Fatalf("ToolDescription missing %q:\n%s", want, desc)
-		}
+	// ToolDescription stays minimal by default and annotates read-only mode when active.
+	if desc := exec.ToolDescription(); desc != "Execute a shell command in the workspace." {
+		t.Fatalf("unexpected ToolDescription: %q", desc)
+	}
+	if err := exec.ApplyMode(permission.ModeReadOnly); err != nil {
+		t.Fatalf("ApplyMode(readonly): %v", err)
+	}
+	if descRO := exec.ToolDescription(); !strings.Contains(descRO, "read-only") {
+		t.Fatalf("expected read-only in ToolDescription, got %q", descRO)
+	}
+	if err := exec.ApplyMode(permission.ModePermissive); err != nil {
+		t.Fatalf("ApplyMode(permissive): %v", err)
 	}
 	if !exec.IsReadOnlyCommand("ls -la") {
 		t.Fatalf("expected ls -la classified read-only")

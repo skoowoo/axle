@@ -48,6 +48,7 @@ type HarnessParams struct {
 	Config            Config
 	Cwd               string
 	DisableWorkspace  bool
+	DisableSession    bool
 	ExtraDirs         []string
 	SkillsDirs        []string
 	Model             string
@@ -109,7 +110,7 @@ type BuiltHarness struct {
 
 func BuildHarness(ctx context.Context, p HarnessParams) (*BuiltHarness, error) {
 	sessionDir := ""
-	if p.Config.DataDir != "" {
+	if !p.DisableSession && p.Config.DataDir != "" {
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
 	}
 	skillDirs := axlecfg.DefaultSkillDirs(p.Cwd, p.SkillsDirs...)

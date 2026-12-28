@@ -116,7 +116,7 @@ func TestRuntimeBlocksRedirectionAndSymlinkEscape(t *testing.T) {
 	}
 }
 
-func TestStatefulSessionAndCDBoundary(t *testing.T) {
+func TestStatelessSessionAndCDBoundary(t *testing.T) {
 	ws := t.TempDir()
 	sub := filepath.Join(ws, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
@@ -125,26 +125,31 @@ func TestStatefulSessionAndCDBoundary(t *testing.T) {
 
 	sh := newTestShell(t, policy.ModeReadOnly, ws)
 
-	r1 := sh.Run(context.Background(), `export GREETING="hello-agsh"; cd sub`)
-	if r1.ExitCode != 0 {
+	// Within a single Run, export and cd work normally.
+	r1 := sh.Run(context.Background(), `export GREETING="hello-agsh"; cd sub && echo "$GREETING:$(basename "$PWD")"`)
+	if r1.ExitCode != 0 || strings.TrimSpace(r1.Stdout.Text) != "hello-agsh:sub" {
 		t.Fatalf("r1 failed: %+v", r1)
 	}
 
-	r2 := sh.Run(context.Background(), `echo "$GREETING" && pwd`)
+	// Next Run starts fresh at workspace root with clean environment (no state drift).
+	r2 := sh.Run(context.Background(), `echo "${GREETING:-unset}:$(basename "$PWD")"`)
 	if r2.ExitCode != 0 {
 		t.Fatalf("r2 failed: %+v", r2)
 	}
-	if !strings.Contains(r2.Stdout.Text, "hello-agsh") || !strings.Contains(r2.Stdout.Text, "sub") {
-		t.Fatalf("state not preserved across runs: %q", r2.Stdout.Text)
+	if strings.TrimSpace(r2.Stdout.Text) != "unset:"+filepath.Base(ws) {
+		t.Fatalf("expected fresh stateless Run at root, got %q", r2.Stdout.Text)
+	}
+	if sh.Dir() != ws {
+		t.Fatalf("Shell.Dir() should remain anchored at root %q, got %q", ws, sh.Dir())
 	}
 
-	// Attempt to cd outside workspace root must be denied and preserve cwd.
+	// Attempt to cd outside workspace root must be denied.
 	r3 := sh.Run(context.Background(), `cd ../..`)
 	if !r3.Denied {
 		t.Fatalf("cd outside root must be denied")
 	}
-	if sh.Dir() != sub {
-		t.Fatalf("cwd changed after denied cd: got %q, want %q", sh.Dir(), sub)
+	if sh.Dir() != ws {
+		t.Fatalf("cwd changed after denied cd: got %q, want %q", sh.Dir(), ws)
 	}
 }
 

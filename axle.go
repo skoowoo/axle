@@ -795,7 +795,6 @@ func buildAgshConfig(
 	if ws.Shell != nil {
 		agCfg = *ws.Shell
 	}
-	agCfg.Stateful = true
 	if agCfg.FileConfig == nil && effectiveShellFC != nil {
 		agCfg.FileConfig = effectiveShellFC
 	}
@@ -1206,7 +1205,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, call ToolCall) (ToolResult, 
 		agExec, err := workspace.NewAgshExec(workspace.AgshConfig{
 			FileConfig: &subFC,
 			DefaultCwd: tmpDir,
-			Stateful:   true,
 		})
 		if err != nil {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent shell: " + err.Error(), IsError: true}, nil

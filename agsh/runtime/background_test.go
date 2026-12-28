@@ -4,10 +4,12 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -44,7 +46,7 @@ func waitForProcessDead(t *testing.T, pid int, timeout time.Duration) {
 	t.Fatalf("process %d is still alive after %s", pid, timeout)
 }
 
-func TestBackgroundJobsStandardSyntax(t *testing.T) {
+func TestBackgroundJobsStatelessOSProcessLifecycle(t *testing.T) {
 	ws := t.TempDir()
 	sh := newTestShell(t, policy.ModeBypass, ws, func(c *Config) {
 		// Short per-Run timeout proves background jobs outlive individual Run deadlines.
@@ -52,44 +54,54 @@ func TestBackgroundJobsStandardSyntax(t *testing.T) {
 	})
 	defer sh.Close()
 
-	// 1. Start background job with standard redirection and capture $!.
-	rStart := sh.Run(context.Background(), `sh -c 'echo ready; sleep 30' > bg.log 2>&1 & BG1=$!; echo "$BG1"`)
+	// 1. Start background job with standard redirection; Result.BackgroundJobs reports real OS PID.
+	rStart := sh.Run(context.Background(), `sh -c 'echo ready; sleep 30' > bg.log 2>&1 &`)
 	if rStart.ExitCode != 0 || rStart.TimedOut {
 		t.Fatalf("start bg job failed: %+v", rStart)
 	}
-	bgID := strings.TrimSpace(rStart.Stdout.Text)
-	if bgID == "" {
-		t.Fatalf("expected non-empty $! job id, got %+v", rStart)
+	if len(rStart.BackgroundJobs) != 1 || rStart.BackgroundJobs[0].PID <= 0 || rStart.BackgroundJobs[0].Job != 1 {
+		t.Fatalf("expected 1 background OS job with real PID, got %+v", rStart.BackgroundJobs)
+	}
+	pid1 := rStart.BackgroundJobs[0].PID
+	if err := syscall.Kill(pid1, 0); err != nil {
+		t.Fatalf("reported PID %d is not a live OS process: %v", pid1, err)
 	}
 
-	// Wait past the per-Run timeout to verify the job stays alive across Run calls.
+	// Wait past the per-Run timeout to verify the OS process survives across stateless Runs.
 	waitForFileContains(t, filepath.Join(ws, "bg.log"), "ready", 2*time.Second)
 	time.Sleep(200 * time.Millisecond)
 
-	// 2. jobs and kill -0 $BG1 report job as running.
+	// 2. Next stateless Run sees the job via `jobs`, `jobs -p` (real OS PID), `ps -p`, and `kill -0 <pid>`.
 	rJobs := sh.Run(context.Background(), `jobs`)
-	if rJobs.ExitCode != 0 || !strings.Contains(rJobs.Stdout.Text, "Running") {
-		t.Fatalf("expected running job in `jobs`, got %+v", rJobs)
+	if rJobs.ExitCode != 0 || !strings.Contains(rJobs.Stdout.Text, "Running") || !strings.Contains(rJobs.Stdout.Text, fmt.Sprintf("pid=%d", pid1)) {
+		t.Fatalf("expected running job with real pid in `jobs`, got %+v", rJobs)
 	}
-	if rProbe := sh.Run(context.Background(), `kill -0 "$BG1"`); rProbe.ExitCode != 0 {
-		t.Fatalf("expected kill -0 $BG1 to succeed while running, got %+v", rProbe)
+	rJobsP := sh.Run(context.Background(), `jobs -p`)
+	if rJobsP.ExitCode != 0 || strings.TrimSpace(rJobsP.Stdout.Text) != strconv.Itoa(pid1) {
+		t.Fatalf("expected `jobs -p` to print %d, got %+v", pid1, rJobsP)
+	}
+	if rProbe := sh.Run(context.Background(), fmt.Sprintf(`kill -0 %d`, pid1)); rProbe.ExitCode != 0 {
+		t.Fatalf("expected kill -0 %d to succeed while running, got %+v", pid1, rProbe)
 	}
 
 	// 3. Unredirected noisy background job must not race with or leak into subsequent Run output.
 	rNoisy := sh.Run(context.Background(), `sh -c 'i=0; while [ $i -lt 50 ]; do echo noise-$i; sleep 0.01; i=$((i+1)); done' &`)
-	if rNoisy.ExitCode != 0 {
+	if rNoisy.ExitCode != 0 || len(rNoisy.BackgroundJobs) != 1 {
 		t.Fatalf("start noisy bg job failed: %+v", rNoisy)
 	}
+	pid2 := rNoisy.BackgroundJobs[0].PID
 	time.Sleep(40 * time.Millisecond)
 	rClean := sh.Run(context.Background(), `echo clean-only`)
 	if rClean.ExitCode != 0 || rClean.Stdout.Text != "clean-only\n" {
 		t.Fatalf("background output leaked into foreground Run: got %q", rClean.Stdout.Text)
 	}
 
-	// 4. Stop job 1 with `kill $BG1` + `wait $BG1`, and job 2 immediately with `kill -9 %2`.
-	if rKill1 := sh.Run(context.Background(), `kill "$BG1" && wait "$BG1"`); rKill1.TimedOut {
-		t.Fatalf("kill/wait BG1 timed out: %+v", rKill1)
+	// 4. Stop job 1 with `kill <pid1> && wait <pid1>`, and job 2 immediately with `kill -9 %2 && wait %2`.
+	if rKill1 := sh.Run(context.Background(), fmt.Sprintf(`kill %d && wait %d`, pid1, pid1)); rKill1.TimedOut {
+		t.Fatalf("kill/wait %d timed out: %+v", pid1, rKill1)
 	}
+	waitForProcessDead(t, pid1, 2*time.Second)
+
 	kill9Start := time.Now()
 	if rKill2 := sh.Run(context.Background(), `kill -9 %2 && wait %2`); rKill2.TimedOut {
 		t.Fatalf("kill -9 %%2 timed out: %+v", rKill2)
@@ -97,8 +109,91 @@ func TestBackgroundJobsStandardSyntax(t *testing.T) {
 	if elapsed := time.Since(kill9Start); elapsed > time.Second {
 		t.Fatalf("kill -9 %%2 took too long (%s), expected immediate SIGKILL", elapsed)
 	}
-	if rDead := sh.Run(context.Background(), `kill -0 "$BG1"`); rDead.ExitCode == 0 {
-		t.Fatalf("expected kill -0 $BG1 to fail after stop, got %+v", rDead)
+	waitForProcessDead(t, pid2, 2*time.Second)
+
+	if rDead := sh.Run(context.Background(), fmt.Sprintf(`kill -0 %d`, pid1)); rDead.ExitCode == 0 {
+		t.Fatalf("expected kill -0 %d to fail after stop, got %+v", pid1, rDead)
+	}
+}
+
+func TestBackgroundKillConfinedToOwnedJobs(t *testing.T) {
+	ws := t.TempDir()
+	sh := newTestShell(t, policy.ModeBypass, ws)
+	defer sh.Close()
+
+	// Attempting to signal an unrelated host PID (our own test process) via builtin kill must fail.
+	r := sh.Run(context.Background(), fmt.Sprintf(`kill -0 %d`, os.Getpid()))
+	if r.ExitCode == 0 || !strings.Contains(r.Stderr.Text, "no such job") {
+		t.Fatalf("expected kill builtin to reject unrelated host PID, got %+v", r)
+	}
+}
+
+func TestBackgroundSameScriptDollarBangKillAndWait(t *testing.T) {
+	ws := t.TempDir()
+	sh := newTestShell(t, policy.ModeBypass, ws)
+	defer sh.Close()
+
+	// Within the same Run, $! (mvdan/sh virtual ID "g1") still works with kill & wait,
+	// and since the job already exited before Run returned, Result.BackgroundJobs stays empty.
+	r := sh.Run(context.Background(), `sleep 30 & PID=$!; kill "$PID" && wait "$PID"`)
+	if r.TimedOut || strings.Contains(r.Stderr.Text, "no such job") {
+		t.Fatalf("same-script $! kill/wait failed: %+v", r)
+	}
+	if len(r.BackgroundJobs) != 0 {
+		t.Fatalf("expected already-exited background job omitted from Result.BackgroundJobs, got %+v", r.BackgroundJobs)
+	}
+	// Completed and waited jobs are pruned from the registry so memory stays bounded.
+	if rem := sh.jobs.listAll(); len(rem) != 0 {
+		t.Fatalf("expected completed+waited job pruned from bgRegistry, got %+v", rem)
+	}
+}
+
+func TestShellConcurrentRunResetAndClose(t *testing.T) {
+	ws := t.TempDir()
+	sh := newTestShell(t, policy.ModeBypass, ws)
+
+	// Start a background job, then Reset() concurrently with Runs and verify cleanup.
+	r1 := sh.Run(context.Background(), `sleep 30 &`)
+	if r1.ExitCode != 0 || len(r1.BackgroundJobs) != 1 {
+		t.Fatalf("start bg failed: %+v", r1)
+	}
+	pid1 := r1.BackgroundJobs[0].PID
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = sh.Run(context.Background(), `echo ok`)
+		}()
+	}
+	sh.Reset()
+	wg.Wait()
+	waitForProcessDead(t, pid1, 2*time.Second)
+
+	// Shell remains usable after Reset().
+	rAfterReset := sh.Run(context.Background(), `sleep 30 &`)
+	if rAfterReset.ExitCode != 0 || len(rAfterReset.BackgroundJobs) != 1 {
+		t.Fatalf("Run after Reset failed: %+v", rAfterReset)
+	}
+	pid2 := rAfterReset.BackgroundJobs[0].PID
+
+	// Concurrent Close() calls must be race-free and terminate all surviving background jobs.
+	var closeWG sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			_ = sh.Close()
+		}()
+	}
+	closeWG.Wait()
+	waitForProcessDead(t, pid2, 2*time.Second)
+
+	// Run after Close fails cleanly instead of executing with a dead background context.
+	rClosed := sh.Run(context.Background(), `echo should-fail`)
+	if rClosed.ExitCode == 0 || !strings.Contains(rClosed.Stderr.Text, "shell is closed") {
+		t.Fatalf("expected Run after Close to fail cleanly, got %+v", rClosed)
 	}
 }
 
@@ -122,6 +217,9 @@ func TestBackgroundJobsNohupSandboxAndCloseCleanup(t *testing.T) {
 	pid, err := strconv.Atoi(pidText)
 	if err != nil || pid <= 0 {
 		t.Fatalf("invalid child pid %q: %v", pidText, err)
+	}
+	if len(res.BackgroundJobs) == 1 && res.BackgroundJobs[0].PID != pid {
+		t.Fatalf("expected BackgroundJobs[0].PID (%d) to match child $$ (%d)", res.BackgroundJobs[0].PID, pid)
 	}
 
 	// Process is genuinely running before Close.
@@ -184,37 +282,25 @@ func TestBackgroundVirtualJobIDExternalHint(t *testing.T) {
 		t.Fatalf("unexpected hint before any background job: %+v", rBefore)
 	}
 
-	// 2. Start a background job and save $! to a shell variable.
-	rStart := sh.Run(context.Background(), `sleep 30 & PID=$!`)
-	if rStart.ExitCode != 0 {
-		t.Fatalf("start bg failed: %+v", rStart)
-	}
-
-	// 3. Passing $PID (expanded to "g1") to failing external commands emits actionable hint
-	//    across bare arg, attached -p flag, and --pid= flag forms.
+	// 2. Passing in-script $! (expanded to "g1") to failing external commands emits actionable hint.
 	for _, script := range []string{
-		`/bin/kill "$PID"`,
-		`sh -c 'exit 1' _ -p "$PID"`,
-		`sh -c 'exit 1' _ -p"$PID"`,
-		`sh -c 'exit 1' _ --pid="$PID"`,
+		`sleep 30 & PID=$!; /bin/kill "$PID"`,
+		`sleep 30 & PID=$!; sh -c 'exit 1' _ -p "$PID"`,
+		`sleep 30 & PID=$!; sh -c 'exit 1' _ -p"$PID"`,
+		`sleep 30 & PID=$!; sh -c 'exit 1' _ --pid="$PID"`,
 	} {
 		r := sh.Run(context.Background(), script)
 		if r.ExitCode == 0 {
 			t.Fatalf("%q unexpectedly succeeded: %+v", script, r)
 		}
-		if !strings.Contains(r.Stderr.Text, `agsh: hint: "g1" is an agsh shell job ID from $!, not an OS PID`) {
+		if !strings.Contains(r.Stderr.Text, `agsh: hint: "g1" is an agsh virtual job ID from $!, not an OS PID`) {
 			t.Fatalf("%q missing virtual job ID hint in stderr:\n%s", script, r.Stderr.Text)
 		}
 	}
 
-	// 4. Succeeding external commands carrying "g1" emit no hint (zero false positives).
-	rOk := sh.Run(context.Background(), `sh -c 'printf "%s\n" "$1"' _ "$PID"`)
+	// 3. Succeeding external commands carrying "g1" emit no hint (zero false positives).
+	rOk := sh.Run(context.Background(), `sleep 30 & PID=$!; sh -c 'printf "%s\n" "$1"' _ "$PID"`)
 	if rOk.ExitCode != 0 || rOk.Stdout.Text != "g1\n" || strings.Contains(rOk.Stderr.Text, "agsh: hint:") {
 		t.Fatalf("succeeding external command should not emit hint: %+v", rOk)
-	}
-
-	// 5. Shell builtins still work cleanly with $PID.
-	if rKill := sh.Run(context.Background(), `kill "$PID" && wait "$PID"`); rKill.TimedOut || strings.Contains(rKill.Stderr.Text, "agsh: hint:") {
-		t.Fatalf("builtin kill/wait failed: %+v", rKill)
 	}
 }

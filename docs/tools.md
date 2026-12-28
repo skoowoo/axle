@@ -13,10 +13,10 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 | `read` | Read-only (concurrent) | Read text files by line range or load images |
 | `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Write (serial) | Create or overwrite a file |
-| `bash` | Execute (concurrent when pure read-only; serial barrier when mutating/stateful) | Run stateful shell commands inside `agsh` (searching, git, builds, tests, scripts, and `&`/`jobs`/`wait`/`kill` background jobs cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
+| `bash` | Execute (concurrent when pure read-only; serial barrier when mutating) | Run stateless shell commands inside `agsh` (each call starts fresh at workspace root; `&` background jobs persist as real OS processes managed via `jobs`/`wait`/`kill` and cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
 | `ask_user` | Read-only (interactive) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
 
-> **Concurrency**: Axle partitions tool calls in a turn into contiguous **read-only waves** executed in parallel (default limit: 8, configurable via `WithMaxToolConcurrency`), separated by sequential mutating/stateful barrier calls. Tools declare static read-only status via `ToolSpec.ReadOnly` or per-call status via the optional `runtime.ReadOnlyClassifier` interface (implemented by `bash` via `agsh`). Shell dialect, sandbox, and output limits live directly on `bash`'s `ToolSpec.Description`.
+> **Concurrency**: Axle partitions tool calls in a turn into contiguous **read-only waves** executed in parallel (default limit: 8, configurable via `WithMaxToolConcurrency`), separated by sequential mutating barrier calls. Tools declare static read-only status via `ToolSpec.ReadOnly` or per-call status via the optional `runtime.ReadOnlyClassifier` interface (implemented by `bash` via `agsh`). `bash` keeps a minimal standard tool description, annotating only hard planning constraints (`read-only`, `network disabled`) when restricted.
 
 ---
 

@@ -44,3 +44,31 @@ func configureProcessGroup(ctx context.Context, cmd *exec.Cmd, grace time.Durati
 	}
 	return func() { close(done) }
 }
+
+func signalProcessGroup(pid, pgid, sig int) error {
+	if sig == 0 {
+		return syscall.Kill(pid, 0)
+	}
+	target := pgid
+	if target <= 0 {
+		target = pid
+	}
+	if err := syscall.Kill(-target, syscall.Signal(sig)); err != nil {
+		return syscall.Kill(pid, syscall.Signal(sig))
+	}
+	return nil
+}
+
+func exitStatusFromExecError(exitErr *exec.ExitError) (code int, signaled bool) {
+	if exitErr == nil {
+		return 0, false
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal()), true
+	}
+	code = exitErr.ExitCode()
+	if code < 0 {
+		code = 128
+	}
+	return code, false
+}

@@ -9,7 +9,7 @@ Zero Docker, zero daemon.
 - **Bypass-Resistant Command Policy** — Evaluates commands, redirections, and globs *after* shell expansion, with built-in risk classification (`readonly` / `mutating` / `destructive` / `network`), hot-updatable rules, and dry-run `Explain`.
 - **Containerless OS Sandbox** — Enforces workspace file boundaries and network modes (`all` / `localhost` / `none`) natively via macOS Seatbelt and Linux Landlock.
 - **Built-In Secret & Hang Protection** — Blocks sensitive host paths (SSH/AWS/Docker credentials, `.git/hooks`), scrubs secret environment variables, and disables interactive prompts.
-- **Agent-Ready Runtime** — Stateful shell with native background jobs (`&`, `jobs`, `wait`, `kill`) that clean up automatically on `Close()`, bounded output with artifact spilling, structured JSONL audit logs, and custom Go builtins.
+- **Agent-Ready Runtime** — Two-layer runtime: stateless per-`Run` shell execution (zero cwd/env drift) backed by a top-level `Shell` manager that tracks real OS background jobs (`&`, `jobs`, `wait`, `kill`) and cleans up all process groups automatically on `Close()`, plus bounded output with artifact spilling, structured JSONL audit logs, and custom Go builtins.
 - **Embed-First** — Standalone Go module (`github.com/skoowoo/axle/agsh`) with a single-import API that never reads disk configs implicitly.
 
 ---
@@ -142,7 +142,7 @@ Precedence: `Explicit Deny > Explicit Ask > Explicit Allow > Baseline Mode`
 | `allowlist` | Deny | Deny | Deny | Strict explicit allowlist |
 | `bypass` | Allow | Allow | Allow | Trusted automation (still enforces `Deny` & `PathGuard`) |
 
-CLI config template (full schema in [config.example.json](./config.example.json)):
+CLI config template (full schema in [config.example.json](../agsh/config.example.json)):
 
 ```json
 {
@@ -173,5 +173,5 @@ CLI config template (full schema in [config.example.json](./config.example.json)
 | Type | Key Methods / Fields |
 | :--- | :--- |
 | **`DefaultEngine`** | `Allow`, `Deny`, `Ask`, `AddRule`, `RemoveRule`, `SetMode` · `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `AskRead`, `AskWrite` |
-| **`Shell`** | `Run(ctx, script)`, `Explain(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetNetworkMode(mode)`, `WaitBackground()`, `Reset()`, `Close()` |
-| **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `Stdout`/`Stderr` (`Text`, `Truncated`, `ArtifactPath`), `Err` |
+| **`Shell`** | `Run(ctx, script)`, `Explain(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetNetworkMode(mode)`, `BackgroundJobs()`, `WaitBackground()`, `Reset()`, `Close()` |
+| **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `BackgroundJobs`, `Stdout`/`Stderr` (`Text`, `Truncated`, `ArtifactPath`), `Err` |
