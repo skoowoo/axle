@@ -382,6 +382,7 @@ func (s *Shell) runJobsBuiltin(ctx context.Context, args []string) error {
 	hc := interp.HandlerCtx(ctx)
 	runID := getRunID(ctx)
 	form := ""
+	runningOnly := false
 	var specs []string
 	parsingFlags := true
 	for _, a := range args {
@@ -390,12 +391,23 @@ func (s *Shell) runJobsBuiltin(ctx context.Context, args []string) error {
 			continue
 		}
 		if parsingFlags && strings.HasPrefix(a, "-") && len(a) > 1 {
-			switch a {
-			case "-p", "-n":
-				form = a
-			default:
-				fmt.Fprintf(hc.Stderr, "jobs: invalid option %q\n", a)
-				return interp.ExitStatus(2)
+			for i := 1; i < len(a); i++ {
+				switch a[i] {
+				case 'l':
+					// Default format already includes PID; -l switches off -p when combined.
+					if form == "-p" {
+						form = ""
+					}
+				case 'p':
+					form = "-p"
+				case 'n':
+					form = "-n"
+				case 'r':
+					runningOnly = true
+				default:
+					fmt.Fprintf(hc.Stderr, "jobs: invalid option \"-%c\"\n", a[i])
+					return interp.ExitStatus(2)
+				}
 			}
 			continue
 		}
@@ -430,6 +442,9 @@ func (s *Shell) runJobsBuiltin(ctx context.Context, args []string) error {
 	}
 	for _, j := range targets {
 		done := j.isDone()
+		if runningOnly && done {
+			continue
+		}
 		if form == "-p" {
 			lines = append(lines, fmt.Sprintf("%d\n", j.pid))
 			continue

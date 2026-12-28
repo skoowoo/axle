@@ -236,15 +236,15 @@ func WithEventSinks(sinks ...EventSink) Option {
 	}
 }
 
-// WithTurnReminders registers per-turn ephemeral reminder providers invoked once
-// at the start of each turn (Agent.Run). Their output is attached as an ephemeral
-// <system-reminder> at the tail of every step in that turn without invalidating
+// WithRunReminders registers run-wide ephemeral reminder providers invoked once
+// at the start of each Agent.Run. Their output is attached as an ephemeral
+// <system-reminder> at the tail of every step in that run without invalidating
 // StaticPrefix or persisted history prompt caches.
-func WithTurnReminders(reminders ...TurnReminder) Option {
+func WithRunReminders(reminders ...RunReminder) Option {
 	return func(a *Agent) {
 		for _, r := range reminders {
 			if r != nil {
-				a.turnReminders = append(a.turnReminders, r)
+				a.runReminders = append(a.runReminders, r)
 			}
 		}
 	}

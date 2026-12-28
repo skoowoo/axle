@@ -9,50 +9,63 @@ import (
 	"github.com/google/uuid"
 )
 
-func (e *Agent) maybeCompact(
-	ctx context.Context,
-	store SessionStore,
-	sessionID string,
-	step int,
-	model string,
-	sysPrompt SystemPrompt,
-	tools []ToolSpec,
-	records []Record,
-	lastUsage Usage,
-	meta map[string]any,
-	keepFrom string,
-) ([]Record, *Usage, error) {
-	if e.compactTrigger == nil && e.compactor == nil {
-		return records, nil, nil
-	}
+type compactRequest struct {
+	store     SessionStore
+	sessionID string
+	step      int
+	model     string
+	sysPrompt SystemPrompt
+	tools     []ToolSpec
+	records   []Record
+	lastUsage Usage
+	meta      map[string]any
+	keepFrom  string
+}
 
-	if len(records) == 0 {
-		return records, nil, nil
+func (e *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record) (CompactState, error) {
+	msgs, err := e.historyView.Project(ctx, req.records)
+	if err != nil {
+		return CompactState{}, err
+	}
+	est := e.tokenEstimator.Estimate(req.sysPrompt, msgs, req.lastUsage)
+	if req.lastUsage.PromptTokens() == 0 && len(req.tools) > 0 {
+		est += estimateToolsTokens(req.tools)
+	}
+	return CompactState{
+		SessionID:             req.sessionID,
+		Model:                 req.model,
+		ContextWindow:         e.ContextWindow(),
+		EstimatedTokens:       est,
+		LastUsage:             req.lastUsage,
+		Records:               prefix,
+		StepsSinceLastCompact: stepsSinceCompact(req.records),
+		Meta:                  req.meta,
+	}, nil
+}
+
+func (e *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record, *Usage, error) {
+	if (e.compactTrigger == nil && e.compactor == nil) || len(req.records) == 0 {
+		return req.records, nil, nil
 	}
 
 	// L1: Zero-cost micro-compaction (prune older large tool outputs before invoking LLM).
 	if cw := e.ContextWindow(); cw > 0 {
-		msgs, perr := e.historyView.Project(ctx, records)
-		if perr == nil {
-			est := e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage)
-			if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
-				est += estimateToolsTokens(tools)
-			}
+		if st, perr := e.buildCompactState(ctx, req, req.records); perr == nil {
 			pruneThreshold := int(float64(cw) * DefaultPruneSoftRatio)
 			if DefaultPruneMaxTokens > 0 && pruneThreshold > DefaultPruneMaxTokens {
 				pruneThreshold = DefaultPruneMaxTokens
 			}
-			if pruneThreshold > 0 && est >= pruneThreshold {
-				if cutoff := selectPruneCutoff(records, keepFrom); cutoff != "" {
-					if pruned, aerr := appendRecord(ctx, store, sessionID, records, Record{
+			if pruneThreshold > 0 && st.EstimatedTokens >= pruneThreshold {
+				if cutoff := selectPruneCutoff(req.records, req.keepFrom); cutoff != "" {
+					if pruned, aerr := appendRecord(ctx, req.store, req.sessionID, req.records, Record{
 						ID:        uuid.NewString(),
 						Kind:      RecordPrune,
 						PruneUpTo: cutoff,
 						CreatedAt: time.Now(),
 					}); aerr == nil {
-						records = pruned
+						req.records = pruned
 						// Re-estimate with pruned projection; lastUsage is now stale.
-						lastUsage = Usage{}
+						req.lastUsage = Usage{}
 					}
 				}
 			}
@@ -60,85 +73,41 @@ func (e *Agent) maybeCompact(
 	}
 
 	if e.compactTrigger == nil || e.compactor == nil {
-		return records, nil, nil
+		return req.records, nil, nil
 	}
 
-	effectiveKeepFrom := selectCompactTail(records, keepFrom, e.ContextWindow())
-	prefix := recordsBefore(records, effectiveKeepFrom)
+	effectiveKeepFrom := selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
-		return records, nil, nil
+		return req.records, nil, nil
 	}
-	msgs, err := e.historyView.Project(ctx, records)
+	cState, err := e.buildCompactState(ctx, req, prefix)
 	if err != nil {
-		return records, nil, err
-	}
-	est := e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage)
-	if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
-		est += estimateToolsTokens(tools)
-	}
-	cState := CompactState{
-		SessionID:             sessionID,
-		Model:                 model,
-		ContextWindow:         e.ContextWindow(),
-		EstimatedTokens:       est,
-		LastUsage:             lastUsage,
-		Records:               prefix,
-		StepsSinceLastCompact: stepsSinceCompact(records),
-		Meta:                  meta,
+		return req.records, nil, err
 	}
 	ok, reason := e.compactTrigger.ShouldCompact(ctx, cState)
 	if !ok {
-		return records, nil, nil
+		return req.records, nil, nil
 	}
-	return e.runCompact(ctx, store, sessionID, step, sysPrompt, records, cState, effectiveKeepFrom, reason)
+	return e.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
 }
 
-func (e *Agent) forceCompact(
-	ctx context.Context,
-	store SessionStore,
-	sessionID string,
-	step int,
-	model string,
-	sysPrompt SystemPrompt,
-	tools []ToolSpec,
-	records []Record,
-	lastUsage Usage,
-	meta map[string]any,
-	keepFrom string,
-	reason string,
-) ([]Record, *Usage, error) {
-	if e.compactor == nil {
-		return records, nil, nil
+func (e *Agent) forceCompact(ctx context.Context, req compactRequest, reason string) ([]Record, *Usage, error) {
+	if e.compactor == nil || len(req.records) == 0 {
+		return req.records, nil, nil
 	}
-	effectiveKeepFrom := selectCompactTail(records, keepFrom, e.ContextWindow())
-	prefix := recordsBefore(records, effectiveKeepFrom)
+	effectiveKeepFrom := selectCompactTail(req.records, req.keepFrom, e.ContextWindow())
+	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		// Nothing before tail; compact everything up to the current records.
-		prefix = records
+		prefix = req.records
 		effectiveKeepFrom = ""
 	}
-	if len(prefix) == 0 {
-		return records, nil, nil
-	}
-	msgs, err := e.historyView.Project(ctx, records)
+	cState, err := e.buildCompactState(ctx, req, prefix)
 	if err != nil {
-		return records, nil, err
+		return req.records, nil, err
 	}
-	est := e.tokenEstimator.Estimate(sysPrompt, msgs, lastUsage)
-	if lastUsage.PromptTokens() == 0 && len(tools) > 0 {
-		est += estimateToolsTokens(tools)
-	}
-	cState := CompactState{
-		SessionID:             sessionID,
-		Model:                 model,
-		ContextWindow:         e.ContextWindow(),
-		EstimatedTokens:       est,
-		LastUsage:             lastUsage,
-		Records:               prefix,
-		StepsSinceLastCompact: stepsSinceCompact(records),
-		Meta:                  meta,
-	}
-	return e.runCompact(ctx, store, sessionID, step, sysPrompt, records, cState, effectiveKeepFrom, reason)
+	return e.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
 }
 
 func (e *Agent) runCompact(

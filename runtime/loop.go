@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"strings"
 	"time"
@@ -14,7 +13,7 @@ import (
 
 // Run executes the core agent loop:
 // Session -> Context/Compact -> Model Stream -> Tool Dispatch (concurrent read-only, sequential write) -> Repeat.
-func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr error) {
+func (e *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	store := e.sessions
 	if in.NoPersist {
 		store = NewMemorySessionStore()
@@ -22,21 +21,12 @@ func (e *Agent) Run(ctx context.Context, in RunInput) (runRes *RunResult, runErr
 	return e.run(ctx, store, in.NoPersist, in)
 }
 
-func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (runRes *RunResult, runErr error) {
+func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (*RunResult, error) {
 	started := time.Now()
-	runID := uuid.NewString()
-	model := e.model
-	if in.Model != "" && in.Model != "default" {
-		model = in.Model
-	}
-	reasoning := NormalizeReasoningEffort(e.reasoning)
-	if parsed, ok := ParseReasoningEffort(string(in.Reasoning)); ok {
-		reasoning = parsed
-	}
-	runReminder := strings.TrimSpace(in.Reminder)
-	meta := map[string]any{}
-	maps.Copy(meta, in.Meta)
-	ctx, rc := withRunContext(ctx, runID, in.SessionID, in.Sink, in.Approver, meta)
+	model := e.resolveModel(in.Model)
+	reasoning := e.resolveReasoning(e.reasoning, in.Reasoning)
+	meta := cloneMeta(in.Meta)
+	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
 
 	var unlock func()
 	if !ephemeral && in.SessionID != "" {
@@ -66,14 +56,6 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		defer unlock()
 	}
 
-	// Snapshot skills and project context once per Run to avoid repeated disk IO
-	// and keep StaticPrefix stable across steps for prompt caching.
-	runSkills := e.collectSkills(ctx)
-	var projectCtx string
-	if e.projectContext != nil {
-		projectCtx = e.projectContext.Load(ctx, e.cwd)
-	}
-
 	records, err := store.Load(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -82,51 +64,32 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		return nil, ErrSessionSuspended
 	}
 
-	if len(e.turnReminders) > 0 {
-		var parts []string
-		if runReminder != "" {
-			parts = append(parts, runReminder)
-		}
-		tState := TurnState{
-			SessionID: sessionID,
-			Cwd:       e.cwd,
-			Input:     in.Blocks,
-			Records:   records,
-			Meta:      meta,
-		}
-		for _, tr := range e.turnReminders {
-			chunk, rerr := tr.Remind(ctx, tState)
-			if rerr != nil {
-				return nil, rerr
-			}
-			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
-				parts = append(parts, trimmed)
-			}
-		}
-		runReminder = strings.Join(parts, "\n\n")
+	runReminder, err := e.collectRunReminder(ctx, sessionID, in.Reminder, in.Blocks, records, meta)
+	if err != nil {
+		return nil, err
 	}
 
-	var totalUsage Usage
-
-	prePrompt, err := e.promptComposer.Compose(ctx, PromptState{
-		Cwd:                e.cwd,
-		ExtraWritableDirs:  e.extraWritableDirs,
-		Instructions:       e.instructions,
-		ProjectContext:     projectCtx,
-		Skills:             runSkills,
-		MaxToolConcurrency: e.maxToolConcurrency,
-		Meta:               meta,
+	l := e.newLoop(ctx, loopConfig{
+		started:        started,
+		store:          store,
+		sessionID:      sessionID,
+		model:          model,
+		reasoning:      reasoning,
+		runReminder:    runReminder,
+		responseFormat: in.ResponseFormat,
+		meta:           meta,
+		records:        records,
+		currentInput:   in.Blocks,
 	})
+
+	// Compact prior history before appending the new user message so a full session
+	// rolls cleanly before this run begins.
+	prePrompt, err := l.composeSystemPrompt(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	records, compactUsage, err := e.maybeCompact(ctx, store, sessionID, 0, model, prePrompt, nil, records, Usage{}, meta, "")
-	if err != nil {
+	if err := l.maybeCompact(ctx, prePrompt, nil, ""); err != nil {
 		return nil, err
-	}
-	if compactUsage != nil {
-		totalUsage.Add(*compactUsage)
-		subAgentScopeFromContext(ctx).addUsage(*compactUsage)
 	}
 
 	userMsg := Message{
@@ -137,43 +100,95 @@ func (e *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		Meta:      meta,
 	}
 	userRecID := uuid.NewString()
-	records, err = appendRecord(ctx, store, sessionID, records, Record{
+	if err := l.appendRecord(ctx, Record{
 		ID:        userRecID,
 		Kind:      RecordMessage,
 		Message:   &userMsg,
 		CreatedAt: time.Now(),
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, err
 	}
+	l.userRecID = userRecID
 
 	e.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
-	sq := e.registerActiveRun(sessionID)
-	defer e.unregisterActiveRun(sessionID, sq)
+	l.sq = e.registerActiveRun(sessionID)
+	defer e.unregisterActiveRun(sessionID, l.sq)
 
-	return e.runLoop(ctx, loopState{
-		started:        started,
-		store:          store,
-		sessionID:      sessionID,
-		model:          model,
-		reasoning:      reasoning,
-		runReminder:    runReminder,
-		responseFormat: in.ResponseFormat,
-		projectCtx:     projectCtx,
-		runSkills:      runSkills,
-		meta:           meta,
-		records:        records,
-		userRecID:      userRecID,
-		currentInput:   in.Blocks,
-		totalUsage:     totalUsage,
-		sq:             sq,
-	})
+	return l.run(ctx)
 }
 
-type loopState struct {
+func (e *Agent) resolveModel(override string) string {
+	if override != "" && override != "default" {
+		return override
+	}
+	return e.model
+}
+
+func (e *Agent) resolveReasoning(base, override ReasoningEffort) ReasoningEffort {
+	r := NormalizeReasoningEffort(base)
+	if parsed, ok := ParseReasoningEffort(string(override)); ok {
+		return parsed
+	}
+	return r
+}
+
+func (e *Agent) collectRunReminder(
+	ctx context.Context,
+	sessionID string,
+	inline string,
+	input []ContentBlock,
+	records []Record,
+	meta map[string]any,
+) (string, error) {
+	runReminder := strings.TrimSpace(inline)
+	if len(e.runReminders) == 0 {
+		return runReminder, nil
+	}
+	var parts []string
+	if runReminder != "" {
+		parts = append(parts, runReminder)
+	}
+	rState := RunState{
+		SessionID: sessionID,
+		Cwd:       e.cwd,
+		Input:     input,
+		Records:   records,
+		Meta:      meta,
+	}
+	for _, rr := range e.runReminders {
+		chunk, err := rr.Remind(ctx, rState)
+		if err != nil {
+			return "", err
+		}
+		if trimmed := strings.TrimSpace(chunk); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n\n"), nil
+}
+
+type loopConfig struct {
 	started        time.Time
 	store          SessionStore
 	sessionID      string
+	model          string
+	reasoning      ReasoningEffort
+	runReminder    string
+	responseFormat *ResponseFormat
+	meta           map[string]any
+	records        []Record
+	userRecID      string
+	currentInput   []ContentBlock
+	sq             *steerQueue
+}
+
+// loop represents one concrete execution of Agent.Run or Agent.Resume, holding
+// all mutable per-run state while keeping Agent itself stateless across sessions.
+type loop struct {
+	agent          *Agent
+	store          SessionStore
+	sessionID      string
+	started        time.Time
 	model          string
 	reasoning      ReasoningEffort
 	runReminder    string
@@ -184,366 +199,510 @@ type loopState struct {
 	records        []Record
 	userRecID      string
 	currentInput   []ContentBlock
-	totalUsage     Usage
-	sq             *steerQueue
+
+	totalUsage            Usage
+	lastUsage             Usage
+	lastAssistant         Message
+	steps                 int
+	stopReason            string
+	consecutiveToolErrors int
+	lastFailSig           string
+	repeatFailCount       int
+	hasCompacted          bool
+
+	sq       *steerQueue
+	subScope *subAgentScope
+	usageAcc *usageAccumulator
 }
 
-func (e *Agent) runLoop(ctx context.Context, st loopState) (*RunResult, error) {
-	started := st.started
-	store := st.store
-	sessionID := st.sessionID
-	model := st.model
-	reasoning := st.reasoning
-	runReminder := st.runReminder
-	projectCtx := st.projectCtx
-	runSkills := st.runSkills
-	meta := st.meta
-	records := st.records
-	userRecID := st.userRecID
-	currentInput := st.currentInput
-	totalUsage := st.totalUsage
-	sq := st.sq
+func (e *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
+	// Snapshot skills and project context once per Run to avoid repeated disk IO
+	// and keep StaticPrefix stable across steps for prompt caching.
+	runSkills := e.collectSkills(ctx)
+	var projectCtx string
+	if e.projectContext != nil {
+		projectCtx = e.projectContext.Load(ctx, e.cwd)
+	}
 
-	subScope := subAgentScopeFromContext(ctx)
-	usageAcc := newUsageAccumulator(e.maxTotalTokens)
-	var lastUsage Usage
-	var lastAssistant Message
-	stopReason := StopEndTurn
-	steps := 0
-	consecutiveToolErrors := 0
-	lastFailSig := ""
-	repeatFailCount := 0
+	return &loop{
+		agent:          e,
+		store:          cfg.store,
+		sessionID:      cfg.sessionID,
+		started:        cfg.started,
+		model:          cfg.model,
+		reasoning:      cfg.reasoning,
+		runReminder:    cfg.runReminder,
+		responseFormat: cfg.responseFormat,
+		projectCtx:     projectCtx,
+		runSkills:      runSkills,
+		meta:           cfg.meta,
+		records:        cfg.records,
+		userRecID:      cfg.userRecID,
+		currentInput:   cfg.currentInput,
+		stopReason:     StopEndTurn,
+		hasCompacted:   HasCompactedOrPrunedHistory(cfg.records),
+		sq:             cfg.sq,
+		subScope:       subAgentScopeFromContext(ctx),
+		usageAcc:       newUsageAccumulator(e.maxTotalTokens),
+	}
+}
 
+func (l *loop) run(ctx context.Context) (*RunResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			stopReason = StopCancelled
-			e.emit(ctx, Event{
-				Type:       EventRunEnd,
-				SessionID:  sessionID,
-				Step:       steps,
-				Usage:      &totalUsage,
-				StopReason: stopReason,
-				DurationMs: time.Since(started).Milliseconds(),
-			})
-			return &RunResult{
-				RunID:           runIDFromContext(ctx),
-				SessionID:       sessionID,
-				Message:         lastAssistant,
-				Steps:           steps,
-				TotalUsage:      totalUsage,
-				LastInputTokens: lastUsage.PromptTokens(),
-				ContextWindow:   e.ContextWindow(),
-				StopReason:      stopReason,
-				Duration:        time.Since(started),
-			}, err
+			return l.finish(ctx, "", err)
 		}
-
-		if subScope.isBudgetExceeded() {
-			stopReason = StopTokenBudget
-			break
+		if l.subScope.isBudgetExceeded() {
+			return l.finish(ctx, StopTokenBudget, nil)
 		}
-		if stop, reason := e.stopCondition.ShouldStop(ctx, StopState{
-			Step:                  steps,
-			TotalUsage:            totalUsage,
-			Elapsed:               time.Since(started),
-			ConsecutiveToolErrors: consecutiveToolErrors,
-			Meta:                  meta,
+		if stop, reason := l.agent.stopCondition.ShouldStop(ctx, StopState{
+			Step:                  l.steps,
+			TotalUsage:            l.totalUsage,
+			Elapsed:               time.Since(l.started),
+			ConsecutiveToolErrors: l.consecutiveToolErrors,
+			Meta:                  l.meta,
 		}); stop {
-			stopReason = reason
-			break
-		}
-		steps++
-		e.emit(ctx, Event{Type: EventStepStart, SessionID: sessionID, Step: steps, Status: "thinking"})
-
-		tools, err := e.resolveTools(ctx, steps, sessionID, len(runSkills) > 0, HasCompactedOrPrunedHistory(records), meta)
-		if err != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
-		}
-		specs := make([]ToolSpec, 0, len(tools))
-		toolMap := make(map[string]Tool, len(tools))
-		for _, t := range tools {
-			sp := t.Spec()
-			specs = append(specs, sp)
-			toolMap[sp.Name] = t
+			return l.finish(ctx, reason, nil)
 		}
 
-		sysPrompt, msgs, reminder, updatedRecs, cUsage, err := e.prepareContext(ctx, store, sessionID, steps, model, runReminder, projectCtx, runSkills, currentInput, records, lastUsage, repeatFailCount, consecutiveToolErrors, specs, meta, userRecID)
-		if err != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+		done, res, err := l.step(ctx)
+		if res != nil || err != nil {
+			return res, err
 		}
-		records = updatedRecs
-		if cUsage != nil {
-			totalUsage.Add(*cUsage)
-			subScope.addUsage(*cUsage)
+		if done {
+			return l.finish(ctx, l.stopReason, nil)
 		}
+	}
+}
 
-		req := ModelRequest{
-			SessionID:      sessionID,
-			Model:          model,
-			System:         sysPrompt,
-			Messages:       msgs,
-			Tools:          specs,
-			Reasoning:      reasoning,
-			MaxTokens:      e.maxTokens,
-			ResponseFormat: st.responseFormat,
-			Meta:           meta,
-		}
+func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) {
+	l.steps++
+	l.agent.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.steps, Status: "thinking"})
 
-		stepStarted := time.Now()
-		assistantMsg, stepUsage, sr, ttftMs, err := e.callModel(ctx, sessionID, steps, stepStarted, req)
-		if err != nil && isContextOverflow(err) && e.compactor != nil {
-			// Reactive compaction fallback when the provider rejects the prompt as too long.
-			compactedRecs, rcUsage, cerr := e.forceCompact(ctx, store, sessionID, steps, model, sysPrompt, specs, records, lastUsage, meta, userRecID, "context_overflow")
-			if cerr == nil && len(compactedRecs) > len(records) {
-				records = compactedRecs
-				if rcUsage != nil {
-					totalUsage.Add(*rcUsage)
-					subScope.addUsage(*rcUsage)
-				}
-				if newMsgs, perr := e.historyView.Project(ctx, records); perr == nil {
-					req.Messages = appendEphemeralReminder(newMsgs, reminder)
-					stepStarted = time.Now()
-					assistantMsg, stepUsage, sr, ttftMs, err = e.callModel(ctx, sessionID, steps, stepStarted, req)
-				}
+	specs, toolMap, err := l.resolveStepTools(ctx, l.steps)
+	if err != nil {
+		out, ferr := l.finish(ctx, StopError, err)
+		return true, out, ferr
+	}
+
+	sysPrompt, msgs, reminder, err := l.prepareStepContext(ctx, specs)
+	if err != nil {
+		out, ferr := l.finish(ctx, StopError, err)
+		return true, out, ferr
+	}
+
+	req := ModelRequest{
+		SessionID:      l.sessionID,
+		Model:          l.model,
+		System:         sysPrompt,
+		Messages:       msgs,
+		Tools:          specs,
+		Reasoning:      l.reasoning,
+		MaxTokens:      l.agent.maxTokens,
+		ResponseFormat: l.responseFormat,
+		Meta:           l.meta,
+	}
+
+	stepStarted := time.Now()
+	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, specs)
+	if err != nil {
+		out, ferr := l.finish(ctx, StopError, err)
+		return true, out, ferr
+	}
+
+	l.lastUsage = outcome.Usage
+	l.recordUsage(outcome.Usage)
+	l.lastAssistant = outcome.Message
+	if outcome.StopReason != "" {
+		l.stopReason = outcome.StopReason
+	}
+
+	if err := l.appendRecord(ctx, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordMessage,
+		Message:   &outcome.Message,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		out, ferr := l.finish(ctx, StopError, err)
+		return true, out, ferr
+	}
+	l.agent.emit(ctx, Event{
+		Type:       EventStepEnd,
+		SessionID:  l.sessionID,
+		Step:       l.steps,
+		Message:    &outcome.Message,
+		Usage:      &outcome.Usage,
+		DurationMs: time.Since(stepStarted).Milliseconds(),
+		TTFTMs:     outcome.TTFTMs,
+	})
+
+	calls := outcome.Message.ToolCalls()
+	if len(calls) == 0 {
+		return l.handleNoToolCalls(ctx)
+	}
+	return l.handleToolCalls(ctx, toolMap, calls, outcome.Message.ID)
+}
+
+func (l *loop) resolveStepTools(ctx context.Context, step int) ([]ToolSpec, map[string]Tool, error) {
+	tools, err := l.agent.resolveTools(ctx, step, l.sessionID, len(l.runSkills) > 0, l.hasCompacted, l.meta)
+	if err != nil {
+		return nil, nil, err
+	}
+	specs := make([]ToolSpec, 0, len(tools))
+	toolMap := make(map[string]Tool, len(tools))
+	for _, t := range tools {
+		sp := t.Spec()
+		specs = append(specs, sp)
+		toolMap[sp.Name] = t
+	}
+	return specs, toolMap, nil
+}
+
+func (l *loop) composeSystemPrompt(ctx context.Context, tools []ToolSpec) (SystemPrompt, error) {
+	return l.agent.promptComposer.Compose(ctx, PromptState{
+		Cwd:                l.agent.cwd,
+		ExtraWritableDirs:  l.agent.extraWritableDirs,
+		Instructions:       l.agent.instructions,
+		ProjectContext:     l.projectCtx,
+		Skills:             l.runSkills,
+		Tools:              tools,
+		MaxToolConcurrency: l.agent.maxToolConcurrency,
+		Meta:               l.meta,
+	})
+}
+
+func (l *loop) prepareStepContext(ctx context.Context, tools []ToolSpec) (SystemPrompt, []Message, string, error) {
+	sysPrompt, err := l.composeSystemPrompt(ctx, tools)
+	if err != nil {
+		return SystemPrompt{}, nil, "", err
+	}
+
+	reminder, err := l.buildStepReminder(ctx)
+	if err != nil {
+		return SystemPrompt{}, nil, "", err
+	}
+
+	if err := l.maybeCompact(ctx, sysPrompt, tools, l.userRecID); err != nil {
+		return SystemPrompt{}, nil, "", err
+	}
+
+	msgs, err := l.agent.historyView.Project(ctx, l.records)
+	if err != nil {
+		return SystemPrompt{}, nil, "", err
+	}
+	msgs = appendEphemeralReminder(msgs, reminder)
+	return sysPrompt, msgs, reminder, nil
+}
+
+func (l *loop) buildStepReminder(ctx context.Context) (string, error) {
+	var parts []string
+	if trimmed := strings.TrimSpace(l.runReminder); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	if len(l.agent.stepReminders) > 0 {
+		sState := StepState{
+			SessionID: l.sessionID,
+			Step:      l.steps,
+			Cwd:       l.agent.cwd,
+			Input:     l.currentInput,
+			Records:   l.records,
+			Meta:      l.meta,
+		}
+		for _, sr := range l.agent.stepReminders {
+			chunk, err := sr.Remind(ctx, sState)
+			if err != nil {
+				return "", err
+			}
+			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
+				parts = append(parts, trimmed)
 			}
 		}
-		if err != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
-		}
-		lastUsage = stepUsage
-		totalUsage.Add(stepUsage)
-		subScope.addUsage(stepUsage)
-		lastAssistant = assistantMsg
-		if sr != "" {
-			stopReason = sr
-		}
+	}
+	if wrapReminder := stepBudgetReminder(l.steps, l.agent.maxSteps); wrapReminder != "" {
+		parts = append(parts, wrapReminder)
+	}
+	if doomReminder := doomLoopWarningReminder(l.repeatFailCount, l.agent.doomLoopLimit); doomReminder != "" {
+		parts = append(parts, doomReminder)
+	} else if l.consecutiveToolErrors >= 3 && l.consecutiveToolErrors%3 == 0 {
+		parts = append(parts, fmt.Sprintf("Consecutive failure notice: tool calls have failed %d steps in a row. Pause to check the root cause and consider a different approach before retrying.", l.consecutiveToolErrors))
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	return "<system-reminder>\n" + strings.Join(parts, "\n\n") + "\n</system-reminder>", nil
+}
 
-		records, err = appendRecord(ctx, store, sessionID, records, Record{
+func (l *loop) callModelWithOverflowFallback(
+	ctx context.Context,
+	stepStarted time.Time,
+	req ModelRequest,
+	reminder string,
+	tools []ToolSpec,
+) (modelCallOutcome, error) {
+	outcome, err := l.agent.callModel(ctx, l.sessionID, l.steps, stepStarted, req)
+	if err == nil || !isContextOverflow(err) || l.agent.compactor == nil {
+		return outcome, err
+	}
+
+	// Reactive compaction fallback when the provider rejects the prompt as too long.
+	prevLen := len(l.records)
+	if cerr := l.forceCompact(ctx, req.System, tools, "context_overflow"); cerr != nil || len(l.records) <= prevLen {
+		return outcome, err
+	}
+	newMsgs, perr := l.agent.historyView.Project(ctx, l.records)
+	if perr != nil {
+		return outcome, err
+	}
+	req.Messages = appendEphemeralReminder(newMsgs, reminder)
+	return l.agent.callModel(ctx, l.sessionID, l.steps, time.Now(), req)
+}
+
+func (l *loop) handleNoToolCalls(ctx context.Context) (bool, *RunResult, error) {
+	steered := l.sq.drainOrClose()
+	if len(steered) == 0 {
+		return true, nil, nil
+	}
+	if err := l.applySteerMessages(ctx, steered); err != nil {
+		out, ferr := l.finish(ctx, StopError, err)
+		return true, out, ferr
+	}
+	return false, nil, nil
+}
+
+func (l *loop) handleToolCalls(ctx context.Context, toolMap map[string]Tool, calls []ToolCall, assistantMsgID string) (bool, *RunResult, error) {
+	l.usageAcc.setParentUsage(l.totalUsage)
+	resultBlocks, suspSig, dispatchErr := l.agent.dispatchTools(ctx, l.sessionID, l.steps, toolMap, calls, l.sq, l.usageAcc)
+	l.totalUsage.Add(l.usageAcc.drainSubUsage())
+	if suspSig != nil {
+		out, err := l.persistSuspend(ctx, suspendPersistInput{
+			Kind:           suspSig.Kind,
+			Call:           suspSig.Call,
+			Err:            suspSig.Err,
+			AssistantMsgID: assistantMsgID,
+			Completed:      suspSig.Completed,
+			Remaining:      suspSig.Remaining,
+			OriginalOrder:  suspSig.OriginalOrder,
+		})
+		return true, out, err
+	}
+
+	toolMsg := Message{
+		ID:        uuid.NewString(),
+		Role:      RoleTool,
+		Blocks:    resultBlocks,
+		CreatedAt: time.Now(),
+	}
+	if appendErr := l.appendRecord(ctx, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordMessage,
+		Message:   &toolMsg,
+		CreatedAt: time.Now(),
+	}); appendErr != nil {
+		out, ferr := l.finish(ctx, StopError, appendErr)
+		return true, out, ferr
+	}
+	if dispatchErr != nil {
+		out, ferr := l.finish(ctx, StopError, dispatchErr)
+		return true, out, ferr
+	}
+
+	// Inject any mid-run interrupt steering messages at the tool boundary so the
+	// model sees them on the very next step.
+	if steered := l.sq.drainInterrupt(); len(steered) > 0 {
+		if err := l.applySteerMessages(ctx, steered); err != nil {
+			out, ferr := l.finish(ctx, StopError, err)
+			return true, out, ferr
+		}
+		return false, nil, nil
+	}
+
+	if allFailed, sig := toolBatchErrorSignature(calls, resultBlocks); allFailed {
+		l.consecutiveToolErrors++
+		if sig == l.lastFailSig {
+			l.repeatFailCount++
+		} else {
+			l.lastFailSig = sig
+			l.repeatFailCount = 1
+		}
+		if l.agent.doomLoopLimit > 0 && l.repeatFailCount >= l.agent.doomLoopLimit {
+			l.stopReason = StopDoomLoop
+			l.agent.emit(ctx, Event{
+				Type:      EventStatus,
+				SessionID: l.sessionID,
+				Step:      l.steps,
+				Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", l.repeatFailCount),
+			})
+			return true, nil, nil
+		}
+	} else {
+		l.resetErrorCounters()
+	}
+	return false, nil, nil
+}
+
+func (l *loop) applySteerMessages(ctx context.Context, steered []steerMessage) error {
+	for _, sm := range steered {
+		msg := Message{
 			ID:        uuid.NewString(),
-			Kind:      RecordMessage,
-			Message:   &assistantMsg,
+			Role:      RoleUser,
+			Blocks:    sm.Blocks,
 			CreatedAt: time.Now(),
-		})
-		if err != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
 		}
-		e.emit(ctx, Event{
-			Type:       EventStepEnd,
-			SessionID:  sessionID,
-			Step:       steps,
-			Message:    &assistantMsg,
-			Usage:      &stepUsage,
-			DurationMs: time.Since(stepStarted).Milliseconds(),
-			TTFTMs:     ttftMs,
-		})
-
-		calls := assistantMsg.ToolCalls()
-		if len(calls) == 0 {
-			steered := sq.drainOrClose()
-			if len(steered) == 0 {
-				break
-			}
-			for _, sm := range steered {
-				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
-				if err != nil {
-					return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
-				}
-				currentInput = sm.Blocks
-			}
-			consecutiveToolErrors = 0
-			lastFailSig = ""
-			repeatFailCount = 0
-			continue
+		recID := uuid.NewString()
+		if err := l.appendRecord(ctx, Record{
+			ID:        recID,
+			Kind:      RecordMessage,
+			Message:   &msg,
+			CreatedAt: time.Now(),
+			Meta:      map[string]any{"steerMode": string(sm.Mode)},
+		}); err != nil {
+			return err
 		}
+		l.agent.emit(ctx, Event{
+			Type:      EventSteer,
+			SessionID: l.sessionID,
+			Step:      l.steps,
+			Status:    string(sm.Mode),
+			Message:   &msg,
+		})
+		l.userRecID = recID
+		l.currentInput = sm.Blocks
+	}
+	l.resetErrorCounters()
+	return nil
+}
 
-		usageAcc.setParentUsage(totalUsage)
-		resultBlocks, suspSig, err := e.dispatchTools(ctx, sessionID, steps, toolMap, calls, sq, usageAcc)
-		totalUsage.Add(usageAcc.drainSubUsage())
-		if suspSig != nil {
-			return e.persistSuspend(ctx, store, sessionID, steps, started, lastAssistant, totalUsage, lastUsage, records, suspendPersistInput{
-				Kind:           suspSig.Kind,
-				Call:           suspSig.Call,
-				Err:            suspSig.Err,
-				AssistantMsgID: assistantMsg.ID,
-				Completed:      suspSig.Completed,
-				Remaining:      suspSig.Remaining,
-				OriginalOrder:  suspSig.OriginalOrder,
-				Model:          model,
-				Reasoning:      reasoning,
-				Reminder:       runReminder,
-				ResponseFormat: st.responseFormat,
-				KeepFrom:       userRecID,
-				Meta:           meta,
+func (l *loop) resetErrorCounters() {
+	l.consecutiveToolErrors = 0
+	l.lastFailSig = ""
+	l.repeatFailCount = 0
+}
+
+func (l *loop) recordUsage(u Usage) {
+	if u.Total() == 0 {
+		return
+	}
+	l.totalUsage.Add(u)
+	l.subScope.addUsage(u)
+}
+
+func (l *loop) appendRecord(ctx context.Context, rec Record) error {
+	updated, err := appendRecord(ctx, l.store, l.sessionID, l.records, rec)
+	if err != nil {
+		return err
+	}
+	l.records = updated
+	if (rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "") ||
+		(rec.Kind == RecordPrune && strings.TrimSpace(rec.PruneUpTo) != "") {
+		l.hasCompacted = true
+	}
+	return nil
+}
+
+func (l *loop) maybeCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, keepFrom string) error {
+	updated, cUsage, err := l.agent.maybeCompact(ctx, compactRequest{
+		store:     l.store,
+		sessionID: l.sessionID,
+		step:      l.steps,
+		model:     l.model,
+		sysPrompt: sysPrompt,
+		tools:     tools,
+		records:   l.records,
+		lastUsage: l.lastUsage,
+		meta:      l.meta,
+		keepFrom:  keepFrom,
+	})
+	if cUsage != nil {
+		l.recordUsage(*cUsage)
+	}
+	if err != nil {
+		return err
+	}
+	if len(updated) > len(l.records) {
+		l.records = updated
+		l.hasCompacted = true
+	}
+	return nil
+}
+
+func (l *loop) forceCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, reason string) error {
+	updated, cUsage, err := l.agent.forceCompact(ctx, compactRequest{
+		store:     l.store,
+		sessionID: l.sessionID,
+		step:      l.steps,
+		model:     l.model,
+		sysPrompt: sysPrompt,
+		tools:     tools,
+		records:   l.records,
+		lastUsage: l.lastUsage,
+		meta:      l.meta,
+		keepFrom:  l.userRecID,
+	}, reason)
+	if cUsage != nil {
+		l.recordUsage(*cUsage)
+	}
+	if err != nil {
+		return err
+	}
+	if len(updated) > len(l.records) {
+		l.records = updated
+		l.hasCompacted = true
+	}
+	return nil
+}
+
+// finish is the single terminal exit for a loop (normal completion, cancellation,
+// or fatal error), emitting EventError (when non-cancelled) and EventRunEnd and
+// assembling the final RunResult.
+func (l *loop) finish(ctx context.Context, stopReason string, err error) (*RunResult, error) {
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			stopReason = StopCancelled
+		} else {
+			stopReason = StopError
+			kind, retryable := ClassifyError(err)
+			l.agent.emit(ctx, Event{
+				Type:      EventError,
+				SessionID: l.sessionID,
+				Step:      l.steps,
+				Error:     err.Error(),
+				ErrorKind: kind,
+				Retryable: retryable,
 			})
 		}
-
-		toolMsg := Message{
-			ID:        uuid.NewString(),
-			Role:      RoleTool,
-			Blocks:    resultBlocks,
-			CreatedAt: time.Now(),
-		}
-		updated, appendErr := appendRecord(ctx, store, sessionID, records, Record{
-			ID:        uuid.NewString(),
-			Kind:      RecordMessage,
-			Message:   &toolMsg,
-			CreatedAt: time.Now(),
-		})
-		if appendErr != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, appendErr)
-		}
-		records = updated
-		if err != nil {
-			return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
-		}
-
-		// Inject any mid-run interrupt steering messages at the tool boundary so the
-		// model sees them on the very next step.
-		if steered := sq.drainInterrupt(); len(steered) > 0 {
-			for _, sm := range steered {
-				records, userRecID, err = e.appendSteerMessage(ctx, store, sessionID, steps, records, sm)
-				if err != nil {
-					return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
-				}
-				currentInput = sm.Blocks
-			}
-			consecutiveToolErrors = 0
-			lastFailSig = ""
-			repeatFailCount = 0
-			continue
-		}
-
-		if allFailed, sig := toolBatchErrorSignature(calls, resultBlocks); allFailed {
-			consecutiveToolErrors++
-			if sig == lastFailSig {
-				repeatFailCount++
-			} else {
-				lastFailSig = sig
-				repeatFailCount = 1
-			}
-			if e.doomLoopLimit > 0 && repeatFailCount >= e.doomLoopLimit {
-				stopReason = StopDoomLoop
-				e.emit(ctx, Event{
-					Type:      EventStatus,
-					SessionID: sessionID,
-					Step:      steps,
-					Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", repeatFailCount),
-				})
-				break
-			}
-		} else {
-			consecutiveToolErrors = 0
-			lastFailSig = ""
-			repeatFailCount = 0
-		}
+	} else if stopReason == "" {
+		stopReason = StopEndTurn
 	}
 
 	var finalMsg *Message
-	if len(lastAssistant.Blocks) > 0 {
-		msgCopy := lastAssistant
+	if err == nil && len(l.lastAssistant.Blocks) > 0 {
+		msgCopy := l.lastAssistant
 		finalMsg = &msgCopy
 	}
-	e.emit(ctx, Event{
+	l.agent.emit(ctx, Event{
 		Type:       EventRunEnd,
-		SessionID:  sessionID,
-		Step:       steps,
+		SessionID:  l.sessionID,
+		Step:       l.steps,
 		Message:    finalMsg,
-		Usage:      &totalUsage,
+		Usage:      &l.totalUsage,
 		StopReason: stopReason,
-		DurationMs: time.Since(started).Milliseconds(),
+		DurationMs: time.Since(l.started).Milliseconds(),
 	})
 
-	return &RunResult{
+	res := &RunResult{
 		RunID:           runIDFromContext(ctx),
-		SessionID:       sessionID,
-		Message:         lastAssistant,
-		Steps:           steps,
-		TotalUsage:      totalUsage,
-		LastInputTokens: lastUsage.PromptTokens(),
-		ContextWindow:   e.ContextWindow(),
+		SessionID:       l.sessionID,
+		Steps:           l.steps,
+		TotalUsage:      l.totalUsage,
+		LastInputTokens: l.lastUsage.PromptTokens(),
+		ContextWindow:   l.agent.ContextWindow(),
 		StopReason:      stopReason,
-		Duration:        time.Since(started),
-	}, nil
-}
-
-func (e *Agent) prepareContext(
-	ctx context.Context,
-	store SessionStore,
-	sessionID string,
-	step int,
-	model, runReminder string,
-	projectCtx string,
-	skills []SkillMeta,
-	inputBlocks []ContentBlock,
-	records []Record,
-	lastUsage Usage,
-	repeatFailCount int,
-	consecutiveToolErrors int,
-	tools []ToolSpec,
-	meta map[string]any,
-	keepFrom string,
-) (SystemPrompt, []Message, string, []Record, *Usage, error) {
-	sysPrompt, err := e.promptComposer.Compose(ctx, PromptState{
-		Cwd:                e.cwd,
-		ExtraWritableDirs:  e.extraWritableDirs,
-		Instructions:       e.instructions,
-		ProjectContext:     projectCtx,
-		Skills:             skills,
-		Tools:              tools,
-		MaxToolConcurrency: e.maxToolConcurrency,
-		Meta:               meta,
-	})
-	if err != nil {
-		return SystemPrompt{}, nil, "", records, nil, err
+		Duration:        time.Since(l.started),
 	}
-
-	var reminderParts []string
-	if trimmed := strings.TrimSpace(runReminder); trimmed != "" {
-		reminderParts = append(reminderParts, trimmed)
+	if err == nil || stopReason == StopCancelled {
+		res.Message = l.lastAssistant
 	}
-	if len(e.stepReminders) > 0 {
-		sState := StepState{
-			SessionID: sessionID,
-			Step:      step,
-			Cwd:       e.cwd,
-			Input:     inputBlocks,
-			Records:   records,
-			Meta:      meta,
-		}
-		for _, sr := range e.stepReminders {
-			chunk, serr := sr.Remind(ctx, sState)
-			if serr != nil {
-				return SystemPrompt{}, nil, "", records, nil, serr
-			}
-			if trimmed := strings.TrimSpace(chunk); trimmed != "" {
-				reminderParts = append(reminderParts, trimmed)
-			}
-		}
-	}
-	if wrapReminder := stepBudgetReminder(step, e.maxSteps); wrapReminder != "" {
-		reminderParts = append(reminderParts, wrapReminder)
-	}
-	if doomReminder := doomLoopWarningReminder(repeatFailCount, e.doomLoopLimit); doomReminder != "" {
-		reminderParts = append(reminderParts, doomReminder)
-	} else if consecutiveToolErrors >= 3 && consecutiveToolErrors%3 == 0 {
-		reminderParts = append(reminderParts, fmt.Sprintf("Consecutive failure notice: tool calls have failed %d steps in a row. Pause to check the root cause and consider a different approach before retrying.", consecutiveToolErrors))
-	}
-	var reminder string
-	if len(reminderParts) > 0 {
-		reminder = "<system-reminder>\n" + strings.Join(reminderParts, "\n\n") + "\n</system-reminder>"
-	}
-
-	records, compactUsage, err := e.maybeCompact(ctx, store, sessionID, step, model, sysPrompt, tools, records, lastUsage, meta, keepFrom)
-	if err != nil {
-		return SystemPrompt{}, nil, "", records, compactUsage, err
-	}
-
-	msgs, err := e.historyView.Project(ctx, records)
-	if err != nil {
-		return SystemPrompt{}, nil, "", records, compactUsage, err
-	}
-	msgs = appendEphemeralReminder(msgs, reminder)
-	return sysPrompt, msgs, reminder, records, compactUsage, nil
+	return res, err
 }
 
 func stepBudgetReminder(step, maxSteps int) string {
@@ -569,9 +728,9 @@ func doomLoopWarningReminder(repeatFailCount, doomLoopLimit int) string {
 	return ""
 }
 
-// appendEphemeralReminder attaches per-turn/per-step dynamic context as an ephemeral
+// appendEphemeralReminder attaches per-run/per-step dynamic context as an ephemeral
 // tail user message so SystemPrompt and all prior persisted Messages remain byte-identical
-// for prompt caching across steps and turns.
+// for prompt caching across steps and runs.
 func appendEphemeralReminder(msgs []Message, reminder string) []Message {
 	if reminder == "" {
 		return msgs
@@ -586,64 +745,6 @@ func appendEphemeralReminder(msgs []Message, reminder string) []Message {
 	return out
 }
 
-func (e *Agent) appendSteerMessage(
-	ctx context.Context,
-	store SessionStore,
-	sessionID string,
-	step int,
-	records []Record,
-	sm steerMessage,
-) ([]Record, string, error) {
-	msg := Message{
-		ID:        uuid.NewString(),
-		Role:      RoleUser,
-		Blocks:    sm.Blocks,
-		CreatedAt: time.Now(),
-	}
-	recID := uuid.NewString()
-	updated, err := appendRecord(ctx, store, sessionID, records, Record{
-		ID:        recID,
-		Kind:      RecordMessage,
-		Message:   &msg,
-		CreatedAt: time.Now(),
-		Meta:      map[string]any{"steerMode": string(sm.Mode)},
-	})
-	if err != nil {
-		return records, "", err
-	}
-	e.emit(ctx, Event{
-		Type:      EventSteer,
-		SessionID: sessionID,
-		Step:      step,
-		Status:    string(sm.Mode),
-		Message:   &msg,
-	})
-	return updated, recID, nil
-}
-
-func (e *Agent) failRun(ctx context.Context, sessionID string, steps int, totalUsage Usage, lastInput int, started time.Time, err error) (*RunResult, error) {
-	kind, retryable := ClassifyError(err)
-	e.emit(ctx, Event{
-		Type:      EventError,
-		SessionID: sessionID,
-		Step:      steps,
-		Error:     err.Error(),
-		ErrorKind: kind,
-		Retryable: retryable,
-	})
-	e.emit(ctx, Event{Type: EventRunEnd, SessionID: sessionID, Step: steps, Usage: &totalUsage, StopReason: StopError, DurationMs: time.Since(started).Milliseconds()})
-	return &RunResult{
-		RunID:           runIDFromContext(ctx),
-		SessionID:       sessionID,
-		Steps:           steps,
-		TotalUsage:      totalUsage,
-		LastInputTokens: lastInput,
-		ContextWindow:   e.ContextWindow(),
-		StopReason:      StopError,
-		Duration:        time.Since(started),
-	}, err
-}
-
 func appendRecord(ctx context.Context, store SessionStore, sessionID string, records []Record, rec Record) ([]Record, error) {
 	if rec.Seq <= 0 {
 		rec.Seq = int64(len(records) + 1)
@@ -654,225 +755,18 @@ func appendRecord(ctx context.Context, store SessionStore, sessionID string, rec
 	return append(records, rec), nil
 }
 
-func resolveProviderID(providerID, modelSpec string) string {
-	if prov, _, ok := strings.Cut(modelSpec, "/"); ok && prov != "" {
-		return prov
+func latestUserInputBlocks(records []Record) []ContentBlock {
+	for i := len(records) - 1; i >= 0; i-- {
+		r := records[i]
+		if r.Kind == RecordMessage && r.Message != nil && r.Message.Role == RoleUser {
+			return r.Message.Blocks
+		}
 	}
-	if providerID != "" && providerID != "router" {
-		return providerID
-	}
-	return ""
+	return nil
 }
 
-func (e *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (Message, Usage, string, int64, error) {
-	e.mu.RLock()
-	prov := e.provider
-	e.mu.RUnlock()
-
-	effectiveModel := req.Model
-	streamFn := StreamFunc(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
-		effectiveModel = r.Model
-		return prov.Stream(ctx, r)
-	})
-	for i := len(e.modelInterceptors) - 1; i >= 0; i-- {
-		streamFn = e.modelInterceptors[i](streamFn)
-	}
-
-	for attempt := 0; ; attempt++ {
-		effectiveModel = req.Model
-		stream, err := streamFn(ctx, req)
-		if err != nil {
-			if !e.waitRetry(ctx, sessionID, step, attempt, err) {
-				return Message{}, Usage{}, "", 0, err
-			}
-			continue
-		}
-
-		sigProvider := resolveProviderID(prov.ID(), effectiveModel)
-		msg, usage, stopReason, ttftMs, emittedAny, serr := e.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
-		_ = stream.Close()
-		if serr == nil {
-			return msg, usage, stopReason, ttftMs, nil
-		}
-		// Only retry mid-stream failures if nothing was emitted to the caller yet.
-		if !emittedAny && e.waitRetry(ctx, sessionID, step, attempt, serr) {
-			continue
-		}
-		return Message{}, usage, "", ttftMs, serr
-	}
-}
-
-func (e *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
-	if e.retry == nil || ctx.Err() != nil {
-		return false
-	}
-	dec := e.retry.Decide(attempt, err)
-	if !dec.Retry {
-		return false
-	}
-	status := fmt.Sprintf("retrying model call (attempt %d, waiting %s): %s",
-		attempt+1, dec.Delay.Round(time.Millisecond), strings.TrimSpace(err.Error()))
-	e.emit(ctx, Event{
-		Type:      EventStatus,
-		SessionID: sessionID,
-		Step:      step,
-		Status:    status,
-	})
-	if dec.Delay <= 0 {
-		return true
-	}
-	timer := time.NewTimer(dec.Delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func (e *Agent) consumeStream(ctx context.Context, stream ModelStream, sessionID string, step int, stepStarted time.Time, model, sigProvider string) (Message, Usage, string, int64, bool, error) {
-	var textBuf, thoughtBuf strings.Builder
-	var thoughtSig string
-	var calls []ToolCall
-	var usage Usage
-	var stopReason string
-	var ttftMs int64
-	gotFirstToken := false
-	emittedAny := false
-
-	for {
-		ev, err := stream.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return Message{}, usage, "", ttftMs, emittedAny, err
-		}
-		switch ev.Type {
-		case ModelEventTextDelta:
-			if ev.Delta != "" {
-				emittedAny = true
-				if !gotFirstToken {
-					gotFirstToken = true
-					ttftMs = time.Since(stepStarted).Milliseconds()
-				}
-				textBuf.WriteString(ev.Delta)
-				e.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
-			}
-			if ev.Signature != "" {
-				thoughtSig = ev.Signature
-			}
-		case ModelEventThoughtDelta:
-			if ev.Delta != "" {
-				emittedAny = true
-				if !gotFirstToken {
-					gotFirstToken = true
-					ttftMs = time.Since(stepStarted).Milliseconds()
-				}
-				thoughtBuf.WriteString(ev.Delta)
-				e.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
-			}
-			if ev.Signature != "" {
-				thoughtSig = ev.Signature
-			}
-		case ModelEventToolCall:
-			if ev.ToolCall != nil {
-				emittedAny = true
-				c := *ev.ToolCall
-				if ev.Signature != "" {
-					if c.Meta == nil {
-						c.Meta = map[string]any{}
-					}
-					c.Meta["signature"] = ev.Signature
-					if sigProvider != "" {
-						c.Meta["signatureProvider"] = sigProvider
-					}
-				}
-				calls = append(calls, c)
-			}
-		case ModelEventUsage:
-			if ev.Usage != nil {
-				usage.Add(*ev.Usage)
-			}
-		case ModelEventDone:
-			if ev.StopReason != "" {
-				stopReason = normalizeModelStopReason(ev.StopReason)
-			}
-		}
-	}
-
-	if usage.Total() > 0 {
-		e.emit(ctx, Event{
-			Type:       EventUsage,
-			SessionID:  sessionID,
-			Step:       step,
-			Usage:      &usage,
-			DurationMs: time.Since(stepStarted).Milliseconds(),
-			TTFTMs:     ttftMs,
-		})
-	}
-
-	var blocks []ContentBlock
-	if thoughtBuf.Len() > 0 {
-		blocks = append(blocks, ContentBlock{
-			Type:              BlockThought,
-			Thought:           thoughtBuf.String(),
-			Signature:         thoughtSig,
-			SignatureProvider: sigProvider,
-		})
-	}
-	if textBuf.Len() > 0 {
-		tb := TextBlock(textBuf.String())
-		if thoughtBuf.Len() == 0 && thoughtSig != "" {
-			tb.Signature = thoughtSig
-			tb.SignatureProvider = sigProvider
-		}
-		blocks = append(blocks, tb)
-	}
-	for i := range calls {
-		c := calls[i]
-		sig := ""
-		sp := ""
-		if c.Meta != nil {
-			sig, _ = c.Meta["signature"].(string)
-			sp, _ = c.Meta["signatureProvider"].(string)
-		}
-		if sig != "" && sp == "" {
-			sp = sigProvider
-		}
-		blocks = append(blocks, ContentBlock{
-			Type:              BlockToolCall,
-			ToolCall:          &c,
-			Signature:         sig,
-			SignatureProvider: sp,
-		})
-	}
-
-	msg := Message{
-		ID:        uuid.NewString(),
-		Role:      RoleAssistant,
-		Blocks:    blocks,
-		Model:     model,
-		Usage:     &usage,
-		CreatedAt: time.Now(),
-	}
-	return msg, usage, stopReason, ttftMs, emittedAny, nil
-}
-
-// normalizeModelStopReason maps provider-native finish reasons (OpenAI "stop"/"length",
-// Gemini "stop"/"safety", Anthropic "end_turn"/"max_tokens") onto runtime.Stop* constants.
-func normalizeModelStopReason(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "end_turn", "stop", "stop_sequence":
-		return StopEndTurn
-	case "max_tokens", "length":
-		return StopMaxTokens
-	case "tool_use", "tool_calls":
-		return "tool_use"
-	case "refusal", "content_filter", "safety", "recitation", "prohibited_content":
-		return StopRefusal
-	default:
-		return strings.TrimSpace(raw)
-	}
+func cloneMeta(src map[string]any) map[string]any {
+	out := map[string]any{}
+	maps.Copy(out, src)
+	return out
 }

@@ -307,21 +307,15 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		}
 	}
 
-	model := cp.Model
-	if model == "" {
-		model = e.model
-	}
+	model := e.resolveModel(cp.Model)
 	if in.Model != "" && in.Model != "default" {
 		model = in.Model
 	}
-	reasoning := cp.Reasoning
-	if reasoning == "" {
-		reasoning = e.reasoning
+	baseReasoning := cp.Reasoning
+	if baseReasoning == "" {
+		baseReasoning = e.reasoning
 	}
-	reasoning = NormalizeReasoningEffort(reasoning)
-	if parsed, ok := ParseReasoningEffort(string(in.Reasoning)); ok {
-		reasoning = parsed
-	}
+	reasoning := e.resolveReasoning(baseReasoning, in.Reasoning)
 	runReminder := cp.Reminder
 	if strings.TrimSpace(in.Reminder) != "" {
 		runReminder = strings.TrimSpace(in.Reminder)
@@ -330,31 +324,32 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	if in.ResponseFormat != nil {
 		respFmt = in.ResponseFormat
 	}
-	meta := map[string]any{}
-	maps.Copy(meta, cp.Meta)
+	meta := cloneMeta(cp.Meta)
 	maps.Copy(meta, in.Meta)
 	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
-
-	runSkills := e.collectSkills(ctx)
-	var projectCtx string
-	if e.projectContext != nil {
-		projectCtx = e.projectContext.Load(ctx, e.cwd)
-	}
 
 	e.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Status: "resuming", Meta: meta})
 	sq := e.registerActiveRun(in.SessionID)
 	defer e.unregisterActiveRun(in.SessionID, sq)
 
-	usageAcc := newUsageAccumulator(e.maxTotalTokens)
-	var resumedUsage Usage
+	l := e.newLoop(ctx, loopConfig{
+		started:        started,
+		store:          e.sessions,
+		sessionID:      in.SessionID,
+		model:          model,
+		reasoning:      reasoning,
+		runReminder:    runReminder,
+		responseFormat: respFmt,
+		meta:           meta,
+		records:        records,
+		userRecID:      cp.KeepFrom,
+		currentInput:   latestUserInputBlocks(records),
+		sq:             sq,
+	})
 
-	tools, err := e.resolveTools(ctx, 1, in.SessionID, len(runSkills) > 0, HasCompactedOrPrunedHistory(records), meta)
+	_, toolMap, err := l.resolveStepTools(ctx, 1)
 	if err != nil {
-		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
-	}
-	toolMap := make(map[string]Tool, len(tools))
-	for _, t := range tools {
-		toolMap[t.Spec().Name] = t
+		return l.finish(ctx, StopError, err)
 	}
 
 	// Build map of already-completed tool results in this batch.
@@ -366,19 +361,17 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 
 	// Helper to re-suspend cleanly (closes previous token and writes a fresh checkpoint).
 	reSuspend := func(sig *toolSuspendSignal) (*RunResult, error) {
-		var rerr error
-		records, rerr = appendRecord(ctx, e.sessions, in.SessionID, records, Record{
+		if rerr := l.appendRecord(ctx, Record{
 			ID:          uuid.NewString(),
 			Kind:        RecordResume,
 			ResumeToken: cp.Action.Token,
 			CreatedAt:   time.Now(),
-		})
-		if rerr != nil {
-			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, rerr)
+		}); rerr != nil {
+			return l.finish(ctx, StopError, rerr)
 		}
 		allCompleted := append([]ToolResult(nil), completedList...)
 		allCompleted = append(allCompleted, sig.Completed...)
-		return e.persistSuspend(ctx, e.sessions, in.SessionID, 0, started, Message{}, resumedUsage, Usage{}, records, suspendPersistInput{
+		return l.persistSuspend(ctx, suspendPersistInput{
 			Kind:           sig.Kind,
 			Call:           sig.Call,
 			Err:            sig.Err,
@@ -386,12 +379,6 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 			Completed:      allCompleted,
 			Remaining:      sig.Remaining,
 			OriginalOrder:  cp.OriginalOrder,
-			Model:          model,
-			Reasoning:      reasoning,
-			Reminder:       runReminder,
-			ResponseFormat: respFmt,
-			KeepFrom:       cp.KeepFrom,
-			Meta:           meta,
 		})
 	}
 
@@ -430,9 +417,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	default:
 		// Approved: run the tool directly (permission already granted).
 		var execErr error
-		usageAcc.setParentUsage(resumedUsage)
-		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, 0, toolMap, cp.Action.ToolCall, usageAcc)
-		resumedUsage.Add(usageAcc.drainSubUsage())
+		l.usageAcc.setParentUsage(l.totalUsage)
+		resolved, execErr = e.executeToolApproved(ctx, in.SessionID, 0, toolMap, cp.Action.ToolCall, l.usageAcc)
+		l.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if execErr != nil {
 			var isusp *internalSuspend
 			if errors.As(execErr, &isusp) {
@@ -446,7 +433,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 					OriginalOrder: cp.OriginalOrder,
 				})
 			}
-			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, execErr)
+			return l.finish(ctx, StopError, execErr)
 		}
 	}
 	completedMap[resolved.ToolCallID] = resolved
@@ -454,9 +441,9 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 
 	// 2. Run any remaining tool calls from the same batch.
 	if len(cp.RemainingCalls) > 0 {
-		usageAcc.setParentUsage(resumedUsage)
-		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, 0, toolMap, cp.RemainingCalls, sq, usageAcc)
-		resumedUsage.Add(usageAcc.drainSubUsage())
+		l.usageAcc.setParentUsage(l.totalUsage)
+		remBlocks, suspSig, remErr := e.dispatchTools(ctx, in.SessionID, 0, toolMap, cp.RemainingCalls, sq, l.usageAcc)
+		l.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if suspSig != nil {
 			return reSuspend(suspSig)
 		}
@@ -468,7 +455,7 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		}
 		if remErr != nil {
 			// Persist resolution + tool results so history stays consistent even on fatal error.
-			records, _ = appendRecord(ctx, e.sessions, in.SessionID, records, Record{
+			_ = l.appendRecord(ctx, Record{
 				ID:          uuid.NewString(),
 				Kind:        RecordResume,
 				ResumeToken: cp.Action.Token,
@@ -480,25 +467,24 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 				Blocks:    orderToolResultBlocks(completedMap, cp.OriginalOrder),
 				CreatedAt: time.Now(),
 			}
-			_, _ = appendRecord(ctx, e.sessions, in.SessionID, records, Record{
+			_ = l.appendRecord(ctx, Record{
 				ID:        uuid.NewString(),
 				Kind:      RecordMessage,
 				Message:   &toolMsg,
 				CreatedAt: time.Now(),
 			})
-			return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, remErr)
+			return l.finish(ctx, StopError, remErr)
 		}
 	}
 
 	// 3. Persist RecordResume (prevents token replay) + the completed RoleTool message.
-	records, err = appendRecord(ctx, e.sessions, in.SessionID, records, Record{
+	if err := l.appendRecord(ctx, Record{
 		ID:          uuid.NewString(),
 		Kind:        RecordResume,
 		ResumeToken: cp.Action.Token,
 		CreatedAt:   time.Now(),
-	})
-	if err != nil {
-		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
+	}); err != nil {
+		return l.finish(ctx, StopError, err)
 	}
 	toolMsg := Message{
 		ID:        uuid.NewString(),
@@ -506,33 +492,17 @@ func (e *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		Blocks:    orderToolResultBlocks(completedMap, cp.OriginalOrder),
 		CreatedAt: time.Now(),
 	}
-	records, err = appendRecord(ctx, e.sessions, in.SessionID, records, Record{
+	if err := l.appendRecord(ctx, Record{
 		ID:        uuid.NewString(),
 		Kind:      RecordMessage,
 		Message:   &toolMsg,
 		CreatedAt: time.Now(),
-	})
-	if err != nil {
-		return e.failRun(ctx, in.SessionID, 0, resumedUsage, 0, started, err)
+	}); err != nil {
+		return l.finish(ctx, StopError, err)
 	}
 
-	// 4. Continue the shared agent loop!
-	return e.runLoop(ctx, loopState{
-		started:        started,
-		store:          e.sessions,
-		sessionID:      in.SessionID,
-		model:          model,
-		reasoning:      reasoning,
-		runReminder:    runReminder,
-		responseFormat: respFmt,
-		projectCtx:     projectCtx,
-		runSkills:      runSkills,
-		meta:           meta,
-		records:        records,
-		userRecID:      cp.KeepFrom,
-		totalUsage:     resumedUsage,
-		sq:             sq,
-	})
+	// 4. Continue the shared loop.
+	return l.run(ctx)
 }
 
 type suspendPersistInput struct {
@@ -543,26 +513,9 @@ type suspendPersistInput struct {
 	Completed      []ToolResult
 	Remaining      []ToolCall
 	OriginalOrder  []string
-	Model          string
-	Reasoning      ReasoningEffort
-	Reminder       string
-	ResponseFormat *ResponseFormat
-	KeepFrom       string
-	Meta           map[string]any
 }
 
-func (e *Agent) persistSuspend(
-	ctx context.Context,
-	store SessionStore,
-	sessionID string,
-	steps int,
-	started time.Time,
-	lastAssistant Message,
-	totalUsage Usage,
-	lastUsage Usage,
-	records []Record,
-	in suspendPersistInput,
-) (*RunResult, error) {
+func (l *loop) persistSuspend(ctx context.Context, in suspendPersistInput) (*RunResult, error) {
 	action := PendingAction{
 		Token:          uuid.NewString(),
 		Kind:           in.Kind,
@@ -577,47 +530,47 @@ func (e *Agent) persistSuspend(
 		CompletedResults: in.Completed,
 		RemainingCalls:   in.Remaining,
 		OriginalOrder:    in.OriginalOrder,
-		Model:            in.Model,
-		Reasoning:        in.Reasoning,
-		Reminder:         in.Reminder,
-		ResponseFormat:   in.ResponseFormat,
-		KeepFrom:         in.KeepFrom,
-		Meta:             in.Meta,
+		Model:            l.model,
+		Reasoning:        l.reasoning,
+		Reminder:         l.runReminder,
+		ResponseFormat:   l.responseFormat,
+		KeepFrom:         l.userRecID,
+		Meta:             l.meta,
 	}
-	if _, err := appendRecord(ctx, store, sessionID, records, Record{
+	if err := l.appendRecord(ctx, Record{
 		ID:        uuid.NewString(),
 		Kind:      RecordSuspend,
 		Suspend:   &cp,
 		CreatedAt: time.Now(),
 	}); err != nil {
-		return e.failRun(ctx, sessionID, steps, totalUsage, lastUsage.PromptTokens(), started, err)
+		return l.finish(ctx, StopError, err)
 	}
-	e.emit(ctx, Event{
+	l.agent.emit(ctx, Event{
 		Type:          EventSuspended,
-		SessionID:     sessionID,
-		Step:          steps,
+		SessionID:     l.sessionID,
+		Step:          l.steps,
 		PendingAction: &action,
 		StopReason:    StopSuspended,
 	})
-	e.emit(ctx, Event{
+	l.agent.emit(ctx, Event{
 		Type:       EventRunEnd,
-		SessionID:  sessionID,
-		Step:       steps,
-		Usage:      &totalUsage,
+		SessionID:  l.sessionID,
+		Step:       l.steps,
+		Usage:      &l.totalUsage,
 		StopReason: StopSuspended,
-		DurationMs: time.Since(started).Milliseconds(),
+		DurationMs: time.Since(l.started).Milliseconds(),
 	})
 	return &RunResult{
 		RunID:           runIDFromContext(ctx),
-		SessionID:       sessionID,
-		Message:         lastAssistant,
-		Steps:           steps,
-		TotalUsage:      totalUsage,
-		LastInputTokens: lastUsage.PromptTokens(),
-		ContextWindow:   e.ContextWindow(),
+		SessionID:       l.sessionID,
+		Message:         l.lastAssistant,
+		Steps:           l.steps,
+		TotalUsage:      l.totalUsage,
+		LastInputTokens: l.lastUsage.PromptTokens(),
+		ContextWindow:   l.agent.ContextWindow(),
 		StopReason:      StopSuspended,
 		PendingAction:   &action,
-		Duration:        time.Since(started),
+		Duration:        time.Since(l.started),
 	}, nil
 }
 

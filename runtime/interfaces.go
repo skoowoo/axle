@@ -379,9 +379,9 @@ type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
 
-// TurnState carries read-only context passed to TurnReminder.Remind once at the
-// start of a turn (Agent.Run).
-type TurnState struct {
+// RunState carries read-only context passed to RunReminder.Remind once at the
+// start of Agent.Run.
+type RunState struct {
 	SessionID string
 	Cwd       string
 	Input     []ContentBlock
@@ -389,18 +389,18 @@ type TurnState struct {
 	Meta      map[string]any
 }
 
-// TurnReminder produces an ephemeral per-turn <system-reminder> once at the start
-// of a turn (such as memory/RAG recall or live tenant/ticket context). The returned
-// text is automatically reused across every step of that turn (and preserved across
-// Suspend/Resume), is never persisted to SessionStore, and keeps StaticPrefix and
-// prior conversation history prompt caches hot.
-type TurnReminder interface {
-	Remind(ctx context.Context, state TurnState) (string, error)
+// RunReminder produces an ephemeral run-wide <system-reminder> once at the start
+// of Agent.Run (such as memory/RAG recall or live tenant/ticket context). The
+// returned text is automatically reused across every step of that run (and
+// preserved across Suspend/Resume), is never persisted to SessionStore, and keeps
+// StaticPrefix and prior conversation history prompt caches hot.
+type RunReminder interface {
+	Remind(ctx context.Context, state RunState) (string, error)
 }
 
-type TurnReminderFunc func(ctx context.Context, state TurnState) (string, error)
+type RunReminderFunc func(ctx context.Context, state RunState) (string, error)
 
-func (f TurnReminderFunc) Remind(ctx context.Context, state TurnState) (string, error) {
+func (f RunReminderFunc) Remind(ctx context.Context, state RunState) (string, error) {
 	return f(ctx, state)
 }
 
@@ -418,8 +418,8 @@ type StepState struct {
 // StepReminder produces a transient single-step <system-reminder> immediately
 // before one model call (such as live status probes or mid-run notices). Its output
 // applies ONLY to that single model call and is not automatically carried over to
-// subsequent steps; return "" when silent. Use RunInput.Reminder or WithTurnReminders
-// for turn-wide reminders, or Agent.Steer to persist new messages into history.
+// subsequent steps; return "" when silent. Use RunInput.Reminder or WithRunReminders
+// for run-wide reminders, or Agent.Steer to persist new messages into history.
 type StepReminder interface {
 	Remind(ctx context.Context, state StepState) (string, error)
 }

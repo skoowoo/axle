@@ -99,7 +99,7 @@ type Agent struct {
 	sessions           SessionStore
 	skillSources       []SkillSource
 	sinks              []EventSink
-	turnReminders      []TurnReminder
+	runReminders       []RunReminder
 	stepReminders      []StepReminder
 }
 

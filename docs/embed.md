@@ -237,13 +237,13 @@ res, err = hB.Resume(ctx, axle.ResumeInput{
 
 Call `hB.Agent.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspended session. See the runnable example in [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
 
-### 5.5 Dynamic Reminders (Turn vs. Step)
+### 5.5 Dynamic Reminders (Run vs. Step)
 
 To inject changing context (memory/RAG, live tenant state, mid-run notices) without breaking `StaticPrefix` prompt caching or polluting persisted session history, Axle attaches reminders as an ephemeral `<system-reminder>` tail message:
 
 | Scope | API | Persistence | When to Use |
 | :--- | :--- | :--- | :--- |
-| **Turn-wide** (all steps in one `Run`) | `RunInput.Reminder` or `axle.WithTurnReminders(...)` | Ephemeral (preserved across `Suspend`/`Resume`, never written to `SessionStore`) | Memory/RAG recall, live ticket/user context, per-turn constraints (`WithTurnReminders` runs once per turn) |
+| **Run-wide** (all steps in one `Run`) | `RunInput.Reminder` or `axle.WithRunReminders(...)` | Ephemeral (preserved across `Suspend`/`Resume`, never written to `SessionStore`) | Memory/RAG recall, live ticket/user context, per-run constraints (`WithRunReminders` runs once per `Run`) |
 | **Single-step** (one model call only) | `axle.WithStepReminders(...)` | Ephemeral (not carried over to the next step; return `""` when silent) | Live status probes, mid-run mode/state drift notices |
 | **Session history** (persisted) | `h.Agent.Steer(...)` | Written to `SessionStore` | Mid-run user corrections or new facts that should remain in conversation history |
 
@@ -251,8 +251,8 @@ To inject changing context (memory/RAG, live tenant state, mid-run notices) with
 h, err := axle.Open(ctx, axle.Config{
 	Router: routerCfg,
 	AgentOptions: []axle.AgentOption{
-		// Runs once at the start of each turn; reused across every step of that turn.
-		axle.WithTurnReminders(axle.TurnReminderFunc(func(ctx context.Context, st axle.TurnState) (string, error) {
+		// Runs once at the start of each Run; reused across every step of that run.
+		axle.WithRunReminders(axle.RunReminderFunc(func(ctx context.Context, st axle.RunState) (string, error) {
 			return recallMemories(ctx, st.Meta["user_id"], st.Input), nil
 		})),
 		// Runs before each individual model call; applies only to that single step.
@@ -262,7 +262,7 @@ h, err := axle.Open(ctx, axle.Config{
 	},
 })
 
-// Or pass a one-off turn-wide reminder directly on a single call:
+// Or pass a one-off run-wide reminder directly on a single call:
 _, err = h.Run(ctx, axle.RunInput{
 	SessionID: sid,
 	Blocks:    []axle.ContentBlock{axle.TextBlock("Review the open ticket")},
@@ -282,7 +282,7 @@ See [Prompt Management](./prompts.md) for cache breakpoints and context inspecti
 | **Workspace** | `Cwd`, `DisableWorkspace`, `Workspace` | Empty `Cwd` creates an ephemeral temp workspace. `Workspace` configures `ExtraWritableDirs`, `ReadOnlyDirs`, `FS`, `WrapFS`, `Exec`, `Shell`, `ProjectContext`, `DisableProjectContext` |
 | **Capabilities** | `Instructions`, `Skills`, `Tools` (+ `axle.Option` plugins) | `Instructions` enters the cacheable prefix; `Tools` override built-ins by name; opt into MCP via `mcpclient.WithServers` |
 | **Safety** | `PermissionMode`, `PermissionPolicy`, `Approver`, `QuestionPrompter` | See [Permissions & Security](./permissions.md) |
-| **State & Hooks** | `SessionDir`, `SessionStore`, `Sink`, `AgentOptions` | `AgentOptions` passes through any `runtime.Option` (`WithTurnReminders`, `WithStepReminders`, `WithCompactor`, `WithToolInterceptors`, etc.) |
+| **State & Hooks** | `SessionDir`, `SessionStore`, `Sink`, `AgentOptions` | `AgentOptions` passes through any `runtime.Option` (`WithRunReminders`, `WithStepReminders`, `WithCompactor`, `WithToolInterceptors`, etc.) |
 
 ### 6.1 Which Package Should I Import? & SDK Stability
 

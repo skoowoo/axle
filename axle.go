@@ -59,9 +59,9 @@ type (
 	SessionStore       = runtime.SessionStore
 	SkillSource        = runtime.SkillSource
 	SkillMeta          = runtime.SkillMeta
-	TurnReminder       = runtime.TurnReminder
-	TurnReminderFunc   = runtime.TurnReminderFunc
-	TurnState          = runtime.TurnState
+	RunReminder        = runtime.RunReminder
+	RunReminderFunc    = runtime.RunReminderFunc
+	RunState           = runtime.RunState
 	StepReminder       = runtime.StepReminder
 	StepReminderFunc   = runtime.StepReminderFunc
 	StepState          = runtime.StepState
@@ -285,8 +285,8 @@ func WithMaxTotalTokens(limit int) AgentOption    { return runtime.WithMaxTotalT
 func WithMaxToolConcurrency(n int) AgentOption    { return runtime.WithMaxToolConcurrency(n) }
 func WithDoomLoopLimit(n int) AgentOption         { return runtime.WithDoomLoopLimit(n) }
 func WithToolTimeout(d time.Duration) AgentOption { return runtime.WithToolTimeout(d) }
-func WithTurnReminders(r ...TurnReminder) AgentOption {
-	return runtime.WithTurnReminders(r...)
+func WithRunReminders(r ...RunReminder) AgentOption {
+	return runtime.WithRunReminders(r...)
 }
 func WithStepReminders(r ...StepReminder) AgentOption {
 	return runtime.WithStepReminders(r...)
@@ -347,7 +347,7 @@ type Config struct {
 	Sink             EventSink
 
 	// AgentOptions are appended after Open's defaults, allowing callers to override or extend
-	// any low-level AgentOption (e.g. WithTurnReminders, WithStepReminders, WithCompactor,
+	// any low-level AgentOption (e.g. WithRunReminders, WithStepReminders, WithCompactor,
 	// WithStopConditions, WithToolInterceptors) without abandoning axle.Open.
 	AgentOptions []AgentOption
 }

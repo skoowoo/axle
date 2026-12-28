@@ -1,23 +1,23 @@
 # Prompt Management & Customization
 
-Axle separates session-stable instructions from per-turn dynamic context to **maximize LLM prompt cache hit rates**:
+Axle separates session-stable instructions from per-run dynamic context to **maximize LLM prompt cache hit rates**:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
-│ Cached Prefix (byte-stable across turns)                        │
+│ Cached Prefix (byte-stable across runs)                         │
 │   Tools  ──▶  StaticPrefix (5 sections)  ──▶  History           │
 └────────────────────────────────┬────────────────────────────────┘
                                  │  ◀── Anthropic cache breakpoint
                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ Ephemeral Tail (not persisted)                                  │
-│   <system-reminder>  (TurnReminder / Reminder + StepReminder)   │
+│   <system-reminder>  (RunReminder / Reminder + StepReminder)    │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-- **Static System Prompt (`SystemPrompt.StaticPrefix`)**: Invariant across turns so provider prefix caches stay hot.
+- **Static System Prompt (`SystemPrompt.StaticPrefix`)**: Invariant across runs so provider prefix caches stay hot.
 - **Dynamic Reminders (`<system-reminder>`)**:
-  - **Turn-wide (`RunInput.Reminder`, `WithTurnReminders`)**: Evaluated once per turn and reused across every step of that turn (ideal for memory/RAG recall or live tenant/ticket context).
+  - **Run-wide (`RunInput.Reminder`, `WithRunReminders`)**: Evaluated once per `Run` and reused across every step of that run (ideal for memory/RAG recall or live tenant/ticket context).
   - **Single-step transient (`WithStepReminders`)**: Evaluated before each individual model call and applies **only to that single step** (ideal for live status probes or mid-run notices).
   - Both are merged into an ephemeral tail message that is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix. Use `Agent.Steer` when mid-run context should persist into conversation history.
 
@@ -50,15 +50,15 @@ ag, _ := runtime.New(
 )
 ```
 
-### Pattern B: Dynamic Memory (Turn-Wide) & Transient Step Reminders
+### Pattern B: Dynamic Memory (Run-Wide) & Transient Step Reminders
 
 Inject changing state at the request tail as `<system-reminder>` without mutating `StaticPrefix` or session history:
 
 ```go
 ag, _ := runtime.New(
     runtime.WithProvider(router),
-    // Evaluated once per turn; automatically active across every step of the turn:
-    runtime.WithTurnReminders(runtime.TurnReminderFunc(func(ctx context.Context, st runtime.TurnState) (string, error) {
+    // Evaluated once per Run; automatically active across every step of the run:
+    runtime.WithRunReminders(runtime.RunReminderFunc(func(ctx context.Context, st runtime.RunState) (string, error) {
         return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil
     })),
     // Evaluated before each model step; applies only to that single step:
@@ -67,11 +67,11 @@ ag, _ := runtime.New(
     })),
 )
 
-// Or pass a one-off turn-wide reminder directly at call time:
+// Or pass a one-off run-wide reminder directly at call time:
 _, err := ag.Run(ctx, runtime.RunInput{
     SessionID: sid,
     Blocks:    []runtime.ContentBlock{runtime.TextBlock("Review the current changes")},
-    Reminder:  "Keep your response to at most 3 bullet points for this turn.",
+    Reminder:  "Keep your response to at most 3 bullet points for this run.",
 })
 ```
 

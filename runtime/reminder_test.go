@@ -12,7 +12,7 @@ import (
 	"github.com/skoowoo/axle/tool"
 )
 
-func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
+func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	echoTool := tool.NewFuncTool("ping", "ping tool", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
 	}, tool.FuncToolReadOnly())
@@ -32,7 +32,7 @@ func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 		},
 	}
 
-	var turnCalls atomic.Int32
+	var runCalls atomic.Int32
 	var stepCalls atomic.Int32
 	var order []runtime.EventType
 	var stepEndMsgs []string
@@ -41,8 +41,8 @@ func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(echoTool),
 		runtime.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
-		runtime.WithTurnReminders(runtime.TurnReminderFunc(func(_ context.Context, st runtime.TurnState) (string, error) {
-			turnCalls.Add(1)
+		runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, st runtime.RunState) (string, error) {
+			runCalls.Add(1)
 			return "<memory>User prefers concise Chinese.</memory>", nil
 		})),
 		runtime.WithStepReminders(runtime.StepReminderFunc(func(_ context.Context, st runtime.StepState) (string, error) {
@@ -82,9 +82,9 @@ func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 		t.Fatalf("unexpected EventStepEnd messages: %v", stepEndMsgs)
 	}
 
-	// TurnReminder must be invoked strictly once per turn; StepReminder once per step.
-	if got := turnCalls.Load(); got != 1 {
-		t.Fatalf("expected TurnReminder called once per turn, got %d", got)
+	// RunReminder must be invoked strictly once per run; StepReminder once per step.
+	if got := runCalls.Load(); got != 1 {
+		t.Fatalf("expected RunReminder called once per run, got %d", got)
 	}
 	if got := stepCalls.Load(); got != 2 {
 		t.Fatalf("expected StepReminder called once per step (2), got %d", got)
@@ -116,14 +116,14 @@ func TestTurnAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 			t.Fatalf("step 1 reminder missing %q:\n%s", want, tail0.Text())
 		}
 	}
-	// On Step 2: TurnReminder + RunInput.Reminder stay active automatically, while
+	// On Step 2: RunReminder + RunInput.Reminder stay active automatically, while
 	// the single-step StepReminder from Step 1 is gone.
 	if isEph, _ := tail1.Meta["ephemeral"].(bool); !isEph {
 		t.Fatalf("step 2 tail missing ephemeral meta: %+v", tail1)
 	}
 	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>"} {
 		if !strings.Contains(tail1.Text(), want) {
-			t.Fatalf("step 2 reminder missing turn-wide content %q:\n%s", want, tail1.Text())
+			t.Fatalf("step 2 reminder missing run-wide content %q:\n%s", want, tail1.Text())
 		}
 	}
 	if strings.Contains(tail1.Text(), "one-shot step 1 notice") {

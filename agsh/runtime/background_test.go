@@ -71,10 +71,14 @@ func TestBackgroundJobsStatelessOSProcessLifecycle(t *testing.T) {
 	waitForFileContains(t, filepath.Join(ws, "bg.log"), "ready", 2*time.Second)
 	time.Sleep(200 * time.Millisecond)
 
-	// 2. Next stateless Run sees the job via `jobs`, `jobs -p` (real OS PID), `ps -p`, and `kill -0 <pid>`.
+	// 2. Next stateless Run sees the job via `jobs`, `jobs -l`, `jobs -p` (real OS PID), and `kill -0 <pid>`.
 	rJobs := sh.Run(context.Background(), `jobs`)
 	if rJobs.ExitCode != 0 || !strings.Contains(rJobs.Stdout.Text, "Running") || !strings.Contains(rJobs.Stdout.Text, fmt.Sprintf("pid=%d", pid1)) {
 		t.Fatalf("expected running job with real pid in `jobs`, got %+v", rJobs)
+	}
+	rJobsL := sh.Run(context.Background(), `jobs -l`)
+	if rJobsL.ExitCode != 0 || !strings.Contains(rJobsL.Stdout.Text, fmt.Sprintf("pid=%d", pid1)) {
+		t.Fatalf("expected `jobs -l` to list job with PID %d, got %+v", pid1, rJobsL)
 	}
 	rJobsP := sh.Run(context.Background(), `jobs -p`)
 	if rJobsP.ExitCode != 0 || strings.TrimSpace(rJobsP.Stdout.Text) != strconv.Itoa(pid1) {

@@ -319,3 +319,104 @@ func TestCallModelRecordsInterceptorEffectiveModelAndSignatureProvider(t *testin
 		t.Fatalf("expected SignatureProvider=%q, got %q", "anthropic", sigProv)
 	}
 }
+
+type cancellingProvider struct{}
+
+func (cancellingProvider) ID() string                                      { return "cancel" }
+func (cancellingProvider) ListModels(context.Context) ([]ModelInfo, error) { return nil, nil }
+func (cancellingProvider) Stream(ctx context.Context, _ ModelRequest) (ModelStream, error) {
+	return nil, context.Canceled
+}
+
+func TestMidStepCancelEmitsStopCancelledWithoutEventError(t *testing.T) {
+	var sawError bool
+	var endStop string
+	ag, err := New(
+		WithProvider(cancellingProvider{}),
+		WithModel("cancel/test"),
+		WithEventSinks(EventSinkFunc(func(ev Event) {
+			if ev.Type == EventError {
+				sawError = true
+			}
+			if ev.Type == EventRunEnd {
+				endStop = ev.StopReason
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), RunInput{
+		Blocks: []ContentBlock{TextBlock("hi")},
+	})
+	if err == nil || res == nil {
+		t.Fatalf("expected cancellation error with RunResult, got res=%+v err=%v", res, err)
+	}
+	if res.StopReason != StopCancelled || endStop != StopCancelled {
+		t.Fatalf("expected StopCancelled on both RunResult and EventRunEnd, got res=%q ev=%q", res.StopReason, endStop)
+	}
+	if sawError {
+		t.Fatalf("expected no EventError on context.Canceled")
+	}
+}
+
+func TestResumeRestoresStepStateInput(t *testing.T) {
+	writeTool := &dynamicClassifierTool{
+		name: "deploy",
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			return ToolResult{ToolCallID: call.ID, Name: "deploy", Content: "deployed"}, nil
+		},
+	}
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "d1", Name: "deploy", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "all set"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var resumedInput string
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(writeTool),
+		WithApprover(SuspendApprover()),
+		WithStepReminders(StepReminderFunc(func(_ context.Context, st StepState) (string, error) {
+			if len(st.Input) > 0 {
+				resumedInput = st.Input[0].Text
+			}
+			return "", nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := ag.Run(context.Background(), RunInput{
+		SessionID: "resume-input-sess",
+		Blocks:    []ContentBlock{TextBlock("deploy v2")},
+	})
+	if err != nil || res1.StopReason != StopSuspended || res1.PendingAction == nil {
+		t.Fatalf("expected suspend, got res=%+v err=%v", res1, err)
+	}
+
+	resumedInput = ""
+	approved := true
+	res2, err := ag.Resume(context.Background(), ResumeInput{
+		SessionID: "resume-input-sess",
+		Token:     res1.PendingAction.Token,
+		Approved:  &approved,
+	})
+	if err != nil || res2.StopReason != StopEndTurn {
+		t.Fatalf("expected clean resume, got res=%+v err=%v", res2, err)
+	}
+	if resumedInput != "deploy v2" {
+		t.Fatalf("expected Resume StepReminder to receive original user input %q, got %q", "deploy v2", resumedInput)
+	}
+}
