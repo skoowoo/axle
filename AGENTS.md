@@ -36,3 +36,8 @@ Essential principles and rules for working in this repository.
 - Use a single-line, concise, imperative English commit message (no multi-line body).
 - Do not push unless explicitly requested.
 - Do not commit build artifacts or temporary files.
+
+## Communication
+
+- Keep final summaries short and easy to scan—avoid walls of text, exhaustive symbol lists, or low-level code walkthroughs.
+- Explain accurately in plain language what changed and how it works so the solution is clear at a glance.

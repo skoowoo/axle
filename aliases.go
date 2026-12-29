@@ -96,3 +96,6 @@ func NewResultTool[In any](name, description string, fn func(ctx context.Context
 
 func ToolReadOnly() ToolOption    { return tool.WithReadOnly() }
 func ToolDestructive() ToolOption { return tool.WithDestructive() }
+func ToolConcurrency(mode runtime.ToolConcurrency) ToolOption {
+	return tool.WithConcurrency(mode)
+}

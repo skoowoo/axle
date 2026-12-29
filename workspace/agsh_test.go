@@ -298,8 +298,8 @@ func TestStandardPresetAutonomyAndBoundaries(t *testing.T) {
 		t.Fatalf("expected general sh -c to succeed under 8/10 baseline, got res=%+v err=%v", res2, err)
 	}
 
-	if fc.Path.RestrictReads {
-		t.Fatalf("expected standard preset RestrictReads=false")
+	if fc.Path.DefaultRead != "" && fc.Path.DefaultRead != "allow" {
+		t.Fatalf("expected standard preset default_read=allow, got %q", fc.Path.DefaultRead)
 	}
 	if !fc.Path.DenySensitivePaths {
 		t.Fatalf("expected standard preset DenySensitivePaths=true")
@@ -419,6 +419,35 @@ func TestLocalFSAllowsTempWriteAndReadConsistentWithPathGuard(t *testing.T) {
 	fsNoTmp := workspace.NewLocalFS(ws).WithPathGuard(ctrlNoTmp.PathGuard())
 	if err := fsNoTmp.WriteFile(target, []byte("nope"), 0o644); err == nil {
 		t.Fatalf("expected LocalFS WriteFile to /tmp denied when DenyTempWrite=true")
+	}
+}
+
+func TestLocalFSUnrestrictedReadFailsClosedWithoutPathGuard(t *testing.T) {
+	ws := t.TempDir()
+	ext := t.TempDir()
+	extFile := filepath.Join(ext, "note.txt")
+	if err := os.WriteFile(extFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without a PathGuard, WithUnrestrictedRead must fail closed to workspace roots.
+	fsNoGuard := workspace.NewLocalFS(ws).WithUnrestrictedRead()
+	if _, err := fsNoGuard.ReadFile(extFile); err == nil {
+		t.Fatalf("expected LocalFS WithUnrestrictedRead without PathGuard to fail closed")
+	}
+
+	// With PathGuard(DefaultRead=ReadDeny), reads remain confined even when WithUnrestrictedRead is set.
+	pgStrict := agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws, DefaultRead: agsh.ReadDeny})
+	fsStrict := workspace.NewLocalFS(ws).WithUnrestrictedRead().WithPathGuard(pgStrict)
+	if _, err := fsStrict.ReadFile(extFile); err == nil {
+		t.Fatalf("expected LocalFS to honor PathGuard.DefaultRead=ReadDeny")
+	}
+
+	// With PathGuard(DefaultRead=ReadAllow), non-denied reads succeed while denied paths are blocked.
+	pgBroad := agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws, DefaultRead: agsh.ReadAllow})
+	fsBroad := workspace.NewLocalFS(ws).WithUnrestrictedRead().WithPathGuard(pgBroad)
+	if b, err := fsBroad.ReadFile(extFile); err != nil || string(b) != "hello" {
+		t.Fatalf("expected LocalFS to allow non-denied external read with PathGuard(DefaultRead=ReadAllow): data=%q err=%v", b, err)
 	}
 }
 

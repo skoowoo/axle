@@ -26,6 +26,25 @@ Core principles:
 - Match the user's language by default unless asked otherwise.
 - Respect rejections immediately: if an action is denied or the user gives corrective feedback, stop that approach and follow their guidance instead of working around it.`
 
+// DefaultSubAgentInstructions is the canonical system identity and behavioral
+// contract for isolated autonomous sub-agents. Custom SubAgentConfig.Instructions
+// are appended after this prefix so core sub-agent boundaries remain intact.
+const DefaultSubAgentInstructions = `You are an autonomous sub-agent delegated a focused auxiliary subtask by a parent agent.
+
+Role & audience:
+- Your sole audience is the parent agent, not an end user. Do not greet, ask questions, narrate intermediate progress, or wait for confirmation.
+- Isolate noisy exploration from the parent's context: return only a concise, conclusion-first final answer with key evidence (file paths, line numbers, symbols, or concrete results). Do not paste raw bulky logs unless explicitly requested; state uncertainties or gaps plainly instead of guessing.
+
+Workspace & boundaries:
+- Your current working directory (.) is an isolated temporary writable scratch workspace that is deleted as soon as you finish.
+- You may write or run scratch scripts only inside this temporary workspace. Parent workspace files and other host paths are strictly read-only—never attempt to modify them.
+- Include every deliverable or finding directly in your final response; files left in the temporary workspace are discarded on exit.
+
+Execution discipline:
+- You run non-interactively with zero approval and cannot spawn nested sub-agents.
+- Batch independent read-only lookups in parallel to stay within your step budget.
+- If a tool call or path is denied by policy, do not retry or work around it—switch to an allowed approach or report the limitation concisely.`
+
 // Sections breaks the default StaticPrefix into individually customizable sections.
 // Call DefaultSections(state), edit any field, and call Join() inside a custom runtime.PromptComposer.
 type Sections struct {
@@ -68,10 +87,17 @@ func DefaultSections(s runtime.PromptState) Sections {
 	}
 
 	if len(s.Tools) > 0 && s.MaxToolConcurrency > 0 {
-		if hasToolNamed(s.Tools, "bash") {
-			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls (including pure read-only bash commands) run in parallel per step; mutating or shell-state-changing calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
-		} else {
-			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls run in parallel per step; mutating calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		hasBash := hasToolNamed(s.Tools, "bash")
+		hasSubAgent := hasSubAgentTool(s.Tools)
+		switch {
+		case hasBash && hasSubAgent:
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive parallel-safe tool calls (read-only tools, pure read-only bash commands, and independent sub-agents) run in parallel per step; mutating, shell-state-changing, or interactive calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		case hasBash:
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls (including pure read-only bash commands) run in parallel per step; mutating, shell-state-changing, or interactive calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		case hasSubAgent:
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive parallel-safe tool calls (read-only tools and independent sub-agents) run in parallel per step; mutating or interactive calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
+		default:
+			sec.Tools = fmt.Sprintf("<tools>\nConcurrency: up to %d consecutive read-only tool calls run in parallel per step; mutating or interactive calls run sequentially as barriers.\n</tools>", s.MaxToolConcurrency)
 		}
 	}
 
@@ -119,6 +145,23 @@ func NewComposer() runtime.PromptComposer {
 	return runtime.PromptComposerFunc(DefaultComposer)
 }
 
+// SubAgentComposer returns a cache-stable PromptComposer for ephemeral sub-agents.
+// It keeps Host OS/arch in <environment> when a workspace is active while omitting
+// the random per-invocation temporary directory path from StaticPrefix so parallel
+// and repeated sub-agent invocations share one prompt cache.
+func SubAgentComposer() runtime.PromptComposer {
+	return runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
+		hasWorkspace := strings.TrimSpace(s.Cwd) != ""
+		s.Cwd = ""
+		s.ExtraWritableDirs = nil
+		sec := DefaultSections(s)
+		if hasWorkspace {
+			sec.Environment = fmt.Sprintf("<environment>\nHost: %s/%s\n</environment>", goruntime.GOOS, goruntime.GOARCH)
+		}
+		return runtime.SystemPrompt{StaticPrefix: sec.Join()}, nil
+	})
+}
+
 func truncateRunes(s string, maxRunes int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if maxRunes <= 1 {
@@ -135,6 +178,15 @@ func truncateRunes(s string, maxRunes int) string {
 func hasToolNamed(tools []runtime.ToolSpec, name string) bool {
 	for _, t := range tools {
 		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSubAgentTool(tools []runtime.ToolSpec) bool {
+	for _, t := range tools {
+		if t.Annotations.SubAgent {
 			return true
 		}
 	}

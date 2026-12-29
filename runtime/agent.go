@@ -159,6 +159,7 @@ type agentConfig struct {
 	maxTokens          int
 	cwd                string
 	extraWritableDirs  []string
+	readOnlyDirs       []string
 	instructions       string
 	retry              RetryPolicy
 	modelInterceptors  []ModelInterceptor

@@ -34,7 +34,7 @@ func TestSeatbeltKernelEnforcement(t *testing.T) {
 		Dir:              ws,
 		AllowWrite:       true,
 		DenyTempWrite:    true, // explicitly verify workspace-only write containment
-		RestrictReads:    false,
+		DefaultReadDeny:  false,
 		DeniedReadPaths:  []string{secretDir},
 		DeniedWritePaths: []string{gitHooksDir, filepath.Join(ws, ".git", "config")},
 		Network:          NetworkNone,
@@ -92,7 +92,7 @@ func TestSeatbeltKernelEnforcement(t *testing.T) {
 	}
 }
 
-func TestSeatbeltKernelRestrictReads(t *testing.T) {
+func TestSeatbeltKernelDefaultReadDeny(t *testing.T) {
 	sb := Seatbelt{}
 	caps := sb.Capabilities()
 	if !caps.Available || !caps.Enforcing {
@@ -113,14 +113,14 @@ func TestSeatbeltKernelRestrictReads(t *testing.T) {
 	}
 
 	prof := Profile{
-		WorkspaceRoot:  ws,
-		Dir:            ws,
-		AllowWrite:     true,
-		RestrictReads:  true,
-		DenyTempWrite:  true,
-		DenyCacheWrite: true,
-		ReadablePaths:  []string{allowed},
-		Network:        NetworkNone,
+		WorkspaceRoot:   ws,
+		Dir:             ws,
+		AllowWrite:      true,
+		DefaultReadDeny: true,
+		DenyTempWrite:   true,
+		DenyCacheWrite:  true,
+		ReadablePaths:   []string{allowed},
+		Network:         NetworkNone,
 	}
 	runSandboxed := func(bin string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(context.Background(), bin, args...)

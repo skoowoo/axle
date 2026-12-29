@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/skoowoo/axle/permission"
@@ -165,5 +166,47 @@ func TestAxleConfigAndDataDirEnvOverrides(t *testing.T) {
 	}
 	if cfg.Anthropic.APIKey != "sk-custom" || cfg.DefaultModel != "anthropic/claude-sonnet-4-5" {
 		t.Fatalf("unexpected custom config load: %+v", cfg)
+	}
+}
+
+func TestSubAgentConfigLoadAndMerge(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	raw := `default_model = "deepseek/deepseek-flash"
+
+[subagent]
+enabled = false
+model = "google/gemini-2.5-flash"
+reasoning = "low"
+max_steps = 10
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXLE_CONFIG", cfgPath)
+	cfg, err := LoadStrict()
+	if err != nil {
+		t.Fatalf("LoadStrict: %v", err)
+	}
+	if cfg.SubAgent.IsEnabled() {
+		t.Fatalf("expected subagent disabled when enabled = false")
+	}
+	if cfg.SubAgent.Model != "google/gemini-2.5-flash" || cfg.SubAgent.Reasoning != "low" || cfg.SubAgent.MaxSteps != 10 {
+		t.Fatalf("unexpected subagent config: %+v", cfg.SubAgent)
+	}
+
+	// Default zero config enables subagent.
+	var zero Config
+	if !zero.SubAgent.IsEnabled() {
+		t.Fatalf("expected zero SubAgentConfig to be enabled by default")
+	}
+
+	// Invalid [subagent].reasoning fails early at LoadStrict.
+	badPath := filepath.Join(t.TempDir(), "bad.toml")
+	if err := os.WriteFile(badPath, []byte("[subagent]\nreasoning = \"hight\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXLE_CONFIG", badPath)
+	if _, err := LoadStrict(); err == nil || !strings.Contains(err.Error(), "subagent.reasoning") {
+		t.Fatalf("expected LoadStrict to reject invalid subagent.reasoning, got %v", err)
 	}
 }

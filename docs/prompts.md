@@ -29,8 +29,8 @@ Axle separates session-stable instructions from per-run dynamic context to **max
 
 | Order | `prompt.Sections` Field | Driven By | Content |
 | :--- | :--- | :--- | :--- |
-| 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`) |
-| 2 | `Environment` | `WithCwd`, `WithExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories |
+| 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents always start with `prompt.DefaultSubAgentInstructions` and append custom `SubAgentConfig.Instructions` after it) |
+| 2 | `Environment` | `WithCwd`, `WithExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories (`prompt.SubAgentComposer` keeps static `Host` while moving the random temp path into an ephemeral `RunReminder`) |
 | 3 | `Tools` | Registered tools & `WithMaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
 | 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
 | 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |

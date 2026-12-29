@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,7 +16,7 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 		WorkspaceRoot:    ws,
 		Dir:              ws,
 		AllowWrite:       true,
-		RestrictReads:    true,
+		DefaultReadDeny:  true,
 		DeniedReadPaths:  []string{secretDir},
 		DeniedWritePaths: []string{filepath.Join(ws, ".git", "hooks"), filepath.Join(ws, ".git", "config")},
 		Network:          NetworkNone,
@@ -107,14 +109,14 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 		t.Fatalf("permissive profile must not emit hardcoded sensitive read denies:\n%s", permissive)
 	}
 
-	// 6. RestrictReads grants matching read access for temp/cache dirs when allowed for write,
+	// 6. DefaultReadDeny grants matching read access for temp/cache dirs when allowed for write,
 	//    and omits them when DenyTempWrite/DenyCacheWrite are set; includes /Applications & Linux /run,/sys,/opt.
 	strictRead, err := compileSeatbeltProfile(Profile{
-		WorkspaceRoot: ws,
-		Dir:           ws,
-		AllowWrite:    true,
-		RestrictReads: true,
-		Network:       NetworkAll,
+		WorkspaceRoot:   ws,
+		Dir:             ws,
+		AllowWrite:      true,
+		DefaultReadDeny: true,
+		Network:         NetworkAll,
 	})
 	if err != nil {
 		t.Fatalf("strictRead compile: %v", err)
@@ -124,25 +126,25 @@ func TestCompileSeatbeltProfileSecurityOrder(t *testing.T) {
 	}
 	if cacheDirs := defaultCacheDirs(); len(cacheDirs) > 0 {
 		if !strings.Contains(strictRead, `(allow file-read* (subpath "`+cacheDirs[0]+`"`) {
-			t.Fatalf("expected cache dir %q readable under RestrictReads when DenyCacheWrite=false:\n%s", cacheDirs[0], strictRead)
+			t.Fatalf("expected cache dir %q readable under DefaultReadDeny when DenyCacheWrite=false:\n%s", cacheDirs[0], strictRead)
 		}
 		strictNoCache, err := compileSeatbeltProfile(Profile{
-			WorkspaceRoot:  ws,
-			Dir:            ws,
-			AllowWrite:     true,
-			RestrictReads:  true,
-			DenyTempWrite:  true,
-			DenyCacheWrite: true,
-			Network:        NetworkNone,
+			WorkspaceRoot:   ws,
+			Dir:             ws,
+			AllowWrite:      true,
+			DefaultReadDeny: true,
+			DenyTempWrite:   true,
+			DenyCacheWrite:  true,
+			Network:         NetworkNone,
 		})
 		if err != nil {
 			t.Fatalf("strictNoCache compile: %v", err)
 		}
 		if strings.Contains(strictNoCache, cacheDirs[0]) {
-			t.Fatalf("DenyCacheWrite=true must omit cache dir %q from RestrictReads:\n%s", cacheDirs[0], strictNoCache)
+			t.Fatalf("DenyCacheWrite=true must omit cache dir %q from DefaultReadDeny:\n%s", cacheDirs[0], strictNoCache)
 		}
 	}
-	llStrict := buildLandlockSpec(Profile{WorkspaceRoot: ws, AllowWrite: true, RestrictReads: true})
+	llStrict := buildLandlockSpec(Profile{WorkspaceRoot: ws, AllowWrite: true, DefaultReadDeny: true})
 	for _, wantDir := range []string{"/run", "/sys", "/opt"} {
 		found := false
 		for _, p := range llStrict.ReadPaths {
@@ -213,10 +215,10 @@ func TestEnvFilter(t *testing.T) {
 func TestLandlockSpecRoundTrip(t *testing.T) {
 	ws := t.TempDir()
 	spec := buildLandlockSpec(Profile{
-		WorkspaceRoot: ws,
-		AllowWrite:    true,
-		RestrictReads: true,
-		Network:       NetworkNone,
+		WorkspaceRoot:   ws,
+		AllowWrite:      true,
+		DefaultReadDeny: true,
+		Network:         NetworkNone,
 	})
 
 	enc, err := encodeLandlockSpec(spec)
@@ -301,5 +303,72 @@ func TestDefaultCacheDirsIncludesGoModCache(t *testing.T) {
 	}
 	if !strings.Contains(sbpl, customModCache) {
 		t.Fatalf("expected Seatbelt profile to allow GOMODCACHE %q:\n%s", customModCache, sbpl)
+	}
+}
+
+func TestLandlockExcludesDeniedReadPathsUnderBroadRead(t *testing.T) {
+	root := t.TempDir()
+	// Simulate /home/alice with sensitive dirs (.ssh, .config/axle) and normal siblings.
+	home := filepath.Join(root, "home", "alice")
+	sshDir := filepath.Join(home, ".ssh")
+	axleCfgDir := filepath.Join(home, ".config", "axle")
+	gitCfgDir := filepath.Join(home, ".config", "git")
+	projDir := filepath.Join(home, "projects")
+	usrDir := filepath.Join(root, "usr")
+	for _, d := range []string{sshDir, axleCfgDir, gitCfgDir, projDir, usrDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[user]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sshDir, filepath.Join(home, "ssh-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	denied := normalizeDeniedPaths([]string{sshDir, axleCfgDir})
+	allowed := expandAllowedRootsExcludingDenied(root, denied, os.ReadDir)
+
+	// Neither root, nor any strict ancestor of denied paths, nor denied paths, nor symlink to denied may be allowed.
+	for _, forbidden := range []string{
+		root,
+		filepath.Join(root, "home"),
+		home,
+		filepath.Join(home, ".config"),
+		sshDir,
+		axleCfgDir,
+		filepath.Join(home, "ssh-link"),
+	} {
+		if slices.Contains(allowed, forbidden) {
+			t.Fatalf("forbidden path %q was allowed in Landlock expansion: %v", forbidden, allowed)
+		}
+	}
+
+	// Non-denied siblings at every level must remain readable.
+	for _, want := range []string{
+		usrDir,
+		projDir,
+		filepath.Join(home, ".gitconfig"),
+		gitCfgDir,
+	} {
+		if !slices.Contains(allowed, want) {
+			t.Fatalf("expected non-denied sibling %q to be allowed, got: %v", want, allowed)
+		}
+	}
+
+	// Full buildLandlockSpec with DefaultReadDeny=false and DeniedReadPaths must never emit "/".
+	spec := buildLandlockSpec(Profile{
+		WorkspaceRoot:   projDir,
+		DefaultReadDeny: false,
+		DeniedReadPaths: []string{sshDir, axleCfgDir},
+	})
+	if slices.Contains(spec.ReadPaths, "/") {
+		t.Fatalf("broad-read Landlock spec with DeniedReadPaths must never allow '/': %v", spec.ReadPaths)
+	}
+	for _, p := range spec.ReadPaths {
+		if pathMatchesAnyDenied(p, denied) {
+			t.Fatalf("Landlock spec allowed denied path %q: %v", p, spec.ReadPaths)
+		}
 	}
 }

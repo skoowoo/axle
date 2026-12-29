@@ -15,6 +15,7 @@ type Option func(*funcToolCfg)
 type funcToolCfg struct {
 	readOnly    bool
 	destructive bool
+	concurrency runtime.ToolConcurrency
 	meta        map[string]any
 }
 
@@ -27,6 +28,13 @@ func WithReadOnly() Option {
 // permission policies require approval and sub-agents reject it structurally.
 func WithDestructive() Option {
 	return func(c *funcToolCfg) { c.destructive = true }
+}
+
+// WithConcurrency overrides how the tool dispatcher schedules this tool relative
+// to neighboring tool calls in the same turn (ToolConcurrencyParallel or
+// ToolConcurrencyExclusive).
+func WithConcurrency(mode runtime.ToolConcurrency) Option {
+	return func(c *funcToolCfg) { c.concurrency = mode }
 }
 
 // WithMeta merges custom metadata into the tool's ToolSpec.Meta.
@@ -74,8 +82,11 @@ func NewResultFunc[In any](name, description string, fn func(ctx context.Context
 			Description: description,
 			InputSchema: schemaBytes,
 			ReadOnly:    cfg.readOnly,
-			Annotations: runtime.ToolAnnotations{Destructive: cfg.destructive},
-			Meta:        meta,
+			Annotations: runtime.ToolAnnotations{
+				Destructive: cfg.destructive,
+				Concurrency: cfg.concurrency,
+			},
+			Meta: meta,
 		},
 		fn: fn,
 	}

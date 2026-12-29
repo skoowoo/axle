@@ -1497,7 +1497,7 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 	// 3. Safety.PolicyConfig sandbox/read settings are compiled into the live policy engine and PathGuard.
 	cwd := t.TempDir()
 	restrictedFC, _ := permission.Preset(permission.ModeStandard)
-	restrictedFC.Path.RestrictReads = true
+	restrictedFC.Path.DefaultRead = "deny"
 	restrictedFC.Sandbox.Network = "none"
 	h, err := Open(ctx, Config{
 		Model:     ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
@@ -1510,8 +1510,8 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 	defer h.Close()
 
 	eng := h.PermissionEngine()
-	if eng == nil || eng.PathGuard() == nil || !eng.PathGuard().RestrictReads() {
-		t.Fatal("expected Safety.PolicyConfig.RestrictReads=true compiled into PathGuard")
+	if eng == nil || eng.PathGuard() == nil || eng.PathGuard().DefaultRead() != agsh.ReadDeny {
+		t.Fatal("expected Safety.PolicyConfig.Path.DefaultRead=deny compiled into PathGuard")
 	}
 
 	// 4. SuspendApprover preserves custom Safety.PolicyConfig rules on bash pre-flight.

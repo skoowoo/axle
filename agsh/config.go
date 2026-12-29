@@ -25,7 +25,7 @@ type FileConfig struct {
 
 type PathFileConfig struct {
 	Root               string   `json:"root,omitempty"`
-	RestrictReads      bool     `json:"restrict_reads,omitempty"`
+	DefaultRead        string   `json:"default_read,omitempty"` // "allow" (default) | "deny" (outside root + allow_read)
 	AllowRead          []string `json:"allow_read,omitempty"`
 	AllowWrite         []string `json:"allow_write,omitempty"`
 	DenyRead           []string `json:"deny_read,omitempty"`
@@ -129,12 +129,13 @@ func (fc FileConfig) BuildPathGuard(dir string, readOnly bool) *PathGuard {
 	add(false, FileReadAny, fc.Path.AllowRead)
 	add(false, FileWrite, fc.Path.AllowWrite)
 
-	if root == "" && len(pathRules) == 0 && !fc.Path.RestrictReads {
+	defaultRead, _ := ParseReadPolicy(fc.Path.DefaultRead)
+	if root == "" && len(pathRules) == 0 && defaultRead == ReadAllow {
 		return nil
 	}
 	return NewPathGuard(PathGuardConfig{
 		Root:           root,
-		RestrictReads:  fc.Path.RestrictReads,
+		DefaultRead:    defaultRead,
 		AllowTempWrite: !readOnly && !fc.Sandbox.DenyTempWrite,
 		Rules:          pathRules,
 	})
@@ -152,6 +153,11 @@ func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverri
 	dir, err := fc.ResolveDir(cwdOverride)
 	if err != nil {
 		return Config{}, err
+	}
+	if s := strings.TrimSpace(fc.Path.DefaultRead); s != "" {
+		if _, ok := ParseReadPolicy(s); !ok {
+			return Config{}, fmt.Errorf("invalid path.default_read %q (want allow or deny)", s)
+		}
 	}
 	readOnly := fc.ReadOnly || readOnlyOverride
 

@@ -94,6 +94,7 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
 		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
 	}
+	router := provider.BuildRouter(routerCfg)
 	var stopConds []runtime.StopCondition
 	if p.Timeout > 0 {
 		stopConds = append(stopConds, runtime.MaxDuration(p.Timeout))
@@ -104,6 +105,26 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	}
 	if !p.DisableWorkspace {
 		wsCfg.ExtraWritableDirs = p.ExtraDirs
+	}
+	var staticTools []runtime.Tool
+	if !p.DisableWorkspace && p.Config.SubAgent.IsEnabled() {
+		subModel := strings.TrimSpace(p.Config.SubAgent.Model)
+		if subModel == "" {
+			subModel = strings.TrimSpace(p.Model)
+		}
+		subReasoning := runtime.ReasoningEffort(strings.TrimSpace(p.Config.SubAgent.Reasoning))
+		subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
+			Name:        "subagent",
+			Description: "Delegate a focused auxiliary subtask (such as codebase exploration, log analysis, or independent verification) to an isolated sub-agent with its own temporary writable workspace and read-only access to the project. Multiple subagent calls can run in parallel; only the concise final result is returned.",
+			Provider:    router,
+			Model:       subModel,
+			Reasoning:   subReasoning,
+			MaxSteps:    p.Config.SubAgent.MaxSteps,
+		})
+		if err != nil {
+			return nil, err
+		}
+		staticTools = append(staticTools, subTool)
 	}
 	var mcpMgr *mcpclient.Manager
 	var exts []runtime.Extension
@@ -121,7 +142,7 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	h, err := axle.Open(ctx, axle.Config{
 		Model: axle.ModelConfig{
 			Name:         p.Model,
-			Router:       routerCfg,
+			Provider:     router,
 			Reasoning:    p.Reasoning,
 			Interceptors: p.ModelInterceptors,
 		},
@@ -129,6 +150,7 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 			Instructions: p.Instructions,
 		},
 		Tools: axle.ToolsConfig{
+			Static:           staticTools,
 			Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
 			QuestionPrompter: p.QuestionPrompter,
 		},

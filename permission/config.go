@@ -49,9 +49,9 @@ type CommandPolicyConfig struct {
 }
 
 type PathPolicyConfig struct {
+	DefaultRead        string   `json:"default_read,omitempty"`  // "allow" (default) | "ask" | "deny" (outside root + allow_read)
 	DefaultWrite       string   `json:"default_write,omitempty"` // "allow" | "ask" (default) | "deny"
 	Root               string   `json:"root,omitempty"`
-	RestrictReads      bool     `json:"restrict_reads,omitempty"`
 	AllowRead          []string `json:"allow_read,omitempty"`
 	AllowWrite         []string `json:"allow_write,omitempty"`
 	DenyRead           []string `json:"deny_read,omitempty"`
@@ -154,6 +154,14 @@ func (fc PolicyConfig) BuildEngine(dir string) (*Engine, error) {
 		}
 		cmdDef = a
 	}
+	readDef := runtime.PermissionAllow
+	if raw := strings.TrimSpace(fc.Path.DefaultRead); raw != "" {
+		a, ok := parseAction(raw)
+		if !ok {
+			return nil, fmt.Errorf("invalid path.default_read %q (want allow, ask, or deny)", raw)
+		}
+		readDef = a
+	}
 	writeDef := runtime.PermissionAsk
 	if raw := strings.TrimSpace(fc.Path.DefaultWrite); raw != "" {
 		a, ok := parseAction(raw)
@@ -238,6 +246,7 @@ func (fc PolicyConfig) BuildEngine(dir string) (*Engine, error) {
 	eng := NewEngine(EngineConfig{
 		Cwd:            dir,
 		DefaultCommand: cmdDef,
+		DefaultRead:    readDef,
 		DefaultWrite:   writeDef,
 		CommandRules:   rules,
 		PathRules:      askPathRules,
@@ -251,13 +260,17 @@ func (fc PolicyConfig) BuildEngine(dir string) (*Engine, error) {
 }
 
 func (fc PolicyConfig) toAgshFileConfig(readOnly bool) agsh.FileConfig {
+	agshDefaultRead := "allow"
+	if strings.EqualFold(strings.TrimSpace(fc.Path.DefaultRead), string(runtime.PermissionDeny)) {
+		agshDefaultRead = "deny"
+	}
 	return agsh.FileConfig{
 		Cwd:      fc.Cwd,
 		Timeout:  fc.Timeout,
 		ReadOnly: readOnly,
 		Path: agsh.PathFileConfig{
 			Root:               fc.Path.Root,
-			RestrictReads:      fc.Path.RestrictReads,
+			DefaultRead:        agshDefaultRead,
 			AllowRead:          fc.Path.AllowRead,
 			AllowWrite:         fc.Path.AllowWrite,
 			DenyRead:           fc.Path.DenyRead,

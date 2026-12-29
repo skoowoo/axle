@@ -74,11 +74,11 @@ type Profile struct {
 	WorkspaceRoot    string
 	Dir              string
 	AllowWrite       bool
-	ReadablePaths    []string // extra readable paths when RestrictReads is true
+	ReadablePaths    []string // extra readable paths when DefaultReadDeny is true
 	WritablePaths    []string // extra writable paths when AllowWrite is true
 	DenyTempWrite    bool     // if false (default), AllowWrite also permits os.TempDir() / /tmp
 	DenyCacheWrite   bool     // if false (default), AllowWrite also permits OS user cache dirs (os.UserCacheDir / ~/.cache)
-	RestrictReads    bool
+	DefaultReadDeny  bool     // when true, reads outside WorkspaceRoot + ReadablePaths + system dirs are denied
 	DeniedReadPaths  []string // explicit read-denied paths
 	DeniedWritePaths []string // explicit write-denied paths (e.g. .git/hooks, .git/config)
 	Network          NetworkMode

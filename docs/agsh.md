@@ -144,7 +144,7 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
   "read_only": false,
   "path": {
     "root": ".",
-    "restrict_reads": false,
+    "default_read": "allow",
     "deny_write": [".git/hooks", ".git/config"],
     "deny_sensitive_paths": true
   },

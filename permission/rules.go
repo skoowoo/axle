@@ -137,6 +137,7 @@ func (e *Engine) appendPathRules(rules []PathRule) {
 func cloneEngineSnapshot(old *engineSnapshot) *engineSnapshot {
 	cp := &engineSnapshot{
 		defaultCommand: old.defaultCommand,
+		defaultRead:    old.defaultRead,
 		defaultWrite:   old.defaultWrite,
 	}
 	if len(old.denyRules) > 0 {

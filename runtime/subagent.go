@@ -62,13 +62,22 @@ func (a *usageAccumulator) exceeded() bool {
 	return total >= a.limit
 }
 
+// ParentWorkspace describes the enclosing parent agent's workspace directories
+// exposed read-only to delegated tools (such as sub-agents) via context.
+type ParentWorkspace struct {
+	Cwd               string
+	ExtraWritableDirs []string
+	ReadOnlyDirs      []string
+}
+
 type parentToolHooks struct {
-	sessionID  string
-	step       int
-	toolCallID string
-	toolName   string
-	emit       func(Event)
-	usage      *usageAccumulator
+	sessionID       string
+	step            int
+	toolCallID      string
+	toolName        string
+	emit            func(Event)
+	usage           *usageAccumulator
+	parentWorkspace ParentWorkspace
 }
 
 func withParentToolHooks(ctx context.Context, hooks *parentToolHooks) context.Context {
@@ -93,6 +102,25 @@ func ToolCallIDFromContext(ctx context.Context) string {
 		return h.toolCallID
 	}
 	return ""
+}
+
+// ParentWorkspaceFromContext returns the enclosing parent agent's workspace
+// directories inside a running Tool.Execute, or (_, false) when no parent
+// workspace is active.
+func ParentWorkspaceFromContext(ctx context.Context) (ParentWorkspace, bool) {
+	h := parentToolHooksFromContext(ctx)
+	if h == nil {
+		return ParentWorkspace{}, false
+	}
+	pw := h.parentWorkspace
+	if strings.TrimSpace(pw.Cwd) == "" && len(pw.ExtraWritableDirs) == 0 && len(pw.ReadOnlyDirs) == 0 {
+		return ParentWorkspace{}, false
+	}
+	return ParentWorkspace{
+		Cwd:               pw.Cwd,
+		ExtraWritableDirs: append([]string(nil), pw.ExtraWritableDirs...),
+		ReadOnlyDirs:      append([]string(nil), pw.ReadOnlyDirs...),
+	}, true
 }
 
 type subAgentScope struct {

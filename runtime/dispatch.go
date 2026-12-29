@@ -10,10 +10,19 @@ import (
 	"time"
 )
 
-// dispatchTools partitions calls into contiguous read-only waves executed
-// concurrently (bounded by maxToolConcurrency) separated by sequential mutating
-// or state-changing barrier calls. Tools may declare static read-only status via
-// ToolSpec.ReadOnly or per-call read-only status via ReadOnlyClassifier.
+// dispatchTools partitions calls into contiguous parallel-safe waves executed
+// concurrently (bounded by maxToolConcurrency) separated by exclusive serial
+// barrier calls. Scheduling is derived from ToolAnnotations.Concurrency (defaulting
+// to Exclusive for Interactive tools, Parallel for static/dynamic ReadOnly tools,
+// and Exclusive for mutating tools).
+//
+// Each parallel wave runs in two phases:
+//  1. Sequential admission: prepareToolCall, permission evaluation, and any
+//     interactive/async approval run in call order so approval UIs never race
+//     and Suspend checkpoints capture exact boundaries.
+//  2. Concurrent execution: admitted calls execute in parallel bounded by
+//     maxToolConcurrency.
+//
 // If a tool or approver triggers Suspend, dispatchTools returns a non-nil
 // *toolSuspendSignal capturing already-completed results and remaining unstarted
 // calls so Agent.Resume can continue cleanly.
@@ -30,9 +39,9 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		limit = DefaultMaxToolConcurrency
 	}
 
-	readOnly := make([]bool, len(calls))
+	parallel := make([]bool, len(calls))
 	for i, c := range calls {
-		readOnly[i] = isReadOnlyTool(ctx, toolMap[c.Name], c)
+		parallel[i] = isParallelTool(ctx, toolMap[c.Name], c)
 	}
 
 	var firstFatalErr error
@@ -48,47 +57,179 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 			break
 		}
 
-		// Find contiguous read-only wave [i, end).
+		// Find contiguous parallel-safe wave [i, end).
 		end := i
-		for end < len(calls) && readOnly[end] {
+		for end < len(calls) && parallel[end] {
 			end++
 		}
 
 		if end-i > 1 {
-			sem := make(chan struct{}, limit)
-			var wg sync.WaitGroup
-			for idx := i; idx < end; idx++ {
-				wg.Add(1)
-				go func(pos int, c ToolCall) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-						if sq.hasInterrupt() {
-							results[pos] = ToolResult{
-								ToolCallID: c.ID,
-								Name:       c.Name,
-								Content:    "skipped: superseded by user steering message",
-							}
-							return
+			type admittedItem struct {
+				pos          int
+				tool         Tool
+				spec         ToolSpec
+				call         ToolCall
+				started      time.Time
+				startEmitted bool
+			}
+			var admitted []admittedItem
+			resolvedInAdmission := make([]bool, end-i)
+
+			// Phase 1: Sequential admission (policy evaluation & approval in order).
+			for pos := i; pos < end; pos++ {
+				if sq.hasInterrupt() {
+					for j := pos; j < len(calls); j++ {
+						results[j] = ToolResult{
+							ToolCallID: calls[j].ID,
+							Name:       calls[j].Name,
+							Content:    "skipped: superseded by user steering message",
 						}
-						results[pos], errs[pos] = a.executeTool(ctx, sessionID, step, toolMap, c, usageAcc)
-					case <-ctx.Done():
-						results[pos] = ToolResult{
-							ToolCallID: c.ID,
-							Name:       c.Name,
-							Content:    ctx.Err().Error(),
+					}
+					// Skip remaining waves after this one as well.
+					end = len(calls)
+					break
+				}
+				if err := ctx.Err(); err != nil {
+					results[pos] = ToolResult{
+						ToolCallID: calls[pos].ID,
+						Name:       calls[pos].Name,
+						Content:    err.Error(),
+						IsError:    true,
+					}
+					errs[pos] = err
+					resolvedInAdmission[pos-i] = true
+					if firstFatalErr == nil {
+						firstFatalErr = err
+					}
+					for j := pos + 1; j < len(calls); j++ {
+						results[j] = ToolResult{
+							ToolCallID: calls[j].ID,
+							Name:       calls[j].Name,
+							Content:    "skipped: earlier tool call aborted",
 							IsError:    true,
 						}
-						errs[pos] = ctx.Err()
 					}
-				}(idx, calls[idx])
+					break
+				}
+
+				adm, immRes, immErr := a.admitTool(ctx, sessionID, step, toolMap, calls[pos], true)
+				if immErr != nil {
+					var isusp *internalSuspend
+					if errors.As(immErr, &isusp) {
+						completed := make([]ToolResult, 0, i+(pos-i))
+						completed = append(completed, results[:i]...)
+						for prev := i; prev < pos; prev++ {
+							if resolvedInAdmission[prev-i] {
+								completed = append(completed, results[prev])
+							}
+						}
+						var remaining []ToolCall
+						for _, item := range admitted {
+							remaining = append(remaining, calls[item.pos])
+						}
+						remaining = append(remaining, calls[pos+1:]...)
+						return nil, &toolSuspendSignal{
+							Kind:          isusp.Kind,
+							Call:          calls[pos],
+							Err:           isusp.Err,
+							Completed:     completed,
+							Remaining:     remaining,
+							OriginalOrder: order,
+						}, nil
+					}
+					results[pos] = immRes
+					errs[pos] = immErr
+					resolvedInAdmission[pos-i] = true
+					firstFatalErr = immErr
+					for j := pos + 1; j < len(calls); j++ {
+						results[j] = ToolResult{
+							ToolCallID: calls[j].ID,
+							Name:       calls[j].Name,
+							Content:    "skipped: earlier tool call aborted",
+							IsError:    true,
+						}
+					}
+					break
+				}
+				if adm == nil {
+					results[pos] = immRes
+					resolvedInAdmission[pos-i] = true
+					continue
+				}
+				admitted = append(admitted, admittedItem{
+					pos:          pos,
+					tool:         adm.tool,
+					spec:         adm.spec,
+					call:         adm.call,
+					started:      adm.started,
+					startEmitted: adm.startEmitted,
+				})
 			}
-			wg.Wait()
+
+			if firstFatalErr != nil {
+				// Any previously admitted calls in this wave were not started.
+				for _, item := range admitted {
+					results[item.pos] = ToolResult{
+						ToolCallID: item.call.ID,
+						Name:       item.call.Name,
+						Content:    "skipped: earlier tool call aborted",
+						IsError:    true,
+					}
+				}
+				break
+			}
+
+			// Phase 2: Concurrent execution of admitted calls bounded by maxToolConcurrency.
+			if len(admitted) > 0 {
+				sem := make(chan struct{}, limit)
+				var wg sync.WaitGroup
+				for _, item := range admitted {
+					wg.Add(1)
+					go func(it admittedItem) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+							defer func() { <-sem }()
+							if sq.hasInterrupt() {
+								res := ToolResult{
+									ToolCallID: it.call.ID,
+									Name:       it.call.Name,
+									Content:    "skipped: superseded by user steering message",
+								}
+								if it.startEmitted {
+									results[it.pos] = a.finishTool(ctx, sessionID, step, time.Now(), res)
+								} else {
+									results[it.pos] = res
+								}
+								return
+							}
+							it.started = time.Now()
+							if !it.startEmitted {
+								a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &it.call})
+							}
+							results[it.pos], errs[it.pos] = a.executeToolBody(ctx, sessionID, step, it.started, it.tool, it.spec, it.call, usageAcc)
+						case <-ctx.Done():
+							res := ToolResult{
+								ToolCallID: it.call.ID,
+								Name:       it.call.Name,
+								Content:    ctx.Err().Error(),
+								IsError:    true,
+							}
+							if it.startEmitted {
+								results[it.pos] = a.finishTool(ctx, sessionID, step, time.Now(), res)
+							} else {
+								results[it.pos] = res
+							}
+							errs[it.pos] = ctx.Err()
+						}
+					}(item)
+				}
+				wg.Wait()
+			}
 
 			firstSuspIdx := -1
 			var firstSusp *internalSuspend
-			for pos := i; pos < end; pos++ {
+			for pos := i; pos < end && pos < len(calls); pos++ {
 				if errs[pos] == nil {
 					continue
 				}
@@ -141,7 +282,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 			continue
 		}
 
-		// Sequential execution for a single read-only call or a mutating barrier call.
+		// Sequential execution for a single parallel-safe call or an exclusive barrier call.
 		call := calls[i]
 		if err := ctx.Err(); err != nil {
 			results[i] = ToolResult{
@@ -212,6 +353,28 @@ func isReadOnlyTool(ctx context.Context, t Tool, call ToolCall) bool {
 	return false
 }
 
+func isParallelTool(ctx context.Context, t Tool, call ToolCall) bool {
+	if t == nil {
+		return false
+	}
+	spec := t.Spec()
+	if spec.Annotations.Interactive {
+		// Interactive tools block for human input and must never race concurrently.
+		return false
+	}
+	switch spec.Annotations.Concurrency {
+	case ToolConcurrencyDefault:
+		return isReadOnlyTool(ctx, t, call)
+	case ToolConcurrencyParallel:
+		return true
+	case ToolConcurrencyExclusive:
+		return false
+	default:
+		// Fail closed on unknown concurrency values.
+		return false
+	}
+}
+
 func prepareToolCall(ctx context.Context, t Tool, call ToolCall) (ToolSpec, ToolCall) {
 	spec := t.Spec()
 	call.Destructive = call.Destructive || spec.Annotations.Destructive
@@ -228,23 +391,46 @@ func prepareToolCall(ctx context.Context, t Tool, call ToolCall) (ToolSpec, Tool
 	return spec, call
 }
 
-func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+type admittedTool struct {
+	tool         Tool
+	spec         ToolSpec
+	call         ToolCall
+	started      time.Time
+	startEmitted bool
+}
+
+// admitTool runs tool lookup, sub-agent structural checks, permission evaluation,
+// and (when required) approval. When deferStartForAllow is true (used in Phase 1
+// of parallel waves), EventToolStart is deferred for immediately-allowed calls
+// until Phase 2 launches so an earlier Suspend leaves unstarted calls clean.
+func (a *Agent) admitTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, deferStartForAllow bool) (*admittedTool, ToolResult, error) {
 	started := time.Now()
 	t, ok := toolMap[call.Name]
 	if !ok {
 		a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
+		return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
 
 	spec, call := prepareToolCall(ctx, t, call)
-	a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+	startEmitted := false
+	emitStart := func() {
+		if !startEmitted {
+			startEmitted = true
+			a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
+		}
+	}
+	if !deferStartForAllow {
+		emitStart()
+	}
 
 	if InSubAgent(ctx) {
 		if spec.Annotations.SubAgent {
-			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "nested sub-agents are not allowed", IsError: true}), nil
+			emitStart()
+			return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "nested sub-agents are not allowed", IsError: true}), nil
 		}
 		if spec.Annotations.Interactive {
-			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "interactive tools are disabled inside sub-agents", IsError: true}), nil
+			emitStart()
+			return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "interactive tools are disabled inside sub-agents", IsError: true}), nil
 		}
 	}
 
@@ -254,17 +440,25 @@ func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 	}
 	decision, err := gk.Evaluate(ctx, call, spec)
 	if err != nil {
-		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
+		emitStart()
+		return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "permission error: " + err.Error(), IsError: true}), nil
 	}
 	switch decision.Action {
 	case PermissionAllow:
-		return a.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+		return &admittedTool{
+			tool:         t,
+			spec:         spec,
+			call:         call,
+			started:      started,
+			startEmitted: startEmitted,
+		}, ToolResult{}, nil
 	case PermissionDeny:
+		emitStart()
 		msg := decision.Reason
 		if msg == "" {
 			msg = "tool call denied by policy"
 		}
-		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
+		return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
 	case PermissionAsk, PermissionPass:
 		reason := decision.Reason
 		if reason == "" {
@@ -274,27 +468,43 @@ func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 				reason = "requires interactive approval"
 			}
 		}
+		emitStart()
 		if InSubAgent(ctx) {
-			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + reason, IsError: true}), nil
+			return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "sub-agent runs autonomously without approval: " + reason, IsError: true}), nil
 		}
 		ok, aerr := ap.Approve(ctx, call, reason)
 		if aerr != nil {
 			if se, isSusp := AsSuspendError(aerr); isSusp {
-				return ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
+				return nil, ToolResult{}, &internalSuspend{Kind: SuspendKindApproval, Err: se}
 			}
 			if rej, isRej := AsUserRejectionError(aerr); isRej {
-				return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: rej.Error(), IsError: true}), nil
+				return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: rej.Error(), IsError: true}), nil
 			}
-			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
+			return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: aerr.Error(), IsError: true}), aerr
 		}
 		if !ok {
-			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
+			return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "tool call rejected by user", IsError: true}), nil
 		}
-		return a.executeToolBody(ctx, sessionID, step, started, t, call, usageAcc)
+		return &admittedTool{
+			tool:         t,
+			spec:         spec,
+			call:         call,
+			started:      started,
+			startEmitted: startEmitted,
+		}, ToolResult{}, nil
 	default:
+		emitStart()
 		msg := fmt.Sprintf("invalid permission action %q", decision.Action)
-		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
+		return nil, a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: msg, IsError: true}), nil
 	}
+}
+
+func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+	adm, immRes, immErr := a.admitTool(ctx, sessionID, step, toolMap, call, false)
+	if immErr != nil || adm == nil {
+		return immRes, immErr
+	}
+	return a.executeToolBody(ctx, sessionID, step, adm.started, adm.tool, adm.spec, adm.call, usageAcc)
 }
 
 func (a *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
@@ -304,12 +514,12 @@ func (a *Agent) executeToolApproved(ctx context.Context, sessionID string, step 
 		a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 		return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: fmt.Sprintf("unknown tool: %s", call.Name), IsError: true}), nil
 	}
-	_, call = prepareToolCall(ctx, t, call)
+	spec, call := prepareToolCall(ctx, t, call)
 	a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
-	return a.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, call, usageAcc)
+	return a.executeToolBody(withApprovedCall(ctx), sessionID, step, started, t, spec, call, usageAcc)
 }
 
-func (a *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+func (a *Agent) executeToolBody(ctx context.Context, sessionID string, step int, started time.Time, t Tool, spec ToolSpec, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
 	execFn := ToolExecFunc(t.Execute)
 	for i := len(a.toolInterceptors) - 1; i >= 0; i-- {
 		execFn = a.toolInterceptors[i](execFn)
@@ -324,9 +534,16 @@ func (a *Agent) executeToolBody(ctx context.Context, sessionID string, step int,
 			a.emit(ctx, ev)
 		},
 		usage: usageAcc,
+		parentWorkspace: ParentWorkspace{
+			Cwd:               a.cwd,
+			ExtraWritableDirs: a.extraWritableDirs,
+			ReadOnlyDirs:      a.readOnlyDirs,
+		},
 	})
 	var cancel context.CancelFunc
-	if a.toolTimeout > 0 {
+	// Sub-agents manage their own multi-step lifetime (MaxSteps/MaxDuration/inner toolTimeout)
+	// and interactive tools wait on human input; neither should be aborted by the single-call toolTimeout.
+	if a.toolTimeout > 0 && !spec.Annotations.SubAgent && !spec.Annotations.Interactive {
 		toolCtx, cancel = context.WithTimeout(toolCtx, a.toolTimeout)
 		defer cancel()
 	}

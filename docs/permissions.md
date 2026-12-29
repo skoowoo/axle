@@ -40,7 +40,7 @@ Levels are ordered monotonically from strictest to loosest. All four keep hard r
 | :--- | :--- | :--- | :--- |
 | `permission.ModeReadOnly` | Read-only tools and read-only commands | None (all mutations are `Deny`, never prompts) | All writes, mutations, non-read-only tools; OS sandbox `AllowWrite: false`, `Network: none` |
 | `permission.ModeSupervised` | Read-only tools and read-only commands | All writes (`edit`/`write`), mutating/unknown/network commands, non-read-only custom/MCP tools | Hard red lines, out-of-workspace writes, sensitive paths/env |
-| `permission.ModeStandard` *(default, 8/10)* | Workspace `read`/`edit`/`write`, builds/tests/scripts (`go`, `python`, `node`, `curl`, `git`), single-file `rm`, non-destructive custom/MCP tools | Destructive commands (`rm -rf`, `git reset --hard`, `git restore .`, `git clean -f`, `docker * prune`, `docker rm/rmi/volume rm`), publishing & container execution (`git push`, `npm/docker/cargo publish`, `docker run/exec`), destructive custom/MCP tools (`Annotations.Destructive`) | Hard red lines, out-of-workspace writes, sensitive paths/env (`RestrictReads: false` so standard toolchains work frictionlessly) |
+| `permission.ModeStandard` *(default, 8/10)* | Workspace `read`/`edit`/`write`, builds/tests/scripts (`go`, `python`, `node`, `curl`, `git`), single-file `rm`, non-destructive custom/MCP tools | Destructive commands (`rm -rf`, `git reset --hard`, `git restore .`, `git clean -f`, `docker * prune`, `docker rm/rmi/volume rm`), publishing & container execution (`git push`, `npm/docker/cargo publish`, `docker run/exec`), destructive custom/MCP tools (`Annotations.Destructive`) | Hard red lines, out-of-workspace writes, sensitive paths/env (`Path.DefaultRead: "allow"` so standard toolchains work frictionlessly) |
 | `permission.ModePermissive` | Workspace `read`/`edit`/`write`, non-red-line commands (including `rm -rf <subdir>`, `git push`), custom/MCP tools | None (never prompts) | Minimum hard red lines + OS sandbox workspace write containment & sensitive path denies |
 
 Switch levels live at runtime (e.g., from an IDE or ACP client):
@@ -106,19 +106,19 @@ Safety: axle.SafetyConfig{
 
 ### Fine-Grained Path, Shell & OS Sandbox Controls (`Safety.FileConfig`)
 
-Start from any built-in preset via `permission.Preset(mode)`, customize any field (for example enabling strict OS kernel read isolation `RestrictReads: true`, disabling network `Network: "none"`, or turning off sandboxing in a container `Backend: "off"`), and pass it via `Safety.FileConfig` (or attach programmatic `Safety.Rules` / `Safety.PathRules`):
+Start from any built-in preset via `permission.Preset(mode)`, customize any field (for example enabling allowlist-only OS kernel reads `Path.DefaultRead = "deny"`, disabling network `Network: "none"`, or turning off sandboxing in a container `Backend: "off"`), and pass it via `Safety.PolicyConfig` (or attach programmatic `Safety.CommandRules` / `Safety.PathRules`):
 
 ```go
 fc, _ := permission.Preset(permission.ModeStandard)
 fc.Sandbox.Network = "none"                            // "none" | "localhost" | "all"
-fc.Path.RestrictReads = true                           // opt into OS kernel strict read isolation
+fc.Path.DefaultRead = "deny"                           // "allow" (default) | "ask" | "deny" outside workspace
 fc.Path.DenyRead = append(fc.Path.DenyRead, "secrets/")
 fc.Command.Allow = append(fc.Command.Allow, "git push")
 
 h, err := axle.Open(ctx, axle.Config{
 	Model:     axle.ModelConfig{Router: routerCfg},
 	Workspace: axle.WorkspaceConfig{Cwd: "/path/to/repo"},
-	Safety:    axle.SafetyConfig{FileConfig: &fc},
+	Safety:    axle.SafetyConfig{PolicyConfig: &fc},
 })
 ```
 
@@ -128,10 +128,10 @@ Inspect or hot-update the live unified engine at runtime via `h.PermissionEngine
 
 ## 5. Sub-Agent Security Model
 
-Sub-agents (`axle.NewSubAgentTool`) are structurally locked down for autonomous, low-harm work:
+Sub-agents (`axle.NewSubAgentTool`) are structurally locked down for autonomous, parallel auxiliary work:
 - **Zero approval**: All `Ask` decisions become `Deny` (`permission.DenyOnAsk`), `ask_user` is stripped, and `Suspend` is forbidden.
 - **No nesting**: Sub-agents can never spawn nested sub-agents.
-- **Isolated temp workspace**: Uses `permission.SubAgentPreset()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes limited to the ephemeral temp dir (`DenyTempWrite: true`), OS kernel reads restricted to the temp dir + explicit `ReadOnlyPaths` (`RestrictReads: true`), network disabled (`Network: "none"`), and auto-deleted on exit.
+- **Isolated temp workspace + broad non-sensitive reads**: Uses `permission.SubAgentPreset()` — built on `ModeStandard` with `Ask` upgraded to `Deny`, writes strictly confined to the per-invocation ephemeral temp dir (`DenyTempWrite: true`, auto-deleted on exit), network disabled by default (`Network: "none"`), and parent workspace directories automatically inherited read-only. By default (`Path.DefaultRead: "allow"`), both `read` and `bash` allow non-sensitive host reads while hard-denying sensitive credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/axle`, etc.); customize via `SubAgentConfig.PolicyConfig` (e.g., setting `fc.Path.DefaultRead = "deny"` or adding `DenyRead`) or `SubAgentConfig.PathRules`.
 
 ---
 

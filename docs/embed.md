@@ -187,26 +187,30 @@ Customize with `WithTypedValidator`, `WithTypedRetries`, and `WithTypedName`. Wh
 
 ### 5.2 Isolated Sub-Agents (`axle.NewSubAgentTool`)
 
-Sub-agents are built for **autonomous, zero-approval, low-harm, isolated** delegated tasks:
-- **Zero approval & non-interactive**: No prompts, no `ask_user`, no `Suspend`; any `Ask` fails closed.
-- **No nesting**: Structurally prevented from invoking other sub-agents.
-- **Ephemeral workspace**: Fresh temp directory per call, deleted on exit; mount inputs via `ReadOnlyPaths`, `CopyPaths`, or in-memory `Files` (or dynamically via `AddReadOnlyPaths` / `AddCopyPaths` / `AddFile`).
-- **Domain tools**: Pass custom read-only Go tools via `SubAgentConfig.Tools` (nested sub-agents, interactive tools, and `Annotations.Destructive` tools are stripped/denied automatically).
+Sub-agents are exposed as regular `runtime.Tool` instances for **parallel, autonomous, auxiliary** subtasks whose noisy exploration should stay out of the parent agent's context window:
+- **Tool-shaped & parallel-safe**: Declares `Annotations.SubAgent = true` and `Annotations.Concurrency = runtime.ToolConcurrencyParallel`, so multiple sub-agent calls in a single parent turn run concurrently (each with its own temp directory and ephemeral session).
+- **Zero approval & no nesting**: No prompts, no `ask_user`, no `Suspend`; any `Ask` fails closed (`Deny`), and nested sub-agents are structurally forbidden.
+- **Ephemeral writable workspace + broad read access**: Each invocation gets a fresh temporary writable directory deleted on exit (`DenyTempWrite: true` keeps writes strictly inside that directory). The enclosing parent agent's workspace (`Cwd`, `ExtraWritableDirs`, `ReadOnlyDirs`) is automatically inherited read-only, and non-sensitive host reads are allowed by default (`Path.DefaultRead: "allow"` with sensitive credential paths hard-denied; customize via `PolicyConfig` or `PathRules` using the same permission model as the main agent). Seed extra scratch inputs with `CopyPaths` or in-memory `Files`, or attach extra `ReadOnlyPaths`.
+- **Distilled result only & prompt-cache friendly**: Intermediate steps stay inside the sub-agent's ephemeral session; only the final concise answer returns to the parent (with a tool-less synthesis turn if `MaxSteps` is reached mid-tool-loop, plus built-in compaction). Random temp paths are injected via an ephemeral `RunReminder` rather than `StaticPrefix` so parallel/repeated calls share prompt caches.
 - **Automatic rollup**: Token usage rolls into parent `TotalUsage` and `MaxTotalTokens`; child events forward as `EventSubAgent`.
 
 ```go
-researcher, err := axle.NewSubAgentTool(axle.SubAgentConfig{
-	Name:          "researcher",
-	Description:   "Research docs and code in an isolated workspace and return concise findings",
-	Provider:      prov,
-	Model:         "deepseek/deepseek-flash",
-	ReadOnlyPaths: []string{"./docs", "./README.md"},
+router := axle.BuildRouter(routerCfg)
+
+subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
+	Name:          "subagent",
+	Description:   "Delegate focused auxiliary research or analysis to an isolated sub-agent and return only a concise final result.",
+	Provider:      router,
+	Model:         "deepseek/deepseek-flash", // optional: pin a faster/cheaper model
+	ReadOnlyPaths: []string{"./docs"},        // optional extra read-only paths (parent workspace is inherited automatically)
 	CopyPaths:     []string{"./testdata/sample.json"},
 	Files:         map[string][]byte{"checklist.md": []byte("- Check edge cases\n")},
 	MaxSteps:      12,
 })
-// Add researcher to Tools.Static
+// Pass router via Model.Provider and subTool via Tools.Static in axle.Open
 ```
+
+See the complete runnable example in [`examples/subagent/main.go`](../examples/subagent/main.go).
 
 ### 5.3 Mid-Run Intervention (`Steer` & `FollowUp`)
 

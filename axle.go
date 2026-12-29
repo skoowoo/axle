@@ -354,6 +354,7 @@ type workspaceAssemblyParams struct {
 	disableWorkspace  bool
 	extraWritableDirs []string
 	readOnlyDirs      []string
+	unrestrictedRead  bool
 	skills            []runtime.SkillSource
 	fs                workspace.FS
 	wrapFS            func(workspace.FS) workspace.FS
@@ -461,6 +462,9 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 		}
 		if agExecRef != nil && agExecRef.ArtifactDir() != "" {
 			localFS.WithReadOnlyDirs(agExecRef.ArtifactDir())
+		}
+		if p.unrestrictedRead {
+			localFS.WithUnrestrictedRead()
 		}
 		if pg := ctrl.PathGuard(); pg != nil {
 			localFS.WithPathGuard(pg)
@@ -581,6 +585,7 @@ func buildRuntimeOptions(
 		runtime.WithReasoning(reasoning),
 		runtime.WithCwd(cwd),
 		runtime.WithExtraWritableDirs(cfg.Workspace.ExtraWritableDirs...),
+		runtime.WithReadOnlyDirs(cfg.Workspace.ReadOnlyDirs...),
 		runtime.WithPromptComposer(composer),
 		runtime.WithTools(tools...),
 		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),

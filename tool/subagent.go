@@ -35,12 +35,15 @@ func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool
 		Name:        name,
 		Description: description,
 		ReadOnly:    readOnly,
-		Annotations: runtime.ToolAnnotations{SubAgent: true},
+		Annotations: runtime.ToolAnnotations{
+			SubAgent:    true,
+			Concurrency: runtime.ToolConcurrencyParallel,
+		},
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"task": {"type": "string", "description": "Clear, self-contained task description for the sub-agent"},
-				"context": {"type": "string", "description": "Optional background context or constraints"}
+				"context": {"type": "string", "description": "Optional background context, target paths, or constraints"}
 			},
 			"required": ["task"]
 		}`),
@@ -87,6 +90,8 @@ func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	content := strings.TrimSpace(res.Message.Text())
 	if content == "" {
 		content = fmt.Sprintf("(sub-agent finished with stop_reason=%s)", res.StopReason)
+	} else if res.StopReason != "" && res.StopReason != runtime.StopEndTurn {
+		content = fmt.Sprintf("[partial result: stop_reason=%s]\n\n%s", res.StopReason, content)
 	}
 	return runtime.ToolResult{
 		ToolCallID: call.ID,

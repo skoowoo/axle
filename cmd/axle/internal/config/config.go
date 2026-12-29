@@ -15,11 +15,24 @@ import (
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
 
 type ProviderKeyConfig struct {
 	APIKey string `toml:"api_key"`
+}
+
+type SubAgentConfig struct {
+	Enabled   *bool  `toml:"enabled"`
+	Model     string `toml:"model"`
+	Reasoning string `toml:"reasoning"`
+	MaxSteps  int    `toml:"max_steps"`
+}
+
+// IsEnabled reports whether the built-in subagent tool is enabled (defaults to true).
+func (c SubAgentConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 type Config struct {
@@ -38,6 +51,7 @@ type Config struct {
 		Model   string `toml:"model"`
 	} `toml:"compat"`
 
+	SubAgent   SubAgentConfig                    `toml:"subagent"`
 	MCPServers map[string]mcpclient.ServerConfig `toml:"mcp_servers"`
 }
 
@@ -388,6 +402,11 @@ func LoadWithBaseStrict(base Config, overrides map[string]string) (Config, error
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = "deepseek/deepseek-flash"
 	}
+	if r := strings.TrimSpace(cfg.SubAgent.Reasoning); r != "" && parseErr == nil {
+		if _, ok := runtime.ParseReasoningEffort(r); !ok {
+			parseErr = fmt.Errorf("invalid subagent.reasoning %q (want none|low|medium|high|max)", r)
+		}
+	}
 	return cfg, parseErr
 }
 
@@ -408,6 +427,19 @@ func mergeConfig(dst *Config, src Config) {
 		dst.DataDir = src.DataDir
 	}
 	dst.applyRouterConfig(dst.RouterConfig(nil).Merge(src.RouterConfig(nil)))
+	if src.SubAgent.Enabled != nil {
+		b := *src.SubAgent.Enabled
+		dst.SubAgent.Enabled = &b
+	}
+	if src.SubAgent.Model != "" {
+		dst.SubAgent.Model = src.SubAgent.Model
+	}
+	if src.SubAgent.Reasoning != "" {
+		dst.SubAgent.Reasoning = src.SubAgent.Reasoning
+	}
+	if src.SubAgent.MaxSteps > 0 {
+		dst.SubAgent.MaxSteps = src.SubAgent.MaxSteps
+	}
 	if len(src.MCPServers) > 0 {
 		if dst.MCPServers == nil {
 			dst.MCPServers = map[string]mcpclient.ServerConfig{}

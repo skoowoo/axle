@@ -29,10 +29,11 @@ type FS interface {
 // allow_read / allow_write / deny_read / deny_write / sensitive-path rules
 // uniformly across read, edit, and write.
 type LocalFS struct {
-	cwd          string
-	allowDirs    []string
-	readOnlyDirs []string
-	pathGuard    *agsh.PathGuard
+	cwd              string
+	allowDirs        []string
+	readOnlyDirs     []string
+	unrestrictedRead bool
+	pathGuard        *agsh.PathGuard
 }
 
 func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
@@ -64,6 +65,16 @@ func (l *LocalFS) WithReadOnlyDirs(dirs ...string) *LocalFS {
 		}
 		l.readOnlyDirs = append(l.readOnlyDirs, realRoot(d))
 	}
+	return l
+}
+
+// WithUnrestrictedRead delegates read boundary enforcement to the bound
+// PathGuard when PathGuard.DefaultRead() == agsh.ReadAllow (still enforcing
+// DenySensitivePaths and explicit DenyRead rules while keeping all writes
+// strictly confined to allowDirs). If no PathGuard is bound or
+// PathGuard.DefaultRead() == agsh.ReadDeny, reads fail closed to workspace roots.
+func (l *LocalFS) WithUnrestrictedRead() *LocalFS {
+	l.unrestrictedRead = true
 	return l
 }
 
@@ -122,7 +133,7 @@ func (l *LocalFS) resolveForOp(p string, op agsh.FileOp) (string, error) {
 		if !chk.Allowed {
 			return "", errors.New(chk.Reason)
 		}
-		if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) {
+		if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) || (l.unrestrictedRead && l.pathGuard.DefaultRead() == agsh.ReadAllow) {
 			return real, nil
 		}
 	}

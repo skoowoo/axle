@@ -272,6 +272,9 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 			ConsecutiveToolErrors: l.consecutiveToolErrors,
 			Meta:                  l.meta,
 		}); stop {
+			if l.shouldSynthesizeSubAgentFinal(ctx, reason) {
+				l.synthesizeSubAgentFinal(ctx)
+			}
 			return l.finish(ctx, reason, nil)
 		}
 
@@ -714,6 +717,80 @@ func (l *loop) finish(ctx context.Context, stopReason StopReason, err error) (*R
 		res.Message = l.lastAssistant
 	}
 	return res, err
+}
+
+// shouldSynthesizeSubAgentFinal reports whether a sub-agent that hit StopMaxSteps
+// stopped mid-tool-loop without producing a final text answer and still has
+// context/token headroom for a single tool-less synthesis turn.
+func (l *loop) shouldSynthesizeSubAgentFinal(ctx context.Context, reason StopReason) bool {
+	if l.subScope == nil || reason != StopMaxSteps {
+		return false
+	}
+	if ctx.Err() != nil || l.subScope.isBudgetExceeded() {
+		return false
+	}
+	if len(l.lastAssistant.ToolCalls()) == 0 && strings.TrimSpace(l.lastAssistant.Text()) != "" {
+		return false
+	}
+	return len(l.records) > 0
+}
+
+// synthesizeSubAgentFinal performs one tool-less wrap-up call so a sub-agent
+// that hit MaxSteps still returns a distilled answer to its parent instead of
+// an empty message.
+func (l *loop) synthesizeSubAgentFinal(ctx context.Context) {
+	l.steps++
+	l.agent.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.steps, Status: "thinking"})
+
+	sysPrompt, err := l.composeSystemPrompt(ctx, nil)
+	if err != nil {
+		return
+	}
+	const wrapReminder = "<system-reminder>\nStep limit reached. Tools are now disabled. Synthesize and return the most complete, concise final answer you can based solely on the information already gathered.\n</system-reminder>"
+	reminder := wrapReminder
+	if trimmed := strings.TrimSpace(l.runReminder); trimmed != "" {
+		reminder = "<system-reminder>\n" + trimmed + "\n\nStep limit reached. Tools are now disabled. Synthesize and return the most complete, concise final answer you can based solely on the information already gathered.\n</system-reminder>"
+	}
+	msgs, err := l.agent.historyView.Project(ctx, l.records)
+	if err != nil {
+		return
+	}
+	msgs = appendEphemeralReminder(msgs, reminder)
+
+	req := ModelRequest{
+		SessionID:      l.sessionID,
+		Model:          l.model,
+		System:         sysPrompt,
+		Messages:       msgs,
+		Tools:          nil,
+		Reasoning:      l.reasoning,
+		MaxTokens:      l.agent.maxTokens,
+		ResponseFormat: l.responseFormat,
+		Meta:           l.meta,
+	}
+	stepStarted := time.Now()
+	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, nil)
+	if err != nil {
+		return
+	}
+	l.lastUsage = outcome.Usage
+	l.recordUsage(outcome.Usage)
+	l.lastAssistant = outcome.Message
+	_ = l.appendRecord(ctx, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordMessage,
+		Message:   &outcome.Message,
+		CreatedAt: time.Now(),
+	})
+	l.agent.emit(ctx, Event{
+		Type:       EventStepEnd,
+		SessionID:  l.sessionID,
+		Step:       l.steps,
+		Message:    &outcome.Message,
+		Usage:      &outcome.Usage,
+		DurationMs: time.Since(stepStarted).Milliseconds(),
+		TTFTMs:     outcome.TTFTMs,
+	})
 }
 
 func stepBudgetReminder(step, maxSteps int) string {

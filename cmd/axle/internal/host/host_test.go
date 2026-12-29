@@ -2,10 +2,12 @@ package host
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
@@ -77,5 +79,86 @@ func TestHarnessPortAccessorsReturnTrueNil(t *testing.T) {
 	}
 	if empty.MCPInspector() != nil {
 		t.Fatal("expected nil MCPInspector interface")
+	}
+}
+
+type mockHostStream struct {
+	done bool
+}
+
+func (s *mockHostStream) Next() (runtime.ModelEvent, error) {
+	if s.done {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	s.done = true
+	return runtime.ModelEvent{Type: runtime.ModelEventDone, StopReason: "end_turn"}, nil
+}
+func (s *mockHostStream) Close() error { return nil }
+
+func captureHostTools(t *testing.T, cfg Config) []runtime.ToolSpec {
+	t.Helper()
+	var captured []runtime.ToolSpec
+	cfg.ModelInterceptors = append(cfg.ModelInterceptors, func(_ runtime.StreamFunc) runtime.StreamFunc {
+		return func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+			captured = append([]runtime.ToolSpec(nil), req.Tools...)
+			return &mockHostStream{}, nil
+		}
+	})
+	h, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("host.Open: %v", err)
+	}
+	defer h.Close()
+	if _, err := h.RunText(context.Background(), "", "ping"); err != nil {
+		t.Fatalf("RunText: %v", err)
+	}
+	return captured
+}
+
+func TestHostOpenRegistersSubAgentToolByDefault(t *testing.T) {
+	cwd := t.TempDir()
+
+	// Enabled by default when workspace is active.
+	tools := captureHostTools(t, Config{
+		Cwd:            cwd,
+		DisableSession: true,
+		Config:         axlecfg.Config{DefaultModel: "deepseek/deepseek-flash"},
+	})
+	hasSubAgent := false
+	for _, sp := range tools {
+		if sp.Name == "subagent" && sp.Annotations.SubAgent && sp.Annotations.Concurrency == runtime.ToolConcurrencyParallel {
+			hasSubAgent = true
+		}
+	}
+	if !hasSubAgent {
+		t.Fatalf("expected default host.Open to register parallel subagent tool, got %+v", tools)
+	}
+
+	// Disabled when [subagent] enabled = false.
+	disabled := false
+	toolsDisabled := captureHostTools(t, Config{
+		Cwd:            cwd,
+		DisableSession: true,
+		Config: axlecfg.Config{
+			DefaultModel: "deepseek/deepseek-flash",
+			SubAgent:     axlecfg.SubAgentConfig{Enabled: &disabled},
+		},
+	})
+	for _, sp := range toolsDisabled {
+		if sp.Name == "subagent" {
+			t.Fatalf("did not expect subagent tool when disabled in config")
+		}
+	}
+
+	// Disabled when DisableWorkspace is true.
+	toolsNoWS := captureHostTools(t, Config{
+		DisableWorkspace: true,
+		DisableSession:   true,
+		Config:           axlecfg.Config{DefaultModel: "deepseek/deepseek-flash"},
+	})
+	for _, sp := range toolsNoWS {
+		if sp.Name == "subagent" {
+			t.Fatalf("did not expect subagent tool when DisableWorkspace=true")
+		}
 	}
 }

@@ -28,22 +28,21 @@ const (
 	// DefaultSubAgentMaxSteps caps sub-agent reasoning loops more tightly than the main agent.
 	DefaultSubAgentMaxSteps = 16
 
-	// DefaultSubAgentInstructions guides autonomous sub-agents to work independently
-	// inside their isolated temporary workspace and return concise findings.
-	DefaultSubAgentInstructions = "You are an autonomous sub-agent executing a focused, non-interactive subtask.\n" +
-		"- Work independently without asking the user questions or requesting approval.\n" +
-		"- Your workspace is an isolated temporary directory that is discarded when you finish; any attached reference paths are read-only.\n" +
-		"- Return only a clear, concise final result for the parent agent."
+	// DefaultSubAgentInstructions aliases prompt.DefaultSubAgentInstructions as the
+	// canonical system identity and behavioral contract for isolated sub-agents.
+	DefaultSubAgentInstructions = prompt.DefaultSubAgentInstructions
 )
 
 // SubAgentConfig configures an autonomous, isolated sub-agent exposed as a runtime.Tool.
 //
-// Sub-agents are positioned for non-main-flow, harmless or low-harm delegated work:
+// Sub-agents are positioned as parallel-safe auxiliary tools that isolate noisy
+// exploration from the parent's context window and return only a distilled result:
 //   - Zero interactive approval: Ask verdicts fail closed (Deny); ask_user and suspend are disabled.
 //   - No nesting: sub-agents are structurally forbidden from invoking other sub-agents.
 //   - Isolated ephemeral workspace: each invocation gets a fresh temporary directory cleaned up
-//     automatically on return, with optional read-only host paths mounted and optional host
-//     files/directories or in-memory files seeded inside.
+//     automatically on return. Writes are strictly confined to the temp dir; reads default to
+//     broad non-sensitive host access plus auto-inherited parent workspace read-only paths
+//     (customize via PolicyConfig or PathRules using the same permission model as the main agent).
 //   - Automatic observability & accounting: child events forward to the parent's EventSink as
 //     runtime.EventSubAgent, and token usage rolls up into the parent's TotalUsage and MaxTotalTokens.
 type SubAgentConfig struct {
@@ -57,13 +56,13 @@ type SubAgentConfig struct {
 	Reasoning runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
-	Instructions string                // replaces DefaultSubAgentInstructions when non-empty
+	Instructions string                // optional role/domain specialization appended after DefaultSubAgentInstructions
 	Tools        []runtime.Tool        // extra tools (sub-agent and interactive tools are stripped structurally)
 	Skills       []runtime.SkillSource // lazy-loaded Agent Skills
 
 	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
 	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
-	//   - ReadOnlyPaths: host directories or files mounted read-only (zero copy, cannot be modified).
+	//   - ReadOnlyPaths: additional host directories or files mounted read-only (zero copy).
 	//   - CopyPaths: host directories or files copied into each invocation's temp workspace.
 	//   - Files: in-memory files (relative path -> content) seeded into each invocation's temp workspace.
 	DisableWorkspace bool
@@ -71,11 +70,13 @@ type SubAgentConfig struct {
 	CopyPaths        []string
 	Files            map[string][]byte
 
-	// Guardrails (tighter defaults than the main agent; zero interactive approval)
-	MaxSteps       int           // default: DefaultSubAgentMaxSteps (16)
-	MaxTotalTokens int           // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
-	MaxDuration    time.Duration // optional per-invocation wall-clock cap
-	Network        string        // "" (default: "none") | "localhost" | "all"
+	// Guardrails & Policy (tighter defaults than the main agent; zero interactive approval)
+	PolicyConfig   *permission.PolicyConfig // optional declarative policy override (Ask rules upgraded to Deny; defaults to permission.SubAgentPreset)
+	PathRules      []permission.PathRule    // optional explicit path rules (Ask rules upgraded to Deny)
+	MaxSteps       int                      // default: DefaultSubAgentMaxSteps (16)
+	MaxTotalTokens int                      // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
+	MaxDuration    time.Duration            // optional per-invocation wall-clock cap
+	Network        string                   // "" (default: "none") | "localhost" | "all"
 
 	AgentOptions []runtime.Option
 }
@@ -142,7 +143,11 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 	// Outbound network access with bash enables external side effects, so only
 	// mark the sub-agent tool as ReadOnly when network is disabled (default "none")
 	// or workspace/bash is disabled, and all extra tools are read-only.
-	readOnly := cfg.DisableWorkspace || netMode == "" || netMode == "none"
+	effectiveNet := netMode
+	if effectiveNet == "" && cfg.PolicyConfig != nil {
+		effectiveNet = strings.TrimSpace(cfg.PolicyConfig.Sandbox.Network)
+	}
+	readOnly := cfg.DisableWorkspace || effectiveNet == "" || effectiveNet == "none"
 	for _, t := range cfg.Tools {
 		if t == nil {
 			continue
@@ -155,6 +160,14 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 			readOnly = false
 		}
 		extraTools = append(extraTools, t)
+	}
+
+	if cfg.PolicyConfig != nil {
+		cp := *cfg.PolicyConfig
+		cfg.PolicyConfig = &cp
+	}
+	if len(cfg.PathRules) > 0 {
+		cfg.PathRules = append([]permission.PathRule(nil), cfg.PathRules...)
 	}
 
 	st := &SubAgentTool{
@@ -170,12 +183,15 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 			Name:        name,
 			Description: desc,
 			ReadOnly:    readOnly,
-			Annotations: runtime.ToolAnnotations{SubAgent: true},
+			Annotations: runtime.ToolAnnotations{
+				SubAgent:    true,
+				Concurrency: runtime.ToolConcurrencyParallel,
+			},
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"task": {"type": "string", "description": "Clear, self-contained task description for the sub-agent"},
-					"context": {"type": "string", "description": "Optional background context or constraints"}
+					"context": {"type": "string", "description": "Optional background context, target paths, or constraints"}
 				},
 				"required": ["task"]
 			}`),
@@ -280,6 +296,32 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	}
 	t.mu.RUnlock()
 
+	// Automatically inherit the enclosing parent agent's workspace directories as
+	// read-only reference paths so sub-agents know where the project lives and can
+	// read it even when Path.DefaultRead is "deny" (writes remain strictly confined to tmpDir).
+	var parentCwd string
+	if pw, ok := runtime.ParentWorkspaceFromContext(ctx); ok {
+		if c := strings.TrimSpace(pw.Cwd); c != "" {
+			if abs, err := normalizeHostPath(c); err == nil {
+				parentCwd = abs
+				if !slices.Contains(roPaths, abs) {
+					roPaths = append(roPaths, abs)
+				}
+			}
+		}
+		for _, extra := range append(append([]string(nil), pw.ExtraWritableDirs...), pw.ReadOnlyDirs...) {
+			extra = strings.TrimSpace(extra)
+			if extra == "" {
+				continue
+			}
+			if abs, err := normalizeHostPath(extra); err == nil {
+				if !slices.Contains(roPaths, abs) {
+					roPaths = append(roPaths, abs)
+				}
+			}
+		}
+	}
+
 	var tmpDir string
 	var closeShell func() error
 	defer func() {
@@ -296,6 +338,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	var seededNames []string
 	var policy runtime.PermissionPolicy
 
+	var defaultReadDeny bool
 	if !t.cfg.DisableWorkspace {
 		dir, err := os.MkdirTemp("", "axle-sub-*")
 		if err != nil {
@@ -315,16 +358,16 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "populate workspace files: " + err.Error(), IsError: true}, nil
 		}
 
-		subFC := permission.SubAgentPreset(roPaths...)
-		if t.network != "" {
-			subFC.Sandbox.Network = t.network
-		}
+		subFC := normalizeSubAgentPolicyConfig(t.cfg.PolicyConfig, roPaths, t.network)
+		defaultReadDeny = strings.EqualFold(strings.TrimSpace(subFC.Path.DefaultRead), string(runtime.PermissionDeny))
 		wsAsm, err := assembleWorkspace(ctx, workspaceAssemblyParams{
-			cwd:          tmpDir,
-			readOnlyDirs: roPaths,
-			skills:       t.skills,
+			cwd:              tmpDir,
+			readOnlyDirs:     roPaths,
+			unrestrictedRead: true, // governed solely by PathGuard.DefaultRead()
+			skills:           t.skills,
 			safety: SafetyConfig{
 				PolicyConfig: &subFC,
+				PathRules:    t.cfg.PathRules,
 				Approver:     runtime.DenyApprover(),
 			},
 		})
@@ -344,13 +387,12 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		tools = append(tools, t.extraTools...)
 	}
 
-	instructions := strings.TrimSpace(t.cfg.Instructions)
-	if instructions == "" {
-		instructions = DefaultSubAgentInstructions
+	instructions := DefaultSubAgentInstructions
+	if custom := strings.TrimSpace(t.cfg.Instructions); custom != "" {
+		instructions += "\n\n" + custom
 	}
-	if wsNote := formatSubAgentWorkspaceNote(tmpDir, copiedNames, seededNames, roPaths); wsNote != "" {
-		instructions += "\n\n" + wsNote
-	}
+
+	wsNote := formatSubAgentWorkspaceNote(tmpDir, parentCwd, copiedNames, seededNames, roPaths, defaultReadDeny)
 
 	maxSteps := t.cfg.MaxSteps
 	if maxSteps <= 0 {
@@ -369,15 +411,22 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		runtime.WithContextWindow(t.contextWindow),
 		runtime.WithReasoning(t.cfg.Reasoning),
 		runtime.WithCwd(tmpDir),
-		runtime.WithPromptComposer(prompt.NewComposer()),
+		runtime.WithPromptComposer(prompt.SubAgentComposer()),
 		runtime.WithInstructions(instructions),
 		runtime.WithProjectContext(nil),
+		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
+		runtime.WithCompactor(&session.SummaryCompactor{}),
 		runtime.WithTools(tools...),
 		runtime.WithPermissionPolicy(policy),
 		runtime.WithApprover(runtime.DenyApprover()),
 		runtime.WithMaxSteps(maxSteps),
 		runtime.WithSessionStore(session.NewMemoryStore()),
 	)
+	if wsNote != "" {
+		opts = append(opts, runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, _ runtime.RunState) (string, error) {
+			return wsNote, nil
+		})))
+	}
 	if t.cfg.MaxTotalTokens > 0 {
 		opts = append(opts, runtime.WithMaxTotalTokens(t.cfg.MaxTotalTokens))
 	}
@@ -418,8 +467,48 @@ func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 	}))
 }
 
-func formatSubAgentWorkspaceNote(tmpDir string, copiedNames, seededNames, roPaths []string) string {
-	if tmpDir == "" && len(roPaths) == 0 {
+func normalizeSubAgentPolicyConfig(custom *permission.PolicyConfig, roPaths []string, network string) permission.PolicyConfig {
+	var fc permission.PolicyConfig
+	if custom == nil {
+		fc = permission.SubAgentPreset(roPaths...)
+	} else {
+		fc = *custom
+		if strings.EqualFold(strings.TrimSpace(fc.Command.Default), string(runtime.PermissionAsk)) {
+			fc.Command.Default = string(runtime.PermissionDeny)
+		}
+		if strings.EqualFold(strings.TrimSpace(fc.Path.DefaultRead), string(runtime.PermissionAsk)) {
+			fc.Path.DefaultRead = string(runtime.PermissionDeny)
+		}
+		if strings.EqualFold(strings.TrimSpace(fc.Path.DefaultWrite), string(runtime.PermissionAsk)) {
+			fc.Path.DefaultWrite = string(runtime.PermissionDeny)
+		}
+		fc.Command.DenyCategories = append(append([]string(nil), fc.Command.DenyCategories...), fc.Command.AskCategories...)
+		fc.Command.AskCategories = nil
+		fc.Command.Deny = append(append([]string(nil), fc.Command.Deny...), fc.Command.Ask...)
+		fc.Command.Ask = nil
+		fc.Path.DenyRead = append(append([]string(nil), fc.Path.DenyRead...), fc.Path.AskRead...)
+		fc.Path.AskRead = nil
+		fc.Path.DenyWrite = append(append([]string(nil), fc.Path.DenyWrite...), fc.Path.AskWrite...)
+		fc.Path.AskWrite = nil
+		fc.Path.AllowRead = append([]string(nil), fc.Path.AllowRead...)
+		for _, p := range roPaths {
+			if !slices.Contains(fc.Path.AllowRead, p) {
+				fc.Path.AllowRead = append(fc.Path.AllowRead, p)
+			}
+		}
+		fc.Sandbox.DenyTempWrite = true
+		if strings.TrimSpace(fc.Sandbox.Network) == "" {
+			fc.Sandbox.Network = "none"
+		}
+	}
+	if network != "" {
+		fc.Sandbox.Network = network
+	}
+	return fc
+}
+
+func formatSubAgentWorkspaceNote(tmpDir, parentCwd string, copiedNames, seededNames, roPaths []string, defaultReadDeny bool) string {
+	if tmpDir == "" && parentCwd == "" && len(roPaths) == 0 {
 		return ""
 	}
 	var sb strings.Builder
@@ -427,6 +516,11 @@ func formatSubAgentWorkspaceNote(tmpDir string, copiedNames, seededNames, roPath
 	if tmpDir != "" {
 		sb.WriteString("Temporary scratch workspace (writable, discarded after this task): ")
 		sb.WriteString(tmpDir)
+		sb.WriteByte('\n')
+	}
+	if parentCwd != "" {
+		sb.WriteString("Parent workspace (read-only reference, do not modify): ")
+		sb.WriteString(parentCwd)
 		sb.WriteByte('\n')
 	}
 	if len(copiedNames) > 0 {
@@ -439,13 +533,22 @@ func formatSubAgentWorkspaceNote(tmpDir string, copiedNames, seededNames, roPath
 		sb.WriteString(strings.Join(seededNames, ", "))
 		sb.WriteByte('\n')
 	}
-	if len(roPaths) > 0 {
+	var extraRO []string
+	for _, p := range roPaths {
+		if p != parentCwd {
+			extraRO = append(extraRO, p)
+		}
+	}
+	if len(extraRO) > 0 {
 		sb.WriteString("Attached read-only reference paths (do not modify):\n")
-		for _, p := range roPaths {
+		for _, p := range extraRO {
 			sb.WriteString("- ")
 			sb.WriteString(p)
 			sb.WriteByte('\n')
 		}
+	}
+	if !defaultReadDeny && tmpDir != "" {
+		sb.WriteString("Read access: non-sensitive host paths are readable; writes are strictly confined to the temporary scratch workspace.\n")
 	}
 	sb.WriteString("</subagent-workspace>")
 	return sb.String()

@@ -549,3 +549,96 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 		t.Fatalf("expected autonomous denial for ask (%v) and suspend (%v)", sawAskDenied, sawSuspendDenied)
 	}
 }
+
+func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
+	ping := simpleTool{
+		spec: runtime.ToolSpec{Name: "ping", ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "ping", Content: "evidence-42"}, nil
+		},
+	}
+
+	subProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			// Step 1 (also max step 1): model emits a tool call instead of final text.
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 60, OutputTokens: 15}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			// Forced tool-less synthesis turn: must receive Tools=nil and return distilled findings.
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "Synthesized conclusion from evidence-42."},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 80, OutputTokens: 20}},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	subAgent, err := runtime.New(
+		runtime.WithProvider(subProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(ping),
+		runtime.WithMaxSteps(1),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTool, err := tool.NewSubAgentTool("worker", "work", subAgent, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subTool.Spec().Annotations.Concurrency != runtime.ToolConcurrencyParallel {
+		t.Fatalf("expected subagent tool to declare ToolConcurrencyParallel, got %q", subTool.Spec().Annotations.Concurrency)
+	}
+
+	parentProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "worker", Input: json.RawMessage(`{"task":"gather evidence"}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "parent ok"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	parent, err := runtime.New(
+		runtime.WithProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(subTool),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := parent.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("delegate")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subProv.reqs) != 2 {
+		t.Fatalf("expected 2 subagent model calls (1 tool step + 1 tool-less synthesis), got %d", len(subProv.reqs))
+	}
+	if len(subProv.reqs[1].Tools) != 0 {
+		t.Fatalf("expected synthesis call to disable tools, got %d tools", len(subProv.reqs[1].Tools))
+	}
+	// Verify parent received synthesized partial result instead of empty placeholder.
+	var gotSubResult string
+	for _, m := range parentProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil && b.ToolResult.ToolCallID == "c1" {
+				gotSubResult = b.ToolResult.Content
+			}
+		}
+	}
+	if !strings.Contains(gotSubResult, "[partial result: stop_reason=max_steps]") ||
+		!strings.Contains(gotSubResult, "Synthesized conclusion from evidence-42.") {
+		t.Fatalf("unexpected synthesized subagent result: %q", gotSubResult)
+	}
+	// Usage from both subagent calls (75 + 100 = 175) must roll up into parent.
+	if res.TotalUsage.Total() != 175 {
+		t.Fatalf("expected rolled-up usage 175 including synthesis step, got %d", res.TotalUsage.Total())
+	}
+}

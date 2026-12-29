@@ -3,7 +3,7 @@
   "read_only": false,
   "path": {
     "root": ".",
-    "restrict_reads": false,
+    "default_read": "allow",
     "allow_read": [],
     "allow_write": [],
     "deny_read": [],

@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -8,6 +9,52 @@ import (
 	"sync"
 	"sync/atomic"
 )
+
+// ReadPolicy controls whether reads outside Root + ReadableExtra + AllowRead
+// are allowed by default (ReadAllow) or denied by default (ReadDeny).
+type ReadPolicy uint8
+
+const (
+	// ReadAllow permits reads outside workspace root unless matched by Deny rules (default).
+	ReadAllow ReadPolicy = iota
+	// ReadDeny confines reads strictly to Root + ReadableExtra + AllowRead.
+	ReadDeny
+)
+
+func (p ReadPolicy) String() string {
+	switch p {
+	case ReadDeny:
+		return "deny"
+	default:
+		return "allow"
+	}
+}
+
+// ParseReadPolicy parses "allow" or "deny" into a ReadPolicy.
+func ParseReadPolicy(s string) (ReadPolicy, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "allow":
+		return ReadAllow, true
+	case "deny":
+		return ReadDeny, true
+	default:
+		return ReadAllow, false
+	}
+}
+
+func (p ReadPolicy) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + p.String() + `"`), nil
+}
+
+func (p *ReadPolicy) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(string(data), `"`)
+	rp, ok := ParseReadPolicy(s)
+	if !ok {
+		return fmt.Errorf("invalid read policy %q (want allow or deny)", s)
+	}
+	*p = rp
+	return nil
+}
 
 // BoundaryRule defines an explicit binary filesystem boundary rule (allow or deny).
 //
@@ -141,10 +188,10 @@ type pathSnapshot struct {
 // allow/deny boundaries. Reads are lock-free via copy-on-write snapshots;
 // dynamic mutations are concurrent-safe.
 type PathGuard struct {
-	root           string // cleaned absolute root (empty = no root restriction)
-	resolvedRoot   string // symlink-resolved root when available
-	restrictReads  bool   // if true, reads outside root + ReadableExtra + AllowRead are denied
-	allowDevNull   bool   // always allow /dev/null
+	root           string     // cleaned absolute root (empty = no root restriction)
+	resolvedRoot   string     // symlink-resolved root when available
+	defaultRead    ReadPolicy // ReadAllow (default) or ReadDeny (outside root + ReadableExtra + AllowRead)
+	allowDevNull   bool       // always allow /dev/null
 	readableExtra  []string
 	writableExtra  []string
 	tempDirs       []string
@@ -155,12 +202,13 @@ type PathGuard struct {
 }
 
 // PathGuardConfig configures a PathGuard.
-// By default, PathGuard restricts writes to Root + WritableExtra (+ optional TempDirs);
-// add Rules, RestrictReads, ReadableExtra, or DeniedPaths (e.g. DefaultSensitivePaths())
-// to tighten or expand boundaries.
+// By default, PathGuard restricts writes to Root + WritableExtra (+ optional TempDirs)
+// and permits non-denied reads (DefaultRead: ReadAllow); set DefaultRead: ReadDeny
+// or add Rules, ReadableExtra, or DeniedPaths (e.g. DefaultSensitivePaths()) to
+// tighten or expand boundaries.
 type PathGuardConfig struct {
 	Root           string
-	RestrictReads  bool
+	DefaultRead    ReadPolicy
 	ReadableExtra  []string
 	WritableExtra  []string
 	AllowTempWrite bool // when true, /tmp and os.TempDir() are writable (toggleable live via SetTempWriteAllowed)
@@ -171,8 +219,8 @@ type PathGuardConfig struct {
 // NewPathGuard constructs a PathGuard with pre-normalized prefixes and rules.
 func NewPathGuard(cfg PathGuardConfig) *PathGuard {
 	g := &PathGuard{
-		restrictReads: cfg.RestrictReads,
-		allowDevNull:  true,
+		defaultRead:  cfg.DefaultRead,
+		allowDevNull: true,
 	}
 	if cfg.Root != "" {
 		if abs, err := filepath.Abs(ExpandHome(cfg.Root)); err == nil {
@@ -446,12 +494,47 @@ func (g *PathGuard) Root() string {
 	return g.root
 }
 
-// RestrictReads reports whether reads outside Root + ReadablePaths are blocked.
-func (g *PathGuard) RestrictReads() bool {
+// DefaultRead returns the fallback read policy outside Root + ReadableExtra + AllowRead.
+func (g *PathGuard) DefaultRead() ReadPolicy {
 	if g == nil {
-		return false
+		return ReadAllow
 	}
-	return g.restrictReads
+	return g.defaultRead
+}
+
+// IsWithinReadRoot reports whether req lies inside Root, ReadableExtra,
+// WritableExtra, or an allowed temp directory.
+func (g *PathGuard) IsWithinReadRoot(req FileRequest) bool {
+	if g == nil || g.root == "" {
+		return true
+	}
+	cleaned, resolved := resolveRequestPaths(g.root, req)
+	return g.isWithinReadPaths(cleaned, resolved)
+}
+
+func (g *PathGuard) isWithinReadPaths(cleaned, resolved string) bool {
+	if isWithin(cleaned, g.root) || isWithin(cleaned, g.resolvedRoot) ||
+		isWithin(resolved, g.root) || isWithin(resolved, g.resolvedRoot) {
+		return true
+	}
+	for _, extra := range g.readableExtra {
+		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
+			return true
+		}
+	}
+	for _, extra := range g.writableExtra {
+		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
+			return true
+		}
+	}
+	if g.allowTempWrite.Load() {
+		for _, tmp := range g.tempDirs {
+			if isWithin(cleaned, tmp) || isWithin(resolved, tmp) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReadablePaths returns concrete readable paths (ReadableExtra + explicit AllowRead rules)
@@ -611,27 +694,9 @@ func (g *PathGuard) Check(req FileRequest) PathCheck {
 	}
 
 	// Read / ReadDir / Stat.
-	if g.restrictReads {
-		if isWithin(cleaned, g.root) || isWithin(cleaned, g.resolvedRoot) ||
-			isWithin(resolved, g.root) || isWithin(resolved, g.resolvedRoot) {
+	if g.defaultRead == ReadDeny {
+		if g.isWithinReadPaths(cleaned, resolved) {
 			return PathCheck{Allowed: true}
-		}
-		for _, extra := range g.readableExtra {
-			if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-				return PathCheck{Allowed: true}
-			}
-		}
-		for _, extra := range g.writableExtra {
-			if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-				return PathCheck{Allowed: true}
-			}
-		}
-		if g.allowTempWrite.Load() {
-			for _, tmp := range g.tempDirs {
-				if isWithin(cleaned, tmp) || isWithin(resolved, tmp) {
-					return PathCheck{Allowed: true}
-				}
-			}
 		}
 		return PathCheck{
 			Allowed:  false,

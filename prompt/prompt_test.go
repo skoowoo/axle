@@ -49,6 +49,18 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 		t.Fatalf("expected <tools> without bash mention when bash absent: %+v", secToolsNoBash)
 	}
 
+	secToolsWithSubAgent := prompt.DefaultSections(runtime.PromptState{
+		Tools: []runtime.ToolSpec{
+			{Name: "read", ReadOnly: true},
+			{Name: "bash", Annotations: runtime.ToolAnnotations{Shell: true}},
+			{Name: "subagent", ReadOnly: true, Annotations: runtime.ToolAnnotations{SubAgent: true, Concurrency: runtime.ToolConcurrencyParallel}},
+		},
+		MaxToolConcurrency: 8,
+	})
+	if !strings.Contains(secToolsWithSubAgent.Tools, "independent sub-agents") || !strings.Contains(secToolsWithSubAgent.Tools, "interactive") {
+		t.Fatalf("expected <tools> to mention parallel sub-agents and interactive barriers: %+v", secToolsWithSubAgent)
+	}
+
 	secBoth := prompt.DefaultSections(runtime.PromptState{
 		Cwd:                "/repo",
 		Instructions:       "You are a Go reviewer.",
@@ -68,5 +80,43 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 	})
 	if !strings.Contains(secSkill.Skills, "…") || len([]rune(secSkill.Skills)) >= len([]rune(longDesc)) {
 		t.Fatalf("expected long skill description truncated cleanly: %q", secSkill.Skills)
+	}
+}
+
+func TestSubAgentComposerKeepsHostAndOmitsRandomTempDir(t *testing.T) {
+	comp := prompt.SubAgentComposer()
+	sp1, err := comp.Compose(t.Context(), runtime.PromptState{
+		Cwd:          "/tmp/axle-sub-111111",
+		Instructions: prompt.DefaultSubAgentInstructions,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp2, err := comp.Compose(t.Context(), runtime.PromptState{
+		Cwd:          "/tmp/axle-sub-222222",
+		Instructions: prompt.DefaultSubAgentInstructions,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp1.StaticPrefix != sp2.StaticPrefix {
+		t.Fatalf("expected identical StaticPrefix across distinct temp dirs:\n1: %s\n2: %s", sp1.StaticPrefix, sp2.StaticPrefix)
+	}
+	if !strings.Contains(sp1.StaticPrefix, "<environment>\nHost: ") {
+		t.Fatalf("expected static Host in <environment>, got:\n%s", sp1.StaticPrefix)
+	}
+	if strings.Contains(sp1.StaticPrefix, "axle-sub-") {
+		t.Fatalf("StaticPrefix must not leak random temp dir path:\n%s", sp1.StaticPrefix)
+	}
+
+	// Without workspace, <environment> is omitted.
+	spNoWS, err := comp.Compose(t.Context(), runtime.PromptState{
+		Instructions: prompt.DefaultSubAgentInstructions,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(spNoWS.StaticPrefix, "<environment>") {
+		t.Fatalf("did not expect <environment> when workspace disabled:\n%s", spNoWS.StaticPrefix)
 	}
 }

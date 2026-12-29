@@ -53,6 +53,7 @@ type FileDecision struct {
 type EngineConfig struct {
 	Cwd            string
 	DefaultCommand runtime.PermissionAction // defaults to PermissionAsk when empty
+	DefaultRead    runtime.PermissionAction // defaults to PermissionAllow when empty (outside root + allow_read)
 	DefaultWrite   runtime.PermissionAction // defaults to PermissionAsk when empty
 	CommandRules   []CommandRule
 	PathRules      []PathRule
@@ -73,6 +74,7 @@ type compiledRule struct {
 
 type engineSnapshot struct {
 	defaultCommand runtime.PermissionAction
+	defaultRead    runtime.PermissionAction
 	defaultWrite   runtime.PermissionAction
 	// Explicit user/policy rules (preserved intact across ApplyMode transitions).
 	denyRules  []compiledRule
@@ -111,6 +113,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cls = cls.Clone()
 	}
 	cmdDef := normalizeAction(cfg.DefaultCommand, runtime.PermissionAsk)
+	readDef := normalizeAction(cfg.DefaultRead, runtime.PermissionAllow)
 	writeDef := normalizeAction(cfg.DefaultWrite, runtime.PermissionAsk)
 
 	root := absCwd
@@ -125,6 +128,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 	}
 	s := &engineSnapshot{
 		defaultCommand: cmdDef,
+		defaultRead:    readDef,
 		defaultWrite:   writeDef,
 	}
 	appendCompiledRules(s, cfg.CommandRules)
@@ -164,6 +168,14 @@ func (e *Engine) DefaultCommand() runtime.PermissionAction {
 		return runtime.PermissionAsk
 	}
 	return e.snap.Load().defaultCommand
+}
+
+// DefaultRead returns the fallback verdict for file reads outside workspace roots when no path rule matches.
+func (e *Engine) DefaultRead() runtime.PermissionAction {
+	if e == nil {
+		return runtime.PermissionAllow
+	}
+	return e.snap.Load().defaultRead
 }
 
 // DefaultWrite returns the fallback verdict for workspace file writes when no path rule matches.
@@ -453,6 +465,12 @@ func (e *Engine) EvalFile(req agsh.FileRequest) FileDecision {
 		return FileDecision{Action: runtime.PermissionAllow}
 	}
 	if req.Op != agsh.FileWrite {
+		if s.defaultRead == runtime.PermissionAsk && e.pathGuard != nil && !e.pathGuard.IsWithinReadRoot(req) {
+			return FileDecision{Action: runtime.PermissionAsk, Reason: "read outside workspace requires approval: " + req.Path}
+		}
+		if s.defaultRead == runtime.PermissionDeny && e.pathGuard != nil && !e.pathGuard.IsWithinReadRoot(req) {
+			return FileDecision{Action: runtime.PermissionDeny, Reason: "read outside workspace denied: " + req.Path}
+		}
 		return FileDecision{Action: runtime.PermissionAllow, Reason: "read file access"}
 	}
 

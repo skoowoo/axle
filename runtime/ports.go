@@ -163,15 +163,33 @@ func (f StepReminderFunc) Remind(ctx context.Context, state StepState) (string, 
 
 // --- Tools ---
 
+// ToolConcurrency declares how the tool dispatcher schedules a tool call
+// relative to neighboring calls in the same model turn.
+type ToolConcurrency string
+
+const (
+	// ToolConcurrencyDefault derives scheduling from existing tool traits:
+	// Interactive tools run Exclusive, ReadOnly tools (static or via
+	// ReadOnlyClassifier) run Parallel, and other mutating tools run Exclusive.
+	ToolConcurrencyDefault ToolConcurrency = ""
+	// ToolConcurrencyParallel allows the call to execute concurrently in a wave
+	// alongside other parallel-safe calls (bounded by MaxToolConcurrency).
+	ToolConcurrencyParallel ToolConcurrency = "parallel"
+	// ToolConcurrencyExclusive forces the call to run alone as a serial barrier,
+	// waiting for any preceding wave to finish and blocking following calls.
+	ToolConcurrencyExclusive ToolConcurrency = "exclusive"
+)
+
 // ToolAnnotations declares first-class behavioral traits of a Tool so the
 // runtime, permission engine, and UI do not rely on tool name heuristics or
 // untyped metadata keys.
 type ToolAnnotations struct {
-	Title       string `json:"title,omitempty"`
-	Destructive bool   `json:"destructive,omitempty"`
-	Interactive bool   `json:"interactive,omitempty"`
-	SubAgent    bool   `json:"subagent,omitempty"`
-	Shell       bool   `json:"shell,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Destructive bool            `json:"destructive,omitempty"`
+	Interactive bool            `json:"interactive,omitempty"`
+	SubAgent    bool            `json:"subagent,omitempty"`
+	Shell       bool            `json:"shell,omitempty"`
+	Concurrency ToolConcurrency `json:"concurrency,omitempty"`
 }
 
 type ToolSpec struct {

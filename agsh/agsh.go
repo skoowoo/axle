@@ -53,6 +53,7 @@ type (
 	CommandRequest    = guard.CommandRequest
 	FileRequest       = guard.FileRequest
 	FileOp            = guard.FileOp
+	ReadPolicy        = guard.ReadPolicy
 	BoundaryRule      = guard.BoundaryRule
 	PathPattern       = guard.PathPattern
 	PathMatch         = guard.PathMatch
@@ -85,6 +86,12 @@ const (
 	FileAny     = guard.FileAny
 )
 
+const (
+	ReadAllow = guard.ReadAllow
+	ReadDeny  = guard.ReadDeny
+)
+
+func ParseReadPolicy(s string) (ReadPolicy, bool)           { return guard.ParseReadPolicy(s) }
 func ParseCommandCategory(s string) (CommandCategory, bool) { return guard.ParseCommandCategory(s) }
 func CommandBaseName(arg string) string                     { return guard.CommandBaseName(arg) }
 func NormalizeCommandArgv(argv []string) []string           { return guard.NormalizeCommandArgv(argv) }

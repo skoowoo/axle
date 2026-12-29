@@ -39,6 +39,10 @@ func WithExtraWritableDirs(dirs ...string) Option {
 	return func(a *Agent) { a.extraWritableDirs = append([]string(nil), dirs...) }
 }
 
+func WithReadOnlyDirs(dirs ...string) Option {
+	return func(a *Agent) { a.readOnlyDirs = append([]string(nil), dirs...) }
+}
+
 // WithInstructions sets the static identity/business instructions in StaticPrefix
 // (replaces DefaultBaseInstructions). Pass an empty string to omit this section.
 func WithInstructions(s string) Option {

@@ -249,6 +249,7 @@ func (a *AgshExec) EnvironmentInfo() agsh.EnvironmentInfo {
 		ReadOnly:          !a.allowWrite.Load(),
 		Sandbox:           sbCaps,
 		Network:           agsh.NetworkMode(a.netMode.Load()).String(),
+		DefaultRead:       "allow",
 		AllowTempWrite:    !a.denyTempWrite,
 		AllowCacheWrite:   !a.denyCacheWrite,
 		ScrubSensitiveEnv: a.envCfg.DenySensitive,
@@ -257,7 +258,7 @@ func (a *AgshExec) EnvironmentInfo() agsh.EnvironmentInfo {
 		ArtifactSpill:     strings.TrimSpace(a.outCfg.ArtifactDir) != "",
 	}
 	if a.pathGuard != nil {
-		info.RestrictReads = a.pathGuard.RestrictReads()
+		info.DefaultRead = a.pathGuard.DefaultRead().String()
 		info.SensitiveProtected = len(a.pathGuard.DeniedReadPaths()) > 0
 	}
 	if a.builtins != nil {

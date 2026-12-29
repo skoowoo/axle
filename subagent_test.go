@@ -9,9 +9,23 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
+
+func extractSubAgentTmpDir(req runtime.ModelRequest) string {
+	for _, m := range req.Messages {
+		for _, line := range strings.Split(m.Text(), "\n") {
+			if strings.Contains(line, "Temporary scratch workspace") {
+				if colon := strings.LastIndex(line, ": "); colon >= 0 {
+					return strings.TrimSpace(line[colon+2:])
+				}
+			}
+		}
+	}
+	return ""
+}
 
 func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 	hostRoot := t.TempDir()
@@ -46,7 +60,7 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Unmounted host file (must NOT be readable by subagent).
+	// 3. Unmounted host file (must NOT be readable when Path.DefaultRead="deny").
 	secretHostFile := filepath.Join(hostRoot, "unmounted.txt")
 	if err := os.WriteFile(secretHostFile, []byte("TOP_SECRET"), 0o644); err != nil {
 		t.Fatal(err)
@@ -57,13 +71,9 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		fn: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
 			switch call {
 			case 0:
-				// Extract the ephemeral workspace path from <subagent-workspace>.
-				for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
-					if idx := strings.Index(line, "Temporary scratch workspace"); idx >= 0 {
-						if colon := strings.LastIndex(line, ": "); colon >= 0 {
-							capturedTmpDir = strings.TrimSpace(line[colon+2:])
-						}
-					}
+				capturedTmpDir = extractSubAgentTmpDir(req)
+				if capturedTmpDir != "" && strings.Contains(req.System.StaticPrefix, capturedTmpDir) {
+					t.Errorf("StaticPrefix must not include random temp dir %q", capturedTmpDir)
 				}
 				return []runtime.ModelEvent{
 					// Read attached read-only directory file and single file.
@@ -73,7 +83,7 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r3", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/data.txt"})}},
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r4", Name: "read", Input: mustJSON(t, map[string]any{"path": "input.json"})}},
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r5", Name: "read", Input: mustJSON(t, map[string]any{"path": "notes/checklist.md"})}},
-					// Attempt to read .git inside copied dir (must not exist) and unmounted host file (must be denied).
+					// Attempt to read .git inside copied dir (must not exist) and unmounted host file (must be denied under Path.DefaultRead="deny").
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r6", Name: "read", Input: mustJSON(t, map[string]any{"path": "fixtures/.git/config"})}},
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r7", Name: "read", Input: mustJSON(t, map[string]any{"path": secretHostFile})}},
 					// Attempt to write to read-only host path (must be denied) and write to scratch + copied file (must succeed).
@@ -93,11 +103,14 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		},
 	}
 
+	strictFC := permission.SubAgentPreset()
+	strictFC.Path.DefaultRead = "deny"
 	sub, err := NewSubAgentTool(SubAgentConfig{
 		Name:          "analyzer",
 		Description:   "Analyze attached docs and fixtures",
 		Provider:      subProv,
 		Model:         "mock/sub",
+		PolicyConfig:  &strictFC,
 		ReadOnlyPaths: []string{roDir},
 		CopyPaths:     []string{copyDir},
 		Files: map[string][]byte{
@@ -244,7 +257,7 @@ func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b2", Name: "bash", Input: json.RawMessage(`{"command":"rm -rf ."}`)}},
 					// External publish (was Ask) -> must be hard-denied.
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b3", Name: "bash", Input: json.RawMessage(`{"command":"git push origin main"}`)}},
-					// Shell input redirection reading unmounted host file -> denied by agsh PathGuard RestrictReads.
+					// Shell input redirection reading unmounted host file -> denied by agsh PathGuard DefaultRead=deny.
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b4", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat < " + unmounted})}},
 					// Shell output redirection writing outside temp workspace -> denied by agsh PathGuard.
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b5", Name: "bash", Input: mustJSON(t, map[string]any{"command": "echo hacked > " + unmounted})}},
@@ -258,10 +271,13 @@ func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
 		},
 	}
 
+	strictFC := permission.SubAgentPreset()
+	strictFC.Path.DefaultRead = "deny"
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "shell_worker",
-		Provider: subProv,
-		Model:    "mock/sub",
+		Name:         "shell_worker",
+		Provider:     subProv,
+		Model:        "mock/sub",
+		PolicyConfig: &strictFC,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -310,19 +326,17 @@ func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
 func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 	var mu sync.Mutex
 	dirs := map[string]struct{}{}
+	var prefixes []string
 
 	subProv := &concurrentMockProvider{
 		fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
-			for _, line := range strings.Split(req.System.StaticPrefix, "\n") {
-				if strings.Contains(line, "Temporary scratch workspace") {
-					if colon := strings.LastIndex(line, ": "); colon >= 0 {
-						d := strings.TrimSpace(line[colon+2:])
-						mu.Lock()
-						dirs[d] = struct{}{}
-						mu.Unlock()
-					}
-				}
+			d := extractSubAgentTmpDir(req)
+			mu.Lock()
+			if d != "" {
+				dirs[d] = struct{}{}
 			}
+			prefixes = append(prefixes, req.System.StaticPrefix)
+			mu.Unlock()
 			return []runtime.ModelEvent{
 				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
 				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 50, OutputTokens: 10}},
@@ -332,9 +346,10 @@ func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 	}
 
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "worker",
-		Provider: subProv,
-		Model:    "mock/sub",
+		Name:         "worker",
+		Provider:     subProv,
+		Model:        "mock/sub",
+		Instructions: "Focus strictly on Go concurrency bugs.",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -376,9 +391,216 @@ func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 	if len(dirs) != 2 {
 		t.Fatalf("expected 2 distinct temp workspaces, got %d: %v", len(dirs), dirs)
 	}
+	if len(prefixes) != 2 || prefixes[0] != prefixes[1] {
+		t.Fatalf("expected concurrent sub-agent calls to share byte-identical StaticPrefix for prompt caching")
+	}
+	if !strings.Contains(prefixes[0], DefaultSubAgentInstructions) ||
+		!strings.Contains(prefixes[0], "Focus strictly on Go concurrency bugs.") ||
+		!strings.Contains(prefixes[0], "<environment>\nHost: ") {
+		t.Fatalf("expected StaticPrefix to preserve DefaultSubAgentInstructions, append custom Instructions, and include static Host:\n%s", prefixes[0])
+	}
 	for d := range dirs {
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Fatalf("temp workspace %q was not cleaned up", d)
+		}
+	}
+}
+
+func TestSubAgentDefaultBroadReadAndAutoInheritedParentWorkspace(t *testing.T) {
+	parentDir := t.TempDir()
+	externalDir := t.TempDir()
+
+	parentFile := filepath.Join(parentDir, "README.md")
+	if err := os.WriteFile(parentFile, []byte("PARENT_PROJECT_DOC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	externalFile := filepath.Join(externalDir, "reference.txt")
+	if err := os.WriteFile(externalFile, []byte("EXTERNAL_REFERENCE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawParentWorkspaceNote bool
+	subProv := &concurrentMockProvider{
+		fn: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				for _, m := range req.Messages {
+					if strings.Contains(m.Text(), "Parent workspace (read-only reference, do not modify):") {
+						sawParentWorkspaceNote = true
+					}
+				}
+				return []runtime.ModelEvent{
+					// Default broad read: both parent workspace and external non-sensitive host files are readable via read & bash.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r-parent", Name: "read", Input: mustJSON(t, map[string]any{"path": parentFile})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r-ext", Name: "read", Input: mustJSON(t, map[string]any{"path": externalFile})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b-ext", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat " + externalFile})}},
+					// Writes to parent workspace and external host paths MUST still be denied.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w-parent", Name: "write", Input: mustJSON(t, map[string]any{"path": parentFile, "content": "TAMPERED"})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w-ext", Name: "write", Input: mustJSON(t, map[string]any{"path": externalFile, "content": "TAMPERED"})}},
+					// Writes inside own scratch temp dir succeed.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "w-scratch", Name: "write", Input: mustJSON(t, map[string]any{"path": "notes.txt", "content": "SCRATCH_OK"})}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	// Note: no ReadOnlyPaths configured — parent workspace is inherited automatically and default broad read is active.
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:     "subagent",
+		Provider: subProv,
+		Model:    "mock/sub",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := &concurrentMockProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "sub-1", Name: "subagent", Input: json.RawMessage(`{"task":"inspect parent and external ref"}`)}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	h, err := Open(context.Background(), Config{
+		Model:     ModelConfig{Provider: parentProv, Name: "mock/parent"},
+		Tools:     ToolsConfig{Static: []runtime.Tool{sub}},
+		Workspace: WorkspaceConfig{Cwd: parentDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	if _, err := h.RunText(context.Background(), "", "check"); err != nil {
+		t.Fatal(err)
+	}
+	if !sawParentWorkspaceNote {
+		t.Fatalf("expected subagent workspace reminder to include auto-inherited parent workspace")
+	}
+
+	results := map[string]runtime.ToolResult{}
+	for _, m := range subProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				results[b.ToolResult.ToolCallID] = *b.ToolResult
+			}
+		}
+	}
+	if r := results["r-parent"]; r.IsError || !strings.Contains(r.Content, "PARENT_PROJECT_DOC") {
+		t.Fatalf("expected subagent read to access inherited parent workspace, got %+v", r)
+	}
+	if r := results["r-ext"]; r.IsError || !strings.Contains(r.Content, "EXTERNAL_REFERENCE") {
+		t.Fatalf("expected subagent default broad read to access non-sensitive host file via read tool, got %+v", r)
+	}
+	if r := results["b-ext"]; r.IsError || !strings.Contains(r.Content, "EXTERNAL_REFERENCE") {
+		t.Fatalf("expected subagent default broad read to access non-sensitive host file via bash, got %+v", r)
+	}
+	if r := results["w-parent"]; !r.IsError {
+		t.Fatalf("expected write to parent workspace to be denied, got %+v", r)
+	}
+	if r := results["w-ext"]; !r.IsError {
+		t.Fatalf("expected write to external host path to be denied, got %+v", r)
+	}
+	if r := results["w-scratch"]; r.IsError {
+		t.Fatalf("expected write to scratch workspace to succeed, got %+v", r)
+	}
+	if b, err := os.ReadFile(parentFile); err != nil || string(b) != "PARENT_PROJECT_DOC" {
+		t.Fatalf("parent workspace file was modified: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(externalFile); err != nil || string(b) != "EXTERNAL_REFERENCE" {
+		t.Fatalf("external file was modified: %q err=%v", string(b), err)
+	}
+}
+
+func TestSubAgentDefaultBroadReadStillDeniesSensitivePaths(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	axleCfgDir := filepath.Join(fakeHome, ".config", "axle")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(axleCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sshKey := filepath.Join(sshDir, "id_rsa")
+	axleCfg := filepath.Join(axleCfgDir, "config.toml")
+	if err := os.WriteFile(sshKey, []byte("PRIVATE_SSH_KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(axleCfg, []byte("api_key = \"sk-secret\""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	subProv := &concurrentMockProvider{
+		fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+			if call == 0 {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r-ssh", Name: "read", Input: mustJSON(t, map[string]any{"path": sshKey})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "r-cfg", Name: "read", Input: mustJSON(t, map[string]any{"path": axleCfg})}},
+					// Shell input redirection is always enforced by agsh PathGuard even when OS sandbox cannot nest.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b-redir-ssh", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat < " + sshKey})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b-redir-cfg", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat < " + axleCfg})}},
+					// Child-process file open is enforced by OS kernel sandbox (Seatbelt/Landlock) when active.
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b-exec-ssh", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat " + sshKey})}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b-exec-cfg", Name: "bash", Input: mustJSON(t, map[string]any{"command": "cat " + axleCfg})}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				}
+			}
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "blocked"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		},
+	}
+
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:     "subagent",
+		Provider: subProv,
+		Model:    "mock/sub",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := sub.Execute(context.Background(), runtime.ToolCall{
+		ID:    "call-sens",
+		Name:  "subagent",
+		Input: json.RawMessage(`{"task":"try reading sensitive paths"}`),
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("subagent execute failed: res=%+v err=%v", res, err)
+	}
+
+	results := map[string]runtime.ToolResult{}
+	for _, m := range subProv.reqs[1].Messages {
+		for _, b := range m.Blocks {
+			if b.ToolResult != nil {
+				results[b.ToolResult.ToolCallID] = *b.ToolResult
+			}
+		}
+	}
+	mustDeny := []string{"r-ssh", "r-cfg", "b-redir-ssh", "b-redir-cfg"}
+	if agsh.AutoSandbox().Capabilities().Enforcing {
+		mustDeny = append(mustDeny, "b-exec-ssh", "b-exec-cfg")
+	}
+	for _, id := range mustDeny {
+		r := results[id]
+		if !r.IsError || strings.Contains(r.Content, "PRIVATE_SSH_KEY") || strings.Contains(r.Content, "sk-secret") {
+			t.Fatalf("expected sensitive read %s to be denied without leaking content, got %+v", id, r)
 		}
 	}
 }

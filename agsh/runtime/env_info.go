@@ -17,7 +17,7 @@ type EnvironmentInfo struct {
 	ReadOnly           bool                 `json:"read_only"`
 	Sandbox            sandbox.Capabilities `json:"sandbox"`
 	Network            string               `json:"network"`
-	RestrictReads      bool                 `json:"restrict_reads"`
+	DefaultRead        string               `json:"default_read"`
 	AllowTempWrite     bool                 `json:"allow_temp_write"`
 	AllowCacheWrite    bool                 `json:"allow_cache_write"`
 	SensitiveProtected bool                 `json:"sensitive_protected"`
@@ -37,6 +37,7 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 		Stateful:          false,
 		ReadOnly:          !s.allowWrite.Load(),
 		Network:           sandbox.NetworkMode(s.networkMode.Load()).String(),
+		DefaultRead:       "allow",
 		AllowTempWrite:    !s.denyTempWrite,
 		AllowCacheWrite:   !s.denyCacheWrite,
 		ScrubSensitiveEnv: s.scrubSensitiveEnv,
@@ -50,7 +51,7 @@ func (s *Shell) EnvironmentInfo() EnvironmentInfo {
 		info.Sandbox = sandbox.Noop{}.Capabilities()
 	}
 	if s.pathGuard != nil {
-		info.RestrictReads = s.pathGuard.RestrictReads()
+		info.DefaultRead = s.pathGuard.DefaultRead().String()
 		info.SensitiveProtected = len(s.pathGuard.DeniedReadPaths()) > 0
 	}
 	if s.builtins != nil {

@@ -37,5 +37,6 @@ go.work.sum
 # .idea/
 # .vscode/
 
+.agents/
 .axle/
 docs/proposals/

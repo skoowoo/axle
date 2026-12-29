@@ -133,6 +133,8 @@ func FormatToolSummary(name string, rawInput json.RawMessage, cwd string) string
 		return stripRedundantCD(str("command"), cwd)
 	case "ask_user":
 		return str("question")
+	case "subagent":
+		return str("task")
 	case "read":
 		p := relPath(str("path"))
 		off, lim := num("offset"), num("limit")

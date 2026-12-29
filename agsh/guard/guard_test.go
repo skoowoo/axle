@@ -89,8 +89,8 @@ func TestPathGuardSymlinkBoundsAndDynamicRules(t *testing.T) {
 	}
 
 	pg := NewPathGuard(PathGuardConfig{
-		Root:          ws,
-		RestrictReads: true,
+		Root:        ws,
+		DefaultRead: ReadDeny,
 	})
 
 	if chk := pg.Check(FileRequest{Path: filepath.Join(ws, "sub", "file.txt"), Op: FileWrite}); !chk.Allowed {
@@ -103,7 +103,7 @@ func TestPathGuardSymlinkBoundsAndDynamicRules(t *testing.T) {
 		t.Fatalf("write via symlink escaping root must be denied")
 	}
 	if chk := pg.Check(FileRequest{Path: filepath.Join(outside, "secret.txt"), Op: FileRead}); chk.Allowed {
-		t.Fatalf("read outside root with RestrictReads must be denied")
+		t.Fatalf("read outside root with DefaultRead=ReadDeny must be denied")
 	}
 	if chk := pg.Check(FileRequest{Path: "/dev/null", Op: FileWrite}); !chk.Allowed {
 		t.Fatalf("/dev/null must always be allowed")

@@ -410,7 +410,7 @@ func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
 	}
 	if s.pathGuard != nil {
 		prof.WorkspaceRoot = s.pathGuard.Root()
-		prof.RestrictReads = s.pathGuard.RestrictReads()
+		prof.DefaultReadDeny = s.pathGuard.DefaultRead() == guard.ReadDeny
 		prof.ReadablePaths = s.pathGuard.ReadablePaths()
 		prof.WritablePaths = s.pathGuard.WritablePaths()
 		prof.DeniedReadPaths = s.pathGuard.DeniedReadPaths()

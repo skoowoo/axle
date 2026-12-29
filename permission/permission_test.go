@@ -3,6 +3,7 @@ package permission_test
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
@@ -289,14 +290,49 @@ func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 
 func TestSubAgentPresetLocksDownAskAndSandbox(t *testing.T) {
 	fc := permission.SubAgentPreset("/opt/docs")
-	if len(fc.Command.Ask) != 0 || len(fc.Command.AskCategories) != 0 || len(fc.Path.AskWrite) != 0 {
+	if len(fc.Command.Ask) != 0 || len(fc.Command.AskCategories) != 0 || len(fc.Path.AskRead) != 0 || len(fc.Path.AskWrite) != 0 {
 		t.Fatalf("expected SubAgentPreset to upgrade all Ask rules to Deny: %+v", fc)
 	}
-	if !fc.Path.RestrictReads || fc.Sandbox.Network != "none" || !fc.Sandbox.DenyTempWrite {
-		t.Fatalf("expected SubAgentPreset sandbox lockdown: path=%+v sandbox=%+v", fc.Path, fc.Sandbox)
+	if fc.Path.DefaultRead != "allow" || !fc.Path.DenySensitivePaths || fc.Sandbox.Network != "none" || !fc.Sandbox.DenyTempWrite {
+		t.Fatalf("expected SubAgentPreset broad non-sensitive reads + strict write/net lockdown: path=%+v sandbox=%+v", fc.Path, fc.Sandbox)
 	}
 	if len(fc.Path.AllowRead) != 1 || fc.Path.AllowRead[0] != "/opt/docs" {
 		t.Fatalf("unexpected AllowRead: %+v", fc.Path.AllowRead)
+	}
+
+	// Verify symmetrical Path.DefaultRead ("allow" | "ask" | "deny") in PolicyConfig.BuildEngine.
+	ws := t.TempDir()
+	ext := filepath.Join(t.TempDir(), "ext.txt")
+
+	fcAsk, _ := permission.Preset(permission.ModeStandard)
+	fcAsk.Path.DefaultRead = "ask"
+	fcAsk.Sandbox.DenyTempWrite = true
+	engAsk, err := fcAsk.BuildEngine(ws)
+	if err != nil {
+		t.Fatalf("BuildEngine(default_read=ask): %v", err)
+	}
+	if dec := engAsk.EvalFile(agsh.FileRequest{Path: filepath.Join(ws, "in.txt"), Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected read inside workspace allowed under default_read=ask, got %+v", dec)
+	}
+	if dec := engAsk.EvalFile(agsh.FileRequest{Path: ext, Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAsk {
+		t.Fatalf("expected read outside workspace to Ask under default_read=ask, got %+v", dec)
+	}
+
+	fcDeny, _ := permission.Preset(permission.ModeStandard)
+	fcDeny.Path.DefaultRead = "deny"
+	fcDeny.Sandbox.DenyTempWrite = true
+	engDeny, err := fcDeny.BuildEngine(ws)
+	if err != nil {
+		t.Fatalf("BuildEngine(default_read=deny): %v", err)
+	}
+	if dec := engDeny.EvalFile(agsh.FileRequest{Path: ext, Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected read outside workspace Denied under default_read=deny, got %+v", dec)
+	}
+
+	fcBad, _ := permission.Preset(permission.ModeStandard)
+	fcBad.Path.DefaultRead = "bogus"
+	if _, err := fcBad.BuildEngine(ws); err == nil {
+		t.Fatalf("expected error for invalid path.default_read")
 	}
 }
 

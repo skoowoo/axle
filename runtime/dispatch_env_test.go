@@ -420,3 +420,265 @@ func TestResumeRestoresStepStateInput(t *testing.T) {
 		t.Fatalf("expected Resume StepReminder to receive original user input %q, got %q", "deploy v2", resumedInput)
 	}
 }
+
+type customSpecTool struct {
+	spec   ToolSpec
+	execFn func(ctx context.Context, call ToolCall) (ToolResult, error)
+}
+
+func (c *customSpecTool) Spec() ToolSpec { return c.spec }
+func (c *customSpecTool) Execute(ctx context.Context, call ToolCall) (ToolResult, error) {
+	return c.execFn(ctx, call)
+}
+
+func TestDispatchTwoPhaseWaveAndConcurrencyTraits(t *testing.T) {
+	// 1. Interactive tool (even with ReadOnly=true) MUST run exclusively (never concurrently).
+	var activeInteractive atomic.Int32
+	var interactiveRace atomic.Bool
+	askTool := &customSpecTool{
+		spec: ToolSpec{
+			Name:        "ask_user",
+			ReadOnly:    true,
+			Annotations: ToolAnnotations{Interactive: true},
+		},
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			if activeInteractive.Add(1) > 1 {
+				interactiveRace.Store(true)
+			}
+			time.Sleep(25 * time.Millisecond)
+			activeInteractive.Add(-1)
+			return ToolResult{ToolCallID: call.ID, Name: "ask_user", Content: "answered"}, nil
+		},
+	}
+
+	// 2. Non-ReadOnly tool with ToolConcurrencyParallel runs Phase 1 approval sequentially
+	//    and Phase 2 execution concurrently.
+	var activeApprovals atomic.Int32
+	var approvalRace atomic.Bool
+	var parallelHit atomic.Int32
+	parallelGo := make(chan struct{})
+	parallelMutTool := &customSpecTool{
+		spec: ToolSpec{
+			Name:        "net_subagent",
+			ReadOnly:    false,
+			Annotations: ToolAnnotations{SubAgent: true, Concurrency: ToolConcurrencyParallel},
+		},
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			if parallelHit.Add(1) == 2 {
+				close(parallelGo)
+			}
+			select {
+			case <-parallelGo:
+				return ToolResult{ToolCallID: call.ID, Name: "net_subagent", Content: "parallel-ok"}, nil
+			case <-time.After(2 * time.Second):
+				return ToolResult{ToolCallID: call.ID, Name: "net_subagent", Content: "did not run in parallel", IsError: true}, nil
+			}
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "a1", Name: "ask_user", Input: json.RawMessage(`{"q":1}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "a2", Name: "ask_user", Input: json.RawMessage(`{"q":2}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "p1", Name: "net_subagent", Input: json.RawMessage(`{"task":"1"}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "p2", Name: "net_subagent", Input: json.RawMessage(`{"task":"2"}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "done"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var approvedOrder []string
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(askTool, parallelMutTool),
+		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, spec ToolSpec) (PermissionDecision, error) {
+			if spec.Annotations.Interactive || spec.ReadOnly {
+				return PermissionDecision{Action: PermissionAllow}, nil
+			}
+			return PermissionDecision{Action: PermissionAsk, Reason: "needs approval"}, nil
+		})),
+		WithApprover(ApproverFunc(func(_ context.Context, call ToolCall, _ string) (bool, error) {
+			if activeApprovals.Add(1) > 1 {
+				approvalRace.Store(true)
+			}
+			time.Sleep(15 * time.Millisecond)
+			approvedOrder = append(approvedOrder, call.ID)
+			activeApprovals.Add(-1)
+			return true, nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("go")}})
+	if err != nil || res.Message.Text() != "done" {
+		t.Fatalf("Run failed: res=%+v err=%v", res, err)
+	}
+	if interactiveRace.Load() {
+		t.Fatalf("interactive tools ran concurrently; expected exclusive barrier")
+	}
+	if approvalRace.Load() {
+		t.Fatalf("approver was invoked concurrently during parallel wave; expected sequential Phase 1 admission")
+	}
+	if len(approvedOrder) != 2 || approvedOrder[0] != "p1" || approvedOrder[1] != "p2" {
+		t.Fatalf("expected deterministic sequential approval [p1 p2], got %v", approvedOrder)
+	}
+}
+
+func TestDispatchExemptsSubAgentAndInteractiveFromSingleToolTimeout(t *testing.T) {
+	slowSub := &customSpecTool{
+		spec: ToolSpec{
+			Name:        "sub",
+			ReadOnly:    true,
+			Annotations: ToolAnnotations{SubAgent: true, Concurrency: ToolConcurrencyParallel},
+		},
+		execFn: func(ctx context.Context, call ToolCall) (ToolResult, error) {
+			select {
+			case <-time.After(60 * time.Millisecond):
+				return ToolResult{ToolCallID: call.ID, Name: "sub", Content: "finished"}, nil
+			case <-ctx.Done():
+				return ToolResult{ToolCallID: call.ID, Name: "sub", Content: ctx.Err().Error(), IsError: true}, nil
+			}
+		},
+	}
+	slowRegular := &customSpecTool{
+		spec: ToolSpec{Name: "regular", ReadOnly: true},
+		execFn: func(ctx context.Context, call ToolCall) (ToolResult, error) {
+			select {
+			case <-time.After(200 * time.Millisecond):
+				return ToolResult{ToolCallID: call.ID, Name: "regular", Content: "too-late"}, nil
+			case <-ctx.Done():
+				return ToolResult{ToolCallID: call.ID, Name: "regular", Content: ctx.Err().Error(), IsError: true}, nil
+			}
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "s1", Name: "sub", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "r1", Name: "regular", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "ok"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var captured ToolResult
+	var regResult ToolResult
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(slowSub, slowRegular),
+		WithToolTimeout(25*time.Millisecond),
+		WithEventSinks(EventSinkFunc(func(ev Event) {
+			if ev.Type == EventToolEnd && ev.ToolResult != nil {
+				switch ev.ToolResult.ToolCallID {
+				case "s1":
+					captured = *ev.ToolResult
+				case "r1":
+					regResult = *ev.ToolResult
+				}
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("test")}}); err != nil {
+		t.Fatal(err)
+	}
+	if captured.IsError || captured.Content != "finished" {
+		t.Fatalf("expected subagent to be exempt from single-call toolTimeout, got %+v", captured)
+	}
+	if !regResult.IsError || !strings.Contains(regResult.Content, "deadline exceeded") {
+		t.Fatalf("expected regular tool to hit toolTimeout, got %+v", regResult)
+	}
+}
+
+func TestDispatchUnknownConcurrencyFailsClosedAndDefersQueuedToolStart(t *testing.T) {
+	// 1. Unknown ToolConcurrency value on a ReadOnly tool must fail closed to Exclusive (serial).
+	var activeUnknown atomic.Int32
+	var unknownRace atomic.Bool
+	unknownTool := &customSpecTool{
+		spec: ToolSpec{
+			Name:        "typo_tool",
+			ReadOnly:    true,
+			Annotations: ToolAnnotations{Concurrency: ToolConcurrency("parrallel")},
+		},
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			if activeUnknown.Add(1) > 1 {
+				unknownRace.Store(true)
+			}
+			time.Sleep(20 * time.Millisecond)
+			activeUnknown.Add(-1)
+			return ToolResult{ToolCallID: call.ID, Name: "typo_tool", Content: "ok"}, nil
+		},
+	}
+
+	// 2. With MaxToolConcurrency=1, at most one queued parallel call may be between EventToolStart and EventToolEnd at a time.
+	queuedTool := &customSpecTool{
+		spec: ToolSpec{Name: "queued_ro", ReadOnly: true},
+		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
+			time.Sleep(25 * time.Millisecond)
+			return ToolResult{ToolCallID: call.ID, Name: "queued_ro", Content: "ok"}, nil
+		},
+	}
+
+	prov := &stepEventsProvider{
+		steps: [][]ModelEvent{
+			{
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "u1", Name: "typo_tool", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "u2", Name: "typo_tool", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "q1", Name: "queued_ro", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventToolCall, ToolCall: &ToolCall{ID: "q2", Name: "queued_ro", Input: json.RawMessage(`{}`)}},
+				{Type: ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: ModelEventTextDelta, Delta: "done"},
+				{Type: ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var queuedInFlight atomic.Int32
+	var queuedOverlap atomic.Bool
+	ag, err := New(
+		WithProvider(prov),
+		WithModel("mock/test"),
+		WithTools(unknownTool, queuedTool),
+		WithMaxToolConcurrency(1),
+		WithEventSinks(EventSinkFunc(func(ev Event) {
+			if ev.Type == EventToolStart && ev.ToolCall != nil && ev.ToolCall.Name == "queued_ro" {
+				if queuedInFlight.Add(1) > 1 {
+					queuedOverlap.Store(true)
+				}
+			}
+			if ev.Type == EventToolEnd && ev.ToolResult != nil && ev.ToolResult.Name == "queued_ro" {
+				queuedInFlight.Add(-1)
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("go")}}); err != nil {
+		t.Fatal(err)
+	}
+	if unknownRace.Load() {
+		t.Fatalf("expected unknown ToolConcurrency value to fail closed to Exclusive")
+	}
+	if queuedOverlap.Load() {
+		t.Fatalf("expected queued parallel tool to defer EventToolStart until semaphore slot is acquired")
+	}
+}

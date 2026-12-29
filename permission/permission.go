@@ -131,18 +131,22 @@ func Preset(mode Mode) (PolicyConfig, bool) {
 
 // SubAgentPreset returns the autonomous, zero-approval PolicyConfig preset for
 // isolated sub-agents: starts from ModeStandard, upgrades all Ask rules to Deny,
-// enables OS kernel read isolation (allowing allowReadPaths), disables outbound
-// network, and disables /tmp writes.
+// allows broad non-sensitive reads by default (Path.DefaultRead: "allow" with
+// sensitive host paths and ~/.config/axle hard-denied; callers may set
+// Path.DefaultRead = "deny" for allowlist-only reads), disables outbound network,
+// and confines writes strictly to the ephemeral temp workspace (DenyTempWrite: true).
 func SubAgentPreset(allowReadPaths ...string) PolicyConfig {
 	fc, _ := Preset(ModeStandard)
 	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
 	fc.Command.AskCategories = nil
 	fc.Command.Deny = append(fc.Command.Deny, fc.Command.Ask...)
 	fc.Command.Ask = nil
-	fc.Path.RestrictReads = true
+	fc.Path.DefaultRead = string(runtime.PermissionAllow)
 	if len(allowReadPaths) > 0 {
 		fc.Path.AllowRead = append([]string(nil), allowReadPaths...)
 	}
+	fc.Path.DenyRead = append(fc.Path.DenyRead, fc.Path.AskRead...)
+	fc.Path.AskRead = nil
 	fc.Path.DenyWrite = append(fc.Path.DenyWrite, fc.Path.AskWrite...)
 	fc.Path.AskWrite = nil
 	fc.Sandbox.Network = "none"

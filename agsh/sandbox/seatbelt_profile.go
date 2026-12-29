@@ -31,7 +31,7 @@ func compileSeatbeltProfile(p Profile) (string, error) {
 	sb.WriteString("(allow pseudo-tty)\n")
 
 	// --- 1. File Read Rules ---
-	if !p.RestrictReads {
+	if !p.DefaultReadDeny {
 		sb.WriteString("(allow file-read*)\n")
 	} else {
 		// Allow metadata traversal of parent directories so tools can resolve paths,

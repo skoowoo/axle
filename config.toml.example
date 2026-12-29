@@ -11,6 +11,13 @@ default_model = "deepseek/deepseek-flash"
 # Local session and runtime data directory (default: ~/.local/share/axle; env: AXLE_DATA_DIR)
 # data_dir = "~/.local/share/axle"
 
+# Built-in isolated subagent tool (enabled by default when workspace is active)
+# [subagent]
+# enabled = true
+# model = "deepseek/deepseek-flash"   # defaults to active model when empty
+# reasoning = "medium"                # none | low | medium | high | max
+# max_steps = 16
+
 # ---------------------------------------------------------------------------
 # Model Providers (uncomment the blocks you use)
 # ---------------------------------------------------------------------------

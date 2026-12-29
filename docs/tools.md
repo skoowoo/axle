@@ -8,15 +8,16 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 `axle.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
 
-| Tool | Execution | Purpose |
-| :--- | :--- | :--- |
-| `read` | Read-only (concurrent) | Read text files by line range or load images |
-| `edit` | Write (serial) | Exact snippet replacement (supports multiple edits per call) |
-| `write` | Write (serial) | Create or overwrite a file |
-| `bash` | Execute (concurrent when pure read-only; serial barrier when mutating) | Run stateless shell commands inside `agsh` (each call starts fresh at workspace root; `&` background jobs persist as real OS processes managed via `jobs`/`wait`/`kill` and cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
-| `ask_user` | Read-only (interactive) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans |
+| Tool | Side-Effect / Role | Scheduling (`Concurrency`) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `read` | Read-only | Parallel (default) | Read text files by line range or load images |
+| `edit` | Mutating | Exclusive barrier (default) | Exact snippet replacement (supports multiple edits per call) |
+| `write` | Mutating | Exclusive barrier (default) | Create or overwrite a file |
+| `bash` | Dynamic read-only / mutating (`Shell`) | Parallel when pure read-only; Exclusive barrier when mutating | Run stateless shell commands inside `agsh` (each call starts fresh at workspace root; `&` background jobs persist as real OS processes managed via `jobs`/`wait`/`kill` and cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
+| `ask_user` | Read-only (`Interactive`) | Exclusive barrier (auto-enforced for `Interactive`) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans; exempt from single-call `toolTimeout` |
+| `subagent` | Isolated auxiliary (`SubAgent`) | Parallel (`ToolConcurrencyParallel`) | Delegate focused auxiliary work to an isolated sub-agent with its own ephemeral writable temp workspace; exempt from single-call `toolTimeout` (governed by `MaxSteps`/`MaxDuration`/parent `ctx`) |
 
-> **Concurrency**: Axle partitions tool calls in a turn into contiguous **read-only waves** executed in parallel (default limit: 8, configurable via `WithMaxToolConcurrency`), separated by sequential mutating barrier calls. Tools declare static read-only status via `ToolSpec.ReadOnly` or per-call status via the optional `runtime.ReadOnlyClassifier` interface (implemented by `bash` via `agsh`). `bash` keeps a minimal standard tool description, annotating only hard planning constraints (`read-only`, `network disabled`) when restricted.
+> **Tool Classification & Two-Phase Wave Scheduling**: Axle keeps **side-effect/permission traits** (`ReadOnly`, `Annotations.Destructive`, `Annotations.Shell`/`Interactive`/`SubAgent`) orthogonal from **scheduling concurrency** (`Annotations.Concurrency`: `ToolConcurrencyDefault`, `ToolConcurrencyParallel`, `ToolConcurrencyExclusive`). By default, `Interactive` tools always run exclusively, static or dynamic (`runtime.ReadOnlyClassifier`) read-only tools run in parallel, and mutating tools run as exclusive barriers; tools with isolated state (such as `subagent`, even when network-enabled) declare `ToolConcurrencyParallel`. Each contiguous parallel wave executes in two phases: **Phase 1 (sequential admission)** evaluates permissions and runs any interactive/async approval in call order so approval UIs never race and `Suspend` checkpoints stay exact; **Phase 2 (concurrent execution)** runs all admitted calls in parallel bounded by `WithMaxToolConcurrency` (default: 8).
 
 ---
 
@@ -61,7 +62,7 @@ ag, _ := runtime.New(
 )
 ```
 
-Available options: `tool.WithReadOnly()`, `tool.WithDestructive()`, `tool.WithMeta(map[string]any)` (root aliases: `axle.ToolReadOnly()`, `axle.ToolDestructive()`). Implement `runtime.Tool` (`Spec()` + `Execute()`) directly only when you need custom raw JSON schemas.
+Available options: `tool.WithReadOnly()`, `tool.WithDestructive()`, `tool.WithConcurrency(runtime.ToolConcurrencyParallel | runtime.ToolConcurrencyExclusive)`, `tool.WithMeta(map[string]any)` (root aliases: `axle.ToolReadOnly()`, `axle.ToolDestructive()`, `axle.ToolConcurrency(...)`). Implement `runtime.Tool` (`Spec()` + `Execute()`) directly only when you need custom raw JSON schemas.
 
 ---
 

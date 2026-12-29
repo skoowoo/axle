@@ -404,15 +404,24 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 	case "subagent":
 		kind = "other"
 		var in struct {
+			Task        string `json:"task"`
 			Name        string `json:"name"`
 			Description string `json:"description"`
 		}
 		if json.Unmarshal(call.Input, &in) == nil {
-			switch {
-			case strings.TrimSpace(in.Description) != "":
-				title = "Sub-agent: " + strings.TrimSpace(in.Description)
-			case strings.TrimSpace(in.Name) != "":
-				title = "Sub-agent: " + strings.TrimSpace(in.Name)
+			summary := strings.TrimSpace(in.Task)
+			if summary == "" {
+				summary = strings.TrimSpace(in.Description)
+			}
+			if summary == "" {
+				summary = strings.TrimSpace(in.Name)
+			}
+			if summary != "" {
+				summary = strings.Join(strings.Fields(summary), " ")
+				if runes := []rune(summary); len(runes) > 80 {
+					summary = string(runes[:77]) + "..."
+				}
+				title = "Sub-agent: " + summary
 			}
 		}
 	default:
