@@ -30,6 +30,7 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 
 	var unlock func()
 	if !ephemeral && in.SessionID != "" {
+		a.asyncCompact.cancel(in.SessionID)
 		var lerr error
 		unlock, lerr = a.locks.acquire(ctx, in.SessionID)
 		if lerr != nil {
@@ -48,6 +49,7 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	}
 	rc.sessionID = sessionID
 	if !ephemeral && unlock == nil {
+		a.asyncCompact.cancel(sessionID)
 		var lerr error
 		unlock, lerr = a.locks.acquire(ctx, sessionID)
 		if lerr != nil {
@@ -116,7 +118,11 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		defer a.active.unregister(sessionID, l.sq)
 	}
 
-	return l.run(ctx)
+	res, err := l.run(ctx)
+	if err == nil && !ephemeral && res != nil && res.StopReason == StopEndTurn {
+		l.maybeScheduleAsyncCompact(ctx)
+	}
+	return res, err
 }
 
 func (a *Agent) resolveModel(override string) string {
@@ -205,6 +211,8 @@ type loop struct {
 	totalUsage            Usage
 	lastUsage             Usage
 	lastAssistant         Message
+	lastSysPrompt         SystemPrompt
+	lastTools             []ToolSpec
 	steps                 int
 	stopReason            StopReason
 	consecutiveToolErrors int
@@ -242,7 +250,7 @@ func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 		userRecID:      cfg.userRecID,
 		currentInput:   cfg.currentInput,
 		stopReason:     StopEndTurn,
-		hasCompacted:   HasCompactedOrPrunedHistory(cfg.records),
+		hasCompacted:   HasCompactedHistory(cfg.records),
 		sq:             cfg.sq,
 		subScope:       subAgentScopeFromContext(ctx),
 		usageAcc:       newUsageAccumulator(a.maxTotalTokens),
@@ -292,6 +300,8 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 		out, ferr := l.finish(ctx, StopError, err)
 		return true, out, ferr
 	}
+	l.lastSysPrompt = sysPrompt
+	l.lastTools = specs
 
 	req := ModelRequest{
 		SessionID:      l.sessionID,
@@ -444,7 +454,7 @@ func (l *loop) callModelWithOverflowFallback(
 	tools []ToolSpec,
 ) (modelCallOutcome, error) {
 	outcome, err := l.agent.callModel(ctx, l.sessionID, l.steps, stepStarted, req)
-	if err == nil || !isContextOverflow(err) || l.agent.compactor == nil {
+	if err == nil || !isContextOverflow(err) || len(l.records) == 0 {
 		return outcome, err
 	}
 
@@ -588,8 +598,7 @@ func (l *loop) appendRecord(ctx context.Context, rec Record) error {
 		return err
 	}
 	l.records = updated
-	if (rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "") ||
-		(rec.Kind == RecordPrune && strings.TrimSpace(rec.PruneUpTo) != "") {
+	if rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "" {
 		l.hasCompacted = true
 	}
 	return nil
@@ -637,6 +646,20 @@ func (l *loop) applyCompact(ctx context.Context, sysPrompt SystemPrompt, tools [
 		l.hasCompacted = true
 	}
 	return nil
+}
+
+func (l *loop) maybeScheduleAsyncCompact(ctx context.Context) {
+	l.agent.scheduleAsyncCompact(ctx, compactRequest{
+		store:     l.store,
+		sessionID: l.sessionID,
+		step:      l.steps,
+		model:     l.model,
+		sysPrompt: l.lastSysPrompt,
+		tools:     l.lastTools,
+		records:   l.records,
+		lastUsage: l.lastUsage,
+		meta:      l.meta,
+	})
 }
 
 // finish is the single terminal exit for a loop (normal completion, cancellation,

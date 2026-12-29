@@ -122,7 +122,7 @@ Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS
 
 ## 4. Debugging and Inspecting Assembled Context
 
-To see the **exact** context sent to the LLM at every loop step—after prompt composition, L1/L2 compaction, dynamic tool resolution (`load_skill`, `recall_history`, MCP), and ephemeral `<system-reminder>` injection—Axle provides built-in inspection tools with zero overhead when unused.
+To see the **exact** context sent to the LLM at every loop step—after prompt composition, compaction, dynamic tool resolution (`load_skill`, `recall_history`, MCP), and ephemeral `<system-reminder>` injection—Axle provides built-in inspection tools with zero overhead when unused.
 
 Every diagnostic view includes:
 - **Token breakdown**: Estimated wire prompt tokens across `system`, `tools`, `history`, and `reminder` (with stored `thought` tokens reported separately when present).

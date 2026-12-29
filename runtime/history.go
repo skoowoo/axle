@@ -6,13 +6,12 @@ import (
 )
 
 const (
-	// DefaultPruneMinChars is the minimum tool output length eligible for L1 pruning.
-	DefaultPruneMinChars = 480
-	// DefaultPruneSoftRatio triggers L1 zero-cost tool output pruning before L2 LLM compaction.
-	DefaultPruneSoftRatio = 0.60
-	// DefaultPruneMaxTokens caps the L1 pruning threshold so ultra-large context windows
-	// (e.g. 1M tokens) still prune stale large tool outputs instead of accumulating hundreds of thousands of tokens.
-	DefaultPruneMaxTokens = 128_000
+	// DefaultOutputReserveTokens is the default output headroom subtracted from ContextWindow
+	// when computing effective compaction thresholds if MaxTokens is unset.
+	DefaultOutputReserveTokens = 16_384
+	// DefaultAsyncCompactSoftRatio triggers optional post-run background pre-compaction
+	// when estimated tokens reach this fraction of the effective context window.
+	DefaultAsyncCompactSoftRatio = 0.65
 )
 
 // ResolveRecordID matches an exact record ID or unique ID prefix against records.
@@ -87,20 +86,19 @@ func ActiveWindowRecords(records []Record) []Record {
 	return out
 }
 
-// HasCompactedOrPrunedHistory reports whether the session log has undergone L1 pruning
-// or L2 compaction, meaning earlier turns are compressed and recall_history is useful.
-func HasCompactedOrPrunedHistory(records []Record) bool {
+// HasCompactedHistory reports whether the session log has undergone compaction,
+// meaning earlier turns are archived and recall_history is useful.
+func HasCompactedHistory(records []Record) bool {
 	for _, r := range records {
-		if (r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "") ||
-			(r.Kind == RecordPrune && strings.TrimSpace(r.PruneUpTo) != "") {
+		if r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// projectRecords applies the L2 compaction boundary and L1 pruning watermark
-// to turn linear session records into a cache-friendly Message slice for LLM requests.
+// projectRecords applies the latest compaction boundary to turn linear session
+// records into an immutable, cache-friendly Message slice for LLM requests.
 func projectRecords(records []Record) []Message {
 	if len(records) == 0 {
 		return nil
@@ -108,23 +106,8 @@ func projectRecords(records []Record) []Message {
 
 	lastCompact, keepFrom := activeWindowBounds(records)
 
-	// Find latest L1 prune watermark position (record index <= pruneIdx will have large tool outputs folded).
-	pruneIdx := -1
-	for i := len(records) - 1; i >= 0; i-- {
-		if records[i].Kind == RecordPrune && strings.TrimSpace(records[i].PruneUpTo) != "" {
-			target := records[i].PruneUpTo
-			for j := i - 1; j >= 0; j-- {
-				if records[j].ID == target {
-					pruneIdx = j
-					break
-				}
-			}
-			break
-		}
-	}
-
 	var out []Message
-	emit := func(idx int, r Record) {
+	emit := func(r Record) {
 		switch r.Kind {
 		case RecordCompact:
 			if strings.TrimSpace(r.Summary) != "" {
@@ -138,53 +121,18 @@ func projectRecords(records []Record) []Message {
 			if r.Message == nil {
 				return
 			}
-			msg := *r.Message
-			if pruneIdx >= 0 && idx <= pruneIdx && msg.Role == RoleTool {
-				msg = pruneToolMessage(r.ID, msg)
-			}
-			out = append(out, msg)
+			out = append(out, *r.Message)
 		}
 	}
 
 	if lastCompact >= 0 {
-		emit(lastCompact, records[lastCompact])
+		emit(records[lastCompact])
 	}
 	for i := keepFrom; i < len(records); i++ {
 		if i == lastCompact {
 			continue
 		}
-		emit(i, records[i])
+		emit(records[i])
 	}
 	return sanitizeHistory(out)
-}
-
-func pruneToolMessage(recID string, msg Message) Message {
-	changed := false
-	blocks := make([]ContentBlock, len(msg.Blocks))
-	for i, b := range msg.Blocks {
-		if b.Type == BlockToolResult && b.ToolResult != nil {
-			tr := *b.ToolResult
-			textLen := len(tr.TextContent())
-			byteCount := tr.ByteCount
-			if byteCount == 0 {
-				byteCount = textLen
-			}
-			if textLen >= DefaultPruneMinChars || tr.HasImages() {
-				changed = true
-				name := tr.Name
-				if name == "" {
-					name = "tool"
-				}
-				tr.Content = fmt.Sprintf("[pruned tool output: %s (%d bytes); use recall_history with record_id=%q if full output is needed]", name, byteCount, recID)
-				tr.Blocks = nil
-				b.ToolResult = &tr
-			}
-		}
-		blocks[i] = b
-	}
-	if !changed {
-		return msg
-	}
-	msg.Blocks = blocks
-	return msg
 }

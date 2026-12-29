@@ -121,7 +121,7 @@ HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials
 | `ErrAuth` | Missing API key / unconfigured provider or HTTP 401/403 | Fails immediately without retry |
 | `ErrRateLimit` | HTTP 429 | `Retryable() == true`; retried with exponential backoff |
 | `ErrServer` / `ErrNetwork` | HTTP 5xx or connection/read failure | `Retryable() == true`; retried if no events have been emitted yet |
-| `ErrContextOverflow` | HTTP 400/422 matching context-length overflow signatures | `IsContextOverflow() == true`; triggers reactive L2 `forceCompact` + step retry |
+| `ErrContextOverflow` | HTTP 400/422 matching context-length overflow signatures | `IsContextOverflow() == true`; triggers reactive `forceCompact` (with rule-based fallback) + step retry |
 | `ErrBadRequest` | All other HTTP 400/422 responses | Fails immediately with the raw error message |
 
 ---

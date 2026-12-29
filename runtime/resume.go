@@ -17,6 +17,7 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	if in.SessionID == "" {
 		return nil, ErrNoPendingAction
 	}
+	a.asyncCompact.cancel(in.SessionID)
 
 	unlock, err := a.locks.acquire(ctx, in.SessionID)
 	if err != nil {
@@ -254,5 +255,9 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	}
 
 	// 4. Continue the shared loop.
-	return l.run(ctx)
+	res, err := l.run(ctx)
+	if err == nil && res != nil && res.StopReason == StopEndTurn {
+		l.maybeScheduleAsyncCompact(ctx)
+	}
+	return res, err
 }

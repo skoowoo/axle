@@ -117,7 +117,7 @@ Key options at a glance:
 - **Workspace**: Use `Workspace.WrapFS` with `workspace.DenyDirs(fs, dirs...)` to hide specific subtrees, or `Workspace: axle.WorkspaceConfig{Disable: true}` to disable workspace and all built-in tools.
 - **Skills**: Load from disk (`NewDirSource`), `embed.FS` (`NewFSSource`), memory (`NewStaticSource`), or pre-discovered metadata (`NewMetaSource`). Disk skill dirs are automatically mounted read-only.
 - **MCP (opt-in module)**: Pass `mcpclient.WithServers(servers, opts, onReady)` to `axle.Open`. `BestEffort: true` keeps starting even if one server is offline (inspect `mcpMgr.Statuses()`). Intentionally supports **MCP Tools only** — standalone MCP Resources, Prompts, and Sampling/Roots are not supported (see [Tools & Extensions](./tools.md#remote--local-mcp-tools)).
-- **Sessions**: `Session.Dir` uses local JSONL + `blobs/` + automatic L1/L2/L3 compaction; `Session.Store` plugs in a custom backend; omitting both uses memory.
+- **Sessions**: `Session.Dir` uses local JSONL + `blobs/` + automatic cache-warm compaction and `recall_history`; `Session.Store` plugs in a custom backend; omitting both uses memory.
 - **Images**: Convert local image paths with `axle.ImageFileBlocks` / `axle.ImageFileBlock` (supports `Root` confinement and `SkipInvalid: true`).
 
 ### 3.1 Long-Lived Server Pattern (Shared Router + Cached Harness + Per-Run Overrides)

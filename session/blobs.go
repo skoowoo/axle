@@ -160,30 +160,14 @@ func makeBlobPreview(content string) string {
 }
 
 // hydrateActiveWindow restores externalized blobs only for records inside the active
-// post-compaction window (skipping tool outputs already superseded by RecordPrune)
-// so ancient screenshots and pruned tool dumps stay unloaded on disk.
+// post-compaction window so ancient screenshots and tool dumps stay unloaded on disk.
 func (s *JSONLStore) hydrateActiveWindow(records []runtime.Record) {
 	if len(records) == 0 {
 		return
 	}
 	startIdx := activeWindowStartIndex(records)
-	pruneIdx := -1
-	for i := len(records) - 1; i >= startIdx; i-- {
-		if records[i].Kind == runtime.RecordPrune && records[i].PruneUpTo != "" {
-			for j := i - 1; j >= startIdx; j-- {
-				if records[j].ID == records[i].PruneUpTo {
-					pruneIdx = j
-					break
-				}
-			}
-			break
-		}
-	}
 	for i := startIdx; i < len(records); i++ {
 		if records[i].Kind != runtime.RecordMessage || records[i].Message == nil {
-			continue
-		}
-		if pruneIdx >= 0 && i <= pruneIdx && records[i].Message.Role == runtime.RoleTool {
 			continue
 		}
 		for j := range records[i].Message.Blocks {

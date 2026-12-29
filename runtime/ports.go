@@ -380,14 +380,38 @@ type CompactState struct {
 	SessionID             string
 	Model                 string
 	ContextWindow         int
+	ReservedOutput        int
 	EstimatedTokens       int
 	LastUsage             Usage
 	Records               []Record
 	StepsSinceLastCompact int
 	Meta                  map[string]any
+	// System, Tools, and ProjectedMessages capture the live request prefix when
+	// compacting within-window so same-model compactors can reuse warm prompt caches.
+	// ProjectedMessages is intentionally left nil during context-overflow compaction.
+	System            SystemPrompt
+	Tools             []ToolSpec
+	ProjectedMessages []Message
 	// Stream routes compaction model calls through the Agent's active Provider,
 	// ModelInterceptors, and RetryPolicy (populated automatically by Agent).
 	Stream StreamFunc
+}
+
+// EffectiveWindow returns the usable input context window after subtracting
+// ReservedOutput headroom (or 0 when ContextWindow is unknown). If a direct
+// caller supplies ReservedOutput >= ContextWindow, it defensively clamps to
+// ContextWindow/2 so ratio triggers remain well-defined.
+func (s CompactState) EffectiveWindow() int {
+	if s.ContextWindow <= 0 {
+		return 0
+	}
+	if s.ReservedOutput <= 0 {
+		return s.ContextWindow
+	}
+	if s.ReservedOutput >= s.ContextWindow {
+		return s.ContextWindow / 2
+	}
+	return s.ContextWindow - s.ReservedOutput
 }
 
 type CompactTrigger interface {

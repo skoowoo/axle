@@ -100,14 +100,15 @@ type SafetyConfig struct {
 }
 
 // SessionConfig configures conversation persistence and context compaction.
-// Leaving Session at its zero value keeps sessions in memory with automatic L1/L2/L3 compaction.
+// Leaving Session at its zero value keeps sessions in memory with automatic compaction and recall.
 type SessionConfig struct {
-	Dir            string                 // local JSONL + blobs/ storage directory (ignored if Store is set)
-	Store          runtime.SessionStore   // custom SessionStore backend (optional BlobReader / SessionForker)
-	Compactor      runtime.Compactor      // overrides default session.SummaryCompactor
-	CompactTrigger runtime.CompactTrigger // overrides default session.ThresholdTrigger(0.80)
-	HistoryView    runtime.HistoryView    // overrides default history projection
-	TokenEstimator runtime.TokenEstimator // overrides default token estimator
+	Dir             string                 // local JSONL + blobs/ storage directory (ignored if Store is set)
+	Store           runtime.SessionStore   // custom SessionStore backend (optional BlobReader / SessionForker)
+	Compactor       runtime.Compactor      // overrides default session.SummaryCompactor
+	CompactTrigger  runtime.CompactTrigger // overrides default session.ThresholdTrigger(0.80)
+	HistoryView     runtime.HistoryView    // overrides default history projection
+	TokenEstimator  runtime.TokenEstimator // overrides default token estimator
+	AsyncCompaction bool                   // enables post-run background pre-compaction (ideal for long-lived TUI/ACP hosts)
 }
 
 // Config assembles an Axle Harness by domain resource.
@@ -325,6 +326,9 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 		cwd:        cwd,
 		close: func() error {
 			var errs []error
+			if err := ag.Close(); err != nil {
+				errs = append(errs, err)
+			}
 			for i := len(closers) - 1; i >= 0; i-- {
 				if err := closers[i](); err != nil {
 					errs = append(errs, err)
@@ -583,6 +587,7 @@ func buildRuntimeOptions(
 		runtime.WithCompactor(&session.SummaryCompactor{}),
 		runtime.WithSessionStore(store),
 		runtime.WithToolSources(tool.NewRecallToolSource(store)),
+		runtime.WithRunReminders(tool.NewRecallCueReminder()),
 		runtime.WithPermissionPolicy(policy),
 	}
 	if strings.TrimSpace(cfg.Prompt.Instructions) != "" {
@@ -659,6 +664,9 @@ func buildRuntimeOptions(
 	}
 	if cfg.Session.TokenEstimator != nil {
 		opts = append(opts, runtime.WithTokenEstimator(cfg.Session.TokenEstimator))
+	}
+	if cfg.Session.AsyncCompaction {
+		opts = append(opts, runtime.WithAsyncCompaction(true))
 	}
 	if len(sinks) > 0 {
 		opts = append(opts, runtime.WithEventSinks(sinks...))

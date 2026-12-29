@@ -6,21 +6,22 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
 )
 
-// ThresholdTrigger triggers compacting when estimated tokens cross ratio of ContextWindow.
+// ThresholdTrigger triggers compacting when estimated tokens cross ratio of
+// the effective input context window (ContextWindow minus ReservedOutput).
 func ThresholdTrigger(ratio float64) runtime.CompactTrigger {
 	if ratio <= 0 || ratio >= 1 {
 		ratio = 0.80
 	}
 	return runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
-		if s.ContextWindow <= 0 {
+		eff := s.EffectiveWindow()
+		if eff <= 0 {
 			return false, ""
 		}
-		limit := int(float64(s.ContextWindow) * ratio)
+		limit := int(float64(eff) * ratio)
 		if s.EstimatedTokens >= limit {
 			return true, fmt.Sprintf("tokens %d >= %d", s.EstimatedTokens, limit)
 		}
@@ -58,22 +59,103 @@ Use this exact Markdown structure:
 
 Be factual, concise, and exact with identifiers, numbers, and paths.`
 
-// SummaryCompactor summarizes history using a configurable Provider and Model.
+// SummaryMode selects which summarization strategy SummaryCompactor uses.
+type SummaryMode string
+
+const (
+	// SummaryModeAuto tries cache-warm prefix reuse first (when using the Agent's
+	// active CompactState.Stream with the same model and an active ProjectedMessages
+	// prefix) and falls back to standalone budgeted transcript summarization.
+	SummaryModeAuto SummaryMode = ""
+	// SummaryModeCacheWarm requires cache-warm prefix reuse via CompactState.Stream
+	// (Provider must be nil and Model empty or equal to state.Model) without fallback.
+	SummaryModeCacheWarm SummaryMode = "cache_warm"
+	// SummaryModeTranscript always uses standalone budgeted transcript summarization.
+	SummaryModeTranscript SummaryMode = "transcript"
+)
+
+// SummaryCompactor summarizes history using a configurable Provider, Model, and
+// summarization strategy (cache-warm prefix reuse and/or standalone transcript).
 type SummaryCompactor struct {
 	Provider        runtime.Provider
 	Model           string
 	Prompt          string
-	MaxInputChars   int // optional cap on transcript length sent to the summary model
-	MaxOutputTokens int // optional cap on checkpoint output length (defaults to 2048)
+	MaxInputChars   int         // optional cap on transcript length sent in transcript mode
+	MaxOutputTokens int         // optional cap on checkpoint output length (defaults to 2048)
+	Mode            SummaryMode // "" (auto: cache_warm -> transcript), "cache_warm", or "transcript"
+}
+
+type summaryParams struct {
+	model     string
+	prompt    string
+	maxOut    int
+	sameModel bool
+}
+
+// summaryStrategy defines how one compaction mode builds its summarization ModelRequest.
+type summaryStrategy interface {
+	Mode() SummaryMode
+	CanApply(state runtime.CompactState, p summaryParams) bool
+	BuildRequest(state runtime.CompactState, p summaryParams) runtime.ModelRequest
 }
 
 func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactState) (runtime.CompactOutput, error) {
+	streamFn, params, err := c.resolveParams(state)
+	if err != nil {
+		return runtime.CompactOutput{}, err
+	}
+
+	strategies, err := c.selectStrategies()
+	if err != nil {
+		return runtime.CompactOutput{}, err
+	}
+
+	var (
+		totalUsage runtime.Usage
+		lastErr    error
+		attempted  int
+		lastMode   SummaryMode
+	)
+	for _, strat := range strategies {
+		if !strat.CanApply(state, params) {
+			continue
+		}
+		attempted++
+		lastMode = strat.Mode()
+		summary, usage, serr := collectCompactStream(ctx, streamFn, strat.BuildRequest(state, params))
+		totalUsage.Add(usage)
+		if serr == nil && summary != "" {
+			return runtime.CompactOutput{
+				Summary: summary,
+				Usage:   usagePtrOrNil(totalUsage),
+				Meta:    map[string]any{"compactor": "summary", "model": params.model, "mode": string(strat.Mode())},
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return runtime.CompactOutput{}, ctx.Err()
+		}
+		lastErr = serr
+	}
+
+	if attempted == 0 {
+		return runtime.CompactOutput{}, fmt.Errorf("compactor: %s mode is not eligible for this request (requires Provider==nil using CompactState.Stream, matching model, and active projected messages)", c.Mode)
+	}
+	if lastErr != nil {
+		return runtime.CompactOutput{}, lastErr
+	}
+	return runtime.CompactOutput{
+		Usage: usagePtrOrNil(totalUsage),
+		Meta:  map[string]any{"compactor": "summary", "model": params.model, "mode": string(lastMode)},
+	}, nil
+}
+
+func (c *SummaryCompactor) resolveParams(state runtime.CompactState) (runtime.StreamFunc, summaryParams, error) {
 	streamFn := state.Stream
 	if c.Provider != nil {
 		streamFn = c.Provider.Stream
 	}
 	if streamFn == nil {
-		return runtime.CompactOutput{}, errors.New("compactor: provider or stream function is required")
+		return nil, summaryParams{}, errors.New("compactor: provider or stream function is required")
 	}
 	model := c.Model
 	if model == "" {
@@ -83,27 +165,155 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 	if strings.TrimSpace(prompt) == "" {
 		prompt = defaultCompactPrompt
 	}
-
-	maxChars := c.MaxInputChars
-	if maxChars <= 0 {
-		if state.ContextWindow > 0 {
-			maxChars = state.ContextWindow * 2
-		} else {
-			maxChars = 160_000
-		}
-		if maxChars < 16_000 {
-			maxChars = 16_000
-		}
-		if maxChars > 400_000 {
-			maxChars = 400_000
-		}
+	maxOut := c.MaxOutputTokens
+	if maxOut <= 0 {
+		maxOut = 2048
 	}
+	return streamFn, summaryParams{
+		model:     model,
+		prompt:    prompt,
+		maxOut:    maxOut,
+		sameModel: c.Provider == nil && (c.Model == "" || c.Model == state.Model),
+	}, nil
+}
 
+func (c *SummaryCompactor) selectStrategies() ([]summaryStrategy, error) {
+	switch c.Mode {
+	case SummaryModeAuto:
+		return []summaryStrategy{
+			cacheWarmStrategy{},
+			transcriptStrategy{maxInputChars: c.MaxInputChars},
+		}, nil
+	case SummaryModeCacheWarm:
+		return []summaryStrategy{cacheWarmStrategy{}}, nil
+	case SummaryModeTranscript:
+		return []summaryStrategy{transcriptStrategy{maxInputChars: c.MaxInputChars}}, nil
+	default:
+		return nil, fmt.Errorf("compactor: unknown summary mode %q", c.Mode)
+	}
+}
+
+// --- Strategy 1: Cache-Warm Prefix Reuse ---
+
+type cacheWarmStrategy struct{}
+
+func (cacheWarmStrategy) Mode() SummaryMode { return SummaryModeCacheWarm }
+
+func (cacheWarmStrategy) CanApply(state runtime.CompactState, p summaryParams) bool {
+	return p.sameModel && len(state.ProjectedMessages) > 0
+}
+
+func (cacheWarmStrategy) BuildRequest(state runtime.CompactState, p summaryParams) runtime.ModelRequest {
+	warmMsgs := make([]runtime.Message, len(state.ProjectedMessages)+1)
+	copy(warmMsgs, state.ProjectedMessages)
+	warmMsgs[len(state.ProjectedMessages)] = runtime.Message{
+		Role:      runtime.RoleUser,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock(buildCacheWarmPrompt(p.prompt))},
+		Ephemeral: true,
+	}
+	return runtime.ModelRequest{
+		SessionID: state.SessionID,
+		Model:     p.model,
+		System:    state.System,
+		Messages:  warmMsgs,
+		Tools:     state.Tools,
+		MaxTokens: p.maxOut,
+	}
+}
+
+func buildCacheWarmPrompt(base string) string {
+	return "Pause execution and do NOT call any tools. Respond with plain text only.\n\n" +
+		base +
+		"\n\nNote: Recent user turns may remain verbatim after this checkpoint; focus on preserving standing constraints, active goal/state, settled decisions, exact facts/paths, open items, and recall pointers for earlier topics."
+}
+
+// --- Strategy 2: Standalone Budgeted Transcript ---
+
+type transcriptStrategy struct {
+	maxInputChars int
+}
+
+func (transcriptStrategy) Mode() SummaryMode { return SummaryModeTranscript }
+
+func (transcriptStrategy) CanApply(runtime.CompactState, summaryParams) bool { return true }
+
+func (s transcriptStrategy) BuildRequest(state runtime.CompactState, p summaryParams) runtime.ModelRequest {
+	maxChars := s.resolveMaxChars(state.ContextWindow)
 	// Use ActiveWindowRecords so rolling compaction merges:
 	//   [Previous checkpoint] + [previous kept tail] + [newly aged-out turns]
 	// without skipping the previous KeepFrom tail or re-reading already-compacted ancient turns.
 	active := runtime.ActiveWindowRecords(state.Records)
+	transcript := fitTranscriptBudget(renderTranscriptSections(active), maxChars)
+	return runtime.ModelRequest{
+		SessionID: state.SessionID,
+		Model:     p.model,
+		System: runtime.SystemPrompt{
+			StaticPrefix: p.prompt,
+		},
+		Messages: []runtime.Message{
+			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(transcript)}},
+		},
+		MaxTokens: p.maxOut,
+	}
+}
 
+func (s transcriptStrategy) resolveMaxChars(contextWindow int) int {
+	if s.maxInputChars > 0 {
+		return s.maxInputChars
+	}
+	maxChars := 160_000
+	if contextWindow > 0 {
+		maxChars = contextWindow * 2
+	}
+	if maxChars < 16_000 {
+		maxChars = 16_000
+	}
+	if maxChars > 400_000 {
+		maxChars = 400_000
+	}
+	return maxChars
+}
+
+// --- Shared Stream & Transcript Helpers ---
+
+func collectCompactStream(ctx context.Context, streamFn runtime.StreamFunc, req runtime.ModelRequest) (string, runtime.Usage, error) {
+	stream, err := streamFn(ctx, req)
+	if err != nil {
+		return "", runtime.Usage{}, err
+	}
+	defer stream.Close()
+
+	var sb strings.Builder
+	var usage runtime.Usage
+	for {
+		ev, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", usage, err
+		}
+		switch ev.Type {
+		case runtime.ModelEventTextDelta:
+			sb.WriteString(ev.Delta)
+		case runtime.ModelEventUsage:
+			if ev.Usage != nil {
+				usage.Add(*ev.Usage)
+			}
+		}
+	}
+	return strings.TrimSpace(sb.String()), usage, nil
+}
+
+func usagePtrOrNil(u runtime.Usage) *runtime.Usage {
+	if u.Total() <= 0 {
+		return nil
+	}
+	cp := u
+	return &cp
+}
+
+func renderTranscriptSections(active []runtime.Record) []string {
 	var sections []string
 	for _, r := range active {
 		if r.Kind == runtime.RecordCompact && r.Summary != "" {
@@ -148,59 +358,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 		}
 		sections = append(sections, sec.String())
 	}
-
-	// Keep the most recent sections within maxChars (preserving any leading previous summary if present).
-	transcript := fitTranscriptBudget(sections, maxChars)
-
-	maxOut := c.MaxOutputTokens
-	if maxOut <= 0 {
-		maxOut = 2048
-	}
-	stream, err := streamFn(ctx, runtime.ModelRequest{
-		SessionID: state.SessionID,
-		Model:     model,
-		System: runtime.SystemPrompt{
-			StaticPrefix: prompt,
-		},
-		Messages: []runtime.Message{
-			{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(transcript)}},
-		},
-		MaxTokens: maxOut,
-	})
-	if err != nil {
-		return runtime.CompactOutput{}, err
-	}
-	defer stream.Close()
-
-	var sb strings.Builder
-	var usage runtime.Usage
-	for {
-		ev, err := stream.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return runtime.CompactOutput{}, err
-		}
-		switch ev.Type {
-		case runtime.ModelEventTextDelta:
-			sb.WriteString(ev.Delta)
-		case runtime.ModelEventUsage:
-			if ev.Usage != nil {
-				usage.Add(*ev.Usage)
-			}
-		}
-	}
-	var usagePtr *runtime.Usage
-	if usage.Total() > 0 {
-		u := usage
-		usagePtr = &u
-	}
-	return runtime.CompactOutput{
-		Summary: strings.TrimSpace(sb.String()),
-		Usage:   usagePtr,
-		Meta:    map[string]any{"compactor": "summary", "model": model},
-	}, nil
+	return sections
 }
 
 func fitTranscriptBudget(sections []string, maxChars int) string {
@@ -238,10 +396,7 @@ func fitTranscriptBudget(sections []string, maxChars int) string {
 		}
 		if len(s) > remaining {
 			if len(kept) == 0 {
-				start := len(s) - remaining
-				for start < len(s) && !utf8.RuneStart(s[start]) {
-					start++
-				}
+				start := runtime.AlignUTF8Start(s, len(s)-remaining)
 				kept = append(kept, s[start:])
 			}
 			break

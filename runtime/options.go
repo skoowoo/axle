@@ -78,6 +78,14 @@ func WithCompactor(c Compactor) Option {
 	return func(a *Agent) { a.compactor = c }
 }
 
+// WithAsyncCompaction enables non-blocking post-run background pre-compaction
+// when estimated session tokens cross DefaultAsyncCompactSoftRatio of the
+// effective window while the prompt cache is still warm. Call Agent.Close()
+// during shutdown to wait for any in-flight background pre-compaction.
+func WithAsyncCompaction(enabled bool) Option {
+	return func(a *Agent) { a.asyncCompaction = enabled }
+}
+
 func WithTools(tools ...Tool) Option {
 	return func(a *Agent) { a.staticTools = append(a.staticTools, tools...) }
 }

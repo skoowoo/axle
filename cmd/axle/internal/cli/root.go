@@ -312,6 +312,7 @@ func NewRootCmd() *cobra.Command {
 				MaxSteps:          maxSteps,
 				MaxTotalTokens:    maxTotalTokens,
 				Timeout:           timeout,
+				AsyncCompaction:   !isOneShot,
 			})
 			if err != nil {
 				return err

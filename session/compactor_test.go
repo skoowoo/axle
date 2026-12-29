@@ -237,3 +237,203 @@ func TestCompactorTruncatesMultiByteUTF8Cleanly(t *testing.T) {
 		t.Fatalf("compactor transcript contains invalid UTF-8 after truncation")
 	}
 }
+
+func TestThresholdTriggerUsesEffectiveWindow(t *testing.T) {
+	trig := session.ThresholdTrigger(0.80)
+	// ContextWindow=100_000, ReservedOutput=20_000 -> EffectiveWindow=80_000 -> 80% = 64_000.
+	if ok, _ := trig.ShouldCompact(context.Background(), runtime.CompactState{
+		ContextWindow:   100_000,
+		ReservedOutput:  20_000,
+		EstimatedTokens: 63_999,
+	}); ok {
+		t.Fatal("expected trigger not to fire below 80% of effective window")
+	}
+	if ok, _ := trig.ShouldCompact(context.Background(), runtime.CompactState{
+		ContextWindow:   100_000,
+		ReservedOutput:  20_000,
+		EstimatedTokens: 64_000,
+	}); !ok {
+		t.Fatal("expected trigger to fire at 80% of effective window")
+	}
+}
+
+func TestSummaryCompactorCacheWarmAndFallback(t *testing.T) {
+	sys := runtime.SystemPrompt{StaticPrefix: "MAIN_SYSTEM_PREFIX"}
+	tools := []runtime.ToolSpec{{Name: "read", Description: "read file"}}
+	projected := []runtime.Message{
+		{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}},
+		{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("reply 1")}},
+	}
+	records := []runtime.Record{
+		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &projected[0]},
+		{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, Message: &projected[1]},
+	}
+
+	t.Run("same_model_reuses_warm_cache_prefix", func(t *testing.T) {
+		var captured runtime.ModelRequest
+		comp := &session.SummaryCompactor{}
+		out, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:         "s-warm",
+			Model:             "mock/main",
+			ContextWindow:     100_000,
+			Records:           records,
+			System:            sys,
+			Tools:             tools,
+			ProjectedMessages: projected,
+			Stream: func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				captured = req
+				return &compactStream{
+					evs: []runtime.ModelEvent{
+						{Type: runtime.ModelEventTextDelta, Delta: "Warm summary."},
+						{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, CacheReadTokens: 90, OutputTokens: 20}},
+						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		if out.Summary != "Warm summary." || out.Meta["mode"] != "cache_warm" {
+			t.Fatalf("unexpected cache-warm output: %+v", out)
+		}
+		if captured.System.StaticPrefix != "MAIN_SYSTEM_PREFIX" || len(captured.Tools) != 1 {
+			t.Fatalf("expected main System and Tools reused, got sys=%+v tools=%+v", captured.System, captured.Tools)
+		}
+		if len(captured.Messages) != 3 || !captured.Messages[2].Ephemeral {
+			t.Fatalf("expected projected prefix + ephemeral tail prompt, got %+v", captured.Messages)
+		}
+	})
+
+	t.Run("different_model_uses_transcript_mode", func(t *testing.T) {
+		var captured runtime.ModelRequest
+		comp := &session.SummaryCompactor{Model: "mock/cheap"}
+		out, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:         "s-diff",
+			Model:             "mock/main",
+			ContextWindow:     100_000,
+			Records:           records,
+			System:            sys,
+			Tools:             tools,
+			ProjectedMessages: projected,
+			Stream: func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				captured = req
+				return &compactStream{
+					evs: []runtime.ModelEvent{
+						{Type: runtime.ModelEventTextDelta, Delta: "Transcript summary."},
+						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		if out.Meta["mode"] != "transcript" || len(captured.Tools) != 0 {
+			t.Fatalf("expected standalone transcript mode for different model, mode=%v tools=%d", out.Meta["mode"], len(captured.Tools))
+		}
+	})
+
+	t.Run("empty_cache_warm_falls_back_to_transcript", func(t *testing.T) {
+		calls := 0
+		comp := &session.SummaryCompactor{}
+		out, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:         "s-fb",
+			Model:             "mock/main",
+			ContextWindow:     100_000,
+			Records:           records,
+			System:            sys,
+			Tools:             tools,
+			ProjectedMessages: projected,
+			Stream: func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				calls++
+				if calls == 1 {
+					// Simulate model returning only a tool call (no text) on cache-warm attempt.
+					return &compactStream{
+						evs: []runtime.ModelEvent{
+							{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{}`)}},
+							{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+						},
+					}, nil
+				}
+				return &compactStream{
+					evs: []runtime.ModelEvent{
+						{Type: runtime.ModelEventTextDelta, Delta: "Fallback transcript summary."},
+						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		if calls != 2 || out.Summary != "Fallback transcript summary." || out.Meta["mode"] != "transcript" {
+			t.Fatalf("expected clean fallback to transcript mode, calls=%d out=%+v", calls, out)
+		}
+	})
+
+	t.Run("explicit_transcript_mode_bypasses_cache_warm", func(t *testing.T) {
+		var captured runtime.ModelRequest
+		comp := &session.SummaryCompactor{Mode: session.SummaryModeTranscript}
+		out, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:         "s-forced-transcript",
+			Model:             "mock/main",
+			ContextWindow:     100_000,
+			Records:           records,
+			System:            sys,
+			Tools:             tools,
+			ProjectedMessages: projected,
+			Stream: func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				captured = req
+				return &compactStream{
+					evs: []runtime.ModelEvent{
+						{Type: runtime.ModelEventTextDelta, Delta: "Forced transcript."},
+						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		if out.Meta["mode"] != "transcript" || len(captured.Tools) != 0 {
+			t.Fatalf("expected transcript mode, got mode=%v tools=%d", out.Meta["mode"], len(captured.Tools))
+		}
+	})
+
+	t.Run("strict_cache_warm_mode_errors_when_ineligible", func(t *testing.T) {
+		comp := &session.SummaryCompactor{Mode: session.SummaryModeCacheWarm}
+		_, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:     "s-strict-warm",
+			Model:         "mock/main",
+			ContextWindow: 100_000,
+			Records:       records,
+			Stream: func(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+				t.Fatal("stream must not be called when strict cache_warm is ineligible")
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "not eligible") {
+			t.Fatalf("expected ineligible error for strict cache_warm without projected messages, got %v", err)
+		}
+	})
+
+	t.Run("strict_cache_warm_mode_errors_when_explicit_provider_set", func(t *testing.T) {
+		comp := &session.SummaryCompactor{
+			Provider: &mockCompactProvider{},
+			Mode:     session.SummaryModeCacheWarm,
+		}
+		_, err := comp.Compact(context.Background(), runtime.CompactState{
+			SessionID:         "s-strict-provider",
+			Model:             "mock/main",
+			ContextWindow:     100_000,
+			Records:           records,
+			System:            sys,
+			Tools:             tools,
+			ProjectedMessages: projected,
+		})
+		if err == nil || !strings.Contains(err.Error(), "Provider==nil") {
+			t.Fatalf("expected explicit Provider eligibility error, got %v", err)
+		}
+	})
+}

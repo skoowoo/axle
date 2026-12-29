@@ -13,7 +13,7 @@
 - **Pluggable in Go**: Swap prompts, tools, permissions, compaction, session stores, or wire protocols via small interfaces.
 - **Open protocols**: Native MCP (HTTP / SSE / Stdio), on-demand Agent Skills, and ACP v1 (JSON-RPC 2.0).
 - **Safe by default**: Unified workspace & shell guardrails powered by [`agsh`](./docs/agsh.md) (PathGuard + shell AST + OS sandbox).
-- **Long-horizon sessions**: Append-only JSONL + content-addressed `blobs/`, independent `Fork`, and L1/L2/L3 compaction with on-demand `recall_history`.
+- **Long-horizon sessions**: Append-only JSONL + content-addressed `blobs/`, independent `Fork`, cache-warm rolling compaction, and on-demand `recall_history` with lexical cues.
 
 ## Architecture
 
@@ -151,6 +151,6 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 | [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
 | [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context debugging |
 | [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `NewFuncTool` / `NewResultTool`, overrides, dynamic `ToolSource`, MCP, interceptors |
-| [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, L1/L2/L3 compaction, `recall_history`, blob GC, custom stores |
+| [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, cache-warm rolling compaction, `recall_history`, blob GC, custom stores |
 | [Providers & Routing](./docs/providers.md) | Built-in providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
 | [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |

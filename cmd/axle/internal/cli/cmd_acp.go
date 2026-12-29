@@ -85,6 +85,7 @@ func newACPCmd() *cobra.Command {
 					Approver:          approver,
 					Sink:              sc.Sink,
 					ModelInterceptors: acpInterceptors,
+					AsyncCompaction:   true,
 				})
 				if err != nil {
 					return nil, nil, err

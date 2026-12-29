@@ -348,10 +348,6 @@ func renderSessionShow(w io.Writer, id string, recs []runtime.Record, verbose, s
 			}
 		case runtime.RecordCompact:
 			fmt.Fprintf(w, "%s\n%s\n\n", render(th.Muted, fmt.Sprintf("[checkpoint seq=%d id=%s]", r.Seq, shortID(r.ID))), strings.TrimSpace(r.Summary))
-		case runtime.RecordPrune:
-			if verbose {
-				fmt.Fprintf(w, "%s\n\n", render(th.Muted, fmt.Sprintf("[prune seq=%d up_to=%s]", r.Seq, shortID(r.PruneUpTo))))
-			}
 		case runtime.RecordMessage:
 			if r.Message == nil {
 				continue

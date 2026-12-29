@@ -3,7 +3,10 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +25,24 @@ type compactRequest struct {
 	keepFrom  string
 }
 
-func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record) (CompactState, error) {
+func effectiveOutputReserve(contextWindow, maxTokens int) int {
+	if contextWindow <= 0 {
+		return 0
+	}
+	if maxTokens > 0 {
+		return min(maxTokens, contextWindow/4)
+	}
+	return min(DefaultOutputReserveTokens, contextWindow/5)
+}
+
+func effectiveContextWindow(contextWindow, maxTokens int) int {
+	if contextWindow <= 0 {
+		return 0
+	}
+	return contextWindow - effectiveOutputReserve(contextWindow, maxTokens)
+}
+
+func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record, includeCachePrefix bool) (CompactState, error) {
 	msgs, err := a.historyView.Project(ctx, req.records)
 	if err != nil {
 		return CompactState{}, err
@@ -31,17 +51,25 @@ func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefi
 	if req.lastUsage.PromptTokens() == 0 && len(req.tools) > 0 {
 		est += estimateToolsTokens(req.tools)
 	}
-	return CompactState{
+	cw := a.ContextWindow()
+	state := CompactState{
 		SessionID:             req.sessionID,
 		Model:                 req.model,
-		ContextWindow:         a.ContextWindow(),
+		ContextWindow:         cw,
+		ReservedOutput:        effectiveOutputReserve(cw, a.maxTokens),
 		EstimatedTokens:       est,
 		LastUsage:             req.lastUsage,
 		Records:               prefix,
 		StepsSinceLastCompact: stepsSinceCompact(req.records),
 		Meta:                  req.meta,
+		System:                req.sysPrompt,
+		Tools:                 req.tools,
 		Stream:                a.compactionStreamFunc(req.sessionID, req.step),
-	}, nil
+	}
+	if includeCachePrefix {
+		state.ProjectedMessages = msgs
+	}
+	return state, nil
 }
 
 // compactionStreamFunc builds a StreamFunc that routes compaction model calls
@@ -61,39 +89,13 @@ func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 		return req.records, nil, nil
 	}
 
-	// L1: Zero-cost micro-compaction (prune older large tool outputs before invoking LLM).
-	pruneThreshold := DefaultPruneMaxTokens
-	if cw := a.ContextWindow(); cw > 0 {
-		soft := int(float64(cw) * DefaultPruneSoftRatio)
-		if pruneThreshold <= 0 || soft < pruneThreshold {
-			pruneThreshold = soft
-		}
-	}
-	if pruneThreshold > 0 {
-		if st, perr := a.buildCompactState(ctx, req, req.records); perr == nil {
-			if st.EstimatedTokens >= pruneThreshold {
-				if cutoff := selectPruneCutoff(req.records, req.keepFrom); cutoff != "" {
-					if pruned, aerr := appendRecord(ctx, req.store, req.sessionID, req.records, Record{
-						ID:        uuid.NewString(),
-						Kind:      RecordPrune,
-						PruneUpTo: cutoff,
-						CreatedAt: time.Now(),
-					}); aerr == nil {
-						req.records = pruned
-						// Re-estimate with pruned projection; lastUsage is now stale.
-						req.lastUsage = Usage{}
-					}
-				}
-			}
-		}
-	}
-
-	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, a.ContextWindow())
+	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
+	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, effWindow)
 	prefix := recordsBefore(req.records, effectiveKeepFrom)
 	if len(prefix) == 0 {
 		return req.records, nil, nil
 	}
-	cState, err := a.buildCompactState(ctx, req, prefix)
+	cState, err := a.buildCompactState(ctx, req, prefix, true)
 	if err != nil {
 		return req.records, nil, err
 	}
@@ -101,27 +103,231 @@ func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 	if !ok {
 		return req.records, nil, nil
 	}
-	recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false)
+	recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false, false)
 	return recs, usage, err
 }
 
 func (a *Agent) forceCompact(ctx context.Context, req compactRequest, reason string) ([]Record, *Usage, error) {
-	if a.compactor == nil || len(req.records) == 0 {
+	if len(req.records) == 0 {
 		return req.records, nil, nil
 	}
-	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, a.ContextWindow())
-	prefix := recordsBefore(req.records, effectiveKeepFrom)
-	if len(prefix) == 0 {
-		// Nothing before tail; compact everything up to the current records.
-		prefix = req.records
-		effectiveKeepFrom = ""
+	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
+	if a.compactor != nil {
+		effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, effWindow)
+		prefix := recordsBefore(req.records, effectiveKeepFrom)
+		if len(prefix) == 0 {
+			// Nothing before tail; compact everything up to the current records.
+			prefix = req.records
+			effectiveKeepFrom = ""
+		}
+		// Never include ProjectedMessages on context overflow; the live prompt already overflowed.
+		cState, err := a.buildCompactState(ctx, req, prefix, false)
+		if err != nil {
+			return req.records, nil, err
+		}
+		// Defer EventCompactEnd on LLM failure/empty so fallbackRuleCompact completes the same lifecycle once.
+		recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false, true)
+		if err != nil || len(recs) > len(req.records) {
+			return recs, usage, err
+		}
+		fbRecs, fbErr := a.fallbackRuleCompact(ctx, req, reason, true)
+		return fbRecs, usage, fbErr
 	}
-	cState, err := a.buildCompactState(ctx, req, prefix)
+	fbRecs, fbErr := a.fallbackRuleCompact(ctx, req, reason, false)
+	return fbRecs, nil, fbErr
+}
+
+// fallbackRuleCompact provides a zero-model deterministic emergency compaction
+// path so context-overflow recovery never deadlocks when LLM summarization is
+// unconfigured or fails. When startEmitted is true, EventCompactStart was
+// already emitted for this attempt and fallbackRuleCompact closes that single lifecycle.
+func (a *Agent) fallbackRuleCompact(ctx context.Context, req compactRequest, reason string, startEmitted bool) ([]Record, error) {
+	closeFailedIfStarted := func() {
+		if startEmitted {
+			a.emit(ctx, Event{Type: EventCompactEnd, SessionID: req.sessionID, Step: req.step, Status: "failed"})
+		}
+	}
+
+	beforeTokens := 0
+	if st, err := a.buildCompactState(ctx, req, req.records, false); err == nil {
+		beforeTokens = st.EstimatedTokens
+	}
+
+	// Deterministic structural truncation keeping the recent tail and
+	// preserving any prior checkpoint plus recall pointers for dropped turns.
+	active := ActiveWindowRecords(req.records)
+	if len(active) <= 1 {
+		closeFailedIfStarted()
+		return req.records, nil
+	}
+
+	keepFrom := a.selectRuleFallbackKeepFrom(active, req.keepFrom)
+	if keepFrom == "" {
+		closeFailedIfStarted()
+		return req.records, nil
+	}
+	dropped := activeRecordsBefore(active, keepFrom)
+	if len(dropped) == 0 {
+		closeFailedIfStarted()
+		return req.records, nil
+	}
+	summary := buildRuleFallbackSummary(dropped)
+	if strings.TrimSpace(summary) == "" {
+		closeFailedIfStarted()
+		return req.records, nil
+	}
+
+	if !startEmitted {
+		a.emit(ctx, Event{Type: EventCompactStart, SessionID: req.sessionID, Step: req.step, Status: "rule_fallback"})
+	}
+	records, err := appendRecord(ctx, req.store, req.sessionID, req.records, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordCompact,
+		Summary:   summary,
+		KeepFrom:  keepFrom,
+		CreatedAt: time.Now(),
+		Meta: map[string]any{
+			"compactor": "rule_fallback",
+			"reason":    reason,
+		},
+	})
+	endStatus := "compacted"
+	var compactInfo *CompactInfo
 	if err != nil {
-		return req.records, nil, err
+		endStatus = "failed"
+	} else {
+		afterTokens := 0
+		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
+			afterTokens = a.tokenEstimator.Estimate(req.sysPrompt, afterMsgs, Usage{})
+		}
+		compactInfo = &CompactInfo{
+			BeforeTokens: beforeTokens,
+			AfterTokens:  afterTokens,
+			KeepFrom:     keepFrom,
+		}
 	}
-	recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false)
-	return recs, usage, err
+	a.emit(ctx, Event{Type: EventCompactEnd, SessionID: req.sessionID, Step: req.step, Status: endStatus, Compact: compactInfo})
+	return records, err
+}
+
+// selectRuleFallbackKeepFrom chooses an aggressive cut boundary for emergency
+// overflow recovery. When explicitKeepFrom (typically the current user turn)
+// drops at least one earlier active record, it is honored directly so the retry
+// keeps the current request while shedding maximum prior context; details remain
+// retrievable via recall_history.
+func (a *Agent) selectRuleFallbackKeepFrom(active []Record, explicitKeepFrom string) string {
+	// Honor explicitKeepFrom if it drops at least one active message/checkpoint.
+	if explicitKeepFrom != "" {
+		for i, r := range active {
+			if r.ID == explicitKeepFrom && i > 0 {
+				return explicitKeepFrom
+			}
+		}
+	}
+	// Prefer a user-turn boundary in the newer half of active records.
+	var userIndices []int
+	for i, r := range active {
+		if r.Kind == RecordMessage && r.Message != nil && r.Message.Role == RoleUser {
+			userIndices = append(userIndices, i)
+		}
+	}
+	if len(userIndices) >= 2 {
+		pick := userIndices[len(userIndices)/2]
+		if pick == 0 {
+			pick = userIndices[len(userIndices)-1]
+		}
+		if pick > 0 {
+			return active[pick].ID
+		}
+	}
+	// Fall back to dropping the older half of active records (preferring a non-tool boundary).
+	mid := len(active) / 2
+	if mid < 1 {
+		mid = 1
+	}
+	for i := mid; i < len(active); i++ {
+		if active[i].Kind == RecordMessage && active[i].Message != nil && active[i].Message.Role != RoleTool {
+			return active[i].ID
+		}
+	}
+	if mid < len(active) {
+		return active[mid].ID
+	}
+	return ""
+}
+
+func activeRecordsBefore(active []Record, keepFrom string) []Record {
+	for i, r := range active {
+		if r.ID == keepFrom {
+			return active[:i]
+		}
+	}
+	return nil
+}
+
+func buildRuleFallbackSummary(dropped []Record) string {
+	var sb strings.Builder
+	sb.WriteString("## Emergency Rule-Based Compaction\n")
+	sb.WriteString("- Earlier context was compacted deterministically because model summarization was unavailable. Use recall_history with record_id or query to recover exact earlier details.\n")
+
+	// Preserve any prior checkpoint summary (bounded so an oversized checkpoint cannot re-trigger overflow).
+	const maxPrevChars = 4000
+	for _, r := range dropped {
+		if r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "" {
+			prev := strings.TrimSpace(r.Summary)
+			if len(prev) > maxPrevChars {
+				prev = prev[:AlignUTF8End(prev, maxPrevChars)] + "\n...[truncated]"
+			}
+			sb.WriteString("\n## Preserved Previous Checkpoint\n")
+			sb.WriteString(prev)
+			sb.WriteString("\n")
+			break
+		}
+	}
+
+	var userPointers []string
+	droppedAssistants := 0
+	droppedTools := 0
+	for _, r := range dropped {
+		if r.Kind != RecordMessage || r.Message == nil {
+			continue
+		}
+		switch r.Message.Role {
+		case RoleUser:
+			preview := compactOneLinePreview(r.Message.Text(), 120)
+			if preview != "" {
+				userPointers = append(userPointers, fmt.Sprintf("- record_id=%s (seq %d): %s", r.ID, r.Seq, preview))
+			}
+		case RoleAssistant:
+			droppedAssistants++
+		case RoleTool:
+			droppedTools++
+		}
+	}
+
+	if len(userPointers) > 0 {
+		const maxPointers = 12
+		if len(userPointers) > maxPointers {
+			userPointers = userPointers[len(userPointers)-maxPointers:]
+		}
+		sb.WriteString("\n## Dropped Earlier Turns (Recall Pointers)\n")
+		for _, p := range userPointers {
+			sb.WriteString(p + "\n")
+		}
+	}
+	if droppedAssistants > 0 || droppedTools > 0 {
+		fmt.Fprintf(&sb, "\n- Omitted %d assistant message(s) and %d tool result(s) (recoverable via recall_history).\n", droppedAssistants, droppedTools)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func compactOneLinePreview(s string, maxRunes int) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	runes := []rune(flat)
+	if len(runes) <= maxRunes {
+		return flat
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 // executeCompact runs a.compactor, emits compact lifecycle/usage events, and appends
@@ -138,13 +344,16 @@ func (a *Agent) executeCompact(
 	keepFrom string,
 	reason string,
 	propagateErrors bool,
+	deferFailedEnd bool,
 ) ([]Record, string, *Usage, error) {
 	a.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
 	out, cerr := a.compactor.Compact(ctx, cState)
 	if cerr != nil {
 		kind, retryable := ClassifyError(cerr)
 		a.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
-		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
+		if !deferFailedEnd {
+			a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
+		}
 		if propagateErrors {
 			return records, "", nil, cerr
 		}
@@ -155,7 +364,9 @@ func (a *Agent) executeCompact(
 		a.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Step: step, Usage: &u})
 	}
 	if strings.TrimSpace(out.Summary) == "" {
-		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "skipped"})
+		if !deferFailedEnd {
+			a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "skipped"})
+		}
 		if propagateErrors {
 			return records, "", out.Usage, errors.New("axle: compactor returned empty summary")
 		}
@@ -193,6 +404,7 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if sessionID == "" {
 		return "", errors.New("axle: session id is required")
 	}
+	a.asyncCompact.cancel(sessionID)
 	unlock, err := a.locks.acquire(ctx, sessionID)
 	if err != nil {
 		return "", err
@@ -210,85 +422,67 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 		return "", errors.New("axle: compactor is not configured")
 	}
 	resolvedModel := a.resolveModel(model)
-	keepFrom := a.selectCompactTail(records, "", a.ContextWindow())
+	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
+	keepFrom := a.selectCompactTail(records, "", effWindow)
 	prefix := recordsBefore(records, keepFrom)
 	if len(prefix) == 0 {
 		prefix = records
 		keepFrom = ""
 	}
+
+	// Assemble the session's current SystemPrompt and ToolSpecs so manual /compact
+	// matches the active conversation prefix and reuses warm prompt caches when
+	// compacting on the same model.
+	var (
+		sysPrompt SystemPrompt
+		specs     []ToolSpec
+	)
+	includeCachePrefix := resolvedModel == a.model
+	if includeCachePrefix {
+		runSkills := a.Skills(ctx)
+		var projectCtx string
+		if a.projectContext != nil {
+			projectCtx = a.projectContext.Load(ctx, a.cwd)
+		}
+		tools, terr := a.resolveTools(ctx, 1, sessionID, len(runSkills) > 0, HasCompactedHistory(records), nil)
+		if terr != nil {
+			return "", terr
+		}
+		specs = make([]ToolSpec, 0, len(tools))
+		for _, t := range tools {
+			specs = append(specs, t.Spec())
+		}
+		sysPrompt, err = a.promptComposer.Compose(ctx, PromptState{
+			Cwd:                a.cwd,
+			ExtraWritableDirs:  a.extraWritableDirs,
+			Instructions:       a.instructions,
+			ProjectContext:     projectCtx,
+			Skills:             runSkills,
+			Tools:              specs,
+			MaxToolConcurrency: a.maxToolConcurrency,
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+
 	cState, err := a.buildCompactState(ctx, compactRequest{
 		store:     store,
 		sessionID: sessionID,
 		model:     resolvedModel,
+		sysPrompt: sysPrompt,
+		tools:     specs,
 		records:   records,
-	}, prefix)
+	}, prefix, includeCachePrefix)
 	if err != nil {
 		return "", err
 	}
-	_, summary, _, err := a.executeCompact(ctx, store, sessionID, 0, SystemPrompt{}, records, cState, keepFrom, "manual", true)
+	_, summary, _, err := a.executeCompact(ctx, store, sessionID, 0, sysPrompt, records, cState, keepFrom, "manual", true, false)
 	return summary, err
 }
 
-// selectPruneCutoff returns the newest RoleTool record ID outside the protected live tail
-// that contains an unpruned large tool output, or "" if nothing new can be pruned.
-func selectPruneCutoff(eff []Record, keepFrom string) string {
-	lastCompactIdx := -1
-	lastPruneIdx := -1
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].Kind == RecordCompact && lastCompactIdx < 0 {
-			lastCompactIdx = i
-		}
-		if eff[i].Kind == RecordPrune && lastPruneIdx < 0 && eff[i].PruneUpTo != "" {
-			for j := i - 1; j >= 0; j-- {
-				if eff[j].ID == eff[i].PruneUpTo {
-					lastPruneIdx = j
-					break
-				}
-			}
-		}
-	}
-
-	// Protect the most recent 2 tool results (and anything from keepFrom onwards).
-	protectedIdx := len(eff)
-	if keepFrom != "" {
-		for i := len(eff) - 1; i >= 0; i-- {
-			if eff[i].ID == keepFrom {
-				protectedIdx = i
-				break
-			}
-		}
-	}
-	toolSeen := 0
-	for i := len(eff) - 1; i >= 0; i-- {
-		if eff[i].Kind == RecordMessage && eff[i].Message != nil && eff[i].Message.Role == RoleTool {
-			toolSeen++
-			if toolSeen == 2 && i < protectedIdx {
-				protectedIdx = i
-				break
-			}
-		}
-	}
-
-	cutoff := ""
-	for i := max(lastCompactIdx+1, lastPruneIdx+1); i < protectedIdx; i++ {
-		r := eff[i]
-		if r.Kind != RecordMessage || r.Message == nil || r.Message.Role != RoleTool {
-			continue
-		}
-		for _, b := range r.Message.Blocks {
-			if b.Type == BlockToolResult && b.ToolResult != nil {
-				if len(b.ToolResult.TextContent()) >= DefaultPruneMinChars || b.ToolResult.HasImages() {
-					cutoff = r.ID
-					break
-				}
-			}
-		}
-	}
-	return cutoff
-}
-
 // selectCompactTail picks a RoleUser boundary for KeepFrom so recent turns stay verbatim
-// after compaction (~15% of contextWindow, aligned to clean user turn boundaries).
+// after compaction (~1/6 of effective window, aligned to clean user turn boundaries).
 func (a *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
 	if explicitKeepFrom != "" {
 		return explicitKeepFrom
@@ -367,4 +561,193 @@ func stepsSinceCompact(records []Record) int {
 		}
 	}
 	return n
+}
+
+const defaultAsyncCompactTimeout = 2 * time.Minute
+
+type asyncCompactEntry struct {
+	gen    uint64
+	cancel context.CancelFunc
+}
+
+type asyncCompactManager struct {
+	mu      sync.Mutex
+	closed  bool
+	nextGen uint64
+	entries map[string]asyncCompactEntry
+	wg      sync.WaitGroup
+}
+
+func (m *asyncCompactManager) cancel(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	entry, ok := m.entries[sessionID]
+	if ok {
+		delete(m.entries, sessionID)
+	}
+	m.mu.Unlock()
+	if ok && entry.cancel != nil {
+		entry.cancel()
+	}
+}
+
+func (m *asyncCompactManager) start(sessionID string, fn func(ctx context.Context)) {
+	if sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if m.entries == nil {
+		m.entries = map[string]asyncCompactEntry{}
+	}
+	prev, hadPrev := m.entries[sessionID]
+	m.nextGen++
+	gen := m.nextGen
+	bgCtx, cancel := context.WithTimeout(context.Background(), defaultAsyncCompactTimeout)
+	m.entries[sessionID] = asyncCompactEntry{gen: gen, cancel: cancel}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	if hadPrev && prev.cancel != nil {
+		prev.cancel()
+	}
+
+	go func() {
+		defer m.wg.Done()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			if cur, ok := m.entries[sessionID]; ok && cur.gen == gen {
+				delete(m.entries, sessionID)
+			}
+			m.mu.Unlock()
+		}()
+		fn(bgCtx)
+	}()
+}
+
+func (m *asyncCompactManager) close() {
+	m.mu.Lock()
+	m.closed = true
+	entries := m.entries
+	m.entries = nil
+	m.mu.Unlock()
+
+	for _, e := range entries {
+		if e.cancel != nil {
+			e.cancel()
+		}
+	}
+	m.wg.Wait()
+}
+
+// scheduleAsyncCompact triggers a non-blocking post-run background pre-compaction
+// while the prompt cache is still warm. It snapshots state under the caller's
+// session lock, executes LLM summarization lock-free, and persists the checkpoint
+// only if the session tail has not advanced since the snapshot.
+func (a *Agent) scheduleAsyncCompact(ctx context.Context, req compactRequest) {
+	if !a.asyncCompaction || a.compactor == nil || a.compactTrigger == nil || len(req.records) == 0 {
+		return
+	}
+	if activeCheckpoint(req.records) != nil {
+		return
+	}
+	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
+	keepFrom := a.selectCompactTail(req.records, "", effWindow)
+	prefix := recordsBefore(req.records, keepFrom)
+	if len(prefix) == 0 {
+		return
+	}
+	cState, err := a.buildCompactState(ctx, req, prefix, true)
+	if err != nil {
+		return
+	}
+	shouldPreCompact := effWindow > 0 && cState.EstimatedTokens >= int(float64(effWindow)*DefaultAsyncCompactSoftRatio)
+	if !shouldPreCompact {
+		if ok, _ := a.compactTrigger.ShouldCompact(ctx, cState); ok {
+			shouldPreCompact = true
+		}
+	}
+	if !shouldPreCompact {
+		return
+	}
+
+	// Copy slices so the background goroutine operates on an immutable snapshot.
+	snapshotLen := len(req.records)
+	tailRecID := req.records[snapshotLen-1].ID
+	prefixCopy := make([]Record, len(prefix))
+	copy(prefixCopy, prefix)
+	cState.Records = prefixCopy
+	if len(cState.ProjectedMessages) > 0 {
+		projCopy := make([]Message, len(cState.ProjectedMessages))
+		copy(projCopy, cState.ProjectedMessages)
+		cState.ProjectedMessages = projCopy
+	}
+	if len(cState.Tools) > 0 {
+		toolsCopy := make([]ToolSpec, len(cState.Tools))
+		copy(toolsCopy, cState.Tools)
+		cState.Tools = toolsCopy
+	}
+	cState.Meta = cloneMeta(cState.Meta)
+
+	store := req.store
+	sessionID := req.sessionID
+	sysPrompt := req.sysPrompt
+	beforeTokens := cState.EstimatedTokens
+
+	a.asyncCompact.start(sessionID, func(bgCtx context.Context) {
+		out, cerr := a.compactor.Compact(bgCtx, cState)
+		if cerr != nil || bgCtx.Err() != nil || strings.TrimSpace(out.Summary) == "" {
+			return
+		}
+		unlock, lerr := a.locks.acquire(bgCtx, sessionID)
+		if lerr != nil {
+			return
+		}
+		curRecords, lerr := store.Load(bgCtx, sessionID)
+		if lerr != nil || len(curRecords) != snapshotLen || curRecords[snapshotLen-1].ID != tailRecID || activeCheckpoint(curRecords) != nil {
+			unlock()
+			return
+		}
+		meta := map[string]any{"async": true}
+		if len(out.Meta) > 0 {
+			maps.Copy(meta, out.Meta)
+		}
+		updated, aerr := appendRecord(bgCtx, store, sessionID, curRecords, Record{
+			ID:        uuid.NewString(),
+			Kind:      RecordCompact,
+			Summary:   out.Summary,
+			KeepFrom:  keepFrom,
+			CreatedAt: time.Now(),
+			Meta:      meta,
+		})
+		unlock()
+		if aerr != nil {
+			return
+		}
+
+		afterTokens := 0
+		if afterMsgs, perr := a.historyView.Project(bgCtx, updated); perr == nil {
+			afterTokens = a.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
+		}
+		if out.Usage != nil && out.Usage.Total() > 0 {
+			u := *out.Usage
+			a.emit(bgCtx, Event{Type: EventUsage, SessionID: sessionID, Usage: &u})
+		}
+		a.emit(bgCtx, Event{
+			Type:      EventCompactEnd,
+			SessionID: sessionID,
+			Status:    "compacted",
+			Compact: &CompactInfo{
+				BeforeTokens: beforeTokens,
+				AfterTokens:  afterTokens,
+				KeepFrom:     keepFrom,
+			},
+		})
+	})
 }

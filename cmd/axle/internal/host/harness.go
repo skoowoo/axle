@@ -48,6 +48,7 @@ type Config struct {
 	MaxSteps          int
 	MaxTotalTokens    int
 	Timeout           time.Duration
+	AsyncCompaction   bool
 }
 
 // Harness bundles *axle.Harness with the host's MCP manager and SessionService.
@@ -142,7 +143,8 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 			MaxTotalTokens: p.MaxTotalTokens,
 		},
 		Session: axle.SessionConfig{
-			Dir: sessionDir,
+			Dir:             sessionDir,
+			AsyncCompaction: p.AsyncCompaction,
 		},
 		Sinks: sinks,
 	}, exts...)

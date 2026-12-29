@@ -94,7 +94,7 @@ func (s *Session) History(ctx context.Context) ([]Record, error) {
 	return s.h.Agent.History(ctx, s.id)
 }
 
-// Compact manually triggers L2 rolling compaction on this session.
+// Compact manually triggers rolling compaction on this session.
 func (s *Session) Compact(ctx context.Context, model string) (string, error) {
 	if s == nil || s.h == nil || s.h.Agent == nil {
 		return "", errors.New("axle: session harness is not initialized")

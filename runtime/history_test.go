@@ -14,13 +14,14 @@ import (
 	"github.com/skoowoo/axle/tool"
 )
 
-func TestPruneAndHistoryProjection(t *testing.T) {
+func TestHistoryProjectionAndOutputTruncator(t *testing.T) {
 	big := strings.Repeat("output-line ", 80)
 	recs := []runtime.Record{
 		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}}},
 		{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)}}}}},
 		{ID: "t1", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleTool, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolResult, ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "read", Content: big}}}}},
-		{ID: "p1", Seq: 4, Kind: runtime.RecordPrune, PruneUpTo: "t1"},
+		// Unknown/legacy record kinds (such as historical "prune" entries) must be ignored cleanly.
+		{ID: "legacy", Seq: 4, Kind: runtime.RecordKind("prune")},
 		{ID: "u2", Seq: 5, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 2")}}},
 	}
 
@@ -29,11 +30,10 @@ func TestPruneAndHistoryProjection(t *testing.T) {
 		t.Fatalf("DefaultHistoryView: %v", err)
 	}
 	if len(msgs) != 4 {
-		t.Fatalf("expected 4 projected messages (u1, a1, pruned t1, u2), got %d", len(msgs))
+		t.Fatalf("expected 4 projected messages (u1, a1, t1, u2), got %d", len(msgs))
 	}
-	if !strings.Contains(msgs[2].Blocks[0].ToolResult.Content, "pruned tool output: read") ||
-		!strings.Contains(msgs[2].Blocks[0].ToolResult.Content, `record_id="t1"`) {
-		t.Fatalf("expected L1 pruned placeholder, got: %q", msgs[2].Blocks[0].ToolResult.Content)
+	if msgs[2].Blocks[0].ToolResult.Content != big {
+		t.Fatalf("expected tool result preserved verbatim for prompt cache stability, got len=%d", len(msgs[2].Blocks[0].ToolResult.Content))
 	}
 	if msgs[3].Text() != "turn 2" {
 		t.Fatalf("expected u2 kept, got: %q", msgs[3].Text())

@@ -168,6 +168,7 @@ type agentConfig struct {
 	tokenEstimator     TokenEstimator
 	compactTrigger     CompactTrigger
 	compactor          Compactor
+	asyncCompaction    bool
 	staticTools        []Tool
 	toolSources        []ToolSource
 	toolInterceptors   []ToolInterceptor
@@ -188,9 +189,10 @@ type agentConfig struct {
 
 type Agent struct {
 	agentConfig
-	live   agentLive
-	locks  sessionLockTable
-	active activeRunTable
+	live         agentLive
+	locks        sessionLockTable
+	active       activeRunTable
+	asyncCompact asyncCompactManager
 }
 
 func New(opts ...Option) (*Agent, error) {
@@ -219,6 +221,15 @@ func (a *Agent) ContextWindow() int {
 	return a.live.getContextWindow()
 }
 
+// Close is a terminal shutdown hook that cancels and waits for any in-flight
+// background maintenance work (such as post-run async pre-compaction). Once
+// closed, future runs will not schedule new background pre-compaction tasks.
+// Safe to call multiple times.
+func (a *Agent) Close() error {
+	a.asyncCompact.close()
+	return nil
+}
+
 // SetProvider atomically replaces the Agent's backing model Provider for future model calls.
 func (a *Agent) SetProvider(p Provider) {
 	a.live.setProvider(p)
@@ -242,6 +253,7 @@ func (a *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	if strings.TrimSpace(sourceSessionID) == "" {
 		return "", errors.New("axle: source session id is required")
 	}
+	a.asyncCompact.cancel(sourceSessionID)
 	unlock, err := a.locks.acquire(ctx, sourceSessionID)
 	if err != nil {
 		return "", err
