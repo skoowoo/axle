@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"unicode"
@@ -15,6 +16,8 @@ const (
 	maxRecallBytes = 24 * 1024
 	// maxNeighborBytes caps each surrounding context record around a recalled target.
 	maxNeighborBytes = 4 * 1024
+	// maxSearchBlobBytes bounds how much of an externalized blob recall_history(query=...) scans.
+	maxSearchBlobBytes = 64 * 1024
 )
 
 // NewRecallTool creates the read-only recall_history tool scoped to a session store,
@@ -133,6 +136,31 @@ func NewRecallCueReminder() runtime.RunReminder {
 	})
 }
 
+func readBlobBounded(br runtime.BlobReader, ref string, maxBytes int) ([]byte, bool, error) {
+	if br == nil || ref == "" {
+		return nil, false, nil
+	}
+	if pr, ok := br.(runtime.BlobPrefixReader); ok && maxBytes > 0 {
+		// Read maxBytes+1 so we know whether the underlying blob was truncated.
+		data, err := pr.ReadBlobPrefix(ref, maxBytes+1)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(data) > maxBytes {
+			return data[:maxBytes], true, nil
+		}
+		return data, false, nil
+	}
+	data, err := br.ReadBlob(ref)
+	if err != nil {
+		return nil, false, err
+	}
+	if maxBytes > 0 && len(data) > maxBytes {
+		return data[:maxBytes], true, nil
+	}
+	return data, false, nil
+}
+
 func isDisplayableRecallRecord(r runtime.Record) bool {
 	if r.Kind == runtime.RecordMessage && r.Message != nil {
 		return true
@@ -215,21 +243,41 @@ func formatRecalledRecord(r runtime.Record, br runtime.BlobReader, maxBytes int)
 			switch b.Type {
 			case runtime.BlockText:
 				if b.Text != "" {
-					writeBounded(b.Text + "\n")
+					writeBounded(b.Text)
+					writeBounded("\n")
 				}
 			case runtime.BlockToolCall:
 				if b.ToolCall != nil {
-					writeBounded(fmt.Sprintf("tool_call %s(%s)\n", b.ToolCall.Name, string(b.ToolCall.Input)))
+					writeBounded("tool_call ")
+					writeBounded(b.ToolCall.Name)
+					writeBounded("(")
+					writeBounded(string(b.ToolCall.Input))
+					writeBounded(")\n")
 				}
 			case runtime.BlockToolResult:
 				if b.ToolResult != nil {
+					writeBounded("tool_result ")
+					writeBounded(b.ToolResult.Name)
+					writeBounded(":\n")
+					if truncated {
+						break
+					}
 					content := b.ToolResult.TextContent()
+					blobTruncated := false
 					if b.ToolResult.BlobRef != "" && br != nil {
-						if full, err := br.ReadBlob(b.ToolResult.BlobRef); err == nil && len(full) > 0 {
-							content = string(full)
+						if data, more, err := readBlobBounded(br, b.ToolResult.BlobRef, remaining+4); err == nil && len(data) > 0 {
+							content = string(data)
+							blobTruncated = more
 						}
 					}
-					writeBounded(fmt.Sprintf("tool_result %s:\n%s\n", b.ToolResult.Name, content))
+					writeBounded(content)
+					if blobTruncated && !truncated {
+						sb.WriteString("\n... [blob truncated]")
+						remaining = 0
+						truncated = true
+					} else {
+						writeBounded("\n")
+					}
 				}
 			case runtime.BlockImage:
 				writeBounded(fmt.Sprintf("[image %s blob=%s]\n", b.MimeType, b.BlobRef))
@@ -333,13 +381,22 @@ func archivedRecords(records []runtime.Record) []runtime.Record {
 	return out
 }
 
+// --- Lexical Cue Tokenizer & Smooth-IDF Scorer ---
+
 type cueToken struct {
-	raw    string
-	lower  string
-	weight int
+	term   string  // normalized lowercase token or 2-rune CJK bigram
+	weight float64 // intrinsic signal weight (identifiers > acronyms/bigrams > plain words)
 }
 
-var cueStopwords = map[string]struct{}{
+var asciiStopwords = map[string]struct{}{
+	// 3-letter common English words
+	"the": {}, "and": {}, "for": {}, "not": {}, "but": {}, "are": {}, "was": {},
+	"has": {}, "had": {}, "can": {}, "may": {}, "all": {}, "any": {}, "one": {},
+	"two": {}, "our": {}, "you": {}, "how": {}, "why": {}, "who": {}, "new": {},
+	"now": {}, "out": {}, "use": {}, "get": {}, "set": {}, "run": {}, "add": {},
+	"fix": {}, "try": {}, "see": {}, "let": {}, "put": {}, "way": {}, "too": {},
+	"yes": {}, "off": {}, "via": {}, "per": {}, "etc": {}, "old": {},
+	// 4+ letter common English words
 	"this": {}, "that": {}, "with": {}, "from": {}, "have": {}, "will": {},
 	"what": {}, "when": {}, "where": {}, "which": {}, "about": {}, "into": {},
 	"your": {}, "they": {}, "them": {}, "then": {}, "than": {}, "there": {},
@@ -350,93 +407,306 @@ var cueStopwords = map[string]struct{}{
 	"update": {}, "change": {}, "using": {}, "after": {}, "before": {},
 }
 
+var cjkStopBigrams = map[string]struct{}{
+	// Chinese conversational/generic bigrams
+	"一下": {}, "之前": {}, "前面": {}, "刚才": {}, "现在": {}, "这里": {}, "那里": {},
+	"可以": {}, "需要": {}, "应该": {}, "问题": {}, "地方": {}, "时候": {}, "然后": {},
+	"因为": {}, "所以": {}, "如果": {}, "但是": {}, "或者": {}, "已经": {}, "还是": {},
+	"没有": {}, "不是": {}, "这个": {}, "那个": {}, "什么": {}, "怎么": {}, "怎样": {},
+	"如何": {}, "关于": {}, "进行": {}, "继续": {}, "修改": {}, "检查": {}, "确认": {},
+	"我们": {}, "你们": {}, "他们": {}, "回头": {}, "方案": {},
+	// Japanese common functional/auxiliary bigrams (Hiragana + common Kanji)
+	"して": {}, "した": {}, "する": {}, "ます": {}, "まし": {}, "です": {}, "ない": {},
+	"ある": {}, "いる": {}, "こと": {}, "もの": {}, "それ": {}, "これ": {}, "あれ": {},
+	"ここ": {}, "そこ": {}, "から": {}, "まで": {}, "ため": {}, "よう": {}, "など": {},
+	"ので": {}, "のに": {}, "けど": {}, "でも": {}, "くだ": {}, "ださ": {}, "さい": {},
+	"おい": {}, "どう": {}, "なっ": {}, "った": {}, "確認": {}, "修正": {}, "変更": {},
+	// Korean common functional/conversational bigrams
+	"이것": {}, "그것": {}, "다시": {}, "확인": {}, "해주": {}, "주세": {}, "세요": {},
+	"해서": {}, "하는": {}, "있는": {}, "없는": {}, "니다": {}, "습니": {}, "으로": {},
+	"에서": {}, "부터": {}, "까지": {}, "대한": {}, "문제": {}, "어떻": {}, "떻게": {},
+}
+
+type lexicalScript uint8
+
+const (
+	scriptNone lexicalScript = iota
+	scriptASCII
+	scriptHan
+	scriptKatakana
+	scriptHiragana
+	scriptHangul
+)
+
+// extractCueTokens splits mixed ASCII and CJK (Chinese, Japanese Kanji/Kana,
+// Korean Hangul) user input into distinctive lexical tokens: compound ASCII
+// identifiers/paths, camelCase/delimiter sub-tokens, and CJK character bigrams.
 func extractCueTokens(text string) []cueToken {
-	seen := map[string]struct{}{}
+	const maxQueryTokens = 32
+	seen := make(map[string]int, 32)
 	var tokens []cueToken
-	add := func(raw string, weight int) {
-		raw = strings.Trim(raw, `"'()[]{}<>,;:!?*`)
-		lower := strings.ToLower(raw)
-		if lower == "" {
+	add := func(term string, weight float64) {
+		if term == "" {
 			return
 		}
-		if _, dup := seen[lower]; dup {
+		if idx, exists := seen[term]; exists {
+			if weight > tokens[idx].weight {
+				tokens[idx].weight = weight
+			}
 			return
 		}
-		seen[lower] = struct{}{}
-		tokens = append(tokens, cueToken{raw: raw, lower: lower, weight: weight})
+		if len(tokens) >= maxQueryTokens {
+			return
+		}
+		seen[term] = len(tokens)
+		tokens = append(tokens, cueToken{term: term, weight: weight})
 	}
 
-	for _, field := range strings.Fields(text) {
-		if len(tokens) >= 24 {
-			break
+	walkLexicalRuns(text, func(sc lexicalScript, run string) {
+		if sc == scriptASCII {
+			emitASCIITokens(run, true, add)
+			return
 		}
-		cleaned := strings.Trim(field, `"'()[]{}<>,;:!?*`)
-		if cleaned == "" {
-			continue
-		}
-		if hasCJK(cleaned) {
-			for _, seg := range splitCJKSegments(cleaned) {
-				if len(tokens) >= 24 {
-					break
-				}
-				if len([]rune(seg)) >= 2 {
-					add(seg, 2)
-				}
-			}
-			continue
-		}
-		if isHighSignalIdentifier(cleaned) {
-			add(cleaned, 3)
-			continue
-		}
-		lower := strings.ToLower(cleaned)
-		if len(lower) >= 4 {
-			if _, stop := cueStopwords[lower]; !stop {
-				add(cleaned, 1)
-			}
-		}
-	}
+		emitCJKBigrams(sc, run, func(bg string) {
+			add(bg, 1.2)
+		})
+	})
 	return tokens
 }
 
-func hasCJK(s string) bool {
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) {
+// indexRecordTokens builds the exact lexical token set of an archived record
+// using the same ASCII/camelCase/CJK-bigram tokenizer as extractCueTokens.
+func indexRecordTokens(text string) map[string]struct{} {
+	set := make(map[string]struct{}, 64)
+	add := func(term string, _ float64) {
+		if term != "" {
+			set[term] = struct{}{}
+		}
+	}
+	walkLexicalRuns(text, func(sc lexicalScript, run string) {
+		if sc == scriptASCII {
+			emitASCIITokens(run, false, add)
+			return
+		}
+		emitCJKBigrams(sc, run, func(bg string) {
+			set[bg] = struct{}{}
+		})
+	})
+	return set
+}
+
+func classifyLexicalRune(r rune, prev lexicalScript) lexicalScript {
+	switch {
+	case isASCIIIdentChar(r):
+		return scriptASCII
+	case unicode.Is(unicode.Han, r):
+		return scriptHan
+	case unicode.Is(unicode.Katakana, r):
+		return scriptKatakana
+	case unicode.Is(unicode.Hiragana, r):
+		return scriptHiragana
+	case unicode.Is(unicode.Hangul, r):
+		return scriptHangul
+	case r == 'ー' && (prev == scriptKatakana || prev == scriptHiragana):
+		// Keep Japanese prolonged sound mark attached to its Kana word (e.g. データベース).
+		return prev
+	default:
+		return scriptNone
+	}
+}
+
+// walkLexicalRuns partitions text into contiguous same-script runs across ASCII,
+// Han, Katakana, Hiragana, and Hangul so identifiers embedded inside CJK text
+// without spaces (e.g. "看一下runtime/compact.go的报错" or "キャッシュ設定") are
+// cleanly separated without noisy cross-script boundary bigrams.
+func walkLexicalRuns(text string, fn func(sc lexicalScript, run string)) {
+	runes := []rune(text)
+	for i := 0; i < len(runes); {
+		sc := classifyLexicalRune(runes[i], scriptNone)
+		if sc == scriptNone {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(runes) && classifyLexicalRune(runes[j], sc) == sc {
+			j++
+		}
+		fn(sc, string(runes[i:j]))
+		i = j
+	}
+}
+
+func isASCIIIdentChar(r rune) bool {
+	if r >= 128 {
+		return false
+	}
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '/' || r == '_' || r == '.' || r == '-' || r == ':' || r == '#'
+}
+
+func emitASCIITokens(raw string, isQuery bool, emit func(term string, weight float64)) {
+	cleaned := strings.Trim(raw, "./:-")
+	if cleaned == "" {
+		return
+	}
+	// Trim leading '#' only when not followed by a digit (keep issue refs like #42).
+	if strings.HasPrefix(cleaned, "#") {
+		if len(cleaned) < 2 || cleaned[1] < '0' || cleaned[1] > '9' {
+			cleaned = strings.TrimLeft(cleaned, "#")
+		}
+	}
+	cleaned = strings.TrimRight(cleaned, "#")
+	if len(cleaned) < 3 {
+		return
+	}
+
+	lower := strings.ToLower(cleaned)
+	if isAllDigits(cleaned) {
+		// Require >=4 digits for bare numbers so timestamps/line numbers don't collide.
+		if len(cleaned) >= 4 {
+			emit(lower, 3.0)
+		}
+		return
+	}
+
+	highSignal := isHighSignalIdentifier(cleaned)
+	if highSignal {
+		emit(lower, 3.0)
+	} else if _, stop := asciiStopwords[lower]; !stop {
+		w := 1.0
+		if len(cleaned) == 3 && isAllUpperASCII(cleaned) {
+			w = 2.0
+		}
+		emit(lower, w)
+	}
+
+	// Emit camelCase and delimiter sub-tokens (e.g. "PostgreSQL" -> "postgre", "sql";
+	// "cmd/gateway/retry.go" -> "cmd", "gateway", "retry") while plain words like
+	// "import"/"report" stay atomic so "port" never false-matches them.
+	parts := splitCompoundParts(cleaned)
+	if len(parts) <= 1 {
+		return
+	}
+	for _, part := range parts {
+		pl := strings.ToLower(part)
+		if len(pl) < 3 || pl == lower {
+			continue
+		}
+		if isAllDigits(part) {
+			if len(part) >= 4 {
+				emit(pl, 2.5)
+			}
+			continue
+		}
+		if _, stop := asciiStopwords[pl]; stop {
+			continue
+		}
+		w := 1.0
+		if isQuery && isAllUpperASCII(part) && len(part) >= 3 {
+			w = 2.0
+		}
+		emit(pl, w)
+	}
+}
+
+func splitCompoundParts(s string) []string {
+	var parts []string
+	var cur []byte
+	flush := func() {
+		if len(cur) > 0 {
+			parts = append(parts, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '_' || c == '.' || c == '-' || c == ':' || c == '#' {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && c >= 'A' && c <= 'Z' {
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z'
+			// Split at lower->Upper ("Postgre|SQL", "Compact|State") or Acronym|Word ("HTTPS|Proxy").
+			if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || ((prev >= 'A' && prev <= 'Z') && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, c)
+	}
+	flush()
+	return parts
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllUpperASCII(s string) bool {
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			return false
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasLetter = true
+		}
+	}
+	return hasLetter
+}
+
+func isCJKFunctionalParticle(sc lexicalScript, r rune) bool {
+	switch sc {
+	case scriptHan:
+		switch r {
+		case '的', '了', '在', '是', '和', '与', '把', '被', '给', '对', '从', '到',
+			'吗', '呢', '吧', '啊', '这', '那', '里', '中', '上', '下', '有', '不',
+			'要', '请', '帮', '我', '你', '它', '们', '就', '再', '还', '也', '都',
+			'很', '最', '更', '能', '会', '想', '看', '说', '做', '用', '去', '来',
+			'过', '着', '之', '个', '些':
+			return true
+		}
+	case scriptHiragana:
+		switch r {
+		case 'の', 'は', 'が', 'を', 'に', 'で', 'と', 'も', 'へ', 'や', 'か', 'ね', 'よ':
 			return true
 		}
 	}
 	return false
 }
 
-func isCJKFunctionalSeparator(r rune) bool {
-	switch r {
-	case '的', '了', '在', '是', '和', '与', '把', '被', '给', '对', '从', '到',
-		'吗', '呢', '吧', '啊', '这', '那', '里', '中', '上', '下', '有', '不',
-		'要', '请', '帮', '我', '你', '它', '们', '就', '再', '还', '也', '都',
-		'，', '。', '？', '！', '、', '：', '；', '（', '）', '「', '」', '“', '”':
-		return true
-	}
-	return !unicode.Is(unicode.Han, r) && !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' && r != '.' && r != '/'
-}
-
-func splitCJKSegments(s string) []string {
-	var out []string
-	var cur []rune
+func emitCJKBigrams(sc lexicalScript, cjkRun string, emit func(bg string)) {
+	var seg []rune
 	flush := func() {
-		if len(cur) >= 2 {
-			out = append(out, string(cur))
+		if len(seg) >= 2 {
+			for i := 0; i < len(seg)-1; i++ {
+				bg := string(seg[i : i+2])
+				if _, stop := cjkStopBigrams[bg]; !stop {
+					emit(bg)
+				}
+			}
 		}
-		cur = cur[:0]
+		seg = seg[:0]
 	}
-	for _, r := range s {
-		if isCJKFunctionalSeparator(r) {
+	for _, r := range cjkRun {
+		if isCJKFunctionalParticle(sc, r) {
 			flush()
 			continue
 		}
-		cur = append(cur, r)
+		seg = append(seg, r)
 	}
 	flush()
-	return out
 }
 
 func isHighSignalIdentifier(s string) bool {
@@ -460,10 +730,9 @@ func isHighSignalIdentifier(s string) bool {
 			hasDigit = true
 		}
 	}
-	if hasDigit && (hasUpper || hasLower || len(s) >= 3) {
+	if hasDigit && (hasUpper || hasLower) {
 		return true
 	}
-	// camelCase / PascalCase (internal uppercase) or ALL_CAPS >= 3
 	if hasUpper && !hasLower && len(s) >= 3 {
 		return true
 	}
@@ -482,6 +751,7 @@ func buildRecallCueHint(archived []runtime.Record, tokens []cueToken) string {
 		rec      runtime.Record
 		haystack string
 		lower    string
+		tokens   map[string]struct{}
 	}
 	docs := make([]doc, 0, len(archived))
 	df := make([]int, len(tokens))
@@ -490,51 +760,58 @@ func buildRecallCueHint(archived []runtime.Record, tokens []cueToken) string {
 		if h == "" {
 			continue
 		}
-		l := strings.ToLower(h)
-		docs = append(docs, doc{rec: r, haystack: h, lower: l})
+		tset := indexRecordTokens(h)
+		if len(tset) == 0 {
+			continue
+		}
+		docs = append(docs, doc{
+			rec:      r,
+			haystack: h,
+			lower:    strings.ToLower(h),
+			tokens:   tset,
+		})
 		for ti, tok := range tokens {
-			if strings.Contains(l, tok.lower) {
+			if _, ok := tset[tok.term]; ok {
 				df[ti]++
 			}
 		}
 	}
-	if len(docs) == 0 {
+	n := len(docs)
+	if n == 0 {
 		return ""
 	}
 
 	type scoredMatch struct {
 		doc      doc
-		score    int
+		score    float64
 		bestTerm string
 	}
+	const minScore = 2.8
 	var matches []scoredMatch
 	for _, d := range docs {
-		score := 0
-		bestWeight := -1
+		var score float64
+		bestPts := -1.0
 		bestTerm := ""
 		for ti, tok := range tokens {
 			if df[ti] == 0 {
 				continue
 			}
 			// Ignore overly common terms when enough archived records exist.
-			if len(docs) >= 4 && df[ti]*10 > len(docs)*6 {
+			if n >= 4 && df[ti]*10 > n*6 {
 				continue
 			}
-			if !strings.Contains(d.lower, tok.lower) {
+			if _, ok := d.tokens[tok.term]; !ok {
 				continue
 			}
-			rarity := 1
-			if df[ti] <= 2 {
-				rarity = 2
-			}
-			pts := tok.weight * rarity
+			idf := 1.0 + math.Log(float64(n+1)/float64(df[ti]+1))
+			pts := tok.weight * idf
 			score += pts
-			if pts > bestWeight {
-				bestWeight = pts
-				bestTerm = tok.lower
+			if pts > bestPts {
+				bestPts = pts
+				bestTerm = tok.term
 			}
 		}
-		if score >= 4 && bestTerm != "" {
+		if score >= minScore && bestTerm != "" {
 			matches = append(matches, scoredMatch{doc: d, score: score, bestTerm: bestTerm})
 		}
 	}
@@ -588,11 +865,9 @@ func recordSearchText(r runtime.Record, br runtime.BlobReader) string {
 				if b.ToolResult != nil {
 					txt := b.ToolResult.TextContent()
 					if b.ToolResult.BlobRef != "" && br != nil && len(txt) < 4096 {
-						if full, err := br.ReadBlob(b.ToolResult.BlobRef); err == nil && len(full) > 0 {
-							s := string(full)
-							if len(s) > 64*1024 {
-								s = s[:runtime.AlignUTF8End(s, 64*1024)]
-							}
+						if data, _, err := readBlobBounded(br, b.ToolResult.BlobRef, maxSearchBlobBytes); err == nil && len(data) > 0 {
+							s := string(data)
+							s = s[:runtime.AlignUTF8End(s, len(s))]
 							txt = s
 						}
 					}

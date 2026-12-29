@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,6 +85,24 @@ func (s *JSONLStore) ReadBlob(ref string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid blob ref %q", ref)
 	}
 	return os.ReadFile(filepath.Join(s.blobsDir(), ref))
+}
+
+// ReadBlobPrefix implements runtime.BlobPrefixReader, reading at most maxBytes
+// from disk so bounded recall queries never allocate unbounded multi-megabyte buffers.
+func (s *JSONLStore) ReadBlobPrefix(ref string, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return s.ReadBlob(ref)
+	}
+	ref = strings.TrimSpace(ref)
+	if !isValidBlobRef(ref) {
+		return nil, fmt.Errorf("invalid blob ref %q", ref)
+	}
+	f, err := os.Open(filepath.Join(s.blobsDir(), ref))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, int64(maxBytes)))
 }
 
 // externalizeRecord copies rec and offloads inline base64 images and >16 KiB tool outputs

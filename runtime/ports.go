@@ -458,6 +458,12 @@ type BlobReader interface {
 	ReadBlob(ref string) ([]byte, error)
 }
 
+// BlobPrefixReader is an optional SessionStore extension for reading at most
+// maxBytes from an externalized blob without loading large files completely into memory.
+type BlobPrefixReader interface {
+	ReadBlobPrefix(ref string, maxBytes int) ([]byte, error)
+}
+
 // SessionForker is an optional SessionStore extension for native session forking.
 type SessionForker interface {
 	Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error)

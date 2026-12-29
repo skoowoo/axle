@@ -210,3 +210,177 @@ func TestRecallHistoryRecordWideByteCapAcrossMultipleBlocks(t *testing.T) {
 		t.Fatalf("expected truncation marker on oversized multi-block record")
 	}
 }
+
+func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
+	ctx := context.Background()
+	rem := tool.NewRecallCueReminder()
+
+	records := []runtime.Record{
+		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("We chose PostgreSQL with read replicas for billing.")}}},
+		{ID: "u2", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("关于数据库分片策略，我们决定先按租户路由。")}}},
+		{ID: "u3", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Fixed nil panic in runtime/compact.go CompactState handling.")}}},
+		{ID: "u4", Seq: 4, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("import fmt; report export support status code 200")}}},
+		{ID: "cp1", Seq: 5, Kind: runtime.RecordCompact, Summary: "Earlier turns archived."},
+	}
+
+	// 1. Mixed CJK+ASCII without spaces must still extract paths & camelCase identifiers cleanly.
+	got, err := rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-mix",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("看一下runtime/compact.go的报错")},
+		Records:   records,
+	})
+	if err != nil || !strings.Contains(got, "record_id=u3") {
+		t.Fatalf("expected mixed CJK+path without spaces to cue u3, got %q err=%v", got, err)
+	}
+
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-mix",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("修改CompactState逻辑")},
+		Records:   records,
+	})
+	if err != nil || !strings.Contains(got, "record_id=u3") {
+		t.Fatalf("expected mixed CJK+camelCase without spaces to cue u3, got %q err=%v", got, err)
+	}
+
+	// 2. CJK 2-gram matching must hit partial/rephrased Chinese phrases (e.g. "数据库分片策略怎么改").
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-mix",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("之前说的数据库分片策略怎么改")},
+		Records:   records,
+	})
+	if err != nil || !strings.Contains(got, "record_id=u2") {
+		t.Fatalf("expected CJK 2-gram to match rephrased phrase on u2, got %q err=%v", got, err)
+	}
+
+	// 3. CamelCase sub-token matching: "SQL" matches "PostgreSQL".
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-mix",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("check SQL billing setup")},
+		Records:   records,
+	})
+	if err != nil || !strings.Contains(got, "record_id=u1") {
+		t.Fatalf("expected SQL to match PostgreSQL via camelCase sub-token on u1, got %q err=%v", got, err)
+	}
+
+	// 4. ASCII word boundaries: "port" must NOT false-match "import"/"report"/"export"/"support".
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-mix",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("check port 200")},
+		Records:   records,
+	})
+	if err != nil || got != "" {
+		t.Fatalf("expected zero false positive for 'port 200' against import/report/200, got %q err=%v", got, err)
+	}
+
+	// 5. Japanese (Katakana + Kanji + Hiragana) and Korean (Hangul) recall cues & stopword suppression.
+	panCJKRecords := []runtime.Record{
+		{ID: "jp1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("データベースのキャッシュ戦略とエラーハンドリングを見直した。")}}},
+		{ID: "kr1", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("데이터베이스 샤딩 전략을 테넌트 기준으로 결정했다.")}}},
+		{ID: "cp1", Seq: 3, Kind: runtime.RecordCompact, Summary: "Archived."},
+	}
+
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-cjk",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("キャッシュ設定はどうなった？")},
+		Records:   panCJKRecords,
+	})
+	if err != nil || !strings.Contains(got, "record_id=jp1") {
+		t.Fatalf("expected Japanese Katakana cue for jp1, got %q err=%v", got, err)
+	}
+
+	got, err = rem.Remind(ctx, runtime.RunState{
+		SessionID: "s-cjk",
+		Input:     []runtime.ContentBlock{runtime.TextBlock("샤딩 전략 어떻게 바꿀까?")},
+		Records:   panCJKRecords,
+	})
+	if err != nil || !strings.Contains(got, "record_id=kr1") {
+		t.Fatalf("expected Korean Hangul cue for kr1, got %q err=%v", got, err)
+	}
+
+	for _, casual := range []string{"これを確認してください", "이것을 다시 확인해 주세요"} {
+		got, err = rem.Remind(ctx, runtime.RunState{
+			SessionID: "s-cjk",
+			Input:     []runtime.ContentBlock{runtime.TextBlock(casual)},
+			Records:   panCJKRecords,
+		})
+		if err != nil || got != "" {
+			t.Fatalf("expected zero false positive for casual CJK prompt %q, got %q err=%v", casual, got, err)
+		}
+	}
+}
+
+type prefixOnlyBlobStore struct {
+	runtime.SessionStore
+	prefixCalls int
+	fullCalls   int
+	payload     []byte
+}
+
+func (s *prefixOnlyBlobStore) ReadBlob(ref string) ([]byte, error) {
+	s.fullCalls++
+	return s.payload, nil
+}
+
+func (s *prefixOnlyBlobStore) ReadBlobPrefix(ref string, maxBytes int) ([]byte, error) {
+	s.prefixCalls++
+	if maxBytes < len(s.payload) {
+		return s.payload[:maxBytes], nil
+	}
+	return s.payload, nil
+}
+
+func TestRecallToolUsesBlobPrefixReaderWithoutFullRead(t *testing.T) {
+	ctx := context.Background()
+	mem := session.NewMemoryStore()
+	sid, err := mem.OpenOrCreate(ctx, "s-prefix", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigBlob := []byte("NEEDLE_IN_PREFIX\n" + strings.Repeat("Z", 128*1024))
+	if err := mem.Append(ctx, sid, runtime.Record{
+		ID:        "t-big",
+		Seq:       1,
+		Kind:      runtime.RecordMessage,
+		CreatedAt: time.Now(),
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type: runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{
+					ToolCallID: "c1",
+					Name:       "bash",
+					Content:    "short preview",
+					BlobRef:    "blob-123",
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped := &prefixOnlyBlobStore{SessionStore: mem, payload: bigBlob}
+	rt := tool.NewRecallTool(wrapped, sid)
+
+	// 1. Search path must call ReadBlobPrefix, never ReadBlob.
+	resSearch, err := rt.Execute(ctx, runtime.ToolCall{
+		ID:    "rc-s",
+		Name:  "recall_history",
+		Input: json.RawMessage(`{"query":"NEEDLE_IN_PREFIX"}`),
+	})
+	if err != nil || resSearch.IsError || !strings.Contains(resSearch.Content, "t-big") {
+		t.Fatalf("search failed: res=%+v err=%v", resSearch, err)
+	}
+
+	// 2. Record read path must also call ReadBlobPrefix, never ReadBlob.
+	resRead, err := rt.Execute(ctx, runtime.ToolCall{
+		ID:    "rc-r",
+		Name:  "recall_history",
+		Input: json.RawMessage(`{"record_id":"t-big","surrounding":0}`),
+	})
+	if err != nil || resRead.IsError || !strings.Contains(resRead.Content, "NEEDLE_IN_PREFIX") {
+		t.Fatalf("record read failed: res=%+v err=%v", resRead, err)
+	}
+	if wrapped.prefixCalls != 2 || wrapped.fullCalls != 0 {
+		t.Fatalf("expected 2 ReadBlobPrefix calls and 0 full ReadBlob calls, got prefix=%d full=%d", wrapped.prefixCalls, wrapped.fullCalls)
+	}
+}

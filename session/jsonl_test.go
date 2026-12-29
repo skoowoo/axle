@@ -316,3 +316,54 @@ func TestJSONLStoreGCBlobsPreservesForksAndReclaimsOrphans(t *testing.T) {
 		t.Fatalf("after delete B GCBlobs = %+v, err=%v", rep3, err)
 	}
 }
+
+func TestJSONLStoreReadBlobPrefixBoundsRead(t *testing.T) {
+	store, err := NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sid, err := store.OpenOrCreate(ctx, "s-prefix", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := "HEADER-START:" + strings.Repeat("X", 32*1024)
+	if err := store.Append(ctx, sid, runtime.Record{
+		ID:   "r1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type:       runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "read", Content: big},
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := store.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ref string
+	for _, r := range recs {
+		if r.Kind == runtime.RecordMessage && r.Message != nil && len(r.Message.Blocks) > 0 && r.Message.Blocks[0].ToolResult != nil {
+			ref = r.Message.Blocks[0].ToolResult.BlobRef
+			break
+		}
+	}
+	if ref == "" {
+		t.Fatal("expected externalized blob ref")
+	}
+	prefix, err := store.ReadBlobPrefix(ref, 64)
+	if err != nil {
+		t.Fatalf("ReadBlobPrefix: %v", err)
+	}
+	if len(prefix) != 64 || !strings.HasPrefix(string(prefix), "HEADER-START:") {
+		t.Fatalf("unexpected prefix len=%d content=%q", len(prefix), string(prefix))
+	}
+	full, err := store.ReadBlob(ref)
+	if err != nil || len(full) != len(big) {
+		t.Fatalf("expected full ReadBlob unchanged, len=%d err=%v", len(full), err)
+	}
+}
