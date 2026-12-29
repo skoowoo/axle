@@ -118,7 +118,7 @@ func (fc FileConfig) BuildPathGuard(dir string, readOnly bool) *PathGuard {
 	if fc.Path.DenySensitivePaths {
 		deniedPaths = DefaultSensitivePaths()
 	}
-	defaultRead, _ := ParseReadPolicy(fc.Path.DefaultRead)
+	defaultRead, _ := ParseReadAccess(fc.Path.DefaultRead)
 	if root == "" && len(deniedPaths) == 0 &&
 		len(fc.Path.AllowRead) == 0 && len(fc.Path.AllowWrite) == 0 &&
 		len(fc.Path.DenyRead) == 0 && len(fc.Path.DenyWrite) == 0 &&
@@ -144,7 +144,7 @@ func (fc FileConfig) BuildConfig(cwdOverride string, readOnlyOverride bool) (Con
 		return Config{}, err
 	}
 	if s := strings.TrimSpace(fc.Path.DefaultRead); s != "" {
-		if _, ok := ParseReadPolicy(s); !ok {
+		if _, ok := ParseReadAccess(s); !ok {
 			return Config{}, fmt.Errorf("invalid path.default_read %q (want allow or deny)", s)
 		}
 	}

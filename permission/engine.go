@@ -46,6 +46,7 @@ type EngineConfig struct {
 	PathGuard      *agsh.PathGuard
 	Classifier     *agsh.Classifier
 	PreflightShell bool // statically evaluate bash before execution (custom Exec / no agsh hooks)
+	Checkers       []runtime.PermissionChecker
 }
 
 type compiledRule struct {
@@ -66,6 +67,7 @@ func (r compiledRule) isCategoryOnly() bool {
 type engineSnapshot struct {
 	mode              Mode
 	sessionAllowWrite bool
+	checkers          []runtime.PermissionChecker
 	// Explicit user/session rules (preserved intact across ApplyMode transitions).
 	denyRules  []compiledRule
 	askRules   []compiledRule
@@ -110,10 +112,35 @@ func NewEngine(cfg EngineConfig) *Engine {
 		pathGuard:      cfg.PathGuard,
 		preflightShell: cfg.PreflightShell,
 	}
-	s := &engineSnapshot{mode: mode}
+	s := &engineSnapshot{
+		mode:     mode,
+		checkers: copyNonNilCheckers(cfg.Checkers),
+	}
 	appendCompiledRules(s, cfg.CommandRules)
 	e.snap.Store(s)
 	return e
+}
+
+func copyNonNilCheckers(checkers []runtime.PermissionChecker) []runtime.PermissionChecker {
+	var out []runtime.PermissionChecker
+	for _, checker := range checkers {
+		if checker != nil {
+			out = append(out, checker)
+		}
+	}
+	return out
+}
+
+// SetCheckers atomically installs Go/MCP tool checkers evaluated ahead of Mode and path rules.
+func (e *Engine) SetCheckers(checkers []runtime.PermissionChecker) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := cloneEngineSnapshot(e.snap.Load())
+	next.checkers = copyNonNilCheckers(checkers)
+	e.snap.Store(next)
 }
 
 // EnableShellPreflight makes Evaluate statically inspect bash before execution.
@@ -298,7 +325,7 @@ func (e *Engine) EvalCommand(req agsh.CommandRequest) CommandDecision {
 		if cat == agsh.CategoryReadOnly {
 			return CommandDecision{Action: runtime.PermissionAllow, Category: cat, Reason: catReason, Rule: "preset:allow:category:readonly", Scope: scope}
 		}
-		return CommandDecision{Action: runtime.PermissionDeny, Category: cat, Reason: "blocked by policy: " + catReason}
+		return CommandDecision{Action: runtime.PermissionDeny, Category: cat, Reason: "blocked by permission rules: " + catReason}
 	case ModeSupervised:
 		if cat == agsh.CategoryReadOnly {
 			return CommandDecision{Action: runtime.PermissionAllow, Category: cat, Reason: catReason, Rule: "preset:allow:category:readonly", Scope: scope}

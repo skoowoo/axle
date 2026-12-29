@@ -92,7 +92,7 @@ func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithTools(first, override),
 	)
 	if err != nil {
@@ -120,15 +120,10 @@ func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 
 	// Pure business agent: no workspace tools, project context disabled, wrapping DefaultPromptComposer.
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithPromptComposer(runtime.PromptComposerFunc(func(ctx context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-			sp, err := runtime.MinimalPromptComposer(ctx, s)
-			if err != nil {
-				return sp, err
-			}
-			sp.DynamicSuffix = "Custom suffix"
-			return sp, nil
+			return runtime.MinimalPromptComposer(ctx, s)
 		})),
 	)
 	if err != nil {
@@ -142,9 +137,6 @@ func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
 	sys := prov.reqs[0].System
 	if strings.Contains(sys.StaticPrefix, "Explore with glob") {
 		t.Fatalf("workspace discipline should not be injected when no workspace tools are registered: %q", sys.StaticPrefix)
-	}
-	if sys.DynamicSuffix != "Custom suffix" {
-		t.Fatalf("unexpected dynamic suffix: %q", sys.DynamicSuffix)
 	}
 }
 
@@ -170,9 +162,9 @@ func TestFuncToolPropagatesSuspendError(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithTools(waitTool),
-		runtime.WithPermissionPolicy(runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		runtime.WithPermissionChecker(runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 		})),
 	)

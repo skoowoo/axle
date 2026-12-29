@@ -86,7 +86,7 @@ func TestForceCompactRuleFallbackWhenCompactorFailsOrNil(t *testing.T) {
 
 			var compactStarts, compactEnds int
 			opts := []runtime.Option{
-				runtime.WithProvider(prov),
+				runtime.WithLLMProvider(prov),
 				runtime.WithSessionStore(store),
 				runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 					switch ev.Type {
@@ -147,7 +147,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Seed 3 user turns crossing 65% of effective window (cw=10_000 -> eff=8_000 -> 65%=5_200, 80%=6_400).
+		// Seed 3 user turns crossing 80% of effective window (cw=10_000 -> eff=8_000 -> 80%=6_400).
 		chunk := strings.Repeat("alpha-beta-gamma ", 500) // ~8.5k chars ~= 2125 tokens each
 		for _, r := range []runtime.Record{
 			{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(chunk)}}},
@@ -169,13 +169,13 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			turns: [][]runtime.ModelEvent{
 				{
 					{Type: runtime.ModelEventTextDelta, Delta: "reply 3"},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 5_500, OutputTokens: 50}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 7_000, OutputTokens: 50}},
 					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 				},
 			},
 		}
 		ag, err := runtime.New(
-			runtime.WithProvider(prov),
+			runtime.WithLLMProvider(prov),
 			runtime.WithInstructions("STATIC_INSTRUCTIONS"),
 			runtime.WithContextWindow(10_000),
 			runtime.WithSessionStore(store),
@@ -269,7 +269,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			turns: [][]runtime.ModelEvent{
 				{
 					{Type: runtime.ModelEventTextDelta, Delta: "turn 3"},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 5_500, OutputTokens: 20}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 7_000, OutputTokens: 20}},
 					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 				},
 				{
@@ -280,7 +280,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			},
 		}
 		ag, err := runtime.New(
-			runtime.WithProvider(prov),
+			runtime.WithLLMProvider(prov),
 			runtime.WithContextWindow(10_000),
 			runtime.WithSessionStore(store),
 			runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
@@ -358,13 +358,13 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			turns: [][]runtime.ModelEvent{
 				{
 					{Type: runtime.ModelEventTextDelta, Delta: "reply"},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 5_500, OutputTokens: 20}},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 7_000, OutputTokens: 20}},
 					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 				},
 			},
 		}
 		ag, err := runtime.New(
-			runtime.WithProvider(prov),
+			runtime.WithLLMProvider(prov),
 			runtime.WithContextWindow(10_000),
 			runtime.WithSessionStore(store),
 			runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
@@ -425,7 +425,7 @@ func TestManualCompactReusesCacheWarmPrefixOnSameModel(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithModel("mock/main"),
 		runtime.WithInstructions("MANUAL_STATIC_PREFIX"),
 		runtime.WithSessionStore(store),

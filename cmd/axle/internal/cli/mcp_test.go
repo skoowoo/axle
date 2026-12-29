@@ -21,7 +21,6 @@ func TestSaveMCPServerPersistsAllFields(t *testing.T) {
 		URL:                 "https://mcp.example.com",
 		Headers:             map[string]string{"Authorization": "Bearer tok"},
 		AllowTools:          []string{"search*"},
-		DenyTools:           []string{"delete*"},
 		EnableNotifications: true,
 		TimeoutSeconds:      45,
 	})
@@ -33,7 +32,7 @@ func TestSaveMCPServerPersistsAllFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, want := range []string{"allow_tools", "search*", "deny_tools", "delete*", "enable_notifications", "timeout_seconds", "45"} {
+	for _, want := range []string{"allow_tools", "search*", "enable_notifications", "timeout_seconds", "45"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("expected %q in saved config.toml:\n%s", want, text)
 		}

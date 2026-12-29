@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// --- Model & Provider ---
+// --- Model & LLM Provider ---
 
 type ModelInfo struct {
 	ID            string `json:"id"`
@@ -19,10 +19,10 @@ type ModelInfo struct {
 	Reasoning     bool   `json:"reasoning,omitempty"`
 }
 
-// SystemPrompt separates stable cacheable prefix from per-turn dynamic suffix.
+// SystemPrompt is the cache-stable system prefix. Per-run and per-step dynamic
+// context is attached separately as an ephemeral tail reminder, never here.
 type SystemPrompt struct {
-	StaticPrefix  string
-	DynamicSuffix string
+	StaticPrefix string
 }
 
 type ModelRequest struct {
@@ -61,9 +61,14 @@ type ModelStream interface {
 	Close() error
 }
 
-type Provider interface {
+type LLMProvider interface {
 	ID() string
 	Stream(ctx context.Context, req ModelRequest) (ModelStream, error)
+}
+
+// ModelLister is an optional catalog port implemented by providers and routers
+// that can enumerate models. The agent loop never calls it.
+type ModelLister interface {
 	ListModels(ctx context.Context) ([]ModelInfo, error)
 }
 
@@ -115,10 +120,11 @@ func (f PromptComposerFunc) Compose(ctx context.Context, state PromptState) (Sys
 	return f(ctx, state)
 }
 
-// RunState carries read-only context passed to RunReminder.Remind once at the
-// start of Agent.Run.
-type RunState struct {
+// ReminderState carries read-only context passed to RunReminder and StepReminder.
+// Step is 0 for run-wide reminders and the current 1-based step for step reminders.
+type ReminderState struct {
 	SessionID string
+	Step      int
 	Cwd       string
 	Input     []ContentBlock
 	Records   []Record
@@ -129,35 +135,24 @@ type RunState struct {
 // of Agent.Run. Its output is reused across every step of that run without
 // invalidating StaticPrefix or persisted history prompt caches.
 type RunReminder interface {
-	Remind(ctx context.Context, state RunState) (string, error)
+	Remind(ctx context.Context, state ReminderState) (string, error)
 }
 
-type RunReminderFunc func(ctx context.Context, state RunState) (string, error)
+type RunReminderFunc func(ctx context.Context, state ReminderState) (string, error)
 
-func (f RunReminderFunc) Remind(ctx context.Context, state RunState) (string, error) {
+func (f RunReminderFunc) Remind(ctx context.Context, state ReminderState) (string, error) {
 	return f(ctx, state)
-}
-
-// StepState carries read-only context passed to StepReminder.Remind before each
-// individual model call.
-type StepState struct {
-	SessionID string
-	Step      int
-	Cwd       string
-	Input     []ContentBlock
-	Records   []Record
-	Meta      map[string]any
 }
 
 // StepReminder produces a transient single-step <system-reminder> immediately
 // before one model call. Return "" when silent.
 type StepReminder interface {
-	Remind(ctx context.Context, state StepState) (string, error)
+	Remind(ctx context.Context, state ReminderState) (string, error)
 }
 
-type StepReminderFunc func(ctx context.Context, state StepState) (string, error)
+type StepReminderFunc func(ctx context.Context, state ReminderState) (string, error)
 
-func (f StepReminderFunc) Remind(ctx context.Context, state StepState) (string, error) {
+func (f StepReminderFunc) Remind(ctx context.Context, state ReminderState) (string, error) {
 	return f(ctx, state)
 }
 
@@ -190,6 +185,11 @@ type ToolAnnotations struct {
 	SubAgent    bool            `json:"subagent,omitempty"`
 	Shell       bool            `json:"shell,omitempty"`
 	Concurrency ToolConcurrency `json:"concurrency,omitempty"`
+	// RemoteName is the original tool name when the exposed Name is rewritten
+	// (for example MCP "server__tool" vs remote "tool").
+	RemoteName string `json:"remoteName,omitempty"`
+	// Server is the originating remote server name when the tool is proxied.
+	Server string `json:"server,omitempty"`
 }
 
 type ToolSpec struct {
@@ -236,11 +236,9 @@ type ResourceInspector interface {
 
 // ToolSourceState carries typed per-step runtime context to dynamic ToolSources.
 type ToolSourceState struct {
-	Step                int
-	SessionID           string
-	HasSkills           bool
-	HasCompactedHistory bool
-	Meta                map[string]any // caller-supplied RunInput.Meta (read-only view)
+	Step      int
+	SessionID string
+	Meta      map[string]any // caller-supplied RunInput.Meta (read-only view)
 }
 
 type ToolSource interface {
@@ -270,8 +268,8 @@ func (f OutputTruncatorFunc) Truncate(toolName, output string) string { return f
 type PermissionAction string
 
 const (
-	// PermissionPass indicates a layered PermissionPolicy has no opinion and
-	// delegates evaluation to the next policy in a composed chain.
+	// PermissionPass indicates a layered PermissionChecker has no opinion and
+	// delegates evaluation to the next checker in a composed chain.
 	PermissionPass  PermissionAction = ""
 	PermissionAllow PermissionAction = "allow"
 	PermissionDeny  PermissionAction = "deny"
@@ -283,28 +281,28 @@ type PermissionDecision struct {
 	Reason string
 }
 
-type PermissionPolicy interface {
+type PermissionChecker interface {
 	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
 }
 
-type PermissionPolicyFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
+type PermissionCheckerFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
 
-func (f PermissionPolicyFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
+func (f PermissionCheckerFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 	return f(ctx, call, spec)
 }
 
-// ComposePermissionPolicies layers policies in order. Each policy returning
+// ComposePermissionCheckers layers checkers in order. Each checker returning
 // PermissionPass (empty Action) falls through to the next; the first concrete
-// Allow, Ask, or Deny decision wins. If every policy passes, PermissionAsk is
+// Allow, Ask, or Deny decision wins. If every checker passes, PermissionAsk is
 // returned (failing closed when no Approver is configured).
-func ComposePermissionPolicies(policies ...PermissionPolicy) PermissionPolicy {
-	var chain []PermissionPolicy
-	for _, p := range policies {
+func ComposePermissionCheckers(checkers ...PermissionChecker) PermissionChecker {
+	var chain []PermissionChecker
+	for _, p := range checkers {
 		if p != nil {
 			chain = append(chain, p)
 		}
 	}
-	return PermissionPolicyFunc(func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
+	return PermissionCheckerFunc(func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 		for _, p := range chain {
 			dec, err := p.Evaluate(ctx, call, spec)
 			if err != nil {
@@ -359,6 +357,7 @@ type StopState struct {
 	TotalUsage            Usage
 	Elapsed               time.Duration
 	ConsecutiveToolErrors int
+	RepeatFailCount       int
 	Meta                  map[string]any
 }
 
@@ -375,12 +374,12 @@ func (f StopConditionFunc) ShouldStop(ctx context.Context, state StopState) (boo
 // --- Session & Compaction ---
 
 type HistoryView interface {
-	Project(ctx context.Context, records []Record) ([]Message, error)
+	Messages(ctx context.Context, records []Record) ([]Message, error)
 }
 
 type HistoryViewFunc func(ctx context.Context, records []Record) ([]Message, error)
 
-func (f HistoryViewFunc) Project(ctx context.Context, records []Record) ([]Message, error) {
+func (f HistoryViewFunc) Messages(ctx context.Context, records []Record) ([]Message, error) {
 	return f(ctx, records)
 }
 
@@ -410,7 +409,7 @@ type CompactState struct {
 	System            SystemPrompt
 	Tools             []ToolSpec
 	ProjectedMessages []Message
-	// Stream routes compaction model calls through the Agent's active Provider,
+	// Stream routes compaction model calls through the Agent's active LLMProvider,
 	// ModelInterceptors, and RetryPolicy (populated automatically by Agent).
 	Stream StreamFunc
 }
@@ -489,10 +488,8 @@ type SessionForker interface {
 
 // --- Skills ---
 
-// ErrSkillNotFound is returned by SkillReader / SkillResourceLister when a skill
-// does not exist in that source.
-var ErrSkillNotFound = errors.New("skill not found")
-
+// SkillMeta is the catalog entry injected into the static prompt. Reading
+// SKILL.md and companion files belongs to the skill package.
 type SkillMeta struct {
 	Name          string            `json:"name"`
 	Description   string            `json:"description"`
@@ -505,24 +502,6 @@ type SkillMeta struct {
 
 type SkillSource interface {
 	List(ctx context.Context) ([]SkillMeta, error)
-}
-
-// SkillReader is an optional SkillSource extension that serves SKILL.md and
-// companion resources without requiring a local disk read tool.
-type SkillReader interface {
-	ReadSkill(ctx context.Context, name, relPath string) (string, error)
-}
-
-// SkillResourceLister is an optional SkillSource extension that enumerates relative
-// companion resource paths inside a skill package (excluding SKILL.md).
-type SkillResourceLister interface {
-	ListSkillResources(ctx context.Context, name string) ([]string, error)
-}
-
-// SkillMetaLookup is an optional SkillSource extension that returns cached metadata
-// for a skill by name without rescanning underlying storage.
-type SkillMetaLookup interface {
-	LookupSkill(name string) (SkillMeta, bool)
 }
 
 // --- Events & Extensions ---

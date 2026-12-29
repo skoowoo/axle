@@ -77,7 +77,6 @@ func newMCPAddCmd() *cobra.Command {
 		headers       []string
 		envs          []string
 		allowTools    []string
-		denyTools     []string
 		timeoutSec    int
 		notifications bool
 		format        string
@@ -103,7 +102,6 @@ func newMCPAddCmd() *cobra.Command {
 			sc := mcpclient.ServerConfig{
 				Name:                name,
 				AllowTools:          allowTools,
-				DenyTools:           denyTools,
 				TimeoutSeconds:      timeoutSec,
 				EnableNotifications: notifications,
 			}
@@ -161,7 +159,6 @@ func newMCPAddCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&headers, "header", nil, "HTTP header in Key=Value format (repeatable)")
 	cmd.Flags().StringArrayVar(&envs, "env", nil, "Environment variable in Key=Value format for stdio servers (repeatable)")
 	cmd.Flags().StringArrayVar(&allowTools, "allow-tool", nil, "Allowed tool name or glob pattern (repeatable)")
-	cmd.Flags().StringArrayVar(&denyTools, "deny-tool", nil, "Denied tool name or glob pattern (repeatable)")
 	cmd.Flags().IntVar(&timeoutSec, "timeout", 0, "Per-call/connect timeout in seconds")
 	cmd.Flags().BoolVar(&notifications, "notifications", false, "Enable standalone SSE stream for server-initiated notifications")
 	bindSubcommandFormatFlags(cmd, &format, &asJSON)
@@ -365,9 +362,6 @@ func renderMCPServerList(w io.Writer, servers []mcpclient.ServerConfig, verbose,
 			if len(sc.AllowTools) > 0 {
 				fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "allow_tools:"), strings.Join(sc.AllowTools, ", "))
 			}
-			if len(sc.DenyTools) > 0 {
-				fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "deny_tools:"), strings.Join(sc.DenyTools, ", "))
-			}
 			if sc.TimeoutSeconds > 0 {
 				fmt.Fprintf(w, "    %s %ds\n", render(th.Muted, "timeout:"), sc.TimeoutSeconds)
 			}
@@ -480,7 +474,7 @@ func renderMCPStatusDetails(w io.Writer, details []mcpStatusDetail, styled bool,
 			fmt.Fprintf(w, "  %s\n", render(th.Muted.Bold(true), fmt.Sprintf("tools (%d)", len(d.Tools))))
 			for _, sp := range d.Tools {
 				displayName := sp.Name
-				if remote, _ := sp.Meta["mcp_tool"].(string); remote != "" {
+				if remote := strings.TrimSpace(sp.Annotations.RemoteName); remote != "" {
 					displayName = remote
 				}
 				line := "    " + render(th.Accent.Bold(true), displayName)

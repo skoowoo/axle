@@ -20,7 +20,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 		},
 	}
 	subAgent, err := runtime.New(
-		runtime.WithProvider(subProv),
+		runtime.WithLLMProvider(subProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithMaxSteps(8),
 		runtime.WithInstructions("Return only concise bullet points."),
@@ -28,7 +28,7 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	researchTool, err := tool.NewSubAgentTool(
+	researchTool, err := tool.WrapAgent(
 		"researcher",
 		"Investigate topics in an isolated context",
 		subAgent,
@@ -53,10 +53,10 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	}
 
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(researchTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -131,13 +131,13 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 		},
 	}
 	subAgent, err := runtime.New(
-		runtime.WithProvider(subProv),
+		runtime.WithLLMProvider(subProv),
 		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTool, err := tool.NewSubAgentTool("researcher", "research", subAgent, true)
+	subTool, err := tool.WrapAgent("researcher", "research", subAgent, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,10 +160,10 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 		},
 	}
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +203,7 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 		},
 	}
 	budgetSub, err := runtime.New(
-		runtime.WithProvider(loopSubProv),
+		runtime.WithLLMProvider(loopSubProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
 		runtime.WithMaxSteps(10),
@@ -211,7 +211,7 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	budgetSubTool, err := tool.NewSubAgentTool("worker", "work", budgetSub, true)
+	budgetSubTool, err := tool.WrapAgent("worker", "work", budgetSub, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 		},
 	}
 	budgetParent, err := runtime.New(
-		runtime.WithProvider(budgetParentProv),
+		runtime.WithLLMProvider(budgetParentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(budgetSubTool),
 		runtime.WithMaxTotalTokens(600), // parent=100 + 2 sub steps (300+300)=700 >= 600
@@ -274,14 +274,14 @@ func TestSubAgentForwardsEventsAsEventSubAgent(t *testing.T) {
 		},
 	}
 	subAgent, err := runtime.New(
-		runtime.WithProvider(subProv),
+		runtime.WithLLMProvider(subProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTool, err := tool.NewSubAgentTool("inspector", "inspect", subAgent, true)
+	subTool, err := tool.WrapAgent("inspector", "inspect", subAgent, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestSubAgentForwardsEventsAsEventSubAgent(t *testing.T) {
 	var mu sync.Mutex
 	var events []runtime.Event
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
@@ -360,15 +360,15 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "should never run"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	grandChild, err := runtime.New(runtime.WithProvider(grandChildProv), runtime.WithProjectContext(nil))
+	grandChild, err := runtime.New(runtime.WithLLMProvider(grandChildProv), runtime.WithProjectContext(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	nestedStatic, err := tool.NewSubAgentTool("nested_static", "nested", grandChild, true)
+	nestedStatic, err := tool.WrapAgent("nested_static", "nested", grandChild, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nestedDynamic, err := tool.NewSubAgentTool("nested_dynamic", "nested", grandChild, true)
+	nestedDynamic, err := tool.WrapAgent("nested_dynamic", "nested", grandChild, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 		},
 	}
 	child, err := runtime.New(
-		runtime.WithProvider(childProv),
+		runtime.WithLLMProvider(childProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(nestedStatic),
 		runtime.WithToolSources(funcToolSource(func(context.Context, runtime.ToolSourceState) ([]runtime.Tool, error) {
@@ -394,7 +394,7 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	childTool, err := tool.NewSubAgentTool("child", "child", child, true)
+	childTool, err := tool.WrapAgent("child", "child", child, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 		},
 	}
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(childTool),
 	)
@@ -478,10 +478,10 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 		},
 	}
 	child, err := runtime.New(
-		runtime.WithProvider(childProv),
+		runtime.WithLLMProvider(childProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(mutTool, suspTool, askTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			approverCalls.Add(1)
 			return true, nil
@@ -490,7 +490,7 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTool, err := tool.NewSubAgentTool("auto", "auto", child, true)
+	subTool, err := tool.WrapAgent("auto", "auto", child, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +505,7 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 		},
 	}
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 	)
@@ -575,7 +575,7 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 		},
 	}
 	subAgent, err := runtime.New(
-		runtime.WithProvider(subProv),
+		runtime.WithLLMProvider(subProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
 		runtime.WithMaxSteps(1),
@@ -583,7 +583,7 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	subTool, err := tool.NewSubAgentTool("worker", "work", subAgent, true)
+	subTool, err := tool.WrapAgent("worker", "work", subAgent, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +604,7 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 		},
 	}
 	parent, err := runtime.New(
-		runtime.WithProvider(parentProv),
+		runtime.WithLLMProvider(parentProv),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 	)

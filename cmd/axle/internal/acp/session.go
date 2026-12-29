@@ -33,15 +33,16 @@ type sessionOpenParams struct {
 }
 
 type sessionMeta struct {
-	SessionID        string   `json:"sessionId"`
-	Model            string   `json:"model"`
-	Reasoning        string   `json:"reasoning"`
-	PermissionMode   string   `json:"permissionMode"`
-	Instructions     string   `json:"instructions"`
-	ExtraAllowedDirs []string `json:"extraAllowedDirs"`
-	SkillsDirs       []string `json:"skillsDirs"`
-	Replay           *bool    `json:"replay"`
-	ApprovalMode     string   `json:"approvalMode"`
+	SessionID         string   `json:"sessionId"`
+	Model             string   `json:"model"`
+	Reasoning         string   `json:"reasoning"`
+	PermissionMode    string   `json:"permissionMode"`
+	Instructions      string   `json:"instructions"`
+	ExtraWritableDirs []string `json:"extraWritableDirs"`
+	ExtraAllowedDirs  []string `json:"extraAllowedDirs"` // legacy alias for extraWritableDirs
+	SkillsDirs        []string `json:"skillsDirs"`
+	Replay            *bool    `json:"replay"`
+	ApprovalMode      string   `json:"approvalMode"`
 }
 
 type systemPromptIn struct {
@@ -87,7 +88,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		cwd = host.CleanAbsPath(cwd)
 	}
 
-	cfg := SessionConfig{
+	cfg := SessionParams{
 		SessionID:         sid,
 		Cwd:               cwd,
 		Model:             strings.TrimSpace(p.Meta.Model),
@@ -113,6 +114,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if cfg.PermissionMode == "" {
 		cfg.PermissionMode = permission.ModeStandard
 	}
+	cfg.ExtraWritableDirs = append(cfg.ExtraWritableDirs, p.Meta.ExtraWritableDirs...)
 	cfg.ExtraWritableDirs = append(cfg.ExtraWritableDirs, p.Meta.ExtraAllowedDirs...)
 	if text := systemPromptText(p.SystemPrompt); text != "" {
 		cfg.Instructions = applySystemPrompt(p.SystemPrompt.Mode, text)
@@ -149,7 +151,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	// Harness setter when provided, or fall back once at creation for bare Agents.
 	if modeSetter == nil && ag != nil {
 		modeSetter = func(m permission.Mode) error {
-			ag.SetPermissionPolicy(permission.NewModePolicy(m))
+			ag.SetPermissionChecker(permission.NewModeChecker(m))
 			return nil
 		}
 	}
@@ -452,7 +454,7 @@ func (s *Server) handleSetConfigOption(ctx context.Context, msg rpcMessage) {
 	s.reply(msg.ID, map[string]any{"configOptions": s.configOptions(ctx, cfg)}, nil)
 }
 
-func (s *Server) emitConfigOptionUpdate(ctx context.Context, sessionID string, cfg SessionConfig) {
+func (s *Server) emitConfigOptionUpdate(ctx context.Context, sessionID string, cfg SessionParams) {
 	s.notify("session/update", map[string]any{
 		"sessionId": sessionID,
 		"update": map[string]any{
@@ -474,14 +476,14 @@ func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, 
 	}
 }
 
-func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rpcError) {
+func (s *Server) setPermissionMode(sessionID, modeID string) (SessionParams, *rpcError) {
 	mode, ok := permission.ParseMode(modeID)
 	if !ok {
-		return SessionConfig{}, &rpcError{Code: errCodeInvalidParams, Message: "unknown mode: " + modeID}
+		return SessionParams{}, &rpcError{Code: errCodeInvalidParams, Message: "unknown mode: " + modeID}
 	}
 	sess := s.getSession(sessionID)
 	if sess == nil {
-		return SessionConfig{}, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"}
+		return SessionParams{}, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"}
 	}
 	sess.mu.Lock()
 	setter := sess.modeSetter
@@ -489,7 +491,7 @@ func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rp
 
 	if setter != nil {
 		if err := setter(mode); err != nil {
-			return SessionConfig{}, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
+			return SessionParams{}, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
 		}
 	}
 
@@ -500,7 +502,7 @@ func (s *Server) setPermissionMode(sessionID, modeID string) (SessionConfig, *rp
 	return cfg, nil
 }
 
-func (s *Server) sessionStateResult(ctx context.Context, cfg SessionConfig) map[string]any {
+func (s *Server) sessionStateResult(ctx context.Context, cfg SessionParams) map[string]any {
 	return map[string]any{
 		"modes":         modeState(cfg.PermissionMode),
 		"configOptions": s.configOptions(ctx, cfg),

@@ -13,9 +13,9 @@ import (
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/workspace"
@@ -47,7 +47,7 @@ func NewRootCmd() *cobra.Command {
 		forkFrom         string
 		noSession        bool
 		permissionMode   string
-		policyConfigPath string
+		rulesPath        string
 		extraDirs        []string
 		skillsDirs       []string
 		imagePaths       []string
@@ -169,9 +169,9 @@ func NewRootCmd() *cobra.Command {
 
 			var startupNotices []string
 			var jsonWarnings []string
-			if !cfg.HasProvider() {
+			if !cfg.HasLLMProvider() {
 				if isOneShot {
-					return authError("no model provider configured", missingProviderHint())
+					return authError("no LLM provider configured", missingProviderHint())
 				}
 				startupNotices = append(startupNotices, missingProviderMessage())
 			}
@@ -179,15 +179,12 @@ func NewRootCmd() *cobra.Command {
 			var (
 				resolvedCwd string
 				wsNotice    string
-				policy      host.Policy
+				rules       host.LoadedRules
 				modeLabel   string
 			)
 			if noWorkspace {
-				if parsedPermMode != "" {
-					modeLabel = string(parsedPermMode)
-				} else {
-					modeLabel = string(permission.ModeStandard)
-				}
+				rules = noWorkspaceRules(parsedPermMode)
+				modeLabel = rules.ModeLabel
 			} else {
 				resolvedCwd, wsNotice, err = resolveCLICwd(cwd)
 				if err != nil {
@@ -207,11 +204,11 @@ func NewRootCmd() *cobra.Command {
 					}
 				}
 
-				policy, err = host.LoadPolicy(policyConfigPath, resolvedCwd, parsedPermMode)
+				rules, err = host.LoadRules(rulesPath, resolvedCwd, parsedPermMode)
 				if err != nil {
-					return configError(fmt.Sprintf("invalid shell config: %v", err), "", err)
+					return configError(fmt.Sprintf("invalid permission rules: %v", err), "", err)
 				}
-				modeLabel = policy.ModeLabel
+				modeLabel = rules.ModeLabel
 			}
 
 			var sink runtime.EventSink
@@ -274,7 +271,7 @@ func NewRootCmd() *cobra.Command {
 					sink = textSink
 					flush = textSink.Flush
 				}
-				approver = headlessPolicyApprover()
+				approver = headlessApprover()
 			}
 
 			if !noSession && (forkFrom != "" || sessionID != "" || continueLast) {
@@ -297,12 +294,11 @@ func NewRootCmd() *cobra.Command {
 				Cwd:               resolvedCwd,
 				DisableWorkspace:  noWorkspace,
 				DisableSession:    noSession,
-				ExtraDirs:         extraDirs,
+				ExtraWritableDirs: extraDirs,
 				SkillsDirs:        skillsDirs,
 				Model:             model,
 				Reasoning:         parsedReasoning,
-				PermissionMode:    parsedPermMode,
-				Policy:            policy,
+				Rules:             rules,
 				Instructions:      instructions,
 				MCPServers:        mcpServers,
 				Approver:          approver,
@@ -336,21 +332,21 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			if bridge != nil {
-				persistPath := policy.LoadedPath
+				persistPath := rules.LoadedPath
 				if persistPath == "" {
-					persistPath, _ = axlecfg.PolicyConfigPath()
+					persistPath, _ = axlecfg.RulesPath()
 				}
 				var saveFn func(string) error
 				if persistPath != "" {
 					saveFn = func(scopeKey string) error {
-						return axlecfg.SavePolicyAllow(persistPath, scopeKey)
+						return axlecfg.SaveRulesAllow(persistPath, scopeKey)
 					}
 				}
 				eng := h.PermissionEngine()
-				bridge.BindPolicy(tui.PolicyHooks{
-					ConfigPath: policy.LoadedPath,
+				bridge.BindPermission(tui.PermissionHooks{
+					ConfigPath: rules.LoadedPath,
 					AllowSession: func(scopeKey string) {
-						host.ApplyScopeToPolicy(eng, scopeKey)
+						host.ApplyScopeToEngine(eng, scopeKey)
 					},
 					AllowAlways: saveFn,
 				})
@@ -369,6 +365,7 @@ func NewRootCmd() *cobra.Command {
 					Models:          h.ModelCatalog(),
 					Sessions:        h.SessionCatalog(),
 					MCP:             h.MCPInspector(),
+					Skills:          h.SkillSources(),
 					Bridge:          bridge,
 					ContextRecorder: ctxRecorder,
 					Cwd:             h.Cwd(),
@@ -486,7 +483,7 @@ func NewRootCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.StringVarP(&promptText, "prompt", "p", "", "Run a single non-interactive prompt (use '-' for stdin)")
 	f.StringVar(&format, "format", "text", "Output format for -p mode: text, json, or stream-json")
-	f.StringVarP(&model, "model", "m", "", "Model in provider/model format")
+	f.StringVarP(&model, "model", "m", "", "Model in llm/model format")
 	f.StringVar(&reasoning, "reasoning", string(runtime.DefaultReasoning), "Reasoning effort: none|low|medium|high|max")
 	f.StringVar(&cwd, "cwd", "", "Working directory")
 	f.BoolVar(&noWorkspace, "no-workspace", false, "Disable workspace tools, bash, and temporary workspace creation")
@@ -495,7 +492,9 @@ func NewRootCmd() *cobra.Command {
 	f.StringVar(&forkFrom, "fork", "", "Fork a new independent session from an existing session ID (or unique prefix)")
 	f.BoolVar(&noSession, "no-session", false, "Do not persist this run to the session store")
 	f.StringVar(&permissionMode, "permission-mode", "", "Permission restriction level: readonly|supervised|standard|permissive")
-	f.StringVar(&policyConfigPath, "policy-config", "", "Path to permission policy JSON config (default: .axle/policy.json, then ~/.config/axle/policy.json)")
+	f.StringVar(&rulesPath, "permission-rules", "", "Path to permission rules JSON (default: .axle/permissions.json, then ~/.config/axle/permissions.json)")
+	f.StringVar(&rulesPath, "policy-config", "", "Deprecated alias for --permission-rules")
+	_ = f.MarkHidden("policy-config")
 	f.StringArrayVar(&extraDirs, "add-dir", nil, "Additional writable directories")
 	f.StringArrayVar(&skillsDirs, "skills-dir", nil, "Additional Agent Skills directories")
 	f.StringArrayVarP(&imagePaths, "image", "i", nil, "Attach image file(s)")
@@ -505,7 +504,9 @@ func NewRootCmd() *cobra.Command {
 	f.StringVar(&outputSchema, "output-schema", "", "JSON Schema string or file path for validated structured JSON output (-p mode)")
 	f.IntVar(&maxSteps, "max-steps", 0, "Maximum reasoning steps per run (0 uses runtime default 64)")
 	f.IntVar(&maxTotalTokens, "max-total-tokens", 0, "Maximum cumulative token budget per run (0 disables cap)")
-	f.DurationVar(&timeout, "timeout", 0, "Wall-clock timeout for headless runs, e.g. 2m or 30s (0 disables)")
+	f.DurationVar(&timeout, "max-duration", 0, "Wall-clock timeout for a run, e.g. 2m or 30s (0 disables)")
+	f.DurationVar(&timeout, "timeout", 0, "Deprecated alias for --max-duration")
+	_ = f.MarkHidden("timeout")
 	f.StringVar(&dumpContext, "dump-context", "", "Dump each step's assembled LLM context to a directory (or '-' for stderr in -p mode; also AXLE_DUMP_CONTEXT)")
 	f.CountVarP(&verbosity, "verbose", "v", "Headless verbosity to stderr: -v progress, -vv detailed tools, -vvv raw thinking & args")
 	f.BoolVarP(&showVersion, "version", "V", false, "Print axle version and exit")
@@ -602,16 +603,31 @@ func normalizeCLIPath(p string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+func noWorkspaceRules(mode permission.Mode) host.LoadedRules {
+	if mode == "" {
+		mode = permission.ModeStandard
+	}
+	preset, ok := permission.Preset(mode)
+	if !ok {
+		preset, _ = permission.Preset(permission.ModeStandard)
+		mode = permission.ModeStandard
+	}
+	return host.LoadedRules{
+		Rules:     &preset,
+		ModeLabel: string(mode),
+	}
+}
+
 func missingProviderHint() string {
 	cfgPath := "~/.config/axle/config.toml"
 	if p, err := axlecfg.ConfigPath(); err == nil && p != "" {
 		cfgPath = tui.ShortenHome(p)
 	}
-	return fmt.Sprintf("set %s or edit %s", strings.Join(provider.APIKeyEnvNames(), " / "), cfgPath)
+	return fmt.Sprintf("set %s or edit %s", strings.Join(llmprovider.APIKeyEnvNames(), " / "), cfgPath)
 }
 
 func missingProviderMessage() string {
-	return "no model provider configured; " + missingProviderHint()
+	return "no LLM provider configured; " + missingProviderHint()
 }
 
 func isTerminal(f *os.File) bool {

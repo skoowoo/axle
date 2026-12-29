@@ -43,7 +43,7 @@ func effectiveContextWindow(contextWindow, maxTokens int) int {
 }
 
 func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefix []Record, includeCachePrefix bool) (CompactState, error) {
-	msgs, err := a.historyView.Project(ctx, req.records)
+	msgs, err := a.historyView.Messages(ctx, req.records)
 	if err != nil {
 		return CompactState{}, err
 	}
@@ -73,10 +73,10 @@ func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefi
 }
 
 // compactionStreamFunc builds a StreamFunc that routes compaction model calls
-// through the Agent's current Provider, ModelInterceptors, and RetryPolicy.
+// through the Agent's current LLMProvider, ModelInterceptors, and RetryPolicy.
 func (a *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
 	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
-		prov := a.live.getProvider()
+		prov := a.live.getLLMProvider()
 		if prov == nil {
 			return nil, errors.New("axle: provider is not configured")
 		}
@@ -197,7 +197,7 @@ func (a *Agent) fallbackRuleCompact(ctx context.Context, req compactRequest, rea
 		endStatus = "failed"
 	} else {
 		afterTokens := 0
-		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
+		if afterMsgs, perr := a.historyView.Messages(ctx, records); perr == nil {
 			afterTokens = a.tokenEstimator.Estimate(req.sysPrompt, afterMsgs, Usage{})
 		}
 		compactInfo = &CompactInfo{
@@ -386,7 +386,7 @@ func (a *Agent) executeCompact(
 		endStatus = "failed"
 	} else {
 		afterTokens := 0
-		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
+		if afterMsgs, perr := a.historyView.Messages(ctx, records); perr == nil {
 			afterTokens = a.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
 		}
 		compactInfo = &CompactInfo{
@@ -444,7 +444,7 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 		if a.projectContext != nil {
 			projectCtx = a.projectContext.Load(ctx, a.cwd)
 		}
-		tools, terr := a.resolveTools(ctx, 1, sessionID, len(runSkills) > 0, HasCompactedHistory(records), nil)
+		tools, terr := a.resolveTools(ctx, 1, sessionID, nil)
 		if terr != nil {
 			return "", terr
 		}
@@ -651,7 +651,7 @@ func (m *asyncCompactManager) close() {
 // session lock, executes LLM summarization lock-free, and persists the checkpoint
 // only if the session tail has not advanced since the snapshot.
 func (a *Agent) scheduleAsyncCompact(ctx context.Context, req compactRequest) {
-	if !a.asyncCompaction || a.compactor == nil || a.compactTrigger == nil || len(req.records) == 0 {
+	if !a.live.getAsyncCompaction() || a.compactor == nil || a.compactTrigger == nil || len(req.records) == 0 {
 		return
 	}
 	if activeCheckpoint(req.records) != nil {
@@ -667,12 +667,7 @@ func (a *Agent) scheduleAsyncCompact(ctx context.Context, req compactRequest) {
 	if err != nil {
 		return
 	}
-	shouldPreCompact := effWindow > 0 && cState.EstimatedTokens >= int(float64(effWindow)*DefaultAsyncCompactSoftRatio)
-	if !shouldPreCompact {
-		if ok, _ := a.compactTrigger.ShouldCompact(ctx, cState); ok {
-			shouldPreCompact = true
-		}
-	}
+	shouldPreCompact, _ := a.compactTrigger.ShouldCompact(ctx, cState)
 	if !shouldPreCompact {
 		return
 	}
@@ -732,7 +727,7 @@ func (a *Agent) scheduleAsyncCompact(ctx context.Context, req compactRequest) {
 		}
 
 		afterTokens := 0
-		if afterMsgs, perr := a.historyView.Project(bgCtx, updated); perr == nil {
+		if afterMsgs, perr := a.historyView.Messages(bgCtx, updated); perr == nil {
 			afterTokens = a.tokenEstimator.Estimate(sysPrompt, afterMsgs, Usage{})
 		}
 		if out.Usage != nil && out.Usage.Total() > 0 {

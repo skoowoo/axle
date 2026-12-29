@@ -88,14 +88,6 @@ func FormatRequest(req runtime.ModelRequest, opts FormatOptions) string {
 			sb.WriteByte('\n')
 		}
 	}
-	if strings.TrimSpace(req.System.DynamicSuffix) != "" {
-		fmt.Fprintf(&sb, "\n── SYSTEM (DynamicSuffix · %d chars) ──\n", len(req.System.DynamicSuffix))
-		sb.WriteString(req.System.DynamicSuffix)
-		if !strings.HasSuffix(req.System.DynamicSuffix, "\n") {
-			sb.WriteByte('\n')
-		}
-	}
-
 	// 2. Tools
 	toolNames := make([]string, 0, len(req.Tools))
 	for _, t := range req.Tools {
@@ -347,9 +339,6 @@ func imageSummary(b runtime.ContentBlock) string {
 	if b.ImageData != "" {
 		approxBytes := len(b.ImageData) * 3 / 4
 		return fmt.Sprintf("image %s · ~%s", mime, formatApproxBytes(approxBytes))
-	}
-	if b.ImagePath != "" {
-		return fmt.Sprintf("image %s · %s", mime, b.ImagePath)
 	}
 	if b.BlobRef != "" {
 		return fmt.Sprintf("image %s · blob:%s", mime, shortID(b.BlobRef))

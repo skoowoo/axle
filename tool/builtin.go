@@ -24,7 +24,7 @@ const (
 	maxReadImageBytes = 5 << 20
 )
 
-func DefaultBuiltins(fs workspace.FS, exec workspace.Exec) []runtime.Tool {
+func DefaultWorkspaceTools(fs workspace.FS, exec workspace.Exec) []runtime.Tool {
 	tools := []runtime.Tool{
 		&ReadTool{FS: fs},
 		&EditTool{FS: fs},

@@ -69,6 +69,9 @@ func cloneEngineSnapshot(old *engineSnapshot) *engineSnapshot {
 		mode:              old.mode,
 		sessionAllowWrite: old.sessionAllowWrite,
 	}
+	if len(old.checkers) > 0 {
+		cp.checkers = append([]runtime.PermissionChecker(nil), old.checkers...)
+	}
 	if len(old.denyRules) > 0 {
 		cp.denyRules = append([]compiledRule(nil), old.denyRules...)
 	}

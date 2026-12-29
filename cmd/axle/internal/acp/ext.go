@@ -50,7 +50,8 @@ func (s *Server) handleSuspendResume(sess *activeSession, runSeq uint64, runCtx 
 		Meta       struct {
 			Model        string `json:"model"`
 			Reasoning    string `json:"reasoning"`
-			Instructions string `json:"instructions"`
+			Reminder     string `json:"reminder"`
+			Instructions string `json:"instructions"` // legacy alias for reminder
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
@@ -73,14 +74,14 @@ func (s *Server) handleSuspendResume(sess *activeSession, runSeq uint64, runCtx 
 		resumeReasoning = parsed
 	}
 
-	res, err := ag.Resume(runCtx, runtime.ResumeInput{
+	res, err := ag.ResumeSuspended(runCtx, runtime.ResumeInput{
 		SessionID:  p.SessionID,
 		Token:      p.Token,
 		Approved:   p.Approved,
 		ToolResult: p.ToolResult,
 		Model:      p.Meta.Model,
 		Reasoning:  resumeReasoning,
-		Reminder:   p.Meta.Instructions,
+		Reminder:   firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
 	})
 	wasCancelled := runCtx.Err() != nil || errors.Is(err, context.Canceled)
 	s.releaseRun(sess, runSeq)

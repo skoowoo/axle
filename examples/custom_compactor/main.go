@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/workspace"
@@ -15,14 +15,14 @@ func main() {
 	memFS := workspace.NewMemFS(map[string]string{
 		"/README.md": "# Demo\n",
 	})
-	router := provider.NewRouter("anthropic",
-		provider.NewAnthropic(provider.AnthropicConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")}),
+	router := llmprovider.NewRouter("anthropic",
+		llmprovider.NewAnthropic(llmprovider.AnthropicConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")}),
 	)
 
 	ag, err := runtime.New(
-		runtime.WithProvider(router),
+		runtime.WithLLMProvider(router),
 		runtime.WithModel("anthropic/claude-sonnet-4-5"),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
 		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 12, "custom_step_budget"
 		})),

@@ -17,6 +17,7 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -25,7 +26,7 @@ func main() {
 	axle.MaybeRunTrampoline()
 
 	routerCfg := axle.RouterConfig{}.WithEnv()
-	if !routerCfg.HasProvider() {
+	if !routerCfg.HasLLMProvider() {
 		fmt.Fprintln(os.Stderr, "Set DEEPSEEK_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENCODE_API_KEY / AXLE_COMPAT_BASE_URL) and re-run.")
 		os.Exit(1)
 	}
@@ -45,7 +46,7 @@ func main() {
 	subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
 		Name:        "subagent",
 		Description: "Delegate a focused auxiliary research or analysis subtask to an isolated sub-agent. Safe to call multiple times in parallel; returns only a concise final result.",
-		Provider:    router,
+		LLMProvider: router,
 		// Optionally pin a faster/cheaper model for auxiliary work:
 		// Model: "deepseek/deepseek-flash",
 		Reasoning: runtime.ReasoningMedium,
@@ -58,7 +59,7 @@ func main() {
 	ctx := context.Background()
 	h, err := axle.Open(ctx, axle.Config{
 		Model: axle.ModelConfig{
-			Provider: router,
+			LLMProvider: router,
 		},
 		Prompt: axle.PromptConfig{
 			Instructions: "You are a concise engineering coordinator. When asked to inspect multiple independent areas of a repository, call the subagent tool in parallel and synthesize their findings concisely.",
@@ -69,11 +70,15 @@ func main() {
 		Workspace: axle.WorkspaceConfig{
 			Cwd: cwd,
 		},
-		Safety: axle.SafetyConfig{
-			Mode: axle.ModeStandard,
+		Permission: axle.PermissionConfig{
+			Rules: &permission.Rules{Mode: permission.ModeStandard},
 		},
-		Limits: axle.LimitsConfig{
-			MaxTotalTokens: 120_000, // enforced live across parent + all concurrent sub-agents
+		Stop: axle.StopConfig{
+			StopConditions: []runtime.StopCondition{
+				runtime.MaxSteps(64),
+				runtime.RepeatFailLimit(3),
+				runtime.MaxTotalTokens(120_000), // enforced live across parent + all concurrent sub-agents
+			},
 		},
 		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
 			switch ev.Type {

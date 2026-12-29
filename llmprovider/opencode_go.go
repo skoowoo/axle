@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"encoding/json"
@@ -17,7 +17,7 @@ const (
 	defaultOpenCodeUserAgent = "axle/dev"
 )
 
-// OpenCodeGoConfig configures the OpenCode Go subscription provider.
+// OpenCodeGoConfig configures the OpenCode Go subscription LLM provider.
 type OpenCodeGoConfig struct {
 	APIKey     string
 	BaseURL    string // defaults to https://opencode.ai/inference/go

@@ -29,15 +29,23 @@ var (
 // externalized content-addressed blobs (blobs/<sha256>) and a self-healing
 // metadata index (index.json).
 type JSONLStore struct {
-	dir string
-	mu  sync.Mutex
+	dir       string
+	mu        sync.Mutex
+	compacted map[string]bool
 }
 
 func NewJSONLStore(dir string) (*JSONLStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &JSONLStore{dir: dir}, nil
+	return &JSONLStore{dir: dir, compacted: map[string]bool{}}, nil
+}
+
+func (s *JSONLStore) setCompactedUnlocked(sessionID string, has bool) {
+	if s.compacted == nil {
+		s.compacted = map[string]bool{}
+	}
+	s.compacted[sessionID] = has
 }
 
 func validateSessionID(sessionID string) (string, error) {
@@ -117,6 +125,9 @@ func (s *JSONLStore) Append(_ context.Context, sessionID string, rec runtime.Rec
 	if err := s.appendUnlocked(sessionID, ext); err != nil {
 		return err
 	}
+	if ext.Kind == runtime.RecordCompact && strings.TrimSpace(ext.Summary) != "" {
+		s.setCompactedUnlocked(sessionID, true)
+	}
 	s.updateIndexForRecordUnlocked(sessionID, ext)
 	return nil
 }
@@ -183,7 +194,29 @@ func (s *JSONLStore) appendUnlocked(sessionID string, rec runtime.Record) error 
 func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]runtime.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.loadUnlocked(sessionID, true)
+	recs, err := s.loadUnlocked(sessionID, true)
+	if err != nil {
+		return nil, err
+	}
+	s.setCompactedUnlocked(sessionID, runtime.HasCompactedHistory(recs))
+	return recs, nil
+}
+
+// HasCompactedHistory reports whether sessionID has a non-empty compaction checkpoint,
+// using the in-memory cache populated by Load and Append to avoid per-step disk reads.
+func (s *JSONLStore) HasCompactedHistory(_ context.Context, sessionID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.compacted[sessionID]; ok {
+		return v, nil
+	}
+	recs, err := s.loadUnlocked(sessionID, false)
+	if err != nil {
+		return false, err
+	}
+	has := runtime.HasCompactedHistory(recs)
+	s.setCompactedUnlocked(sessionID, has)
+	return has, nil
 }
 
 func (s *JSONLStore) loadUnlocked(sessionID string, hydrate bool) ([]runtime.Record, error) {
@@ -449,6 +482,7 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	if err := os.Rename(tmpName, p); err != nil {
 		return 0, err
 	}
+	delete(s.compacted, sessionID)
 	s.withIndexLockUnlocked(func() {
 		doc := s.loadIndexUnlocked()
 		doc.Sessions[sessionID] = s.rebuildSummaryUnlocked(sessionID)
@@ -457,7 +491,7 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	return dropped, nil
 }
 
-type Summary struct {
+type SessionInfo struct {
 	ID         string              `json:"id"`
 	Title      string              `json:"title,omitempty"`
 	Cwd        string              `json:"cwd,omitempty"`
@@ -470,7 +504,7 @@ type Summary struct {
 }
 
 // DisplayTitle returns the user-assigned Title when present, falling back to the first user message preview.
-func (sum Summary) DisplayTitle() string {
+func (sum SessionInfo) DisplayTitle() string {
 	if strings.TrimSpace(sum.Title) != "" {
 		return sum.Title
 	}
@@ -490,6 +524,7 @@ func (s *JSONLStore) Delete(sessionID string) error {
 	if err := os.Remove(p); err != nil {
 		return err
 	}
+	delete(s.compacted, sessionID)
 	s.withIndexLockUnlocked(func() {
 		doc := s.loadIndexUnlocked()
 		if _, ok := doc.Sessions[sessionID]; ok {
@@ -511,7 +546,7 @@ func (s *JSONLStore) LatestID() (string, error) {
 	return list[0].ID, nil
 }
 
-func (s *JSONLStore) List() ([]Summary, error) {
+func (s *JSONLStore) List() ([]SessionInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -519,7 +554,7 @@ func (s *JSONLStore) List() ([]Summary, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Summary, 0, len(entries))
+	out := make([]SessionInfo, 0, len(entries))
 	s.withIndexLockUnlocked(func() {
 		doc := s.loadIndexUnlocked()
 		dirty := false

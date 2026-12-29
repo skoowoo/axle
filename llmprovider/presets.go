@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"net/http"
@@ -40,8 +40,8 @@ var (
 		{ID: "o4-mini", Provider: "openai", Label: "o4-mini", ContextWindow: 200_000, Vision: true, Reasoning: true},
 	}
 	geminiPresetModels = []runtime.ModelInfo{
-		{ID: "gemini-2.5-pro", Provider: "google", Label: "Gemini 2.5 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
-		{ID: "gemini-2.5-flash", Provider: "google", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
+		{ID: "gemini-2.5-pro", Provider: "gemini", Label: "Gemini 2.5 Pro", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
+		{ID: "gemini-2.5-flash", Provider: "gemini", Label: "Gemini 2.5 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
 	}
 	openCodeGoPresetModels = []runtime.ModelInfo{
 		{ID: "deepseek-v4.1-flash", Provider: "opencode-go", Label: "DeepSeek V4.1 Flash", ContextWindow: 1_000_000, Vision: true, Reasoning: true},
@@ -64,7 +64,7 @@ var (
 	}
 )
 
-// NewDeepSeek creates a DeepSeek official API provider.
+// NewDeepSeek creates a DeepSeek official API LLM provider.
 func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 	base := cfg.BaseURL
 	if base == "" {
@@ -81,7 +81,7 @@ func NewDeepSeek(cfg DeepSeekConfig) *HTTPProvider {
 	})
 }
 
-// NewOpenAI creates an OpenAI official API provider.
+// NewOpenAI creates an OpenAI official API LLM provider.
 func NewOpenAI(cfg OpenAIConfig) *HTTPProvider {
 	base := cfg.BaseURL
 	if base == "" {

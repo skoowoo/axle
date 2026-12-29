@@ -54,7 +54,7 @@ const (
 	StopMaxTokens   StopReason = "max_tokens"
 	StopTokenBudget StopReason = "token_budget"
 	StopMaxDuration StopReason = "max_duration"
-	StopDoomLoop    StopReason = "doom_loop"
+	StopRepeatFail  StopReason = "repeat_fail"
 	StopRefusal     StopReason = "refusal"
 	StopSuspended   StopReason = "suspended"
 	StopCancelled   StopReason = "cancelled"
@@ -156,8 +156,11 @@ type ToolCall struct {
 	ID                string           `json:"id"`
 	Name              string           `json:"name"`
 	Input             json.RawMessage  `json:"input"`
+	Title             string           `json:"title,omitempty"`
 	ReadOnly          bool             `json:"readOnly,omitempty"`
 	Destructive       bool             `json:"destructive,omitempty"`
+	RemoteName        string           `json:"remoteName,omitempty"`
+	Server            string           `json:"server,omitempty"`
 	Resources         []ResourceAccess `json:"resources,omitempty"`
 	Approval          *ApprovalInfo    `json:"approval,omitempty"`
 	Signature         string           `json:"signature,omitempty"`
@@ -230,8 +233,7 @@ type ContentBlock struct {
 	SignatureProvider string      `json:"signatureProvider,omitempty"` // provider ID that issued Signature
 	MimeType          string      `json:"mimeType,omitempty"`
 	ImageData         string      `json:"imageData,omitempty"` // base64
-	ImagePath         string      `json:"imagePath,omitempty"`
-	BlobRef           string      `json:"blobRef,omitempty"` // external content-addressed blob reference
+	BlobRef           string      `json:"blobRef,omitempty"`   // external content-addressed blob reference
 	ToolCall          *ToolCall   `json:"toolCall,omitempty"`
 	ToolResult        *ToolResult `json:"toolResult,omitempty"`
 }

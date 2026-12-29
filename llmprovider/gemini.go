@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"encoding/json"
@@ -16,10 +16,10 @@ func NewGemini(cfg GeminiConfig) *HTTPProvider {
 		base = "https://generativelanguage.googleapis.com/v1beta"
 	}
 	return NewHTTPProvider(HTTPConfig{
-		ID:           "google",
+		ID:           "gemini",
 		BaseURL:      base,
 		DefaultModel: "gemini-2.5-pro",
-		Auth:         HeaderAuth("google", "x-goog-api-key", cfg.APIKey),
+		Auth:         HeaderAuth("gemini", "x-goog-api-key", cfg.APIKey),
 		Codec:        GeminiCodec{},
 		HTTPClient:   cfg.HTTPClient,
 		Models:       geminiPresetModels,
@@ -32,7 +32,7 @@ func (GeminiCodec) EncodeRequest(req runtime.ModelRequest) (EncodedRequest, erro
 	payload := map[string]any{
 		"contents": buildGeminiContents(req.Messages),
 	}
-	sysText := strings.TrimSpace(strings.TrimSpace(req.System.StaticPrefix) + "\n\n" + strings.TrimSpace(req.System.DynamicSuffix))
+	sysText := strings.TrimSpace(req.System.StaticPrefix)
 	if sysText != "" {
 		payload["systemInstruction"] = map[string]any{
 			"parts": []map[string]any{{"text": sysText}},
@@ -216,7 +216,7 @@ func cleanGeminiNode(v any, defs map[string]any, visiting map[string]bool) any {
 }
 
 func allowGeminiSignature(provider string) bool {
-	return provider == "" || provider == "google"
+	return provider == "" || provider == "gemini" || provider == "google"
 }
 
 func buildGeminiContents(msgs []runtime.Message) []map[string]any {
@@ -391,7 +391,7 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 			continue
 		}
 		if doc.Error != nil {
-			return runtime.ModelEvent{}, classifyStreamError("google", doc.Error.Code, doc.Error.Status, doc.Error.Message)
+			return runtime.ModelEvent{}, classifyStreamError("gemini", doc.Error.Code, doc.Error.Status, doc.Error.Message)
 		}
 		if len(doc.Candidates) > 0 {
 			cand := doc.Candidates[0]

@@ -33,8 +33,8 @@ type RequestStats struct {
 func AnalyzeRequest(req runtime.ModelRequest) RequestStats {
 	st := RequestStats{
 		PrefixHash:   prefixHash(req),
-		SystemChars:  len(req.System.StaticPrefix) + len(req.System.DynamicSuffix),
-		SystemTokens: estimateTextTokens(req.System.StaticPrefix) + estimateTextTokens(req.System.DynamicSuffix),
+		SystemChars:  len(req.System.StaticPrefix),
+		SystemTokens: estimateTextTokens(req.System.StaticPrefix),
 		ToolCount:    len(req.Tools),
 		MessageCount: len(req.Messages),
 	}

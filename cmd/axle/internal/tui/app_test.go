@@ -170,10 +170,10 @@ func TestFormatToolSummary(t *testing.T) {
 	if got := FormatToolSummary("bash", []byte(`{"command":"git status -s"}`), "/repo"); got != "git status -s" {
 		t.Fatalf("bash summary = %q", got)
 	}
-	if got := FormatToolSummary("read", []byte(`{"path":"/repo/provider/presets.go","offset":10,"limit":20}`), "/repo"); got != "provider/presets.go:10-29" {
+	if got := FormatToolSummary("read", []byte(`{"path":"/repo/llmprovider/presets.go","offset":10,"limit":20}`), "/repo"); got != "llmprovider/presets.go:10-29" {
 		t.Fatalf("read summary = %q", got)
 	}
-	if got := FormatToolSummary("edit", []byte(`{"path":"/repo/provider/router.go"}`), "/repo"); got != "provider/router.go" {
+	if got := FormatToolSummary("edit", []byte(`{"path":"/repo/llmprovider/router.go"}`), "/repo"); got != "llmprovider/router.go" {
 		t.Fatalf("edit summary = %q", got)
 	}
 }
@@ -350,14 +350,14 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	}
 }
 
-func TestBridgePolicyHooksAndSessionScopes(t *testing.T) {
+func TestBridgePermissionHooksAndSessionScopes(t *testing.T) {
 	b := NewBridge()
-	b.BindPolicy(PolicyHooks{
-		ConfigPath: "/tmp/policy.json",
+	b.BindPermission(PermissionHooks{
+		ConfigPath: "/tmp/permissions.json",
 	})
 	cfgPath, _, _ := b.PermissionSummary()
-	if cfgPath != "/tmp/policy.json" {
-		t.Fatalf("ConfigPath = %q, want /tmp/policy.json", cfgPath)
+	if cfgPath != "/tmp/permissions.json" {
+		t.Fatalf("ConfigPath = %q, want /tmp/permissions.json", cfgPath)
 	}
 
 	b.allowedSession["bash:go build"] = true
@@ -594,7 +594,7 @@ func (noopProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { r
 
 func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
 	ag, err := runtime.New(
-		runtime.WithProvider(noopProvider{}),
+		runtime.WithLLMProvider(noopProvider{}),
 		runtime.WithContextWindow(200_000),
 	)
 	if err != nil {

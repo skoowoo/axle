@@ -10,18 +10,18 @@ import (
 	"sync/atomic"
 )
 
-// ReadPolicy controls whether reads outside Root + AllowRead + AllowWrite
+// ReadAccess controls whether reads outside Root + AllowRead + AllowWrite
 // are allowed by default (ReadAllow) or denied by default (ReadDeny).
-type ReadPolicy uint8
+type ReadAccess uint8
 
 const (
 	// ReadAllow permits reads outside workspace root unless matched by Deny rules (default).
-	ReadAllow ReadPolicy = iota
+	ReadAllow ReadAccess = iota
 	// ReadDeny confines reads strictly to Root + AllowRead + AllowWrite.
 	ReadDeny
 )
 
-func (p ReadPolicy) String() string {
+func (p ReadAccess) String() string {
 	switch p {
 	case ReadDeny:
 		return "deny"
@@ -30,8 +30,8 @@ func (p ReadPolicy) String() string {
 	}
 }
 
-// ParseReadPolicy parses "allow" or "deny" into a ReadPolicy.
-func ParseReadPolicy(s string) (ReadPolicy, bool) {
+// ParseReadAccess parses "allow" or "deny" into a ReadAccess.
+func ParseReadAccess(s string) (ReadAccess, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "allow":
 		return ReadAllow, true
@@ -42,13 +42,13 @@ func ParseReadPolicy(s string) (ReadPolicy, bool) {
 	}
 }
 
-func (p ReadPolicy) MarshalJSON() ([]byte, error) {
+func (p ReadAccess) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + p.String() + `"`), nil
 }
 
-func (p *ReadPolicy) UnmarshalJSON(data []byte) error {
+func (p *ReadAccess) UnmarshalJSON(data []byte) error {
 	s := strings.Trim(string(data), `"`)
-	rp, ok := ParseReadPolicy(s)
+	rp, ok := ParseReadAccess(s)
 	if !ok {
 		return fmt.Errorf("invalid read policy %q (want allow or deny)", s)
 	}
@@ -98,7 +98,7 @@ type pathSnapshot struct {
 type PathGuard struct {
 	root           string     // cleaned absolute root (empty = no root restriction)
 	resolvedRoot   string     // symlink-resolved root when available
-	defaultRead    ReadPolicy // ReadAllow (default) or ReadDeny (outside root + allowRules)
+	defaultRead    ReadAccess // ReadAllow (default) or ReadDeny (outside root + allowRules)
 	allowDevNull   bool       // always allow /dev/null
 	tempDirs       []string
 	allowTempWrite atomic.Bool
@@ -113,7 +113,7 @@ type PathGuard struct {
 // or add AllowRead/AllowWrite/DenyRead/DenyWrite/DeniedPaths/Rules to shape boundaries.
 type PathGuardConfig struct {
 	Root           string
-	DefaultRead    ReadPolicy
+	DefaultRead    ReadAccess
 	AllowRead      []string
 	AllowWrite     []string // grants both read and write unless overridden by DenyRead/DenyWrite
 	DenyRead       []string
@@ -375,7 +375,7 @@ func (g *PathGuard) Root() string {
 }
 
 // DefaultRead returns the fallback read policy outside Root + AllowRead + AllowWrite.
-func (g *PathGuard) DefaultRead() ReadPolicy {
+func (g *PathGuard) DefaultRead() ReadAccess {
 	if g == nil {
 		return ReadAllow
 	}

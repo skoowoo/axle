@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import "testing"
 
@@ -36,13 +36,13 @@ func TestRouterConfigWithEnvFillsEmptyFields(t *testing.T) {
 	if cfg.DefaultModel != "deepseek/deepseek-flash" {
 		t.Fatalf("default model = %q", cfg.DefaultModel)
 	}
-	if !cfg.HasProvider() {
+	if !cfg.HasLLMProvider() {
 		t.Fatal("expected HasProvider")
 	}
 
 	clearProviderEnv(t)
 	empty := RouterConfig{}.WithEnv()
-	if empty.HasProvider() {
+	if empty.HasLLMProvider() {
 		t.Fatal("empty config should not report a provider")
 	}
 	if empty.DefaultModel != "" {
@@ -58,7 +58,7 @@ func TestRouterConfigWithEnvOpenCodeGo(t *testing.T) {
 	if cfg.OpenCodeGo.APIKey != "oc-secret" {
 		t.Fatalf("unexpected OpenCodeGo config: %+v", cfg.OpenCodeGo)
 	}
-	if !cfg.HasProvider() {
+	if !cfg.HasLLMProvider() {
 		t.Fatal("expected HasProvider for opencode-go")
 	}
 	wantModel := "opencode-go/" + DefaultOpenCodeGoModel
@@ -116,5 +116,26 @@ func TestRouterDefaultModelCompatEnvAndAuthError(t *testing.T) {
 	empty := BuildRouter(RouterConfig{})
 	if _, _, err := empty.Resolve(""); !IsErrorKind(err, ErrKindAuth) {
 		t.Fatalf("expected ErrKindAuth for empty router, got %v", err)
+	}
+}
+
+func TestRouterLegacyGoogleProviderAlias(t *testing.T) {
+	cfg := RouterConfig{
+		Google: EndpointConfig{APIKey: "gem-key"},
+	}
+	if !cfg.HasLLMProvider() {
+		t.Fatal("legacy Google endpoint should count as a configured provider")
+	}
+	if cfg.InferDefaultModel() != "gemini/gemini-2.5-pro" {
+		t.Fatalf("InferDefaultModel = %q", cfg.InferDefaultModel())
+	}
+	r := BuildRouter(cfg)
+	p, model, err := r.Resolve("google/gemini-2.5-flash")
+	if err != nil || p.ID() != "gemini" || model != "gemini-2.5-flash" {
+		t.Fatalf("Resolve(google/...) = p=%v model=%q err=%v", p, model, err)
+	}
+	ep, ok := cfg.Endpoint("google")
+	if !ok || ep.APIKey != "gem-key" {
+		t.Fatalf("Endpoint(google) = %+v, ok=%v", ep, ok)
 	}
 }

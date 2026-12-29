@@ -34,7 +34,6 @@ type ServerConfig struct {
 	Args                []string          `json:"args,omitempty" toml:"args,omitempty"`
 	Env                 map[string]string `json:"env,omitempty" toml:"env,omitempty"`
 	AllowTools          []string          `json:"allowTools,omitempty" toml:"allow_tools,omitempty"`
-	DenyTools           []string          `json:"denyTools,omitempty" toml:"deny_tools,omitempty"`
 	EnableNotifications bool              `json:"enableNotifications,omitempty" toml:"enable_notifications,omitempty"`
 	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty" toml:"timeout_seconds,omitempty"`
 

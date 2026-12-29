@@ -37,7 +37,7 @@ func newACPCmd() *cobra.Command {
 				}
 				acpInterceptors = append(acpInterceptors, ic)
 			}
-			factory := func(ctx context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
+			factory := func(ctx context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
 				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
 				for _, ms := range sc.MCPServers {
 					envMap := map[string]string{}
@@ -53,7 +53,6 @@ func newACPCmd() *cobra.Command {
 						Args:                ms.Args,
 						Env:                 envMap,
 						AllowTools:          ms.AllowTools,
-						DenyTools:           ms.DenyTools,
 						EnableNotifications: ms.EnableNotifications,
 						TimeoutSeconds:      ms.TimeoutSeconds,
 					})
@@ -62,9 +61,9 @@ func newACPCmd() *cobra.Command {
 				if sc.ApprovalMode == "suspend" {
 					approver = runtime.SuspendApprover()
 				}
-				policy, serr := host.LoadPolicy("", sc.Cwd, sc.PermissionMode)
+				rules, serr := host.LoadRules("", sc.Cwd, sc.PermissionMode)
 				if serr != nil {
-					return nil, nil, fmt.Errorf("load permission policy: %w", serr)
+					return nil, nil, fmt.Errorf("load permission rules: %w", serr)
 				}
 				model := sc.Model
 				if model == "" {
@@ -74,12 +73,11 @@ func newACPCmd() *cobra.Command {
 					Version:           Version,
 					Config:            cfg,
 					Cwd:               sc.Cwd,
-					ExtraDirs:         sc.ExtraWritableDirs,
+					ExtraWritableDirs: sc.ExtraWritableDirs,
 					SkillsDirs:        sc.SkillsDirs,
 					Model:             model,
 					Reasoning:         sc.Reasoning,
-					PermissionMode:    sc.PermissionMode,
-					Policy:            policy,
+					Rules:             rules,
 					Instructions:      sc.Instructions,
 					MCPServers:        mcpList,
 					Approver:          approver,

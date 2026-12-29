@@ -19,12 +19,12 @@ type modelCallOutcome struct {
 }
 
 type providerIDResolver interface {
-	ResolveProviderID(modelSpec string) string
+	ResolveLLMProviderID(modelSpec string) string
 }
 
-func resolveProviderID(prov Provider, modelSpec string) string {
+func resolveLLMProviderID(prov LLMProvider, modelSpec string) string {
 	if r, ok := prov.(providerIDResolver); ok {
-		if id := r.ResolveProviderID(modelSpec); id != "" {
+		if id := r.ResolveLLMProviderID(modelSpec); id != "" {
 			return id
 		}
 	}
@@ -60,7 +60,7 @@ func (a *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step 
 }
 
 func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
-	prov := a.live.getProvider()
+	prov := a.live.getLLMProvider()
 
 	effectiveModel := req.Model
 	streamFn := a.wrapModelStream(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
@@ -78,7 +78,7 @@ func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 			continue
 		}
 
-		sigProvider := resolveProviderID(prov, effectiveModel)
+		sigProvider := resolveLLMProviderID(prov, effectiveModel)
 		out, emittedAny, serr := a.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
 		_ = stream.Close()
 		if serr == nil {

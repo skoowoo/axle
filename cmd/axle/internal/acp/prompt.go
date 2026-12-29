@@ -30,7 +30,8 @@ func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context
 		SessionID string        `json:"sessionId"`
 		Prompt    []promptBlock `json:"prompt"`
 		Meta      struct {
-			Instructions   string          `json:"instructions"`
+			Reminder       string          `json:"reminder"`
+			Instructions   string          `json:"instructions"` // legacy alias for reminder
 			Model          string          `json:"model"`
 			Reasoning      string          `json:"reasoning"`
 			NoPersist      bool            `json:"noPersist"`
@@ -71,7 +72,7 @@ func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context
 		Blocks:    blocks,
 		Model:     model,
 		Reasoning: reasoning,
-		Reminder:  p.Meta.Instructions,
+		Reminder:  firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
 		NoPersist: p.Meta.NoPersist,
 	}
 	if format := parseResponseFormat(p.Meta.ResponseFormat); format != nil {
@@ -186,6 +187,15 @@ func contentBlocks(prompt []promptBlock) []runtime.ContentBlock {
 		}
 	}
 	return blocks
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func parseResponseFormat(raw json.RawMessage) *runtime.ResponseFormat {

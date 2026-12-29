@@ -51,13 +51,18 @@ func (s *Session) RunText(ctx context.Context, text string) (*RunResult, error) 
 	})
 }
 
-// Resume continues this session from its persisted suspension checkpoint.
-func (s *Session) Resume(ctx context.Context, in ResumeInput) (*RunResult, error) {
+// ResumeSuspended continues this session from its persisted suspension checkpoint.
+func (s *Session) ResumeSuspended(ctx context.Context, in ResumeInput) (*RunResult, error) {
 	if s == nil || s.h == nil || s.h.Agent == nil {
 		return nil, errors.New("axle: session harness is not initialized")
 	}
 	in.SessionID = s.id
-	return s.h.Agent.Resume(ctx, in)
+	return s.h.Agent.ResumeSuspended(ctx, in)
+}
+
+// Resume is a compatibility alias for ResumeSuspended.
+func (s *Session) Resume(ctx context.Context, in ResumeInput) (*RunResult, error) {
+	return s.ResumeSuspended(ctx, in)
 }
 
 // Steer redirects an active run on this session after the current tool

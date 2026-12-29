@@ -23,7 +23,7 @@ func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
@@ -61,7 +61,7 @@ func TestRunTypedNoPersistPreservesHistoryAcrossRepair(t *testing.T) {
 	}
 	store := session.NewMemoryStore()
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithSessionStore(store),
 		runtime.WithProjectContext(nil),
 	)
@@ -110,7 +110,7 @@ func TestNormalizeModelStopReasonAndRunEndMessage(t *testing.T) {
 	}
 	var endEv *runtime.Event
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventRunEnd {

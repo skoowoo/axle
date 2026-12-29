@@ -87,16 +87,20 @@ type recallToolSource struct {
 	store runtime.SessionStore
 }
 
+type compactedHistoryChecker interface {
+	HasCompactedHistory(ctx context.Context, sessionID string) (bool, error)
+}
+
 func (s *recallToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
 	if s.store == nil || sc.SessionID == "" {
 		return nil, nil
 	}
-	if sc.HasCompactedHistory {
+	if hc, ok := s.store.(compactedHistoryChecker); ok {
+		has, err := hc.HasCompactedHistory(ctx, sc.SessionID)
+		if err != nil || !has {
+			return nil, nil
+		}
 		return []runtime.Tool{NewRecallTool(s.store, sc.SessionID)}, nil
-	}
-	if sc.Step > 0 {
-		// Inside the runtime loop, ToolSourceState.HasCompactedHistory is precomputed once per step.
-		return nil, nil
 	}
 	recs, err := s.store.Load(ctx, sc.SessionID)
 	if err != nil || !runtime.HasCompactedHistory(recs) {
@@ -111,7 +115,7 @@ func (s *recallToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState
 // externalized blob files from disk, and emits concise ephemeral tail cues
 // pointing to recall_history without modifying StaticPrefix or cached history.
 func NewRecallCueReminder() runtime.RunReminder {
-	return runtime.RunReminderFunc(func(_ context.Context, state runtime.RunState) (string, error) {
+	return runtime.RunReminderFunc(func(_ context.Context, state runtime.ReminderState) (string, error) {
 		if !runtime.HasCompactedHistory(state.Records) {
 			return "", nil
 		}

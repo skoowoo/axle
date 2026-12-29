@@ -60,9 +60,9 @@ func TestACPInitializeNewPrompt(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(echoProvider{}),
+			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
@@ -98,9 +98,9 @@ func TestACPLoadReplaysHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(echoProvider{}),
+			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
 		)
@@ -139,8 +139,8 @@ func TestACPCancelRepliesWhenIDPresent(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -171,8 +171,8 @@ func (p blockProvider) Stream(ctx context.Context, _ runtime.ModelRequest) (runt
 
 func TestACPRejectsConcurrentPrompt(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -231,7 +231,7 @@ func (writeProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtim
 	}}, nil
 }
 
-func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
+func TestACPSetModeUpdatesLivePermissionChecker(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
@@ -241,11 +241,11 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(writeProvider{}),
-			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithLLMProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
 			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
@@ -261,8 +261,8 @@ func TestACPSetModeUpdatesLivePermissionPolicy(t *testing.T) {
 func TestACPInitializeAdvertisesV1Capabilities(t *testing.T) {
 	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{},"notices":{}}}}}` + "\n"
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -281,9 +281,9 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(echoProvider{}),
+			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
 		)
@@ -315,8 +315,8 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 
 func TestACPSteerDuringRun(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(runtime.WithProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
 
@@ -360,13 +360,13 @@ func TestACPResourceLinkAndMCPHeaderList(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		if len(cfg.MCPServers) != 1 {
 			t.Errorf("expected mcp server, got %+v", cfg.MCPServers)
 		} else {
 			gotHeaders = cfg.MCPServers[0].Headers
 		}
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+		ag, err := runtime.New(runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -408,15 +408,15 @@ func TestACPSuspendAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(deployProvider{}),
+			runtime.WithLLMProvider(deployProvider{}),
 			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
 			})),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
@@ -471,9 +471,9 @@ func TestACPSuspendAndResume(t *testing.T) {
 func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *testing.T) {
 	var createdAgent *runtime.Agent
 	modeSetCalls := 0
-	factory := func(_ context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(echoProvider{}),
+			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithContextWindow(200_000),
 		)
 		createdAgent = ag
@@ -539,11 +539,11 @@ func TestACPSequentialPromptsDoNotCancelNextRun(t *testing.T) {
 
 func TestACPEOFDuringPermissionWaitDoesNotDeadlock(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(writeProvider{}),
-			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithLLMProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithEventSinks(cfg.Sink),
 		)
@@ -573,9 +573,9 @@ func TestACPCloseDuringRunningPromptDefersCleanup(t *testing.T) {
 	runFinished := atomic.Bool{}
 	cleanupCalled := make(chan bool, 1)
 
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+			runtime.WithLLMProvider(funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
 				close(started)
 				<-ctx.Done()
 				time.Sleep(30 * time.Millisecond)
@@ -628,9 +628,9 @@ func TestACPLoadAndResumeNonExistentReturn32002AndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cleanups atomic.Int32
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(echoProvider{}),
+			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
 			runtime.WithEventSinks(cfg.Sink),
 		)
@@ -651,11 +651,11 @@ func TestACPLoadAndResumeNonExistentReturn32002AndCleanup(t *testing.T) {
 
 func TestACPPermissionCancelledStopsRun(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(writeProvider{}),
-			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(cfg.PermissionMode)),
+			runtime.WithLLMProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
 			runtime.WithApprover(cfg.Approver),
 			runtime.WithEventSinks(cfg.Sink),
 		)
@@ -688,11 +688,11 @@ func TestACPPermissionCancelledStopsRun(t *testing.T) {
 
 func TestACPAxleEventsOptInAndLocationsFormat(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithProvider(writeProvider{}),
-			runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-			runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+			runtime.WithLLMProvider(writeProvider{}),
+			runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
 			runtime.WithEventSinks(cfg.Sink),
 		)
 		return ag, nil, err
@@ -725,7 +725,7 @@ func TestACPAxleEventsOptInAndLocationsFormat(t *testing.T) {
 func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) {
 	var seenModel string
 	var failNext atomic.Bool
-	factory := func(_ context.Context, sc acp.SessionConfig) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
 		seenModel = sc.Model
 		if sc.RegisterModeSetter != nil {
 			sc.RegisterModeSetter(func(m permission.Mode) error {
@@ -735,7 +735,7 @@ func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) 
 				return nil
 			})
 		}
-		ag, err := runtime.New(runtime.WithProvider(echoProvider{}), runtime.WithEventSinks(sc.Sink))
+		ag, err := runtime.New(runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(sc.Sink))
 		return ag, nil, err
 	}
 

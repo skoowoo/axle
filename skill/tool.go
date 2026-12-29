@@ -13,19 +13,19 @@ import (
 
 type readerEntry struct {
 	source runtime.SkillSource
-	reader runtime.SkillReader
+	reader Reader
 }
 
 // NewLoadSkillTool builds the read-only load_skill tool backed by one or more
-// SkillSource implementations that support runtime.SkillReader.
-// Returns nil if none of the provided sources implement runtime.SkillReader.
+// SkillSource implementations that support Reader.
+// Returns nil if none of the provided sources implement Reader.
 func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 	var entries []readerEntry
 	for _, src := range sources {
 		if src == nil {
 			continue
 		}
-		if r, ok := src.(runtime.SkillReader); ok {
+		if r, ok := src.(Reader); ok {
 			entries = append(entries, readerEntry{source: src, reader: r})
 		}
 	}
@@ -45,7 +45,7 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 			for _, ent := range entries {
 				content, err := ent.reader.ReadSkill(ctx, name, relPath)
 				if err != nil {
-					if errors.Is(err, runtime.ErrSkillNotFound) {
+					if errors.Is(err, ErrSkillNotFound) {
 						continue
 					}
 					return "", err
@@ -56,7 +56,7 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 				}
 				return content, nil
 			}
-			return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+			return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 		},
 		tool.WithReadOnly(),
 	)
@@ -83,18 +83,23 @@ type skillToolSource struct {
 	tool    runtime.Tool
 }
 
-func (s *skillToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
+type cachedSkillPresence interface {
+	hasCachedSkills() (has bool, known bool)
+}
+
+func (s *skillToolSource) Tools(ctx context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
 	if s.tool == nil {
 		return nil, nil
 	}
-	if sc.HasSkills {
-		return []runtime.Tool{s.tool}, nil
-	}
-	if sc.Step > 0 {
-		// Inside the runtime loop, ToolSourceState.HasSkills is precomputed once per step.
-		return nil, nil
-	}
 	for _, src := range s.sources {
+		if cp, ok := src.(cachedSkillPresence); ok {
+			if has, known := cp.hasCachedSkills(); known {
+				if has {
+					return []runtime.Tool{s.tool}, nil
+				}
+				continue
+			}
+		}
 		list, err := src.List(ctx)
 		if err == nil && len(list) > 0 {
 			return []runtime.Tool{s.tool}, nil
@@ -106,7 +111,7 @@ func (s *skillToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState)
 func formatLoadedSkill(ctx context.Context, src runtime.SkillSource, name, raw string) string {
 	body := StripFrontmatter(raw)
 	var meta runtime.SkillMeta
-	if lk, ok := src.(runtime.SkillMetaLookup); ok {
+	if lk, ok := src.(MetaLookup); ok {
 		meta, _ = lk.LookupSkill(name)
 	} else if list, err := src.List(ctx); err == nil {
 		for _, sk := range list {
@@ -117,7 +122,7 @@ func formatLoadedSkill(ctx context.Context, src runtime.SkillSource, name, raw s
 		}
 	}
 	var resources []string
-	if rl, ok := src.(runtime.SkillResourceLister); ok {
+	if rl, ok := src.(ResourceLister); ok {
 		resources, _ = rl.ListSkillResources(ctx, name)
 	}
 

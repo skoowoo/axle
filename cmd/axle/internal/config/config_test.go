@@ -7,36 +7,36 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 )
 
-func TestSavePolicyAllowRoundTrip(t *testing.T) {
+func TestSaveRulesAllowRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	policyPath := filepath.Join(dir, "policy.json")
+	policyPath := filepath.Join(dir, "permissions.json")
 
-	if err := SavePolicyAllow(policyPath, "bash:go test"); err != nil {
-		t.Fatalf("SavePolicyAllow: %v", err)
+	if err := SaveRulesAllow(policyPath, "bash:go test"); err != nil {
+		t.Fatalf("SaveRulesAllow: %v", err)
 	}
-	if err := SavePolicyAllow(policyPath, "bash:go build"); err != nil {
-		t.Fatalf("SavePolicyAllow 2: %v", err)
+	if err := SaveRulesAllow(policyPath, "bash:go build"); err != nil {
+		t.Fatalf("SaveRulesAllow 2: %v", err)
 	}
 	// Duplicate should be idempotent.
-	if err := SavePolicyAllow(policyPath, "bash:go test"); err != nil {
-		t.Fatalf("SavePolicyAllow dup: %v", err)
+	if err := SaveRulesAllow(policyPath, "bash:go test"); err != nil {
+		t.Fatalf("SaveRulesAllow dup: %v", err)
 	}
-	if err := SavePolicyAllow(policyPath, "bash:git push"); err != nil {
-		t.Fatalf("SavePolicyAllow git push: %v", err)
+	if err := SaveRulesAllow(policyPath, "bash:git push"); err != nil {
+		t.Fatalf("SaveRulesAllow git push: %v", err)
 	}
 
-	fc, err := permission.LoadPolicyFile(policyPath)
+	fc, err := permission.LoadRulesFile(policyPath)
 	if err != nil {
-		t.Fatalf("LoadPolicyFile: %v", err)
+		t.Fatalf("LoadRulesFile: %v", err)
 	}
-	// Delta-only persistence: must NOT flatten preset ask/deny lists into policy.json.
+	// Delta-only persistence: must NOT flatten preset ask/deny lists into permissions.json.
 	if len(fc.Command.Ask) != 0 || len(fc.Command.Deny) != 0 {
-		t.Fatalf("expected minimal delta policy.json without flattened presets, got %+v", fc)
+		t.Fatalf("expected minimal delta permissions.json without flattened presets, got %+v", fc)
 	}
 	if len(fc.Command.Allow) != 3 || fc.Command.Allow[0] != "git push" || fc.Command.Allow[1] != "go build" || fc.Command.Allow[2] != "go test" {
 		t.Fatalf("unexpected command.allow: %+v", fc.Command.Allow)
@@ -50,7 +50,7 @@ func TestSavePolicyAllowRoundTrip(t *testing.T) {
 		t.Fatalf("BuildEngine: %v", err)
 	}
 	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "tmp"}, Cwd: dir}); dec.Action != runtime.PermissionAllow {
-		t.Fatalf("expected --permission-mode permissive to allow rm -rf tmp after SavePolicyAllow, got %+v", dec)
+		t.Fatalf("expected --permission-mode permissive to allow rm -rf tmp after SaveRulesAllow, got %+v", dec)
 	}
 }
 
@@ -82,10 +82,10 @@ func TestLoadOpenCodeGoTOMLAndEnv(t *testing.T) {
 	if cfg.OpenCodeGo.APIKey != "sk-from-toml" {
 		t.Fatalf("unexpected TOML load: %+v", cfg.OpenCodeGo)
 	}
-	if !cfg.HasProvider() {
+	if !cfg.HasLLMProvider() {
 		t.Fatal("expected HasProvider")
 	}
-	wantDefault := "opencode-go/" + provider.DefaultOpenCodeGoModel
+	wantDefault := "opencode-go/" + llmprovider.DefaultOpenCodeGoModel
 	if cfg.DefaultModel != wantDefault {
 		t.Fatalf("DefaultModel = %q, want %q", cfg.DefaultModel, wantDefault)
 	}
@@ -211,5 +211,38 @@ max_steps = 10
 	t.Setenv("AXLE_CONFIG", badPath)
 	if _, err := LoadStrict(); err == nil || !strings.Contains(err.Error(), "subagent.reasoning") {
 		t.Fatalf("expected LoadStrict to reject invalid subagent.reasoning, got %v", err)
+	}
+}
+
+func TestLoadLegacyGoogleTOMLAlias(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, key := range []string{
+		"DEEPSEEK_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"OPENCODE_API_KEY",
+		"AXLE_COMPAT_BASE_URL", "AXLE_COMPAT_API_KEY",
+		"AXLE_MODEL",
+	} {
+		t.Setenv(key, "")
+	}
+	cfgDir := filepath.Join(home, ".config", "axle")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("[google]\napi_key = \"gem-from-toml\"\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	cfg, err := LoadStrict()
+	if err != nil {
+		t.Fatalf("LoadStrict: %v", err)
+	}
+	if cfg.Gemini.APIKey != "gem-from-toml" {
+		t.Fatalf("legacy [google] api_key = %q, want gem-from-toml on Gemini", cfg.Gemini.APIKey)
+	}
+	if !cfg.HasLLMProvider() {
+		t.Fatal("legacy [google] should configure the gemini provider")
 	}
 }

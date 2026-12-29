@@ -136,10 +136,10 @@ func TestDispatchToolsWaveConcurrencyAndDynamicReadOnlyClassifier(t *testing.T) 
 	}
 
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(dynTool),
-		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+		WithPermissionChecker(PermissionCheckerFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
 			return PermissionDecision{Action: PermissionAllow}, nil
 		})),
 	)
@@ -165,7 +165,7 @@ func TestDispatchToolsWaveConcurrencyAndDynamicReadOnlyClassifier(t *testing.T) 
 	}
 }
 
-func TestLoopDoomLoopWarningReminder(t *testing.T) {
+func TestLoopRepeatFailLimitWarningReminder(t *testing.T) {
 	failTool := &dynamicClassifierTool{
 		name: "flaky",
 		execFn: func(_ context.Context, call ToolCall) (ToolResult, error) {
@@ -192,11 +192,11 @@ func TestLoopDoomLoopWarningReminder(t *testing.T) {
 
 	var capturedReqs []ModelRequest
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(failTool),
-		WithDoomLoopLimit(3),
-		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+		WithRepeatFailLimit(3),
+		WithPermissionChecker(PermissionCheckerFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
 			return PermissionDecision{Action: PermissionAllow}, nil
 		})),
 		WithModelInterceptors(func(next StreamFunc) StreamFunc {
@@ -223,13 +223,13 @@ func TestLoopDoomLoopWarningReminder(t *testing.T) {
 		t.Fatalf("expected 3 model calls, got %d", len(capturedReqs))
 	}
 
-	// Step 3 request should carry the doom-loop warning after 2 identical failures (limit 3).
+	// Step 3 request should carry the repeat-fail warning after 2 identical failures (limit 3).
 	lastMsg := capturedReqs[2].Messages[len(capturedReqs[2].Messages)-1]
 	if !strings.Contains(lastMsg.Text(), "Failure repetition notice: the exact same failing tool call has failed 2 consecutive times") {
-		t.Fatalf("step 3 reminder missing doom-loop warning:\n%s", lastMsg.Text())
+		t.Fatalf("step 3 reminder missing repeat-fail warning:\n%s", lastMsg.Text())
 	}
-	if got := doomLoopWarningReminder(1, 3); got != "" {
-		t.Fatalf("expected no doom-loop warning at 1/3, got %q", got)
+	if got := repeatFailWarningReminder(1, 3); got != "" {
+		t.Fatalf("expected no repeat-fail warning at 1/3, got %q", got)
 	}
 }
 
@@ -252,10 +252,10 @@ func TestConsecutiveToolErrorsGentleReminder(t *testing.T) {
 
 	var capturedReqs []ModelRequest
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(failTool),
-		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
+		WithPermissionChecker(PermissionCheckerFunc(func(_ context.Context, _ ToolCall, _ ToolSpec) (PermissionDecision, error) {
 			return PermissionDecision{Action: PermissionAllow}, nil
 		})),
 		WithModelInterceptors(func(next StreamFunc) StreamFunc {
@@ -290,7 +290,7 @@ func TestCallModelRecordsInterceptorEffectiveModelAndSignatureProvider(t *testin
 		},
 	}
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("deepseek/deepseek-flash"),
 		WithModelInterceptors(func(next StreamFunc) StreamFunc {
 			return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
@@ -332,7 +332,7 @@ func TestMidStepCancelEmitsStopCancelledWithoutEventError(t *testing.T) {
 	var sawError bool
 	var endStop StopReason
 	ag, err := New(
-		WithProvider(cancellingProvider{}),
+		WithLLMProvider(cancellingProvider{}),
 		WithModel("cancel/test"),
 		WithEventSinks(EventSinkFunc(func(ev Event) {
 			if ev.Type == EventError {
@@ -383,11 +383,11 @@ func TestResumeRestoresStepStateInput(t *testing.T) {
 
 	var resumedInput string
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(writeTool),
 		WithApprover(SuspendApprover()),
-		WithStepReminders(StepReminderFunc(func(_ context.Context, st StepState) (string, error) {
+		WithStepReminders(StepReminderFunc(func(_ context.Context, st ReminderState) (string, error) {
 			if len(st.Input) > 0 {
 				resumedInput = st.Input[0].Text
 			}
@@ -494,10 +494,10 @@ func TestDispatchTwoPhaseWaveAndConcurrencyTraits(t *testing.T) {
 
 	var approvedOrder []string
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(askTool, parallelMutTool),
-		WithPermissionPolicy(PermissionPolicyFunc(func(_ context.Context, _ ToolCall, spec ToolSpec) (PermissionDecision, error) {
+		WithPermissionChecker(PermissionCheckerFunc(func(_ context.Context, _ ToolCall, spec ToolSpec) (PermissionDecision, error) {
 			if spec.Annotations.Interactive || spec.ReadOnly {
 				return PermissionDecision{Action: PermissionAllow}, nil
 			}
@@ -577,7 +577,7 @@ func TestDispatchExemptsSubAgentAndInteractiveFromSingleToolTimeout(t *testing.T
 	var captured ToolResult
 	var regResult ToolResult
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(slowSub, slowRegular),
 		WithToolTimeout(25*time.Millisecond),
@@ -654,7 +654,7 @@ func TestDispatchUnknownConcurrencyFailsClosedAndDefersQueuedToolStart(t *testin
 	var queuedInFlight atomic.Int32
 	var queuedOverlap atomic.Bool
 	ag, err := New(
-		WithProvider(prov),
+		WithLLMProvider(prov),
 		WithModel("mock/test"),
 		WithTools(unknownTool, queuedTool),
 		WithMaxToolConcurrency(1),

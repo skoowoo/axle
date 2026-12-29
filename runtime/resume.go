@@ -10,9 +10,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// Resume continues a suspended session from its persisted checkpoint—even from a
+// ResumeSuspended continues a suspended session from its persisted checkpoint—even from a
 // brand-new Agent instance or process—after an external approval or async tool completes.
-func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, runErr error) {
+func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *RunResult, runErr error) {
 	started := time.Now()
 	if in.SessionID == "" {
 		return nil, ErrNoPendingAction
@@ -260,4 +260,9 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		l.maybeScheduleAsyncCompact(ctx)
 	}
 	return res, err
+}
+
+// Resume is a compatibility alias for ResumeSuspended.
+func (a *Agent) Resume(ctx context.Context, in ResumeInput) (*RunResult, error) {
+	return a.ResumeSuspended(ctx, in)
 }

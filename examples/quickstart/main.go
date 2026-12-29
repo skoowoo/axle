@@ -30,7 +30,7 @@ type tripAdvice struct {
 
 func main() {
 	routerCfg := axle.RouterConfig{}.WithEnv()
-	if !routerCfg.HasProvider() {
+	if !routerCfg.HasLLMProvider() {
 		fmt.Fprintln(os.Stderr, "Set DEEPSEEK_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENCODE_API_KEY / AXLE_COMPAT_BASE_URL) and re-run.")
 		os.Exit(1)
 	}
@@ -49,7 +49,7 @@ func main() {
 		Model:     axle.ModelConfig{Router: routerCfg},
 		Prompt:    axle.PromptConfig{Instructions: "You are a concise travel assistant. Use get_weather before giving weather advice."},
 		Tools:     axle.ToolsConfig{Static: []runtime.Tool{weatherTool}},
-		Workspace: axle.WorkspaceConfig{Disable: true},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
 		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)

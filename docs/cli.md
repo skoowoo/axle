@@ -83,18 +83,18 @@ All formats share one consistent exit code and error classification contract (er
 | `0` | Run completed normally (`stopReason == "end_turn"`, and passed `--output-schema` when enabled) | — |
 | `1` | Runtime, provider, tool, stop-condition, truncation, or schema validation failure | `rate_limit`, `server`, `network`, `context_overflow`, `truncated`, `stop_condition`, `schema_validation`, `unknown` |
 | `2` | Invalid flags/arguments, malformed config/schema, missing provider credentials, or session lookup failure | `invalid_input`, `config`, `auth`, `session` |
-| `3` | Permission policy blocked an action in headless mode (headless always fails closed on `Ask`) | `permission` |
-| `124` | Execution timed out (`--timeout` or `max_duration`) | `timeout` |
+| `3` | Permission rules blocked an action in headless mode (headless always fails closed on `Ask`) | `permission` |
+| `124` | Execution timed out (`--max-duration` or `max_duration`) | `timeout` |
 | `130` | Interrupted / cancelled (`SIGINT` / `SIGTERM` / `cancelled`) | `cancelled` |
 
 ### 1.4 Permissions, Workspace & Guardrails
 
-- **Restriction levels (`--permission-mode`)**: Choose `readonly`, `supervised`, `standard` *(default)*, or `permissive` directly on the CLI without creating a `policy.json` file:
+- **Restriction levels (`--permission-mode`)**: Choose `readonly`, `supervised`, `standard` *(default)*, or `permissive` directly on the CLI without creating a `permissions.json` file:
   ```sh
   axle -p "Audit auth middleware" --permission-mode readonly
   axle -p "Clean artifacts and rebuild" --permission-mode permissive
   ```
-- **Policy precedence**: `--policy-config <path>` > `<cwd>/.axle/policy.json` > `~/.config/axle/policy.json` > built-in `standard` 8/10 baseline (with the active `policy.json` write-protected). Passing `--permission-mode` alongside a `policy.json` updates the restriction level and OS sandbox network posture while preserving custom rules. See [Permissions & Security](./permissions.md).
+- **Rules precedence**: `--permission-rules <path>` > `<cwd>/.axle/permissions.json` > `<cwd>/.axle/policy.json` > `~/.config/axle/permissions.json` > `~/.config/axle/policy.json` > built-in `standard` 8/10 baseline (with the active rules file write-protected). Passing `--permission-mode` alongside a rules file updates the restriction level and OS sandbox network posture while preserving custom rules. See [Permissions & Security](./permissions.md).
 - **Workspace safety**:
   - Launching without `--cwd` from `$HOME` or `/` automatically creates an isolated ephemeral temp workspace (cleaned up on exit) instead of mounting `$HOME` or `/`.
   - Pass `--cwd <dir>` to mount a specific directory (`--add-dir <dir>` for extra writable dirs), or `--no-workspace` to disable built-in file/shell tools and project context completely.
@@ -104,7 +104,7 @@ All formats share one consistent exit code and error classification contract (er
     --cwd ./repo \
     --max-steps 16 \
     --max-total-tokens 120000 \
-    --timeout 3m
+    --max-duration 3m
   ```
 
 ### 1.5 Sessions & Service Isolation
@@ -132,10 +132,10 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | `-p, --prompt <text>` | — | Single-shot prompt (`-` reads prompt solely from `stdin`; piped `stdin` is appended when `-p` is set) |
 | `--format <text\|json\|stream-json>` | `text` | `text` prints formatted Markdown (ANSI on TTY, plain UTF-8 when piped); `json` prints one summary JSON object; `stream-json` streams real-time NDJSON `runtime.Event` records |
 | `--output-schema <json\|file>` | — | Validate final answer against JSON Schema (inline JSON or file/`@file`) with auto-repair |
-| `-m, --model <provider/model>` | `default_model` | Override model for this run |
+| `-m, --model <llm/model>` | `default_model` | Override model for this run |
 | `--reasoning <level>` | `medium` | `none\|low\|medium\|high\|max` |
 | `--permission-mode <mode>` | `standard` | `readonly\|supervised\|standard\|permissive` |
-| `--policy-config <path>` | auto | Explicit permission policy JSON file |
+| `--permission-rules <path>` | auto | Explicit permission rules JSON file |
 | `--cwd <dir>` | auto | Workspace root directory |
 | `--no-workspace` | `false` | Disable workspace tools (`read`/`edit`/`write`/`bash`), project context, and temp dir |
 | `--add-dir <dir>` | — | Additional writable workspace directory (repeatable) |
@@ -150,7 +150,7 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 | `--no-session` | `false` | Do not persist this run to the session store |
 | `--max-steps <n>` | `64` | Maximum reasoning steps per run |
 | `--max-total-tokens <n>` | unlimited | Cumulative token budget cap |
-| `--timeout <duration>` | unlimited | Wall-clock timeout (e.g. `30s`, `2m`) |
+| `--max-duration <duration>` | unlimited | Wall-clock timeout (e.g. `30s`, `2m`) |
 | `--dump-context <dir\|->` | — | Dump per-step assembled LLM context to dir or stderr (`-`); also `AXLE_DUMP_CONTEXT` |
 | `-v / -vv / -vvv` | `0` | Headless progress/diagnostic verbosity to `stderr` |
 | `-V, --version` | `false` | Print `axle` version and exit (supports `--format json`) |
@@ -177,12 +177,12 @@ axle -m deepseek/deepseek-flash
 | `/fork [title]` / `/rename <title>` | Fork into a new session / rename the current session |
 | `/skills [name]` | Browse discovered Agent Skills or inspect one skill |
 | `/mcp [server]` | Inspect configured MCP servers, status, and tools |
-| `/permissions` | Inspect the active `agsh` policy and session allow rules |
+| `/permissions` | Inspect the active permission rules and session allow rules |
 | `/context [dump [path]]` | Inspect latest LLM prompt context, token breakdown, and cache hash (or dump to a file) |
 | `/compact` | Compact the current session context |
 | `/reasoning` | Switch reasoning effort (`none`, `low`, `medium`, `high`, `max`; default `medium`) |
 
-**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `policy.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
+**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `permissions.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
 
 ---
 
@@ -192,7 +192,7 @@ All management subcommands (`models`, `sessions`, `skills`, `mcp`, `config`) sup
 
 ### `axle models`
 
-Query live models across configured providers (marks the active `default_model`; see [Providers & Routing](./providers.md)):
+Query live models across configured providers (marks the active `default_model`; see [LLM Providers & Routing](./llmprovider.md)):
 
 ```sh
 axle models [--format json|--json]
@@ -227,7 +227,7 @@ Manage `[mcp_servers.*]` entries in `config.toml` (shared across Headless, TUI, 
 > Axle's MCP client intentionally supports **MCP Tools only**; standalone MCP Resources (`resources/*`), Prompts (`prompts/*`), and Sampling/Roots are not supported.
 
 ```sh
-# Add HTTP/SSE server (default --type auto; supports auto/http/sse, --allow-tool, --deny-tool, --timeout, --json)
+# Add HTTP/SSE server (default --type auto; supports auto/http/sse, --allow-tool, --timeout, --json)
 axle mcp add docs --url https://mcp.example.com --header "Authorization=Bearer xxx"
 
 # Add Stdio server (command and args follow --)
@@ -276,7 +276,7 @@ api_key = "sk-ant-..."
 [openai]
 api_key = "sk-..."
 
-[google]
+[gemini]
 api_key = "AIza..."
 
 [opencode-go]

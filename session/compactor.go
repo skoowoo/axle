@@ -59,30 +59,21 @@ Use this exact Markdown structure:
 
 Be factual, concise, and exact with identifiers, numbers, and paths.`
 
-// SummaryMode selects which summarization strategy SummaryCompactor uses.
-type SummaryMode string
+type summaryMode string
 
 const (
-	// SummaryModeAuto tries cache-warm prefix reuse first (when using the Agent's
-	// active CompactState.Stream with the same model and an active ProjectedMessages
-	// prefix) and falls back to standalone budgeted transcript summarization.
-	SummaryModeAuto SummaryMode = ""
-	// SummaryModeCacheWarm requires cache-warm prefix reuse via CompactState.Stream
-	// (Provider must be nil and Model empty or equal to state.Model) without fallback.
-	SummaryModeCacheWarm SummaryMode = "cache_warm"
-	// SummaryModeTranscript always uses standalone budgeted transcript summarization.
-	SummaryModeTranscript SummaryMode = "transcript"
+	summaryModeCacheWarm  summaryMode = "cache_warm"
+	summaryModeTranscript summaryMode = "transcript"
 )
 
-// SummaryCompactor summarizes history using a configurable Provider, Model, and
-// summarization strategy (cache-warm prefix reuse and/or standalone transcript).
+// SummaryCompactor summarizes history using cache-warm prefix reuse when eligible
+// and falls back to standalone budgeted transcript summarization.
 type SummaryCompactor struct {
-	Provider        runtime.Provider
+	LLMProvider     runtime.LLMProvider
 	Model           string
 	Prompt          string
-	MaxInputChars   int         // optional cap on transcript length sent in transcript mode
-	MaxOutputTokens int         // optional cap on checkpoint output length (defaults to 2048)
-	Mode            SummaryMode // "" (auto: cache_warm -> transcript), "cache_warm", or "transcript"
+	MaxInputChars   int // optional cap on transcript length sent in transcript mode
+	MaxOutputTokens int // optional cap on checkpoint output length (defaults to 2048)
 }
 
 type summaryParams struct {
@@ -94,7 +85,7 @@ type summaryParams struct {
 
 // summaryStrategy defines how one compaction mode builds its summarization ModelRequest.
 type summaryStrategy interface {
-	Mode() SummaryMode
+	Mode() summaryMode
 	CanApply(state runtime.CompactState, p summaryParams) bool
 	BuildRequest(state runtime.CompactState, p summaryParams) runtime.ModelRequest
 }
@@ -105,16 +96,13 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 		return runtime.CompactOutput{}, err
 	}
 
-	strategies, err := c.selectStrategies()
-	if err != nil {
-		return runtime.CompactOutput{}, err
-	}
+	strategies := c.selectStrategies()
 
 	var (
 		totalUsage runtime.Usage
 		lastErr    error
 		attempted  int
-		lastMode   SummaryMode
+		lastMode   summaryMode
 	)
 	for _, strat := range strategies {
 		if !strat.CanApply(state, params) {
@@ -138,7 +126,7 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 	}
 
 	if attempted == 0 {
-		return runtime.CompactOutput{}, fmt.Errorf("compactor: %s mode is not eligible for this request (requires Provider==nil using CompactState.Stream, matching model, and active projected messages)", c.Mode)
+		return runtime.CompactOutput{}, fmt.Errorf("compactor: no eligible summarization strategy for this request")
 	}
 	if lastErr != nil {
 		return runtime.CompactOutput{}, lastErr
@@ -151,8 +139,8 @@ func (c *SummaryCompactor) Compact(ctx context.Context, state runtime.CompactSta
 
 func (c *SummaryCompactor) resolveParams(state runtime.CompactState) (runtime.StreamFunc, summaryParams, error) {
 	streamFn := state.Stream
-	if c.Provider != nil {
-		streamFn = c.Provider.Stream
+	if c.LLMProvider != nil {
+		streamFn = c.LLMProvider.Stream
 	}
 	if streamFn == nil {
 		return nil, summaryParams{}, errors.New("compactor: provider or stream function is required")
@@ -173,23 +161,14 @@ func (c *SummaryCompactor) resolveParams(state runtime.CompactState) (runtime.St
 		model:     model,
 		prompt:    prompt,
 		maxOut:    maxOut,
-		sameModel: c.Provider == nil && (c.Model == "" || c.Model == state.Model),
+		sameModel: c.LLMProvider == nil && (c.Model == "" || c.Model == state.Model),
 	}, nil
 }
 
-func (c *SummaryCompactor) selectStrategies() ([]summaryStrategy, error) {
-	switch c.Mode {
-	case SummaryModeAuto:
-		return []summaryStrategy{
-			cacheWarmStrategy{},
-			transcriptStrategy{maxInputChars: c.MaxInputChars},
-		}, nil
-	case SummaryModeCacheWarm:
-		return []summaryStrategy{cacheWarmStrategy{}}, nil
-	case SummaryModeTranscript:
-		return []summaryStrategy{transcriptStrategy{maxInputChars: c.MaxInputChars}}, nil
-	default:
-		return nil, fmt.Errorf("compactor: unknown summary mode %q", c.Mode)
+func (c *SummaryCompactor) selectStrategies() []summaryStrategy {
+	return []summaryStrategy{
+		cacheWarmStrategy{},
+		transcriptStrategy{maxInputChars: c.MaxInputChars},
 	}
 }
 
@@ -197,7 +176,7 @@ func (c *SummaryCompactor) selectStrategies() ([]summaryStrategy, error) {
 
 type cacheWarmStrategy struct{}
 
-func (cacheWarmStrategy) Mode() SummaryMode { return SummaryModeCacheWarm }
+func (cacheWarmStrategy) Mode() summaryMode { return summaryModeCacheWarm }
 
 func (cacheWarmStrategy) CanApply(state runtime.CompactState, p summaryParams) bool {
 	return p.sameModel && len(state.ProjectedMessages) > 0
@@ -233,7 +212,7 @@ type transcriptStrategy struct {
 	maxInputChars int
 }
 
-func (transcriptStrategy) Mode() SummaryMode { return SummaryModeTranscript }
+func (transcriptStrategy) Mode() summaryMode { return summaryModeTranscript }
 
 func (transcriptStrategy) CanApply(runtime.CompactState, summaryParams) bool { return true }
 

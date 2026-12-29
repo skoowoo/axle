@@ -32,7 +32,7 @@ func TestArchitecturalBoundaries(t *testing.T) {
 			},
 		},
 		{
-			dir:       "provider",
+			dir:       "llmprovider",
 			recursive: true,
 			forbidden: []string{
 				rootModule,

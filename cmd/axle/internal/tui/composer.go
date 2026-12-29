@@ -14,7 +14,7 @@ type slashCmd struct {
 }
 
 var slashCommands = []slashCmd{
-	{"/model", "Switch provider/model"},
+	{"/model", "Switch llm/model"},
 	{"/skills", "Browse and use available skills"},
 	{"/mcp", "Inspect connected MCP servers & tools"},
 	{"/reasoning", "Set reasoning effort"},

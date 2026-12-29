@@ -63,7 +63,7 @@ type (
 	}
 
 	sessionsLoadedMsg struct {
-		Sessions []session.Summary
+		Sessions []session.SessionInfo
 		Err      error
 		Open     bool
 	}
@@ -81,9 +81,9 @@ type (
 	}
 )
 
-// PolicyHooks decouples the TUI from the underlying permission/sandbox implementation.
+// PermissionHooks decouples the TUI from the underlying permission/sandbox implementation.
 // Hosts supply callbacks for live session grants and persistent rule writes.
-type PolicyHooks struct {
+type PermissionHooks struct {
 	ConfigPath   string
 	AllowSession func(scopeKey string)
 	AllowAlways  func(scopeKey string) error
@@ -94,7 +94,7 @@ type PolicyHooks struct {
 type Bridge struct {
 	mu             sync.Mutex
 	prog           *tea.Program
-	policy         PolicyHooks
+	permission     PermissionHooks
 	allowedSession map[string]bool // session-level cache & display tracking
 	savedAlways    map[string]bool
 	textBuf        string
@@ -109,19 +109,19 @@ func NewBridge() *Bridge {
 	}
 }
 
-// BindPolicy connects host-supplied policy hooks so TUI [a] (session) and [p] (always)
-// approvals update the live policy engine without coupling tui to a concrete backend.
-func (b *Bridge) BindPolicy(hooks PolicyHooks) {
+// BindPermission connects host-supplied permission hooks so TUI [a] (session) and [p] (always)
+// approvals update the live permission engine without coupling tui to a concrete backend.
+func (b *Bridge) BindPermission(hooks PermissionHooks) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.policy = hooks
+	b.permission = hooks
 }
 
-// PermissionSummary returns the active policy config path and rules granted during this session.
+// PermissionSummary returns the active rules file path and rules granted during this session.
 func (b *Bridge) PermissionSummary() (configPath string, saved, session []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	configPath = b.policy.ConfigPath
+	configPath = b.permission.ConfigPath
 	for k := range b.savedAlways {
 		saved = append(saved, k)
 	}
@@ -268,7 +268,7 @@ func (b *Bridge) Approver() runtime.Approver {
 			}
 		}
 		p := b.prog
-		canPersist := b.policy.AllowAlways != nil && strings.HasPrefix(scopeKey, "bash:")
+		canPersist := b.permission.AllowAlways != nil && strings.HasPrefix(scopeKey, "bash:")
 		b.mu.Unlock()
 		if p == nil {
 			if err := ctx.Err(); err != nil {
@@ -297,8 +297,8 @@ func (b *Bridge) Approver() runtime.Approver {
 			if dec.Allowed && hasScope && (dec.AllowAlways || dec.AllowSession) {
 				b.mu.Lock()
 				b.allowedSession[scopeKey] = true
-				allowSessionFn := b.policy.AllowSession
-				saveFn := b.policy.AllowAlways
+				allowSessionFn := b.permission.AllowSession
+				saveFn := b.permission.AllowAlways
 				b.mu.Unlock()
 
 				if allowSessionFn != nil {
@@ -309,7 +309,7 @@ func (b *Bridge) Approver() runtime.Approver {
 					if err := saveFn(scopeKey); err != nil {
 						b.Send(noticeMsg{
 							Warning: true,
-							Text:    "· allowed for session, but failed to update policy.json: " + err.Error(),
+							Text:    "· allowed for session, but failed to update permissions.json: " + err.Error(),
 						})
 					} else {
 						b.mu.Lock()

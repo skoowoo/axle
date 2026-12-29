@@ -9,7 +9,7 @@ import (
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/spf13/cobra"
 )
 
@@ -82,7 +82,7 @@ type configShowView struct {
 	ConfigFileExists bool                 `json:"configFileExists"`
 	DataDir          string               `json:"dataDir"`
 	DefaultModel     string               `json:"defaultModel"`
-	Policy           string               `json:"policy,omitempty"`
+	Rules            string               `json:"rules,omitempty"`
 	Providers        []configProviderView `json:"providers"`
 	MCPServers       []configMCPView      `json:"mcpServers,omitempty"`
 	Warning          string               `json:"warning,omitempty"`
@@ -119,18 +119,18 @@ func runConfigShow(stdout, stderr io.Writer, outFormat OutputFormat) error {
 		}
 	}
 
-	var policyDesc string
+	var rulesDesc string
 	wd, _ := os.Getwd()
-	if _, modeLabel, loadedShellPath, serr := host.ResolvePolicyFile("", wd); serr == nil {
-		policyDesc = modeLabel + " (built-in default)"
+	if _, modeLabel, loadedShellPath, serr := host.ResolveRulesFile("", wd); serr == nil {
+		rulesDesc = modeLabel + " (built-in default)"
 		if loadedShellPath != "" {
-			policyDesc = fmt.Sprintf("%s (%s)", modeLabel, tui.ShortenHome(loadedShellPath))
+			rulesDesc = fmt.Sprintf("%s (%s)", modeLabel, tui.ShortenHome(loadedShellPath))
 		}
 	}
 
 	rc := cfg.RouterConfig(nil)
 	providers := make([]configProviderView, 0)
-	for _, bp := range provider.BuiltinProviders() {
+	for _, bp := range llmprovider.BuiltinProviders() {
 		ep, _ := rc.Endpoint(bp.ID)
 		if bp.NeedsBaseURL && ep.BaseURL == "" {
 			continue
@@ -175,7 +175,7 @@ func runConfigShow(stdout, stderr io.Writer, outFormat OutputFormat) error {
 			ConfigFileExists: fileExists,
 			DataDir:          cfg.DataDir,
 			DefaultModel:     cfg.DefaultModel,
-			Policy:           policyDesc,
+			Rules:            rulesDesc,
 			Providers:        providers,
 			MCPServers:       mcpViews,
 		}
@@ -195,8 +195,8 @@ func runConfigShow(stdout, stderr io.Writer, outFormat OutputFormat) error {
 	fmt.Fprintf(stdout, "config_file:   %s\n", cfgStatus)
 	fmt.Fprintf(stdout, "data_dir:      %s\n", cfg.DataDir)
 	fmt.Fprintf(stdout, "default_model: %s\n", cfg.DefaultModel)
-	if policyDesc != "" {
-		fmt.Fprintf(stdout, "shell_policy:  %s\n", policyDesc)
+	if rulesDesc != "" {
+		fmt.Fprintf(stdout, "permissions:   %s\n", rulesDesc)
 	}
 	fmt.Fprintln(stdout, "\nproviders:")
 	for _, pv := range providers {
@@ -217,7 +217,7 @@ func newConfigSetModelCmd() *cobra.Command {
 		asJSON bool
 	)
 	cmd := &cobra.Command{
-		Use:   "set-model <provider/model>",
+		Use:   "set-model <llm/model>",
 		Short: "Persist default_model in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -229,7 +229,7 @@ func newConfigSetModelCmd() *cobra.Command {
 			prov, name, ok := strings.Cut(model, "/")
 			if !ok || strings.TrimSpace(prov) == "" || strings.TrimSpace(name) == "" {
 				return usageError(
-					fmt.Sprintf("invalid model %q (expected provider/model format)", model),
+					fmt.Sprintf("invalid model %q (expected llm/model format)", model),
 					"run `axle models` to list available model IDs",
 				)
 			}

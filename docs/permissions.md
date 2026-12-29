@@ -3,40 +3,39 @@
 Axle's security model is built on **two orthogonal layers**:
 
 1. **Hard Boundary (`agsh` + OS Kernel Sandbox)** — Binary (`Allow` / `Deny`). Defines what the environment can physically touch: filesystem read/write scope, sensitive path & env protection, and network (`all` / `none`). Compiled from one `PathGuard` source of truth into both user-space (`LocalFS` `read`/`edit`/`write`, shell redirections, `cd`) and the OS kernel (macOS Seatbelt / Linux Landlock). **Never bypassable by approvals or child processes.**
-2. **Permission Policy & Approvals (`permission` + `runtime.Approver`)** — Three-way (`Allow` / `Ask` / `Deny`). Inside the hard boundary, defines autonomous autonomy vs. human approval via 4 monotonic modes (`readonly` / `supervised` / `standard` / `permissive`) plus minimal delta overrides. When `Approver` is `nil`, `Ask` fails closed (`Deny`).
+2. **Permission Rules & Approvals (`permission` + `runtime.Approver`)** — Three-way (`Allow` / `Ask` / `Deny`). Inside the hard boundary, defines autonomous autonomy vs. human approval via 4 monotonic modes (`readonly` / `supervised` / `standard` / `permissive`) plus minimal delta overrides. When `Approver` is `nil`, `Ask` fails closed (`Deny`).
 
 ```text
 Hard Boundary (OS Sandbox + PathGuard + Immutable Red Lines)
-  > Safety.Policies (layered Go/MCP overrides)
-  > Safety.PolicyConfig (explicit delta rules)
-  > Safety.Mode (default: standard)
+  > Permission.Checkers (Engine-evaluated Go/MCP overrides)
+  > Permission.Rules (mode baseline + explicit delta rules; default mode: standard)
 ```
 
-- **Mechanism vs. Policy separation**:
+- **Mechanism vs. permission separation**:
   - **`agsh/`** owns pure shell execution, OS sandboxing, binary `PathGuard`, env scrubbing, and objective command classification (`Classifier`, `Inspect`, `IsReadOnlyScript`) — zero concept of modes, `Ask`, or human approvals.
   - **`workspace/`** owns `LocalFS` (delegating all bound-`PathGuard` checks directly to `PathGuard`) and `AgshExec` — zero dependency on `permission/`.
-  - **`permission/`** owns the unified rule engine (`*permission.Engine`, `permission.PolicyConfig`) and shell hooks (`permission.NewShellHooks`) driving all tools (`read`/`edit`/`write`/`bash`/MCP/custom).
+  - **`permission/`** owns the unified rule engine (`*permission.Engine`, `permission.Rules`) and shell hooks (`permission.NewShellHooks`) driving all tools (`read`/`edit`/`write`/`bash`/MCP/custom).
 
 ---
 
 ## 1. Pick Your Setup
 
-Start with three knobs: **`Safety.Mode`**, **`policy.json` / `Safety.PolicyConfig`**, and **`Safety.Approver`**. Everything else is an optional delta on top of that trio.
+Start with two knobs: **`permissions.json` / `Permission.Rules`** and **`Permission.Approver`**. Mode lives on `Rules.Mode`. Everything else is an optional delta.
 
 | Goal | What to Configure |
 | :--- | :--- |
 | Safe out-of-the-box 8/10 autonomy with hard red lines | Nothing (default `permission.ModeStandard`) |
-| Pick one of 4 monotonic restriction levels | `Safety.Mode` (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`) |
-| Terminal prompt / IM approval card | `Safety.Approver` (`runtime.ApproverFunc` / `runtime.SuspendApprover()`) |
-| Unattended fail-closed execution | Omit `Safety.Approver` (or wrap with `permission.DenyOnAsk(pol)`) |
-| Custom paths, command overrides, strict read isolation, or offline sandbox | `Safety.PolicyConfig` or `policy.json` (minimal delta, or starting from `permission.Preset(mode)`) |
-| Custom rules for Go or MCP tools | `Safety.Policies` (`runtime.PermissionPolicyFunc` returning `runtime.PermissionPass` when unhandled) |
+| Pick one of 4 monotonic restriction levels | `Permission.Rules.Mode` (`ModeReadOnly` / `ModeSupervised` / `ModeStandard` / `ModePermissive`) |
+| Terminal prompt / IM approval card | `Permission.Approver` (`runtime.ApproverFunc` / `runtime.SuspendApprover()`) |
+| Unattended fail-closed execution | Omit `Permission.Approver` (or wrap with `permission.DenyOnAsk(pol)`) |
+| Custom paths, command overrides, strict read isolation, or offline sandbox | `Permission.Rules` or `permissions.json` (minimal delta, or starting from `permission.Preset(mode)`) |
+| Custom rules for Go or MCP tools | `Permission.Checkers` (`runtime.PermissionCheckerFunc` returning `runtime.PermissionPass` when unhandled) |
 
 ---
 
-## 2. Four Built-In Restriction Levels (`PermissionMode`)
+## 2. Four Built-In Restriction Levels (`permission.Mode`)
 
-Levels are ordered monotonically from strictest to loosest. All four keep immutable hard red lines (`sudo`/`dd`/catastrophic `rm`, `.git/hooks`, `.git/config`, `.axle/policy.json`, `~/.config/axle`, sensitive host paths & env vars) and OS sandbox workspace write containment:
+Levels are ordered monotonically from strictest to loosest. All four keep immutable hard red lines (`sudo`/`dd`/catastrophic `rm`, `.git/hooks`, `.git/config`, `.axle/permissions.json`, `.axle/policy.json`, `~/.config/axle`, sensitive host paths & env vars) and OS sandbox workspace write containment:
 
 | Level | Allowed Autonomously (`Allow`) | Soft Fence (`Ask` → `Approver`, or `Deny` if `nil`) | Hard Red Lines & OS Sandbox (`Deny`) |
 | :--- | :--- | :--- | :--- |
@@ -51,7 +50,7 @@ Switch levels live at runtime (e.g., from an IDE or ACP client):
 err := h.SetPermissionMode(permission.ModeReadOnly)
 ```
 
-This atomically updates the agent's policy, live `*permission.Engine`, `PathGuard`, and OS sandbox posture (`AllowWrite`, `Network`) while preserving explicit user delta rules and any explicit `network: "none"` setting.
+This atomically updates the agent's permission checker, live `*permission.Engine`, `PathGuard`, and OS sandbox posture (`AllowWrite`, `Network`) while preserving explicit user delta rules and any explicit `network: "none"` setting.
 
 ---
 
@@ -71,7 +70,7 @@ Approver: runtime.ApproverFunc(func(ctx context.Context, call runtime.ToolCall, 
 
 ### Asynchronous Cross-Process (Web / IM Cards / Serverless)
 
-Pair `runtime.SuspendApprover()` with a persistent `SessionDir` (or `SessionStore`). On `Ask`, `Run` persists a checkpoint and returns immediately with `StopReason == "suspended"`; any process can later call `Session.Resume` with the one-time `Token` (or `Session.CancelPending` on timeout). See [Embedding Guide §5.4](./embed.md#54-cross-process-suspend-and-resume) and [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
+Pair `runtime.SuspendApprover()` with a persistent `Session.Dir` (or `Session.Store`). On `Ask`, `Run` persists a checkpoint and returns immediately with `StopReason == "suspended"`; any process can later call `Session.ResumeSuspended` with the one-time `Token` (or `Session.CancelPending` on timeout). See [Embedding Guide §5.4](./embed.md#54-cross-process-suspend-and-resume) and [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
 
 | Dimension | Synchronous (`tui.Bridge` / `ApproverFunc`) | Cross-Process (`runtime.SuspendApprover()`) |
 | :--- | :--- | :--- |
@@ -81,17 +80,17 @@ Pair `runtime.SuspendApprover()` with a persistent `SessionDir` (or `SessionStor
 
 ---
 
-## 4. Fine-Grained Control (`Safety.Policies` & `Safety.PolicyConfig`)
+## 4. Fine-Grained Control (`Permission.Checkers` & `Permission.Rules`)
 
-### Custom Tool & MCP Rules (`Safety.Policies`)
+### Custom Tool & MCP Rules (`Permission.Checkers`)
 
-Layer custom Go or MCP tool rules ahead of Axle's `Mode`/`agsh` baseline via `Safety.Policies` — return `runtime.PermissionPass` (`""`) for calls you do not govern so `agsh` guardrails stay intact and survive `h.SetPermissionMode(...)`:
+Layer custom Go or MCP tool rules ahead of Axle's `Mode`/`agsh` baseline via `Permission.Checkers` — return `runtime.PermissionPass` (`""`) for calls you do not govern so `agsh` guardrails stay intact and survive `h.SetPermissionMode(...)`:
 
 ```go
-Safety: axle.SafetyConfig{
-	Mode: axle.ModeStandard,
-	Policies: []runtime.PermissionPolicy{
-		runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+Permission: axle.PermissionConfig{
+	Rules: &permission.Rules{Mode: permission.ModeStandard},
+	Checkers: []runtime.PermissionChecker{
+		runtime.PermissionCheckerFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			if strings.HasPrefix(call.Name, "github__list_") {
 				return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 			}
@@ -104,21 +103,21 @@ Safety: axle.SafetyConfig{
 }
 ```
 
-### Fine-Grained Path, Shell & OS Sandbox Controls (`Safety.PolicyConfig`)
+### Fine-Grained Path, Shell & OS Sandbox Controls (`Permission.Rules`)
 
-Pass a minimal delta `&permission.PolicyConfig{...}` (or start from `permission.Preset(mode)`) via `Safety.PolicyConfig`:
+Pass a minimal delta `&permission.Rules{...}` (or start from `permission.Preset(mode)`) via `Permission.Rules`:
 
 ```go
-fc := permission.PolicyConfig{
+fc := permission.Rules{
 	Mode: permission.ModeStandard,
-	Sandbox: permission.SandboxPolicyConfig{
+	Sandbox: permission.SandboxRules{
 		Network: "none", // "all" (default) | "none"
 	},
-	Path: permission.PathPolicyConfig{
+	Path: permission.PathRules{
 		DefaultRead: "deny", // "allow" (default) | "deny" outside workspace + allow_read
 		DenyRead:    []string{"secrets/"},
 	},
-	Command: permission.CommandPolicyConfig{
+	Command: permission.CommandRules{
 		Allow: []string{"git push"},
 	},
 }
@@ -126,7 +125,7 @@ fc := permission.PolicyConfig{
 h, err := axle.Open(ctx, axle.Config{
 	Model:     axle.ModelConfig{Router: routerCfg},
 	Workspace: axle.WorkspaceConfig{Cwd: "/path/to/repo"},
-	Safety:    axle.SafetyConfig{PolicyConfig: &fc},
+	Permission:    axle.PermissionConfig{Rules: &fc},
 })
 ```
 
@@ -141,22 +140,24 @@ Inspect active OS sandbox capabilities and any degradation warning via `h.ShellE
 ## 5. Sub-Agent Security Model
 
 Sub-agents (`axle.NewSubAgentTool`) are structurally locked down for autonomous, parallel auxiliary work:
-- **Zero approval**: `Ask` fails closed (`permission.DenyOnAsk` plus `runtime.DenyApprover` on the child Agent and shell hooks). Runtime also rejects leftover `Ask` inside a sub-agent scope. `ask_user` is stripped, and `Suspend` is forbidden.
+- **Zero approval**: assembly wraps the child checker in `permission.DenyOnAsk`. Runtime defaults the child Approver to `runtime.DenyApprover` and still rejects leftover `Ask` inside a sub-agent scope. `ask_user` is stripped, and `Suspend` is forbidden.
 - **No nesting**: Runtime strips nested sub-agent and interactive tools from the child tool list and rejects them at dispatch.
-- **Isolated ephemeral workspace + broad non-sensitive reads**: Uses `permission.SubAgentPreset()` — `ModeStandard` with `Ask` failing closed, `Sandbox.IsolateWrites: true` (confines writes strictly to the ephemeral temp workspace — no host `/tmp` or host `~/.cache`/`GOCACHE` writes, with `TMPDIR`/`XDG_CACHE_HOME`/`GOCACHE` redirected inside the temp workspace), `Sandbox.Network: "none"`, and parent workspace directories automatically inherited read-only. By default (`Path.DefaultRead: "allow"`), both `read` and `bash` allow non-sensitive host reads while hard-denying sensitive credential paths; customize via `SubAgentConfig.PolicyConfig` (e.g., setting `Path.DefaultRead = "deny"` or adding `DenyRead`).
+- **Isolated ephemeral workspace + broad non-sensitive reads**: Uses `permission.SubAgentPreset()` — `ModeStandard` with `Ask` failing closed, `Sandbox.IsolateWrites: true` (confines writes strictly to the ephemeral temp workspace — no host `/tmp` or host `~/.cache`/`GOCACHE` writes, with `TMPDIR`/`XDG_CACHE_HOME`/`GOCACHE` redirected inside the temp workspace), `Sandbox.Network: "none"`, and parent workspace directories automatically inherited read-only. By default (`Path.DefaultRead: "allow"`), both `read` and `bash` allow non-sensitive host reads while hard-denying sensitive credential paths; customize via `SubAgentConfig.Rules` (e.g., setting `Path.DefaultRead = "deny"` or adding `DenyRead`).
 
 ---
 
-## 6. Declarative Policy Files & CLI Mode Override (CLI / TUI / ACP)
+## 6. Declarative Rules Files & CLI Mode Override (CLI / TUI / ACP)
 
-When running the CLI, TUI, or ACP server, Axle loads declarative `permission.PolicyConfig` JSON in precedence order:
+When running the CLI, TUI, or ACP server, Axle loads declarative `permission.Rules` JSON in precedence order:
 
-1. `--policy-config <path>`
-2. `<cwd>/.axle/policy.json` (project policy)
-3. `~/.config/axle/policy.json` (user policy)
-4. Built-in `standard` preset (`permission.Preset(permission.ModeStandard)`)
+1. `--permission-rules <path>`
+2. `<cwd>/.axle/permissions.json` (project rules)
+3. `<cwd>/.axle/policy.json` (legacy project rules)
+4. `~/.config/axle/permissions.json` (user rules)
+5. `~/.config/axle/policy.json` (legacy user rules)
+6. Built-in `standard` preset (`permission.Preset(permission.ModeStandard)`)
 
-Declarative `policy.json` files are **mode + minimal delta** (immutable hard red lines and sensitive path/env protection are always enforced automatically):
+Declarative `permissions.json` files are **mode + minimal delta** (immutable hard red lines and sensitive path/env protection are always enforced automatically):
 
 ```json
 {
@@ -182,6 +183,6 @@ Declarative `policy.json` files are **mode + minimal delta** (immutable hard red
 }
 ```
 
-In the CLI, `--permission-mode readonly|supervised|standard|permissive` overrides the active mode baseline (and OS sandbox write/network posture) while cleanly preserving all explicit delta rules in `policy.json`.
+In the CLI, `--permission-mode readonly|supervised|standard|permissive` overrides the active mode baseline (and OS sandbox write/network posture) while cleanly preserving all explicit delta rules in `permissions.json`.
 
 See [CLI & Headless Integration Guide](./cli.md) and [`agsh` Documentation](./agsh.md).

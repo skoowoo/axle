@@ -13,33 +13,33 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// PolicyConfig is Axle's declarative JSON security policy (.axle/policy.json or
-// ~/.config/axle/policy.json).
+// Rules is Axle's declarative JSON permission rules (.axle/permissions.json or
+// ~/.config/axle/permissions.json).
 //
 // It expresses security as a Mode baseline ("readonly" | "supervised" |
 // "standard" | "permissive", defaulting to "standard") plus explicit delta rules
 // for OS sandbox posture, filesystem boundaries, shell commands, and child env
 // filtering. Immutable hard red lines (privilege escalation, catastrophic rm,
-// sensitive host paths/env, .git/hooks, .git/config, .axle/policy.json, and
-// ~/.config/axle) are always enforced automatically.
-type PolicyConfig struct {
-	Mode    Mode                `json:"mode,omitempty"`
-	Sandbox SandboxPolicyConfig `json:"sandbox,omitempty"`
-	Path    PathPolicyConfig    `json:"path,omitempty"`
-	Command CommandPolicyConfig `json:"command,omitempty"`
-	Env     EnvPolicyConfig     `json:"env,omitempty"`
+// sensitive host paths/env, .git/hooks, .git/config, .axle/permissions.json,
+// .axle/policy.json, and ~/.config/axle) are always enforced automatically.
+type Rules struct {
+	Mode    Mode         `json:"mode,omitempty"`
+	Sandbox SandboxRules `json:"sandbox,omitempty"`
+	Path    PathRules    `json:"path,omitempty"`
+	Command CommandRules `json:"command,omitempty"`
+	Env     EnvRules     `json:"env,omitempty"`
 }
 
-// SandboxPolicyConfig configures OS-level child-process isolation.
-type SandboxPolicyConfig struct {
+// SandboxRules configures OS-level child-process isolation.
+type SandboxRules struct {
 	Backend       string `json:"backend,omitempty"`        // "auto" (default) | "strict" | "seatbelt" | "landlock" | "off"
 	Network       string `json:"network,omitempty"`        // "all" (default; "none" in readonly) | "none"
 	IsolateWrites bool   `json:"isolate_writes,omitempty"` // confine writes strictly to workspace + allow_write (no /tmp or host caches)
 }
 
-// PathPolicyConfig configures hard filesystem boundaries enforced identically
+// PathRules configures hard filesystem boundaries enforced identically
 // across LocalFS (read/edit/write), agsh shell I/O (redirections/cd), and OS sandboxes.
-type PathPolicyConfig struct {
+type PathRules struct {
 	DefaultRead string   `json:"default_read,omitempty"` // "allow" (default) | "deny" (outside workspace + allow_read)
 	AllowRead   []string `json:"allow_read,omitempty"`
 	AllowWrite  []string `json:"allow_write,omitempty"`
@@ -47,23 +47,23 @@ type PathPolicyConfig struct {
 	DenyWrite   []string `json:"deny_write,omitempty"`
 }
 
-// CommandPolicyConfig declares explicit command prefix overrides layered on top
+// CommandRules declares explicit command prefix overrides layered on top
 // of the active Mode preset (immutable hard red lines always win).
-type CommandPolicyConfig struct {
+type CommandRules struct {
 	Allow []string `json:"allow,omitempty"`
 	Ask   []string `json:"ask,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
 }
 
-// EnvPolicyConfig declares child-process environment variable overrides on top
+// EnvRules declares child-process environment variable overrides on top
 // of Axle's built-in sensitive-variable ingress scrubbing.
-type EnvPolicyConfig struct {
+type EnvRules struct {
 	Allow []string `json:"allow,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
 }
 
 // EffectiveMode parses and returns fc.Mode, defaulting to ModeStandard when unset.
-func (fc PolicyConfig) EffectiveMode() (Mode, error) {
+func (fc Rules) EffectiveMode() (Mode, error) {
 	if strings.TrimSpace(string(fc.Mode)) == "" {
 		return ModeStandard, nil
 	}
@@ -74,47 +74,47 @@ func (fc PolicyConfig) EffectiveMode() (Mode, error) {
 	return m, nil
 }
 
-// ParsePolicy strictly decodes JSON bytes into a PolicyConfig (rejecting unknown fields).
-func ParsePolicy(data []byte) (PolicyConfig, error) {
-	var cfg PolicyConfig
+// ParseRules strictly decodes JSON bytes into a Rules (rejecting unknown fields).
+func ParseRules(data []byte) (Rules, error) {
+	var cfg Rules
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return PolicyConfig{}, fmt.Errorf("parse policy config: %w", err)
+		return Rules{}, fmt.Errorf("parse permission rules: %w", err)
 	}
 	return cfg, nil
 }
 
-// LoadPolicyFile explicitly reads and parses a JSON policy file from path.
-func LoadPolicyFile(path string) (PolicyConfig, error) {
+// LoadRulesFile explicitly reads and parses a JSON rules file from path.
+func LoadRulesFile(path string) (Rules, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return PolicyConfig{}, fmt.Errorf("read policy config %q: %w", path, err)
+		return Rules{}, fmt.Errorf("read permission rules %q: %w", path, err)
 	}
-	cfg, err := ParsePolicy(raw)
+	cfg, err := ParseRules(raw)
 	if err != nil {
-		return PolicyConfig{}, fmt.Errorf("parse policy config %q: %w", path, err)
+		return Rules{}, fmt.Errorf("parse permission rules %q: %w", path, err)
 	}
 	return cfg, nil
 }
 
 var configFileMu sync.Mutex
 
-// MutatePolicyFile loads path (or starts from a zero PolicyConfig if missing),
+// MutateRulesFile loads path (or starts from a zero Rules if missing),
 // applies fn, and atomically writes the formatted JSON back to path.
-func MutatePolicyFile(path string, fn func(*PolicyConfig)) error {
+func MutateRulesFile(path string, fn func(*Rules)) error {
 	configFileMu.Lock()
 	defer configFileMu.Unlock()
 
-	var cfg PolicyConfig
+	var cfg Rules
 	raw, err := os.ReadFile(path)
 	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		cfg, err = ParsePolicy(raw)
+		cfg, err = ParseRules(raw)
 		if err != nil {
-			return fmt.Errorf("parse policy config %q: %w", path, err)
+			return fmt.Errorf("parse permission rules %q: %w", path, err)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read policy config %q: %w", path, err)
+		return fmt.Errorf("read permission rules %q: %w", path, err)
 	}
 
 	if fn != nil {
@@ -123,7 +123,7 @@ func MutatePolicyFile(path string, fn func(*PolicyConfig)) error {
 
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode policy config: %w", err)
+		return fmt.Errorf("encode permission rules: %w", err)
 	}
 	out = append(out, '\n')
 
@@ -131,7 +131,7 @@ func MutatePolicyFile(path string, fn func(*PolicyConfig)) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".axle-policy-*.json.tmp")
+	tmp, err := os.CreateTemp(dir, ".axle-rules-*.json.tmp")
 	if err != nil {
 		return err
 	}
@@ -157,19 +157,19 @@ func MutatePolicyFile(path string, fn func(*PolicyConfig)) error {
 	return nil
 }
 
-// BuildEngine compiles PolicyConfig into a live *Engine anchored at dir.
-func (fc PolicyConfig) BuildEngine(dir string) (*Engine, error) {
+// BuildEngine compiles Rules into a live *Engine anchored at dir.
+func (fc Rules) BuildEngine(dir string) (*Engine, error) {
 	return fc.BuildEngineWithDirs(dir, nil, nil)
 }
 
-// BuildEngineWithDirs compiles PolicyConfig into a live *Engine anchored at dir
+// BuildEngineWithDirs compiles Rules into a live *Engine anchored at dir
 // with additional read-only and writable workspace directories.
-func (fc PolicyConfig) BuildEngineWithDirs(dir string, extraReadable, extraWritable []string) (*Engine, error) {
+func (fc Rules) BuildEngineWithDirs(dir string, extraReadable, extraWritable []string) (*Engine, error) {
 	mode, err := fc.EffectiveMode()
 	if err != nil {
 		return nil, err
 	}
-	defaultRead, ok := agsh.ParseReadPolicy(fc.Path.DefaultRead)
+	defaultRead, ok := agsh.ParseReadAccess(fc.Path.DefaultRead)
 	if !ok {
 		return nil, fmt.Errorf("invalid path.default_read %q (want allow or deny)", fc.Path.DefaultRead)
 	}
@@ -196,7 +196,7 @@ func (fc PolicyConfig) BuildEngineWithDirs(dir string, extraReadable, extraWrita
 	}), nil
 }
 
-func (fc PolicyConfig) buildPathGuard(dir string, defaultRead agsh.ReadPolicy, readOnly bool, extraReadable, extraWritable []string) *agsh.PathGuard {
+func (fc Rules) buildPathGuard(dir string, defaultRead agsh.ReadAccess, readOnly bool, extraReadable, extraWritable []string) *agsh.PathGuard {
 	var rules []agsh.BoundaryRule
 	for _, p := range hardDenyReadPaths {
 		rules = append(rules, agsh.BoundaryRule{
@@ -293,9 +293,9 @@ func isWithinAnyRoot(target string, roots []string) bool {
 	return false
 }
 
-// BuildShellConfig directly compiles PolicyConfig's sandbox and env settings
+// BuildShellConfig directly compiles Rules's sandbox and env settings
 // into an agsh.Config reusing eng's already-compiled PathGuard and Classifier.
-func (fc PolicyConfig) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
+func (fc Rules) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
 	readOnly := eng != nil && eng.IsReadOnly()
 
 	backendName := strings.TrimSpace(fc.Sandbox.Backend)

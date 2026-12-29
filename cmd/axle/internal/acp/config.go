@@ -10,7 +10,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-func (s *Server) applyConfigOptions(cfg *SessionConfig, opts []configOptionIn, initial bool) error {
+func (s *Server) applyConfigOptions(cfg *SessionParams, opts []configOptionIn, initial bool) error {
 	seen := map[string]struct{}{}
 	for _, opt := range opts {
 		if opt.ConfigID == "" {
@@ -69,7 +69,7 @@ func configValue(opt configOptionIn) string {
 	return strings.Trim(string(opt.Value), `"`)
 }
 
-func (s *Server) configOptions(ctx context.Context, cfg SessionConfig) []map[string]any {
+func (s *Server) configOptions(ctx context.Context, cfg SessionParams) []map[string]any {
 	mode := cfg.PermissionMode
 	if mode == "" {
 		mode = permission.ModeStandard

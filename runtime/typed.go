@@ -109,7 +109,7 @@ func RunTyped[T any](ctx context.Context, ag *Agent, in RunInput, opts ...TypedO
 	// attempts so repair turns keep full prompt and tool history without writing to ag.sessions.
 	var ephemeralStore SessionStore
 	if in.NoPersist {
-		ephemeralStore = newMemorySessionStore()
+		ephemeralStore = NewMemoryStore()
 	}
 
 	var totalUsage Usage

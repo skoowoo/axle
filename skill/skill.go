@@ -26,7 +26,7 @@ const (
 )
 
 // DirSource discovers Agent Skills (SKILL.md) across one or more local directories,
-// following symlinked skill directories safely and supporting SkillReader and SkillResourceLister.
+// following symlinked skill directories safely and supporting Reader and ResourceLister.
 type DirSource struct {
 	Dirs []string
 
@@ -108,7 +108,16 @@ func (s *DirSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
 	return meta, ok
 }
 
-// ReadSkill implements runtime.SkillReader so skills and their companion files
+func (s *DirSource) hasCachedSkills() (has bool, known bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.index == nil {
+		return false, false
+	}
+	return len(s.index) > 0, true
+}
+
+// ReadSkill implements Reader so skills and their companion files
 // (references/, scripts/, assets/) can be loaded without a workspace read tool.
 func (s *DirSource) ReadSkill(ctx context.Context, name, relPath string) (string, error) {
 	target, ok, err := s.lookup(ctx, name)
@@ -116,19 +125,19 @@ func (s *DirSource) ReadSkill(ctx context.Context, name, relPath string) (string
 		return "", err
 	}
 	if !ok || target.Path == "" {
-		return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+		return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 	}
 	return readLocalSkillFile(target.Path, relPath)
 }
 
-// ListSkillResources implements runtime.SkillResourceLister.
+// ListSkillResources implements ResourceLister.
 func (s *DirSource) ListSkillResources(ctx context.Context, name string) ([]string, error) {
 	target, ok, err := s.lookup(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	if !ok || target.Path == "" {
-		return nil, fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+		return nil, fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 	}
 	return listLocalSkillResources(target.Path)
 }
@@ -200,7 +209,7 @@ type FSSource struct {
 	scanned bool
 }
 
-// NewFSSource creates a SkillSource + SkillReader + SkillResourceLister backed by fs.FS (such as //go:embed).
+// NewFSSource creates a SkillSource + Reader + ResourceLister backed by fs.FS (such as //go:embed).
 // Pass root "." to scan from the root of fsys.
 func NewFSSource(fsys fs.FS, root string) *FSSource {
 	if strings.TrimSpace(root) == "" {
@@ -277,7 +286,7 @@ func (s *FSSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
 	return out, nil
 }
 
-// LookupSkill implements runtime.SkillMetaLookup for FSSource.
+// LookupSkill implements MetaLookup for FSSource.
 func (s *FSSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
 	entries, err := s.cachedEntries()
 	if err != nil {
@@ -304,7 +313,7 @@ func (s *FSSource) findDir(name string) (string, error) {
 			return e.dir, nil
 		}
 	}
-	return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+	return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 }
 
 func (s *FSSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
@@ -369,7 +378,7 @@ type StaticSkill struct {
 	Resources     map[string]string // relative path -> content
 }
 
-// StaticSource serves in-memory skills via SkillSource + SkillReader + SkillResourceLister.
+// StaticSource serves in-memory skills via SkillSource + Reader + ResourceLister.
 type StaticSource struct {
 	skills []StaticSkill
 }
@@ -448,7 +457,7 @@ func (s *StaticSource) ReadSkill(_ context.Context, name, relPath string) (strin
 		}
 		return "", fmt.Errorf("resource %q not found in skill %q", cleanRel, name)
 	}
-	return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+	return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 }
 
 func (s *StaticSource) ListSkillResources(_ context.Context, name string) ([]string, error) {
@@ -468,7 +477,7 @@ func (s *StaticSource) ListSkillResources(_ context.Context, name string) ([]str
 		}
 		return out, nil
 	}
-	return nil, fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+	return nil, fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 }
 
 // normalizeSkillRelPath validates and normalizes a skill-relative resource path.
@@ -599,13 +608,13 @@ func readBounded(r io.Reader, label string, maxBytes int64) ([]byte, error) {
 }
 
 var (
-	_ runtime.SkillSource         = (*DirSource)(nil)
-	_ runtime.SkillReader         = (*DirSource)(nil)
-	_ runtime.SkillResourceLister = (*DirSource)(nil)
-	_ runtime.SkillSource         = (*FSSource)(nil)
-	_ runtime.SkillReader         = (*FSSource)(nil)
-	_ runtime.SkillResourceLister = (*FSSource)(nil)
-	_ runtime.SkillSource         = (*StaticSource)(nil)
-	_ runtime.SkillReader         = (*StaticSource)(nil)
-	_ runtime.SkillResourceLister = (*StaticSource)(nil)
+	_ runtime.SkillSource = (*DirSource)(nil)
+	_ Reader              = (*DirSource)(nil)
+	_ ResourceLister      = (*DirSource)(nil)
+	_ runtime.SkillSource = (*FSSource)(nil)
+	_ Reader              = (*FSSource)(nil)
+	_ ResourceLister      = (*FSSource)(nil)
+	_ runtime.SkillSource = (*StaticSource)(nil)
+	_ Reader              = (*StaticSource)(nil)
+	_ ResourceLister      = (*StaticSource)(nil)
 )

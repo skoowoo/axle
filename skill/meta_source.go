@@ -13,7 +13,7 @@ type MetaSource struct {
 	skills []runtime.SkillMeta
 }
 
-// NewMetaSource creates a SkillSource + SkillReader + SkillResourceLister for already discovered skills.
+// NewMetaSource creates a SkillSource + Reader + ResourceLister for already discovered skills.
 // Each SkillMeta.Path should point at that skill's SKILL.md file.
 func NewMetaSource(metas ...runtime.SkillMeta) *MetaSource {
 	out := make([]runtime.SkillMeta, 0, len(metas))
@@ -55,7 +55,7 @@ func (s *MetaSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
 func (s *MetaSource) ReadSkill(_ context.Context, name, relPath string) (string, error) {
 	target, ok := s.find(name)
 	if !ok || target.Path == "" {
-		return "", fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+		return "", fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 	}
 	return readLocalSkillFile(target.Path, relPath)
 }
@@ -63,13 +63,13 @@ func (s *MetaSource) ReadSkill(_ context.Context, name, relPath string) (string,
 func (s *MetaSource) ListSkillResources(_ context.Context, name string) ([]string, error) {
 	target, ok := s.find(name)
 	if !ok || target.Path == "" {
-		return nil, fmt.Errorf("%w: %q", runtime.ErrSkillNotFound, name)
+		return nil, fmt.Errorf("%w: %q", ErrSkillNotFound, name)
 	}
 	return listLocalSkillResources(target.Path)
 }
 
 var (
-	_ runtime.SkillSource         = (*MetaSource)(nil)
-	_ runtime.SkillReader         = (*MetaSource)(nil)
-	_ runtime.SkillResourceLister = (*MetaSource)(nil)
+	_ runtime.SkillSource = (*MetaSource)(nil)
+	_ Reader              = (*MetaSource)(nil)
+	_ ResourceLister      = (*MetaSource)(nil)
 )

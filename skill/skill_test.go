@@ -168,7 +168,7 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithPromptComposer(prompt.NewComposer()),
 		runtime.WithSkillSources(staticSrc),
@@ -284,7 +284,7 @@ func TestStaticSourceDedupeNormalizeAndErrSkillNotFound(t *testing.T) {
 	if err != nil || len(resList) != 1 || resList[0] != "references/a.md" {
 		t.Fatalf("ListSkillResources = %v err=%v", resList, err)
 	}
-	if _, err := src.ReadSkill(context.Background(), "missing", ""); !strings.Contains(err.Error(), runtime.ErrSkillNotFound.Error()) {
+	if _, err := src.ReadSkill(context.Background(), "missing", ""); !strings.Contains(err.Error(), skill.ErrSkillNotFound.Error()) {
 		t.Fatalf("expected ErrSkillNotFound, got %v", err)
 	}
 }
@@ -301,7 +301,7 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag1, err := runtime.New(
-		runtime.WithProvider(prov1),
+		runtime.WithLLMProvider(prov1),
 		runtime.WithProjectContext(nil),
 		runtime.WithSkillSources(emptySrc),
 		runtime.WithToolSources(skill.NewToolSource(emptySrc)),
@@ -351,7 +351,7 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag2, err := runtime.New(
-		runtime.WithProvider(prov2),
+		runtime.WithLLMProvider(prov2),
 		runtime.WithProjectContext(nil),
 		runtime.WithSkillSources(srcA, srcB),
 		runtime.WithToolSources(skill.NewToolSource(srcA, srcB)),
@@ -498,6 +498,30 @@ func TestFSSourceCachesScansAndLoadSkillNormalizesDotSlashPath(t *testing.T) {
 	m2, _ := static.LookupSkill("st")
 	if m2.Metadata["owner"] != "core" {
 		t.Fatalf("StaticSource leaked mutable metadata map: %+v", m2.Metadata)
+	}
+}
+
+func TestSkillToolSourceUsesDirSourceCacheAcrossSteps(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "demo")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: demo\ndescription: demo skill\n---\n# Body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := skill.NewDirSource(dir)
+	if list, err := src.List(context.Background()); err != nil || len(list) != 1 {
+		t.Fatalf("List: %v %v", list, err)
+	}
+	// Remove directory on disk: subsequent step calls within the same run should use the cached index.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	ts := skill.NewToolSource(src)
+	tools, err := ts.Tools(context.Background(), runtime.ToolSourceState{Step: 1})
+	if err != nil || len(tools) != 1 || tools[0].Spec().Name != "load_skill" {
+		t.Fatalf("expected cached load_skill tool without rescanning disk, got %v err=%v", tools, err)
 	}
 }
 

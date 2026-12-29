@@ -5,14 +5,14 @@ import (
 	"errors"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
 
 // Core entry-point type aliases for common Open / Harness / Session usage.
-// For advanced customization (custom providers, interceptors, reminders,
+// For advanced customization (custom LLM providers, interceptors, reminders,
 // compaction, skills, suspend/resume, fine-grained permission rules, etc.),
 // import the focused subpackages directly.
 type (
@@ -33,9 +33,9 @@ type (
 	ExtensionRegistrar = runtime.ExtensionRegistrar
 	ExtensionFunc      = runtime.ExtensionFunc
 
-	Router         = provider.Router
-	RouterConfig   = provider.RouterConfig
-	EndpointConfig = provider.EndpointConfig
+	Router         = llmprovider.Router
+	RouterConfig   = llmprovider.RouterConfig
+	EndpointConfig = llmprovider.EndpointConfig
 
 	PermissionMode  = permission.Mode
 	ReasoningEffort = runtime.ReasoningEffort
@@ -46,7 +46,7 @@ type (
 	TypedOption[T any] = runtime.TypedOption[T]
 )
 
-// Built-in permission modes for SafetyConfig.Mode and Harness.SetPermissionMode.
+// Built-in permission modes for permission.Rules.Mode and Harness.SetPermissionMode.
 const (
 	ModeReadOnly   = permission.ModeReadOnly
 	ModeSupervised = permission.ModeSupervised
@@ -60,9 +60,9 @@ func MaybeRunTrampoline() {
 	agsh.MaybeRunTrampoline()
 }
 
-// BuildRouter compiles a pure-Go RouterConfig into a multi-provider *provider.Router.
+// BuildRouter compiles a pure-Go RouterConfig into a multi-provider *llmprovider.Router.
 func BuildRouter(cfg RouterConfig) *Router {
-	return provider.BuildRouter(cfg)
+	return llmprovider.BuildRouter(cfg)
 }
 
 func TextBlock(text string) ContentBlock { return runtime.TextBlock(text) }

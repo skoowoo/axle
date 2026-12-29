@@ -49,7 +49,7 @@ func (s *compactStream) Close() error { return nil }
 func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 	prov := &mockCompactProvider{}
 	comp := &session.SummaryCompactor{
-		Provider:      prov,
+		LLMProvider:   prov,
 		MaxInputChars: 200,
 	}
 
@@ -101,7 +101,7 @@ func TestSummaryCompactorRespectsInputBudgetAndReportsUsage(t *testing.T) {
 
 func TestRollingCompactionPreservesPreviousKeptTailAndSkipsAncientTurns(t *testing.T) {
 	prov := &mockCompactProvider{}
-	comp := &session.SummaryCompactor{Provider: prov}
+	comp := &session.SummaryCompactor{LLMProvider: prov}
 
 	// Simulate physical JSONL log after Compact #1 (which kept u2 verbatim via KeepFrom="u2"):
 	//   u1 (already compacted) -> u2 (kept tail) -> Compact#1(KeepFrom="u2") -> u3 (new turn)
@@ -152,7 +152,7 @@ func TestRollingCompactionPreservesPreviousKeptTailAndSkipsAncientTurns(t *testi
 func TestRollingCompactionPreservesPreviousCheckpointWhenOverInputBudget(t *testing.T) {
 	prov := &mockCompactProvider{}
 	comp := &session.SummaryCompactor{
-		Provider:      prov,
+		LLMProvider:   prov,
 		MaxInputChars: 300,
 	}
 
@@ -185,7 +185,7 @@ func TestRollingCompactionPreservesPreviousCheckpointWhenOverInputBudget(t *test
 
 func TestCompactorTruncatesMultiByteUTF8Cleanly(t *testing.T) {
 	prov := &mockCompactProvider{}
-	comp := &session.SummaryCompactor{Provider: prov}
+	comp := &session.SummaryCompactor{LLMProvider: prov}
 
 	cjkInput, _ := json.Marshal(map[string]string{"text": strings.Repeat("中文参数测试", 400)})
 	cjkOutput := strings.Repeat("中文输出内容", 400)
@@ -372,68 +372,22 @@ func TestSummaryCompactorCacheWarmAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_transcript_mode_bypasses_cache_warm", func(t *testing.T) {
-		var captured runtime.ModelRequest
-		comp := &session.SummaryCompactor{Mode: session.SummaryModeTranscript}
+	t.Run("explicit_provider_falls_back_to_transcript", func(t *testing.T) {
+		comp := &session.SummaryCompactor{LLMProvider: &mockCompactProvider{}}
 		out, err := comp.Compact(context.Background(), runtime.CompactState{
-			SessionID:         "s-forced-transcript",
+			SessionID:         "s-explicit-provider",
 			Model:             "mock/main",
 			ContextWindow:     100_000,
 			Records:           records,
 			System:            sys,
 			Tools:             tools,
 			ProjectedMessages: projected,
-			Stream: func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
-				captured = req
-				return &compactStream{
-					evs: []runtime.ModelEvent{
-						{Type: runtime.ModelEventTextDelta, Delta: "Forced transcript."},
-						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-					},
-				}, nil
-			},
 		})
 		if err != nil {
 			t.Fatalf("Compact: %v", err)
 		}
-		if out.Meta["mode"] != "transcript" || len(captured.Tools) != 0 {
-			t.Fatalf("expected transcript mode, got mode=%v tools=%d", out.Meta["mode"], len(captured.Tools))
-		}
-	})
-
-	t.Run("strict_cache_warm_mode_errors_when_ineligible", func(t *testing.T) {
-		comp := &session.SummaryCompactor{Mode: session.SummaryModeCacheWarm}
-		_, err := comp.Compact(context.Background(), runtime.CompactState{
-			SessionID:     "s-strict-warm",
-			Model:         "mock/main",
-			ContextWindow: 100_000,
-			Records:       records,
-			Stream: func(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
-				t.Fatal("stream must not be called when strict cache_warm is ineligible")
-				return nil, nil
-			},
-		})
-		if err == nil || !strings.Contains(err.Error(), "not eligible") {
-			t.Fatalf("expected ineligible error for strict cache_warm without projected messages, got %v", err)
-		}
-	})
-
-	t.Run("strict_cache_warm_mode_errors_when_explicit_provider_set", func(t *testing.T) {
-		comp := &session.SummaryCompactor{
-			Provider: &mockCompactProvider{},
-			Mode:     session.SummaryModeCacheWarm,
-		}
-		_, err := comp.Compact(context.Background(), runtime.CompactState{
-			SessionID:         "s-strict-provider",
-			Model:             "mock/main",
-			ContextWindow:     100_000,
-			Records:           records,
-			System:            sys,
-			Tools:             tools,
-			ProjectedMessages: projected,
-		})
-		if err == nil || !strings.Contains(err.Error(), "Provider==nil") {
-			t.Fatalf("expected explicit Provider eligibility error, got %v", err)
+		if out.Meta["mode"] != "transcript" {
+			t.Fatalf("expected transcript fallback for explicit Provider, got %+v", out)
 		}
 	})
 }

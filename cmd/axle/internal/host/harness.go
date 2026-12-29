@@ -8,22 +8,21 @@ import (
 
 	"github.com/skoowoo/axle"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/mcpclient"
-	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
 )
 
-// BuildRouter builds a configured provider.Router with the host User-Agent.
-func BuildRouter(cfg axlecfg.Config, version string) *provider.Router {
+// BuildRouter builds a configured llmprovider.Router with the host User-Agent.
+func BuildRouter(cfg axlecfg.Config, version string) *llmprovider.Router {
 	rc := cfg.RouterConfig(nil)
 	if strings.TrimSpace(version) != "" {
 		rc.UserAgent = "axle/" + strings.TrimSpace(version)
 	}
-	return provider.BuildRouter(rc)
+	return llmprovider.BuildRouter(rc)
 }
 
 // Config describes how a host surface (CLI, TUI, ACP) opens an axle.Harness.
@@ -33,12 +32,11 @@ type Config struct {
 	Cwd               string
 	DisableWorkspace  bool
 	DisableSession    bool
-	ExtraDirs         []string
+	ExtraWritableDirs []string
 	SkillsDirs        []string
 	Model             string
 	Reasoning         runtime.ReasoningEffort
-	PermissionMode    permission.Mode
-	Policy            Policy
+	Rules             LoadedRules
 	Instructions      string
 	MCPServers        []mcpclient.ServerConfig
 	Approver          runtime.Approver
@@ -56,6 +54,7 @@ type Harness struct {
 	*axle.Harness
 	MCP      *mcpclient.Manager
 	Sessions *SessionService
+	skills   []runtime.SkillSource
 }
 
 // ModelCatalog returns the harness's ModelCatalog port, or a true nil interface when unset.
@@ -82,29 +81,48 @@ func (b *Harness) MCPInspector() MCPInspector {
 	return b.MCP
 }
 
-// Open wires host config, skills, MCP servers, and declarative security
-// policy into a ready-to-use axle.Harness.
+// SkillSources returns the host skill catalog used by TUI skill cards.
+func (b *Harness) SkillSources() []runtime.SkillSource {
+	if b == nil {
+		return nil
+	}
+	return b.skills
+}
+
+// Open wires host config, skills, MCP servers, and permission rules
+// into a ready-to-use axle.Harness.
 func Open(ctx context.Context, p Config) (*Harness, error) {
 	sessionDir := ""
 	if !p.DisableSession && p.Config.DataDir != "" {
 		sessionDir = filepath.Join(p.Config.DataDir, "sessions")
 	}
 	skillDirs := axlecfg.DefaultSkillDirs(p.Cwd, p.SkillsDirs...)
+	skillSrc := skill.NewDirSource(skillDirs...)
 	routerCfg := p.Config.RouterConfig(nil)
 	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
 		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
 	}
-	router := provider.BuildRouter(routerCfg)
-	var stopConds []runtime.StopCondition
+	router := llmprovider.BuildRouter(routerCfg)
+	maxSteps := p.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = runtime.DefaultMaxSteps
+	}
+	stopConds := []runtime.StopCondition{
+		runtime.MaxSteps(maxSteps),
+		runtime.RepeatFailLimit(runtime.DefaultRepeatFailLimit),
+	}
+	if p.MaxTotalTokens > 0 {
+		stopConds = append(stopConds, runtime.MaxTotalTokens(p.MaxTotalTokens))
+	}
 	if p.Timeout > 0 {
 		stopConds = append(stopConds, runtime.MaxDuration(p.Timeout))
 	}
 	wsCfg := axle.WorkspaceConfig{
-		Cwd:     p.Cwd,
-		Disable: p.DisableWorkspace,
+		Cwd:              p.Cwd,
+		DisableWorkspace: p.DisableWorkspace,
 	}
 	if !p.DisableWorkspace {
-		wsCfg.ExtraWritableDirs = p.ExtraDirs
+		wsCfg.ExtraWritableDirs = p.ExtraWritableDirs
 	}
 	var staticTools []runtime.Tool
 	if !p.DisableWorkspace && p.Config.SubAgent.IsEnabled() {
@@ -116,7 +134,7 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 		subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
 			Name:        "subagent",
 			Description: "Delegate a focused auxiliary subtask (such as codebase exploration, log analysis, or independent verification) to an isolated sub-agent with its own temporary writable workspace and read-only access to the project. Multiple subagent calls can run in parallel; only the concise final result is returned.",
-			Provider:    router,
+			LLMProvider: router,
 			Model:       subModel,
 			Reasoning:   subReasoning,
 			MaxSteps:    p.Config.SubAgent.MaxSteps,
@@ -141,8 +159,8 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	}
 	h, err := axle.Open(ctx, axle.Config{
 		Model: axle.ModelConfig{
-			Name:         p.Model,
-			Provider:     router,
+			Model:        p.Model,
+			LLMProvider:  router,
 			Reasoning:    p.Reasoning,
 			Interceptors: p.ModelInterceptors,
 		},
@@ -151,33 +169,33 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 		},
 		Tools: axle.ToolsConfig{
 			Static:           staticTools,
-			Skills:           []runtime.SkillSource{skill.NewDirSource(skillDirs...)},
+			Skills:           []runtime.SkillSource{skillSrc},
 			QuestionPrompter: p.QuestionPrompter,
 		},
 		Workspace: wsCfg,
-		Safety: axle.SafetyConfig{
-			Mode:         p.PermissionMode,
-			PolicyConfig: p.Policy.Config,
-			Approver:     p.Approver,
+		Permission: axle.PermissionConfig{
+			Rules:    p.Rules.Rules,
+			Approver: p.Approver,
 		},
-		Limits: axle.LimitsConfig{
+		Stop: axle.StopConfig{
 			StopConditions: stopConds,
-			MaxSteps:       p.MaxSteps,
-			MaxTotalTokens: p.MaxTotalTokens,
 		},
 		Session: axle.SessionConfig{
-			Dir:             sessionDir,
-			AsyncCompaction: p.AsyncCompaction,
+			Dir: sessionDir,
 		},
 		Sinks: sinks,
 	}, exts...)
 	if err != nil {
 		return nil, err
 	}
+	if p.AsyncCompaction {
+		h.SetAsyncCompaction(true)
+	}
 	jsonl, _ := h.Store.(*session.JSONLStore)
 	return &Harness{
 		Harness:  h,
 		MCP:      mcpMgr,
 		Sessions: NewSessionService(jsonl),
+		skills:   []runtime.SkillSource{skillSrc},
 	}, nil
 }

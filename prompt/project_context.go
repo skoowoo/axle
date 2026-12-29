@@ -29,3 +29,8 @@ func DefaultProjectContext(_ context.Context, cwd string) string {
 func ProjectContextSource() runtime.ProjectContextSource {
 	return runtime.ProjectContextFunc(DefaultProjectContext)
 }
+
+// NoProjectContext returns a ProjectContextSource that loads nothing.
+func NoProjectContext() runtime.ProjectContextSource {
+	return runtime.ProjectContextFunc(func(context.Context, string) string { return "" })
+}

@@ -1,6 +1,6 @@
 // Command suspend_resume demonstrates axle's cross-process Suspend & Resume
 // mechanism across two independent Harness lifecycles sharing an on-disk
-// JSONL SessionDir (simulating Process A suspending and exiting, followed by
+// JSONL Session.Dir (simulating Process A suspending and exiting, followed by
 // Process B resuming when an approval card or webhook callback arrives):
 //
 //  1. SuspendKindApproval: human approval card using runtime.SuspendApprover().
@@ -20,6 +20,7 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -75,11 +76,11 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hA, err := axle.Open(ctx, axle.Config{
-		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
-		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: runtime.SuspendApprover()},
-		Session:   axle.SessionConfig{Dir: sessionDir},
+		Model:      axle.ModelConfig{LLMProvider: procAProv, Model: "demo/model"},
+		Tools:      axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
+		Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+		Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}, Approver: runtime.SuspendApprover()},
+		Session:    axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -111,11 +112,11 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hB, err := axle.Open(ctx, axle.Config{
-		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
-		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised, Approver: runtime.SuspendApprover()},
-		Session:   axle.SessionConfig{Dir: sessionDir},
+		Model:      axle.ModelConfig{LLMProvider: procBProv, Model: "demo/model"},
+		Tools:      axle.ToolsConfig{Static: []runtime.Tool{publishTool}},
+		Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+		Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}, Approver: runtime.SuspendApprover()},
+		Session:    axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -124,7 +125,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 
 	// Tip: if approval timed out instead, call hB.Agent.CancelPending(ctx, sessionID, "approval timed out").
 	approved := true
-	resB, err := hB.Resume(ctx, axle.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		Approved:  &approved,
@@ -160,11 +161,11 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hA, err := axle.Open(ctx, axle.Config{
-		Model:     axle.ModelConfig{Provider: procAProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
-		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
-		Session:   axle.SessionConfig{Dir: sessionDir},
+		Model:      axle.ModelConfig{LLMProvider: procAProv, Model: "demo/model"},
+		Tools:      axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
+		Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+		Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
+		Session:    axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
@@ -197,18 +198,18 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 
 	hB, err := axle.Open(ctx, axle.Config{
-		Model:     axle.ModelConfig{Provider: procBProv, Name: "demo/model"},
-		Tools:     axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
-		Workspace: axle.WorkspaceConfig{Disable: true},
-		Safety:    axle.SafetyConfig{Mode: axle.ModePermissive},
-		Session:   axle.SessionConfig{Dir: sessionDir},
+		Model:      axle.ModelConfig{LLMProvider: procBProv, Model: "demo/model"},
+		Tools:      axle.ToolsConfig{Static: []runtime.Tool{deployTool}},
+		Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+		Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
+		Session:    axle.SessionConfig{Dir: sessionDir},
 	})
 	if err != nil {
 		return err
 	}
 	defer hB.Close()
 
-	resB, err := hB.Resume(ctx, axle.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		ToolResult: &runtime.ToolResult{

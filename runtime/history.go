@@ -9,9 +9,6 @@ const (
 	// DefaultOutputReserveTokens is the default output headroom subtracted from ContextWindow
 	// when computing effective compaction thresholds if MaxTokens is unset.
 	DefaultOutputReserveTokens = 16_384
-	// DefaultAsyncCompactSoftRatio triggers optional post-run background pre-compaction
-	// when estimated tokens reach this fraction of the effective context window.
-	DefaultAsyncCompactSoftRatio = 0.65
 )
 
 // ResolveRecordID matches an exact record ID or unique ID prefix against records.

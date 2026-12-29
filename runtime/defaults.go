@@ -124,7 +124,7 @@ func estimateToolsTokens(tools []ToolSpec) int {
 }
 
 func DefaultTokenEstimator(sys SystemPrompt, msgs []Message, last Usage) int {
-	tokens := EstimateTextTokens(sys.StaticPrefix) + EstimateTextTokens(sys.DynamicSuffix)
+	tokens := EstimateTextTokens(sys.StaticPrefix)
 	for _, m := range msgs {
 		for _, b := range m.Blocks {
 			tokens += EstimateTextTokens(b.Text) + EstimateTextTokens(b.Thought)
@@ -154,7 +154,7 @@ func DefaultTokenEstimator(sys SystemPrompt, msgs []Message, last Usage) int {
 	return tokens
 }
 
-func DefaultPermissionPolicy(_ context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
+func DefaultPermissionChecker(_ context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
 	if spec.ReadOnly {
 		return PermissionDecision{Action: PermissionAllow}, nil
 	}
@@ -222,42 +222,65 @@ func DefaultOutputTruncator(_ string, output string) string {
 	return output[:head] + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", dropped) + output[tailStart:]
 }
 
-// memorySessionStore is runtime's internal fallback SessionStore used when no
-// external SessionStore is configured or when a run has NoPersist=true.
-// External callers should use session.NewMemoryStore().
-type memorySessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string][]Record
+// MemoryStore is a thread-safe in-memory SessionStore used as the runtime
+// fallback and for ephemeral NoPersist runs.
+type MemoryStore struct {
+	mu        sync.RWMutex
+	sessions  map[string][]Record
+	compacted map[string]bool
 }
 
-func newMemorySessionStore() *memorySessionStore {
-	return &memorySessionStore{sessions: map[string][]Record{}}
+// NewMemoryStore returns a thread-safe in-memory SessionStore.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		sessions:  map[string][]Record{},
+		compacted: map[string]bool{},
+	}
 }
 
-func (m *memorySessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
+func (m *MemoryStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.sessions == nil {
+		m.sessions = map[string][]Record{}
+	}
 	if _, ok := m.sessions[sessionID]; !ok {
 		m.sessions[sessionID] = nil
 	}
 	return sessionID, nil
 }
 
-func (m *memorySessionStore) Append(_ context.Context, sessionID string, rec Record) error {
+func (m *MemoryStore) Append(_ context.Context, sessionID string, rec Record) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.sessions == nil {
+		m.sessions = map[string][]Record{}
+	}
 	m.sessions[sessionID] = append(m.sessions[sessionID], rec)
+	if rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "" {
+		if m.compacted == nil {
+			m.compacted = map[string]bool{}
+		}
+		m.compacted[sessionID] = true
+	}
 	return nil
 }
 
-func (m *memorySessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
+func (m *MemoryStore) Load(_ context.Context, sessionID string) ([]Record, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	recs := m.sessions[sessionID]
 	out := make([]Record, len(recs))
 	copy(out, recs)
 	return out, nil
+}
+
+// HasCompactedHistory reports in O(1) whether sessionID has a non-empty compaction checkpoint.
+func (m *MemoryStore) HasCompactedHistory(_ context.Context, sessionID string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.compacted[sessionID], nil
 }

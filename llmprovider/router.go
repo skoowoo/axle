@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"context"
@@ -34,7 +34,7 @@ type BuiltinProvider struct {
 type builtinSpec struct {
 	BuiltinProvider
 	endpoint func(*RouterConfig) *EndpointConfig
-	build    func(ep EndpointConfig, client *http.Client, ua string) runtime.Provider
+	build    func(ep EndpointConfig, client *http.Client, ua string) runtime.LLMProvider
 }
 
 var builtinSpecs = []builtinSpec{
@@ -46,7 +46,7 @@ var builtinSpecs = []builtinSpec{
 			DefaultModel: "deepseek-flash",
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.DeepSeek },
-		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.LLMProvider {
 			return NewDeepSeek(DeepSeekConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
@@ -58,7 +58,7 @@ var builtinSpecs = []builtinSpec{
 			DefaultModel: "claude-sonnet-4-5",
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Anthropic },
-		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.LLMProvider {
 			return NewAnthropic(AnthropicConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
@@ -70,19 +70,19 @@ var builtinSpecs = []builtinSpec{
 			DefaultModel: "gpt-5",
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenAI },
-		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.LLMProvider {
 			return NewOpenAI(OpenAIConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
 	{
 		BuiltinProvider: BuiltinProvider{
-			ID:           "google",
+			ID:           "gemini",
 			Label:        "Google Gemini",
 			APIKeyEnv:    "GEMINI_API_KEY",
 			DefaultModel: "gemini-2.5-pro",
 		},
-		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Google },
-		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Gemini },
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.LLMProvider {
 			return NewGemini(GeminiConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, HTTPClient: client})
 		},
 	},
@@ -94,7 +94,7 @@ var builtinSpecs = []builtinSpec{
 			DefaultModel: DefaultOpenCodeGoModel,
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.OpenCodeGo },
-		build: func(ep EndpointConfig, client *http.Client, ua string) runtime.Provider {
+		build: func(ep EndpointConfig, client *http.Client, ua string) runtime.LLMProvider {
 			return NewOpenCodeGo(OpenCodeGoConfig{APIKey: ep.APIKey, BaseURL: ep.BaseURL, UserAgent: ua, HTTPClient: client})
 		},
 	},
@@ -109,7 +109,7 @@ var builtinSpecs = []builtinSpec{
 			NeedsBaseURL: true,
 		},
 		endpoint: func(c *RouterConfig) *EndpointConfig { return &c.Compat },
-		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.Provider {
+		build: func(ep EndpointConfig, client *http.Client, _ string) runtime.LLMProvider {
 			return NewOpenAICompat(OpenAICompatConfig{
 				ProviderID:   "compat",
 				APIKey:       ep.APIKey,
@@ -165,13 +165,16 @@ type RouterConfig struct {
 	DeepSeek     EndpointConfig
 	Anthropic    EndpointConfig
 	OpenAI       EndpointConfig
-	Google       EndpointConfig
+	Gemini       EndpointConfig
+	Google       EndpointConfig // legacy alias for Gemini
 	OpenCodeGo   EndpointConfig
 	Compat       EndpointConfig
 }
 
 // Endpoint returns the EndpointConfig for a built-in provider ID.
 func (c RouterConfig) Endpoint(id string) (EndpointConfig, bool) {
+	c = c.withLegacyGemini()
+	id = canonicalProviderID(id)
 	for _, s := range builtinSpecs {
 		if s.ID == id {
 			return *s.endpoint(&c), true
@@ -182,6 +185,8 @@ func (c RouterConfig) Endpoint(id string) (EndpointConfig, bool) {
 
 // Merge overlays non-empty fields from src onto c and returns the merged config.
 func (c RouterConfig) Merge(src RouterConfig) RouterConfig {
+	c = c.withLegacyGemini()
+	src = src.withLegacyGemini()
 	if strings.TrimSpace(src.DefaultModel) != "" {
 		c.DefaultModel = src.DefaultModel
 	}
@@ -224,6 +229,7 @@ func (c RouterConfig) OverlayEnv(lookup func(string) string) RouterConfig {
 }
 
 func (c RouterConfig) applyEnv(lookup func(string) string, overwrite bool) RouterConfig {
+	c = c.withLegacyGemini()
 	apply := func(dst *string, key string) {
 		if key == "" {
 			return
@@ -249,8 +255,9 @@ func (c RouterConfig) applyEnv(lookup func(string) string, overwrite bool) Route
 }
 
 // InferDefaultModel returns DefaultModel when set, or the default model for the
-// highest-precedence configured built-in provider.
+// highest-precedence configured built-in LLM provider.
 func (c RouterConfig) InferDefaultModel() string {
+	c = c.withLegacyGemini()
 	if dm := strings.TrimSpace(c.DefaultModel); dm != "" {
 		return dm
 	}
@@ -263,8 +270,9 @@ func (c RouterConfig) InferDefaultModel() string {
 	return ""
 }
 
-// HasProvider reports whether at least one model provider is configured.
-func (c RouterConfig) HasProvider() bool {
+// HasLLMProvider reports whether at least one LLM provider is configured.
+func (c RouterConfig) HasLLMProvider() bool {
+	c = c.withLegacyGemini()
 	for _, s := range builtinSpecs {
 		if s.configured(*s.endpoint(&c)) {
 			return true
@@ -276,7 +284,7 @@ func (c RouterConfig) HasProvider() bool {
 // BuildRouter constructs a Router with all providers that have credentials/endpoints set.
 func BuildRouter(cfg RouterConfig) *Router {
 	r := &Router{
-		providers:  make(map[string]runtime.Provider),
+		providers:  make(map[string]runtime.LLMProvider),
 		aliases:    map[string]string{},
 		httpClient: cfg.HTTPClient,
 	}
@@ -284,21 +292,41 @@ func BuildRouter(cfg RouterConfig) *Router {
 	return r
 }
 
-// Router dispatches "provider/model" (and optional aliases) to registered providers.
+func canonicalProviderID(id string) string {
+	if id == "google" {
+		return "gemini"
+	}
+	return id
+}
+
+func (c RouterConfig) withLegacyGemini() RouterConfig {
+	if strings.TrimSpace(c.Gemini.APIKey) == "" {
+		c.Gemini.APIKey = c.Google.APIKey
+	}
+	if strings.TrimSpace(c.Gemini.BaseURL) == "" {
+		c.Gemini.BaseURL = c.Google.BaseURL
+	}
+	if strings.TrimSpace(c.Gemini.Model) == "" {
+		c.Gemini.Model = c.Google.Model
+	}
+	return c
+}
+
+// Router dispatches "llm/model" (and optional aliases) to registered LLM providers.
 // It is safe for concurrent use and supports hot-reloading credentials via Reload
 // while preserving its underlying HTTP connection pool and aliases.
 type Router struct {
 	mu              sync.RWMutex
-	providers       map[string]runtime.Provider
+	providers       map[string]runtime.LLMProvider
 	aliases         map[string]string
 	defaultProvider string
 	defaultModel    string
 	httpClient      *http.Client
 }
 
-func NewRouter(defaultProvider string, providers ...runtime.Provider) *Router {
+func NewRouter(defaultProvider string, providers ...runtime.LLMProvider) *Router {
 	r := &Router{
-		providers:       make(map[string]runtime.Provider, len(providers)),
+		providers:       make(map[string]runtime.LLMProvider, len(providers)),
 		aliases:         map[string]string{},
 		defaultProvider: defaultProvider,
 	}
@@ -328,12 +356,13 @@ func (r *Router) Reload(cfg RouterConfig) {
 		sharedClient = defaultHTTPClient()
 	}
 	r.httpClient = sharedClient
+	cfg = cfg.withLegacyGemini()
 
 	builtinIDs := make(map[string]struct{}, len(builtinSpecs))
 	for _, s := range builtinSpecs {
 		builtinIDs[s.ID] = struct{}{}
 	}
-	next := make(map[string]runtime.Provider, len(builtinSpecs))
+	next := make(map[string]runtime.LLMProvider, len(builtinSpecs))
 	for id, p := range r.providers {
 		if _, isBuiltin := builtinIDs[id]; !isBuiltin {
 			next[id] = p
@@ -354,7 +383,7 @@ func (r *Router) Reload(cfg RouterConfig) {
 
 	defaultProv := ""
 	if p, _, ok := strings.Cut(strings.TrimSpace(cfg.DefaultModel), "/"); ok && p != "" {
-		defaultProv = p
+		defaultProv = canonicalProviderID(p)
 	}
 	if defaultProv == "" && firstRegistered != "" {
 		defaultProv = firstRegistered
@@ -379,7 +408,7 @@ func (r *Router) DefaultModel() string {
 	return r.defaultModel
 }
 
-func (r *Router) Register(p runtime.Provider) {
+func (r *Router) Register(p runtime.LLMProvider) {
 	if p == nil {
 		return
 	}
@@ -396,10 +425,10 @@ func (r *Router) Alias(alias, target string) {
 
 func (r *Router) ID() string { return "router" }
 
-// ResolveProviderID returns the underlying provider ID that handles spec
+// ResolveLLMProviderID returns the underlying provider ID that handles spec
 // (resolving aliases and default models so thinking-signature attribution stays
 // accurate even for bare or aliased model names).
-func (r *Router) ResolveProviderID(spec string) string {
+func (r *Router) ResolveLLMProviderID(spec string) string {
 	p, _, err := r.Resolve(spec)
 	if err != nil || p == nil {
 		return ""
@@ -407,7 +436,7 @@ func (r *Router) ResolveProviderID(spec string) string {
 	return p.ID()
 }
 
-func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
+func (r *Router) Resolve(spec string) (runtime.LLMProvider, string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -426,13 +455,14 @@ func (r *Router) Resolve(spec string) (runtime.Provider, string, error) {
 		provID = r.defaultProvider
 		modelID = spec
 	}
+	provID = canonicalProviderID(provID)
 	p, exists := r.providers[provID]
 	if !exists {
 		if len(r.providers) == 0 {
 			return nil, "", &APIError{
 				Provider: provID,
 				Kind:     ErrKindAuth,
-				Message:  "no model provider configured (missing API key or base URL)",
+				Message:  "no LLM provider configured (missing API key or base URL)",
 			}
 		}
 		for _, s := range builtinSpecs {
@@ -477,7 +507,7 @@ type presetLister interface {
 func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map[string]error) {
 	r.mu.RLock()
 	ids := make([]string, 0, len(r.providers))
-	provs := make(map[string]runtime.Provider, len(r.providers))
+	provs := make(map[string]runtime.LLMProvider, len(r.providers))
 	for id, p := range r.providers {
 		ids = append(ids, id)
 		provs[id] = p
@@ -490,7 +520,7 @@ func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
-		go func(idx int, provID string, p runtime.Provider) {
+		go func(idx int, provID string, p runtime.LLMProvider) {
 			defer wg.Done()
 			var list []runtime.ModelInfo
 			var err error
@@ -502,8 +532,8 @@ func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map
 						list = pl.PresetModels()
 					}
 				}
-			} else {
-				list, err = p.ListModels(ctx)
+			} else if lister, ok := p.(runtime.ModelLister); ok {
+				list, err = lister.ListModels(ctx)
 				if err != nil {
 					fetchErrs[idx] = err
 					return
@@ -564,6 +594,7 @@ func (r *Router) LookupPresetModel(spec string) (runtime.ModelInfo, bool) {
 	// Provider not registered in this Router; still allow static metadata lookup by bare ID.
 	if m, ok := lookupKnownPresetModel(spec); ok {
 		if prov, bare, hasSlash := strings.Cut(strings.TrimSpace(spec), "/"); hasSlash && prov != "" && bare != "" {
+			prov = canonicalProviderID(prov)
 			m.Provider = prov
 			m.ID = prov + "/" + bare
 		}

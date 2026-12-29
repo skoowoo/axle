@@ -106,7 +106,7 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 		}},
 	}
 	agFresh, err := runtime.New(
-		runtime.WithProvider(provFresh),
+		runtime.WithLLMProvider(provFresh),
 		runtime.WithSessionStore(store),
 		runtime.WithToolSources(tool.NewRecallToolSource(store)),
 		runtime.WithProjectContext(nil),
@@ -177,7 +177,7 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 		},
 	}
 	agRecall, err := runtime.New(
-		runtime.WithProvider(provRecall),
+		runtime.WithLLMProvider(provRecall),
 		runtime.WithSessionStore(store),
 		runtime.WithToolSources(tool.NewRecallToolSource(store)),
 		runtime.WithProjectContext(nil),

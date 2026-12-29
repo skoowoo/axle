@@ -16,7 +16,7 @@ const (
 	DefaultMaxSteps           = 64
 	DefaultToolTimeout        = 5 * time.Minute
 	DefaultMaxToolConcurrency = 8
-	DefaultDoomLoopLimit      = 3
+	DefaultRepeatFailLimit    = 3
 )
 
 type RunInput struct {
@@ -101,24 +101,25 @@ func (t *sessionLockTable) acquire(ctx context.Context, sessionID string) (func(
 }
 
 type agentLive struct {
-	mu            sync.RWMutex
-	provider      Provider
-	contextWindow int
-	permission    PermissionPolicy
+	mu              sync.RWMutex
+	llmProvider     LLMProvider
+	contextWindow   int
+	permission      PermissionChecker
+	asyncCompaction bool
 }
 
-func (l *agentLive) getProvider() Provider {
+func (l *agentLive) getLLMProvider() LLMProvider {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return l.provider
+	return l.llmProvider
 }
 
-func (l *agentLive) setProvider(p Provider) {
+func (l *agentLive) setLLMProvider(p LLMProvider) {
 	if p == nil {
 		return
 	}
 	l.mu.Lock()
-	l.provider = p
+	l.llmProvider = p
 	l.mu.Unlock()
 }
 
@@ -137,18 +138,30 @@ func (l *agentLive) setContextWindow(tokens int) {
 	l.mu.Unlock()
 }
 
-func (l *agentLive) getPermission() PermissionPolicy {
+func (l *agentLive) getPermission() PermissionChecker {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.permission
 }
 
-func (l *agentLive) setPermission(policy PermissionPolicy) {
+func (l *agentLive) setPermission(policy PermissionChecker) {
 	if policy == nil {
 		return
 	}
 	l.mu.Lock()
 	l.permission = policy
+	l.mu.Unlock()
+}
+
+func (l *agentLive) getAsyncCompaction() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.asyncCompaction
+}
+
+func (l *agentLive) setAsyncCompaction(enabled bool) {
+	l.mu.Lock()
+	l.asyncCompaction = enabled
 	l.mu.Unlock()
 }
 
@@ -169,18 +182,18 @@ type agentConfig struct {
 	tokenEstimator     TokenEstimator
 	compactTrigger     CompactTrigger
 	compactor          Compactor
-	asyncCompaction    bool
 	staticTools        []Tool
 	toolSources        []ToolSource
 	toolInterceptors   []ToolInterceptor
 	truncator          OutputTruncator
 	approver           Approver
 	stopCondition      StopCondition
+	stopOwned          bool
 	maxSteps           int
 	maxTotalTokens     int
 	toolTimeout        time.Duration
 	maxToolConcurrency int
-	doomLoopLimit      int
+	repeatFailLimit    int
 	sessions           SessionStore
 	skillSources       []SkillSource
 	sinks              []EventSink
@@ -203,7 +216,7 @@ func New(opts ...Option) (*Agent, error) {
 			maxSteps:           DefaultMaxSteps,
 			toolTimeout:        DefaultToolTimeout,
 			maxToolConcurrency: DefaultMaxToolConcurrency,
-			doomLoopLimit:      DefaultDoomLoopLimit,
+			repeatFailLimit:    DefaultRepeatFailLimit,
 		},
 	}
 	for _, opt := range opts {
@@ -211,7 +224,7 @@ func New(opts ...Option) (*Agent, error) {
 			opt(a)
 		}
 	}
-	if a.live.provider == nil {
+	if a.live.llmProvider == nil {
 		return nil, errors.New("axle: provider is required")
 	}
 	a.fillDefaults()
@@ -231,17 +244,25 @@ func (a *Agent) Close() error {
 	return nil
 }
 
-// SetProvider atomically replaces the Agent's backing model Provider for future model calls.
-func (a *Agent) SetProvider(p Provider) {
-	a.live.setProvider(p)
+// SetLLMProvider atomically replaces the Agent's backing LLM provider for future model calls.
+func (a *Agent) SetLLMProvider(p LLMProvider) {
+	a.live.setLLMProvider(p)
 }
 
 func (a *Agent) SetContextWindow(tokens int) {
 	a.live.setContextWindow(tokens)
 }
 
-func (a *Agent) SetPermissionPolicy(policy PermissionPolicy) {
+func (a *Agent) SetPermissionChecker(policy PermissionChecker) {
 	a.live.setPermission(policy)
+}
+
+// SetAsyncCompaction enables or disables post-run background pre-compaction.
+func (a *Agent) SetAsyncCompaction(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.live.setAsyncCompaction(enabled)
 }
 
 func (a *Agent) History(ctx context.Context, sessionID string) ([]Record, error) {
@@ -335,21 +356,35 @@ func (a *Agent) fillDefaults() {
 		a.retry = RetryPolicyFunc(DefaultRetryPolicy)
 	}
 	if a.live.permission == nil {
-		a.live.permission = PermissionPolicyFunc(DefaultPermissionPolicy)
+		a.live.permission = PermissionCheckerFunc(DefaultPermissionChecker)
 	}
 	if a.approver == nil {
-		a.approver = ApproverFunc(func(_ context.Context, _ ToolCall, _ string) (bool, error) {
-			return false, nil
-		})
+		a.approver = DenyApprover()
 	}
 	var conds []StopCondition
-	if a.maxSteps > 0 {
-		conds = append(conds, MaxSteps(a.maxSteps))
-	}
-	if a.maxTotalTokens > 0 {
-		conds = append(conds, MaxTotalTokens(a.maxTotalTokens))
-	}
-	if a.stopCondition != nil {
+	if !a.stopOwned {
+		if a.maxSteps > 0 {
+			conds = append(conds, MaxSteps(a.maxSteps))
+		}
+		if a.maxTotalTokens > 0 {
+			conds = append(conds, MaxTotalTokens(a.maxTotalTokens))
+		}
+		if a.repeatFailLimit > 0 {
+			conds = append(conds, RepeatFailLimit(a.repeatFailLimit))
+		}
+		if a.stopCondition != nil {
+			conds = append(conds, a.stopCondition)
+			if b := StepBudget([]StopCondition{a.stopCondition}); b > 0 && (a.maxSteps == 0 || b < a.maxSteps) {
+				a.maxSteps = b
+			}
+			if b := tokenBudget([]StopCondition{a.stopCondition}); b > 0 && (a.maxTotalTokens == 0 || b < a.maxTotalTokens) {
+				a.maxTotalTokens = b
+			}
+			if b := repeatFailBudget([]StopCondition{a.stopCondition}); b > 0 && (a.repeatFailLimit == 0 || b < a.repeatFailLimit) {
+				a.repeatFailLimit = b
+			}
+		}
+	} else if a.stopCondition != nil {
 		conds = append(conds, a.stopCondition)
 	}
 	if len(conds) == 0 {
@@ -358,27 +393,28 @@ func (a *Agent) fillDefaults() {
 		a.stopCondition = ComposeStopConditions(conds...)
 	}
 	if a.sessions == nil {
-		a.sessions = newMemorySessionStore()
+		a.sessions = NewMemoryStore()
 	}
 }
 
-// resolveTools collects static and dynamic tools, deduplicating by name so later
-// registrations cleanly override earlier ones (e.g. overriding a built-in tool).
-func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, hasSkills, hasCompacted bool, meta map[string]any) ([]Tool, error) {
+// resolveTools collects tools from registered sources, deduplicating by name so
+// later registrations cleanly override earlier ones (e.g. overriding a built-in tool).
+func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, meta map[string]any) ([]Tool, error) {
 	var raw []Tool
-	raw = append(raw, a.staticTools...)
-	for _, ts := range a.toolSources {
+	sources := a.toolSources
+	if len(a.staticTools) > 0 {
+		sources = append([]ToolSource{staticToolSource(a.staticTools)}, a.toolSources...)
+	}
+	for _, ts := range sources {
 		var metaCopy map[string]any
 		if len(meta) > 0 {
 			metaCopy = make(map[string]any, len(meta))
 			maps.Copy(metaCopy, meta)
 		}
 		state := ToolSourceState{
-			Step:                step,
-			SessionID:           sessionID,
-			HasSkills:           hasSkills,
-			HasCompactedHistory: hasCompacted,
-			Meta:                metaCopy,
+			Step:      step,
+			SessionID: sessionID,
+			Meta:      metaCopy,
 		}
 		tools, err := ts.Tools(ctx, state)
 		if err != nil {
@@ -426,29 +462,6 @@ func (a *Agent) Skills(ctx context.Context) []SkillMeta {
 		}
 	}
 	return out
-}
-
-// SkillResources returns relative companion resource paths for the named skill, if available.
-func (a *Agent) SkillResources(ctx context.Context, name string) []string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil
-	}
-	for _, src := range a.skillSources {
-		rl, ok := src.(SkillResourceLister)
-		if !ok {
-			continue
-		}
-		res, err := rl.ListSkillResources(ctx, name)
-		if err == nil {
-			return res
-		}
-		if errors.Is(err, ErrSkillNotFound) {
-			continue
-		}
-		return nil
-	}
-	return nil
 }
 
 type runCtxKey struct{}

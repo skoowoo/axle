@@ -16,7 +16,7 @@ import (
 func (a *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	store := a.sessions
 	if in.NoPersist {
-		store = newMemorySessionStore()
+		store = NewMemoryStore()
 	}
 	return a.run(ctx, store, in.NoPersist, in)
 }
@@ -156,7 +156,7 @@ func (a *Agent) collectRunReminder(
 	if runReminder != "" {
 		parts = append(parts, runReminder)
 	}
-	rState := RunState{
+	rState := ReminderState{
 		SessionID: sessionID,
 		Cwd:       a.cwd,
 		Input:     input,
@@ -218,7 +218,6 @@ type loop struct {
 	consecutiveToolErrors int
 	lastFailSig           string
 	repeatFailCount       int
-	hasCompacted          bool
 
 	sq       *steerQueue
 	subScope *subAgentScope
@@ -250,7 +249,6 @@ func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 		userRecID:      cfg.userRecID,
 		currentInput:   cfg.currentInput,
 		stopReason:     StopEndTurn,
-		hasCompacted:   HasCompactedHistory(cfg.records),
 		sq:             cfg.sq,
 		subScope:       subAgentScopeFromContext(ctx),
 		usageAcc:       newUsageAccumulator(a.maxTotalTokens),
@@ -265,13 +263,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 		if l.subScope.isBudgetExceeded() {
 			return l.finish(ctx, StopTokenBudget, nil)
 		}
-		if stop, reason := l.agent.stopCondition.ShouldStop(ctx, StopState{
-			Step:                  l.steps,
-			TotalUsage:            l.totalUsage,
-			Elapsed:               time.Since(l.started),
-			ConsecutiveToolErrors: l.consecutiveToolErrors,
-			Meta:                  l.meta,
-		}); stop {
+		if stop, reason := l.agent.stopCondition.ShouldStop(ctx, l.stopState()); stop {
 			if l.shouldSynthesizeSubAgentFinal(ctx, reason) {
 				l.synthesizeSubAgentFinal(ctx)
 			}
@@ -361,7 +353,7 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 }
 
 func (l *loop) resolveStepTools(ctx context.Context, step int) ([]ToolSpec, map[string]Tool, error) {
-	tools, err := l.agent.resolveTools(ctx, step, l.sessionID, len(l.runSkills) > 0, l.hasCompacted, l.meta)
+	tools, err := l.agent.resolveTools(ctx, step, l.sessionID, l.meta)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -403,7 +395,7 @@ func (l *loop) prepareStepContext(ctx context.Context, tools []ToolSpec) (System
 		return SystemPrompt{}, nil, "", err
 	}
 
-	msgs, err := l.agent.historyView.Project(ctx, l.records)
+	msgs, err := l.agent.historyView.Messages(ctx, l.records)
 	if err != nil {
 		return SystemPrompt{}, nil, "", err
 	}
@@ -417,7 +409,7 @@ func (l *loop) buildStepReminder(ctx context.Context) (string, error) {
 		parts = append(parts, trimmed)
 	}
 	if len(l.agent.stepReminders) > 0 {
-		sState := StepState{
+		sState := ReminderState{
 			SessionID: l.sessionID,
 			Step:      l.steps,
 			Cwd:       l.agent.cwd,
@@ -438,7 +430,7 @@ func (l *loop) buildStepReminder(ctx context.Context) (string, error) {
 	if wrapReminder := stepBudgetReminder(l.steps, l.agent.maxSteps); wrapReminder != "" {
 		parts = append(parts, wrapReminder)
 	}
-	if doomReminder := doomLoopWarningReminder(l.repeatFailCount, l.agent.doomLoopLimit); doomReminder != "" {
+	if doomReminder := repeatFailWarningReminder(l.repeatFailCount, l.agent.repeatFailLimit); doomReminder != "" {
 		parts = append(parts, doomReminder)
 	} else if l.consecutiveToolErrors >= 3 && l.consecutiveToolErrors%3 == 0 {
 		parts = append(parts, fmt.Sprintf("Consecutive failure notice: tool calls have failed %d steps in a row. Pause to check the root cause and consider a different approach before retrying.", l.consecutiveToolErrors))
@@ -466,7 +458,7 @@ func (l *loop) callModelWithOverflowFallback(
 	if cerr := l.forceCompact(ctx, req.System, tools, "context_overflow"); cerr != nil || len(l.records) <= prevLen {
 		return outcome, err
 	}
-	newMsgs, perr := l.agent.historyView.Project(ctx, l.records)
+	newMsgs, perr := l.agent.historyView.Messages(ctx, l.records)
 	if perr != nil {
 		return outcome, err
 	}
@@ -533,14 +525,14 @@ func (l *loop) handleToolCalls(ctx context.Context, toolMap map[string]Tool, cal
 			l.lastFailSig = sig
 			l.repeatFailCount = 1
 		}
-		if l.agent.doomLoopLimit > 0 && l.repeatFailCount >= l.agent.doomLoopLimit {
-			l.stopReason = StopDoomLoop
+		if stop, reason := l.agent.stopCondition.ShouldStop(ctx, l.stopState()); stop && reason == StopRepeatFail {
 			l.agent.emit(ctx, Event{
 				Type:      EventStatus,
 				SessionID: l.sessionID,
 				Step:      l.steps,
 				Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", l.repeatFailCount),
 			})
+			l.stopReason = StopRepeatFail
 			return true, nil, nil
 		}
 	} else {
@@ -587,6 +579,17 @@ func (l *loop) resetErrorCounters() {
 	l.repeatFailCount = 0
 }
 
+func (l *loop) stopState() StopState {
+	return StopState{
+		Step:                  l.steps,
+		TotalUsage:            l.totalUsage,
+		Elapsed:               time.Since(l.started),
+		ConsecutiveToolErrors: l.consecutiveToolErrors,
+		RepeatFailCount:       l.repeatFailCount,
+		Meta:                  l.meta,
+	}
+}
+
 func (l *loop) recordUsage(u Usage) {
 	if u.Total() == 0 {
 		return
@@ -601,9 +604,6 @@ func (l *loop) appendRecord(ctx context.Context, rec Record) error {
 		return err
 	}
 	l.records = updated
-	if rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "" {
-		l.hasCompacted = true
-	}
 	return nil
 }
 
@@ -646,7 +646,6 @@ func (l *loop) applyCompact(ctx context.Context, sysPrompt SystemPrompt, tools [
 	}
 	if len(updated) > len(l.records) {
 		l.records = updated
-		l.hasCompacted = true
 	}
 	return nil
 }
@@ -751,7 +750,7 @@ func (l *loop) synthesizeSubAgentFinal(ctx context.Context) {
 	if trimmed := strings.TrimSpace(l.runReminder); trimmed != "" {
 		reminder = "<system-reminder>\n" + trimmed + "\n\nStep limit reached. Tools are now disabled. Synthesize and return the most complete, concise final answer you can based solely on the information already gathered.\n</system-reminder>"
 	}
-	msgs, err := l.agent.historyView.Project(ctx, l.records)
+	msgs, err := l.agent.historyView.Messages(ctx, l.records)
 	if err != nil {
 		return
 	}
@@ -809,9 +808,9 @@ func stepBudgetReminder(step, maxSteps int) string {
 	return ""
 }
 
-func doomLoopWarningReminder(repeatFailCount, doomLoopLimit int) string {
-	if doomLoopLimit >= 2 && repeatFailCount == doomLoopLimit-1 {
-		return fmt.Sprintf("Failure repetition notice: the exact same failing tool call has failed %d consecutive times; repeating it once more will reach the doom-loop limit (%d) and stop this run.", repeatFailCount, doomLoopLimit)
+func repeatFailWarningReminder(repeatFailCount, repeatFailLimit int) string {
+	if repeatFailLimit >= 2 && repeatFailCount == repeatFailLimit-1 {
+		return fmt.Sprintf("Failure repetition notice: the exact same failing tool call has failed %d consecutive times; repeating it once more will reach the repeat-fail limit (%d) and stop this run.", repeatFailCount, repeatFailLimit)
 	}
 	return ""
 }

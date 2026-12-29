@@ -98,8 +98,8 @@ func TestMCPMultimodalAndStructuredTools(t *testing.T) {
 	if shotTool == nil {
 		t.Fatalf("expected demo__screenshot tool, got %v", byName)
 	}
-	if !shotTool.Spec().ReadOnly || shotTool.Spec().Meta["mcp_server"] != "demo" {
-		t.Fatalf("unexpected tool spec metadata: %+v", shotTool.Spec())
+	if !shotTool.Spec().ReadOnly || shotTool.Spec().Annotations.Server != "demo" || shotTool.Spec().Annotations.RemoteName != "screenshot" {
+		t.Fatalf("unexpected tool spec annotations: %+v", shotTool.Spec())
 	}
 
 	// Call screenshot tool and verify multimodal Image block + StructuredContent metadata.
@@ -267,7 +267,7 @@ func TestWithServersOption(t *testing.T) {
 	ctx := context.Background()
 	var captured *mcpclient.Manager
 	h, err := axle.Open(ctx, axle.Config{
-		Workspace: axle.WorkspaceConfig{Disable: true},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
 	}, mcpclient.WithServers([]mcpclient.ServerConfig{
 		{Name: "offline", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "exit 1"}},
 	}, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Manager) {

@@ -13,7 +13,7 @@ Axle's session system supports **long-running, continuous single-session convers
 
 ## 1. Storage Layout (`JSONL + blobs/ + index.json`)
 
-The default local store, `session.JSONLStore` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `axle.Config.SessionDir`), needs no database or CGO:
+The default local store, `session.JSONLStore` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `axle.Config.Session.Dir`), needs no database or CGO:
 
 ```text
 <sessions-dir>/
@@ -72,9 +72,9 @@ Estimated projected tokens
 
 Runs when estimated tokens cross the configured trigger (default `session.ThresholdTrigger(0.80)` on `EffectiveWindow()`), on manual `/compact` (`Agent.Compact`), optionally asynchronously after a completed turn (`WithAsyncCompaction`), or reactively via `forceCompact` after a context-overflow error:
 
-- **Cache-warm same-model compaction**: `session.SummaryCompactor` separates request construction into two pluggable internal strategies (`cache_warm` and `transcript`) controlled by `SummaryCompactor.Mode` (`SummaryModeAuto` default, `SummaryModeCacheWarm`, or `SummaryModeTranscript`). In auto mode—across automatic step compaction, post-run async pre-compaction, and manual `/compact` on the same model—it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate provider/model is configured or if cache-warm fails/returns empty text.
+- **Cache-warm same-model compaction**: `session.SummaryCompactor` always tries cache-warm prefix reuse first, then falls back to standalone budgeted transcript summarization. Across automatic step compaction, post-run async pre-compaction, and manual `/compact` on the same model, it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate llm/model is configured or if cache-warm fails/returns empty text.
 - **Deterministic zero-model overflow fallback**: On context overflow (`forceCompact`), if no compactor is configured or LLM summarization fails/returns empty, Axle automatically falls back to deterministic rule-based compaction—structurally truncating the older prefix while preserving any prior checkpoint plus `recall_history` pointers for dropped user turns.
-- **Optional post-run async pre-compaction**: Enabled via `runtime.WithAsyncCompaction(true)` / `axle.SessionConfig{AsyncCompaction: true}` (on by default for long-lived interactive TUI and ACP hosts; off for one-shot CLI). After a normal `StopEndTurn` crossing `runtime.DefaultAsyncCompactSoftRatio` (65% of effective window)—or earlier if a custom `CompactTrigger` fires—summarization runs lock-free in the background while the prompt cache is hot and commits via optimistic tail-record check. New turns cancel in-flight background compaction immediately without blocking; `Agent.Close()` / `Harness.Close()` is a terminal shutdown hook that cancels and drains cleanly.
+- **Optional post-run async pre-compaction**: Enabled via `runtime.WithAsyncCompaction(true)` or `h.SetAsyncCompaction(true)` after `axle.Open` (on by default for long-lived interactive TUI and ACP hosts; off for one-shot CLI). After a normal `StopEndTurn` when the configured `CompactTrigger` fires (default `session.ThresholdTrigger(0.80)`), summarization runs lock-free in the background while the prompt cache is hot and commits via optimistic tail-record check. New turns cancel in-flight background compaction immediately without blocking; `Agent.Close()` / `Harness.Close()` is a terminal shutdown hook that cancels and drains cleanly.
 - **Verbatim tail (`KeepFrom`)**: `selectCompactTail` walks backward along `RoleUser` boundaries to retain roughly **1/6 of the effective window** verbatim (defaulting to **16,000 tokens** when no window size is configured).
 - **Incremental rolling merge (`runtime.ActiveWindowRecords`)**: Reconstructs logical order across the `KeepFrom` pointer:
   ```text
@@ -119,7 +119,7 @@ if err != nil {
 h, err := axle.Open(ctx, axle.Config{
 	Model:     axle.ModelConfig{Router: routerCfg},
 	Workspace: axle.WorkspaceConfig{Cwd: cwd},
-	Safety:    axle.SafetyConfig{Mode: axle.ModeSupervised},
+	Permission:    axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}},
 	Session:   axle.SessionConfig{Store: store}, // Or set Dir: "/path/to/sessions" directly
 })
 if err != nil {
@@ -150,7 +150,7 @@ gcReport, err := store.GCBlobs() // mark-and-sweep across all live sessions (pre
 _ = forked
 ```
 
-> `axle.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `SessionDir` and `SessionStore` keeps sessions in memory only.
+> `axle.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `Session.Dir` and `Session.Store` keeps sessions in memory only.
 
 ### 4.2 Pluggable Extension Interfaces
 
@@ -168,7 +168,7 @@ _ = forked
 
 ```go
 compactor := &session.SummaryCompactor{
-	Provider:        router,
+	LLMProvider:     router,
 	Model:           "deepseek/deepseek-flash", // Fast, low-cost model dedicated to summarization
 	MaxInputChars:   120_000,
 	MaxOutputTokens: 2048,

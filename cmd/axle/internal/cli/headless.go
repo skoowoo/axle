@@ -18,10 +18,10 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// headlessPolicyApprover fails closed for any operation that resolves to Ask
-// under the active policy during non-interactive headless runs.
-func headlessPolicyApprover() runtime.Approver {
-	const hint = "pass --permission-mode permissive, or allow it in .axle/policy.json, ~/.config/axle/policy.json, or via --policy-config"
+// headlessApprover fails closed for any operation that resolves to Ask
+// under the active permission rules during non-interactive headless runs.
+func headlessApprover() runtime.Approver {
+	const hint = "pass --permission-mode permissive, or allow it in .axle/permissions.json, ~/.config/axle/permissions.json, or via --permission-rules"
 	return runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, reason string) (bool, error) {
 		detail := strings.TrimSpace(reason)
 		if detail != "" {

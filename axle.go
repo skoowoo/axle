@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
@@ -28,23 +28,21 @@ import (
 
 // ModelConfig configures model selection, providers/routing, and model-call middleware.
 type ModelConfig struct {
-	Name         string                     // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
-	Provider     runtime.Provider           // custom Provider or shared *provider.Router (takes precedence over Router)
-	Router       provider.RouterConfig      // built-in multi-provider config (call .WithEnv() to read env vars)
+	Model        string                     // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
+	LLMProvider  runtime.LLMProvider        // custom LLMProvider or shared *llmprovider.Router (takes precedence over Router)
+	Router       llmprovider.RouterConfig   // built-in multi-provider config (call .WithEnv() to read env vars)
 	Reasoning    runtime.ReasoningEffort    // none | low | medium (default) | high | max
-	Interceptors []runtime.ModelInterceptor // middleware wrapping Provider.Stream
+	Interceptors []runtime.ModelInterceptor // middleware wrapping LLMProvider.Stream
 	Retry        runtime.RetryPolicy        // custom retry/backoff policy
 }
 
 // PromptConfig configures static instructions, cache-friendly reminders, and prompt composition.
 type PromptConfig struct {
-	Instructions          string                       // replaces prompt.DefaultBaseInstructions when non-empty
-	Sections              []string                     // additional cache-stable static sections appended to StaticPrefix
-	RunReminders          []runtime.RunReminder        // run-wide ephemeral <system-reminder> providers
-	StepReminders         []runtime.StepReminder       // single-step transient <system-reminder> providers
-	Composer              runtime.PromptComposer       // overrides default prompt.NewComposer()
-	ProjectContext        runtime.ProjectContextSource // overrides default prompt.ProjectContextSource()
-	DisableProjectContext bool                         // disables automatic project context loading
+	Instructions   string                       // replaces prompt.DefaultBaseInstructions when non-empty
+	RunReminders   []runtime.RunReminder        // run-wide ephemeral <system-reminder> providers
+	StepReminders  []runtime.StepReminder       // single-step transient <system-reminder> providers
+	Composer       runtime.PromptComposer       // overrides default prompt.NewComposer()
+	ProjectContext runtime.ProjectContextSource // nil auto-loads AGENTS.md; prompt.NoProjectContext() disables
 }
 
 // ToolsConfig configures Go tools, dynamic tool sources, skills, and tool middleware.
@@ -52,31 +50,28 @@ type ToolsConfig struct {
 	Static           []runtime.Tool            // static Go tools (same name overrides built-ins)
 	Sources          []runtime.ToolSource      // step-dynamic ToolSources
 	Interceptors     []runtime.ToolInterceptor // middleware wrapping Tool.Execute
-	Truncator        runtime.OutputTruncator   // custom per-tool output truncation
 	Skills           []runtime.SkillSource     // lazy-loaded Agent Skills
 	QuestionPrompter tool.QuestionPrompter     // when set, enables the built-in ask_user tool
 	MaxConcurrency   int                       // max concurrent read-only tool calls per step (default 8)
-	Timeout          time.Duration             // per-tool execution timeout (default 5m)
+	Timeout          time.Duration             // per-tool execution timeout (default 5m; negative disables). Built-in bash inherits this clock.
 }
 
 // ShellConfig configures runtime execution knobs of the built-in agsh executor.
-// Permission rules, presets, and declarative policy configs belong in SafetyConfig.
+// Permission rules, presets, and declarative rules belong in PermissionConfig.
 type ShellConfig struct {
-	Builtins       *agsh.BuiltinRegistry // optional pure-Go in-process commands exposed inside bash scripts
-	SandboxBackend agsh.Sandbox          // optional custom OS sandbox backend (overrides FileConfig.Sandbox.Backend)
-	BaseEnv        []string
-	DefaultTimeout time.Duration
-	OutputLimit    int
-	ArtifactDir    string
-	AuditLog       string
-	Audit          agsh.AuditSink
+	Builtins    *agsh.BuiltinRegistry // optional pure-Go in-process commands exposed inside bash scripts
+	BaseEnv     []string
+	OutputLimit int
+	ArtifactDir string
+	AuditLog    string
+	Audit       agsh.AuditSink
 }
 
 // WorkspaceConfig configures the workspace directory, filesystem, and shell execution.
 // Leaving Workspace at its zero value creates an isolated temporary workspace cleaned up on Close().
 type WorkspaceConfig struct {
 	Cwd               string         // mounted directory (empty = isolated temp workspace cleaned up on Close)
-	Disable           bool           // disables workspace, temp dir creation, and all built-in file/shell tools
+	DisableWorkspace  bool           // disables workspace, temp dir creation, and all built-in file/shell tools
 	ExtraWritableDirs []string       // additional writable directories beyond Cwd
 	ReadOnlyDirs      []string       // additional read-only directories (skill dirs are auto-added)
 	FS                workspace.FS   // overrides default workspace.LocalFS
@@ -84,44 +79,39 @@ type WorkspaceConfig struct {
 	Shell             *ShellConfig   // optional runtime knobs for built-in agsh executor
 }
 
-// SafetyConfig configures permissions, declarative policies, and approvals.
-type SafetyConfig struct {
-	Mode         permission.Mode            // readonly | supervised | standard (default) | permissive
-	PolicyConfig *permission.PolicyConfig   // optional declarative delta policy & OS sandbox config
-	Policies     []runtime.PermissionPolicy // layered ahead of Mode/agsh policy; return PermissionPass to fall through
-	Approver     runtime.Approver           // sync/async approval handler (nil fails closed on Ask; use runtime.SuspendApprover for async)
+// PermissionConfig configures permission rules, checkers, and approvals.
+type PermissionConfig struct {
+	Rules    *permission.Rules           // mode baseline plus path/command/sandbox delta (nil = standard)
+	Checkers []runtime.PermissionChecker // evaluated inside Engine ahead of Mode/agsh; return PermissionPass to fall through
+	Approver runtime.Approver            // sync/async approval handler (nil fails closed on Ask; use runtime.SuspendApprover for async)
 }
 
-// LimitsConfig configures per-run execution budgets and termination guards.
-type LimitsConfig struct {
-	MaxSteps       int                     // per-run step cap (default 64)
-	MaxTotalTokens int                     // cumulative per-run token cap (includes sub-agent rollup)
-	DoomLoopLimit  int                     // consecutive identical tool-failure cutoff (default 3)
-	StopConditions []runtime.StopCondition // custom run termination guards (e.g. runtime.MaxDuration)
+// StopConfig configures per-run execution budgets and termination guards.
+// An empty StopConditions list uses MaxSteps(64) and RepeatFailLimit(3). A non-empty
+// list is the complete guard set for the run.
+type StopConfig struct {
+	StopConditions []runtime.StopCondition
 }
 
 // SessionConfig configures conversation persistence and context compaction.
 // Leaving Session at its zero value keeps sessions in memory with automatic compaction and recall.
 type SessionConfig struct {
-	Dir             string                 // local JSONL + blobs/ storage directory (ignored if Store is set)
-	Store           runtime.SessionStore   // custom SessionStore backend (optional BlobReader / SessionForker)
-	Compactor       runtime.Compactor      // overrides default session.SummaryCompactor
-	CompactTrigger  runtime.CompactTrigger // overrides default session.ThresholdTrigger(0.80)
-	HistoryView     runtime.HistoryView    // overrides default history projection
-	TokenEstimator  runtime.TokenEstimator // overrides default token estimator
-	AsyncCompaction bool                   // enables post-run background pre-compaction (ideal for long-lived TUI/ACP hosts)
+	Dir            string                 // local JSONL + blobs/ storage directory (ignored if Store is set)
+	Store          runtime.SessionStore   // custom SessionStore backend (optional BlobReader / SessionForker)
+	Compactor      runtime.Compactor      // overrides default session.SummaryCompactor
+	CompactTrigger runtime.CompactTrigger // overrides default session.ThresholdTrigger(0.80)
 }
 
 // Config assembles an Axle Harness by domain resource.
 type Config struct {
-	Model     ModelConfig
-	Prompt    PromptConfig
-	Tools     ToolsConfig
-	Workspace WorkspaceConfig
-	Safety    SafetyConfig
-	Limits    LimitsConfig
-	Session   SessionConfig
-	Sinks     []runtime.EventSink // lifecycle event subscribers
+	Model      ModelConfig
+	Prompt     PromptConfig
+	Tools      ToolsConfig
+	Workspace  WorkspaceConfig
+	Permission PermissionConfig
+	Stop       StopConfig
+	Session    SessionConfig
+	Sinks      []runtime.EventSink // lifecycle event subscribers
 }
 
 type extensionRegistrar struct {
@@ -149,18 +139,17 @@ func (r *extensionRegistrar) OnClose(fn func() error) {
 // Harness is an assembled Agent plus the resources Open created.
 type Harness struct {
 	Agent           *runtime.Agent
-	Router          *provider.Router
+	Router          *llmprovider.Router
 	Store           runtime.SessionStore
 	modeMu          sync.Mutex
 	engine          *permission.Engine
 	agshExec        *workspace.AgshExec
-	layeredPolicies []runtime.PermissionPolicy
 	explicitNetwork *agsh.NetworkMode
 	cwd             string
 	close           func() error
 }
 
-// Cwd returns the active workspace directory (empty when Workspace.Disable is true).
+// Cwd returns the active workspace directory (empty when Workspace.DisableWorkspace is true).
 func (h *Harness) Cwd() string {
 	if h == nil {
 		return ""
@@ -181,12 +170,17 @@ func (h *Harness) RunText(ctx context.Context, sessionID, text string) (*runtime
 	return h.Session(sessionID).RunText(ctx, text)
 }
 
-// Resume continues a suspended session from its persisted checkpoint.
-func (h *Harness) Resume(ctx context.Context, in runtime.ResumeInput) (*runtime.RunResult, error) {
+// ResumeSuspended continues a suspended session from its persisted checkpoint.
+func (h *Harness) ResumeSuspended(ctx context.Context, in runtime.ResumeInput) (*runtime.RunResult, error) {
 	if h == nil || h.Agent == nil {
 		return nil, errors.New("axle: harness is not initialized")
 	}
-	return h.Session(in.SessionID).Resume(ctx, in)
+	return h.Session(in.SessionID).ResumeSuspended(ctx, in)
+}
+
+// Resume is a compatibility alias for ResumeSuspended.
+func (h *Harness) Resume(ctx context.Context, in runtime.ResumeInput) (*runtime.RunResult, error) {
+	return h.ResumeSuspended(ctx, in)
 }
 
 // SetPermissionMode updates the active restriction level across the Agent,
@@ -207,8 +201,6 @@ func (h *Harness) SetPermissionMode(mode permission.Mode) error {
 		if err := h.engine.ApplyMode(parsed); err != nil {
 			return err
 		}
-	} else if h.Agent != nil {
-		h.Agent.SetPermissionPolicy(composeLayeredPolicies(h.layeredPolicies, permission.NewModePolicy(parsed)))
 	}
 
 	if h.agshExec != nil {
@@ -225,8 +217,15 @@ func (h *Harness) SetPermissionMode(mode permission.Mode) error {
 	return nil
 }
 
-// PermissionEngine returns the live *permission.Engine backing this Harness
-// (nil when Workspace.Disable is true).
+// SetAsyncCompaction enables or disables post-run background pre-compaction.
+func (h *Harness) SetAsyncCompaction(enabled bool) {
+	if h == nil || h.Agent == nil {
+		return
+	}
+	h.Agent.SetAsyncCompaction(enabled)
+}
+
+// PermissionEngine returns the live *permission.Engine backing this Harness.
 func (h *Harness) PermissionEngine() *permission.Engine {
 	if h == nil {
 		return nil
@@ -259,9 +258,9 @@ func (h *Harness) Close() error {
 // ~/.config/axle or scan home skill directories, and performs no network
 // model-list requests during startup.
 func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Harness, error) {
-	if cfg.Safety.Mode != "" {
-		if _, ok := permission.ParseMode(string(cfg.Safety.Mode)); !ok {
-			return nil, fmt.Errorf("axle: unknown permission mode %q (want readonly|supervised|standard|permissive)", cfg.Safety.Mode)
+	if cfg.Permission.Rules != nil {
+		if _, err := cfg.Permission.Rules.EffectiveMode(); err != nil {
+			return nil, fmt.Errorf("axle: %w", err)
 		}
 	}
 	effectiveReasoning := runtime.DefaultReasoning
@@ -303,7 +302,7 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 		}
 	}
 
-	prov, router, model, contextWindow := resolveProviderAndModel(cfg.Model.Provider, cfg.Model.Router, cfg.Model.Name)
+	prov, router, model, contextWindow := resolveLLMProviderAndModel(cfg.Model.LLMProvider, cfg.Model.Router, cfg.Model.Model)
 
 	store, err := resolveSessionStore(cfg.Session)
 	if err != nil {
@@ -320,14 +319,15 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 
 	wsAssembly, err := assembleWorkspace(ctx, workspaceAssemblyParams{
 		cwd:               cwd,
-		disableWorkspace:  cfg.Workspace.Disable,
+		disableWorkspace:  cfg.Workspace.DisableWorkspace,
 		extraWritableDirs: cfg.Workspace.ExtraWritableDirs,
 		readOnlyDirs:      cfg.Workspace.ReadOnlyDirs,
 		skills:            skills,
 		fs:                cfg.Workspace.FS,
 		exec:              cfg.Workspace.Exec,
 		shell:             cfg.Workspace.Shell,
-		safety:            cfg.Safety,
+		permission:        cfg.Permission,
+		toolTimeout:       resolveToolTimeout(cfg.Tools.Timeout),
 	})
 	if err != nil {
 		cleanupOnErr(reg.closers, nil)
@@ -343,7 +343,7 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 	}
 
 	composer := buildPromptComposer(cfg.Prompt)
-	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, ephemeralCwd, composer, store, tools, skills, reg.toolSources, sinks, wsAssembly.policy)
+	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, ephemeralCwd, composer, store, tools, skills, reg.toolSources, sinks, wsAssembly.checker)
 
 	ag, err := runtime.New(opts...)
 	if err != nil {
@@ -359,7 +359,6 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 		Store:           store,
 		engine:          wsAssembly.engine,
 		agshExec:        wsAssembly.agshExec,
-		layeredPolicies: wsAssembly.layeredPolicies,
 		explicitNetwork: wsAssembly.explicitNetwork,
 		cwd:             cwd,
 		close: func() error {
@@ -397,52 +396,50 @@ type workspaceAssemblyParams struct {
 	fs                workspace.FS
 	exec              workspace.Exec
 	shell             *ShellConfig
-	safety            SafetyConfig
+	permission        PermissionConfig
+	toolTimeout       time.Duration
 }
 
 type workspaceAssembly struct {
 	tools           []runtime.Tool
 	engine          *permission.Engine
-	policy          runtime.PermissionPolicy
-	layeredPolicies []runtime.PermissionPolicy
+	checker         runtime.PermissionChecker
 	explicitNetwork *agsh.NetworkMode
 	agshExec        *workspace.AgshExec
 	closeShell      func() error
 }
 
-// assembleWorkspace is the single workspace/policy/shell/FS assembly primitive
+// assembleWorkspace is the single workspace/permission/shell/FS assembly primitive
 // shared by both axle.Open and axle.NewSubAgentTool.
 func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspaceAssembly, error) {
-	var fc permission.PolicyConfig
-	if p.safety.PolicyConfig != nil {
-		fc = *p.safety.PolicyConfig
+	var fc permission.Rules
+	if p.permission.Rules != nil {
+		fc = *p.permission.Rules
 	}
 	effectiveMode, err := fc.EffectiveMode()
 	if err != nil {
 		return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
 	}
-	if p.safety.Mode != "" {
-		parsed, ok := permission.ParseMode(string(p.safety.Mode))
-		if !ok {
-			return workspaceAssembly{}, fmt.Errorf("axle: unknown permission mode %q (want readonly|supervised|standard|permissive)", p.safety.Mode)
-		}
-		effectiveMode = parsed
-		fc.Mode = parsed
-	} else if fc.Mode == "" {
+	if fc.Mode == "" {
 		fc.Mode = effectiveMode
 	}
 
-	var layered []runtime.PermissionPolicy
-	for _, pol := range p.safety.Policies {
+	var layered []runtime.PermissionChecker
+	for _, pol := range p.permission.Checkers {
 		if pol != nil {
 			layered = append(layered, pol)
 		}
 	}
 
 	if p.disableWorkspace {
+		eng := permission.NewEngine(permission.EngineConfig{
+			Mode:           effectiveMode,
+			PreflightShell: true,
+			Checkers:       layered,
+		})
 		return workspaceAssembly{
-			policy:          composeLayeredPolicies(layered, permission.NewModePolicy(effectiveMode)),
-			layeredPolicies: layered,
+			engine:  eng,
+			checker: eng,
 		}, nil
 	}
 
@@ -468,6 +465,7 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 	if err != nil {
 		return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
 	}
+	eng.SetCheckers(layered)
 
 	var explicitNet *agsh.NetworkMode
 	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
@@ -494,19 +492,16 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 			}
 			rtCfg.Env.Set = merged
 		}
-		if p.shell != nil && p.shell.SandboxBackend != nil {
-			rtCfg.Sandbox.Backend = p.shell.SandboxBackend
-		}
 		agCfg := workspace.AgshConfig{
-			Shell: rtCfg,
+			Shell:          rtCfg,
+			DefaultTimeout: p.toolTimeout,
 			BuildHooks: func(aud agsh.AuditSink) agsh.Hooks {
-				return permission.NewShellHooks(eng, p.safety.Approver, aud)
+				return permission.NewShellHooks(eng, p.permission.Approver, aud)
 			},
 		}
 		if p.shell != nil {
 			agCfg.Builtins = p.shell.Builtins
 			agCfg.BaseEnv = p.shell.BaseEnv
-			agCfg.DefaultTimeout = p.shell.DefaultTimeout
 			agCfg.OutputLimit = p.shell.OutputLimit
 			agCfg.ArtifactDir = p.shell.ArtifactDir
 			agCfg.AuditLog = p.shell.AuditLog
@@ -529,32 +524,29 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 	if p.exec != nil {
 		eng.EnableShellPreflight()
 	}
-	var basePolicy runtime.PermissionPolicy = eng
-
 	return workspaceAssembly{
-		tools:           tool.DefaultBuiltins(fs, bashExec),
+		tools:           tool.DefaultWorkspaceTools(fs, bashExec),
 		engine:          eng,
-		policy:          composeLayeredPolicies(layered, basePolicy),
-		layeredPolicies: layered,
+		checker:         eng,
 		explicitNetwork: explicitNet,
 		agshExec:        agExecRef,
 		closeShell:      closeShell,
 	}, nil
 }
 
-func composeLayeredPolicies(layers []runtime.PermissionPolicy, base runtime.PermissionPolicy) runtime.PermissionPolicy {
-	if len(layers) == 0 {
-		return base
+func resolveToolTimeout(d time.Duration) time.Duration {
+	if d < 0 {
+		return -1
 	}
-	chain := make([]runtime.PermissionPolicy, 0, len(layers)+1)
-	chain = append(chain, layers...)
-	chain = append(chain, base)
-	return runtime.ComposePermissionPolicies(chain...)
+	if d > 0 {
+		return d
+	}
+	return runtime.DefaultToolTimeout
 }
 
 func resolveWorkspaceDir(ws WorkspaceConfig) (cwd, ephemeral string, err error) {
 	cwd = strings.TrimSpace(ws.Cwd)
-	if !ws.Disable && cwd == "" {
+	if !ws.DisableWorkspace && cwd == "" {
 		tmp, err := os.MkdirTemp("", "axle-ws-*")
 		if err != nil {
 			return "", "", fmt.Errorf("axle temp workspace: %w", err)
@@ -604,38 +596,15 @@ func resolveSessionStore(cfg SessionConfig) (runtime.SessionStore, error) {
 }
 
 func buildPromptComposer(cfg PromptConfig) runtime.PromptComposer {
-	composer := cfg.Composer
-	if composer == nil {
-		composer = prompt.NewComposer()
+	if cfg.Composer != nil {
+		return cfg.Composer
 	}
-	var extraSections []string
-	for _, sec := range cfg.Sections {
-		if trimmed := strings.TrimSpace(sec); trimmed != "" {
-			extraSections = append(extraSections, trimmed)
-		}
-	}
-	if len(extraSections) == 0 {
-		return composer
-	}
-	baseComposer := composer
-	extra := strings.Join(extraSections, "\n\n")
-	return runtime.PromptComposerFunc(func(ctx context.Context, state runtime.PromptState) (runtime.SystemPrompt, error) {
-		sp, err := baseComposer.Compose(ctx, state)
-		if err != nil {
-			return sp, err
-		}
-		if strings.TrimSpace(sp.StaticPrefix) == "" {
-			sp.StaticPrefix = extra
-		} else {
-			sp.StaticPrefix = strings.TrimSpace(sp.StaticPrefix) + "\n\n" + extra
-		}
-		return sp, nil
-	})
+	return prompt.NewComposer()
 }
 
 func buildRuntimeOptions(
 	cfg Config,
-	prov runtime.Provider,
+	prov runtime.LLMProvider,
 	model string,
 	contextWindow int,
 	reasoning runtime.ReasoningEffort,
@@ -646,10 +615,10 @@ func buildRuntimeOptions(
 	skills []runtime.SkillSource,
 	extToolSources []runtime.ToolSource,
 	sinks []runtime.EventSink,
-	policy runtime.PermissionPolicy,
+	checker runtime.PermissionChecker,
 ) []runtime.Option {
 	opts := []runtime.Option{
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithModel(model),
 		runtime.WithContextWindow(contextWindow),
 		runtime.WithReasoning(reasoning),
@@ -663,18 +632,16 @@ func buildRuntimeOptions(
 		runtime.WithSessionStore(store),
 		runtime.WithToolSources(tool.NewRecallToolSource(store)),
 		runtime.WithRunReminders(tool.NewRecallCueReminder()),
-		runtime.WithPermissionPolicy(policy),
+		runtime.WithPermissionChecker(checker),
 	}
 	if strings.TrimSpace(cfg.Prompt.Instructions) != "" {
 		opts = append(opts, runtime.WithInstructions(cfg.Prompt.Instructions))
 	} else {
 		opts = append(opts, runtime.WithInstructions(prompt.DefaultBaseInstructions))
 	}
-	if cfg.Prompt.DisableProjectContext {
-		opts = append(opts, runtime.WithProjectContext(nil))
-	} else if cfg.Prompt.ProjectContext != nil {
+	if cfg.Prompt.ProjectContext != nil {
 		opts = append(opts, runtime.WithProjectContext(cfg.Prompt.ProjectContext))
-	} else if !cfg.Workspace.Disable && ephemeralCwd == "" && cwd != "" {
+	} else if !cfg.Workspace.DisableWorkspace && ephemeralCwd == "" && cwd != "" {
 		opts = append(opts, runtime.WithProjectContext(prompt.ProjectContextSource()))
 	}
 	if len(skills) > 0 {
@@ -692,13 +659,10 @@ func buildRuntimeOptions(
 	if len(cfg.Tools.Interceptors) > 0 {
 		opts = append(opts, runtime.WithToolInterceptors(cfg.Tools.Interceptors...))
 	}
-	if cfg.Tools.Truncator != nil {
-		opts = append(opts, runtime.WithOutputTruncator(cfg.Tools.Truncator))
-	}
 	if cfg.Tools.MaxConcurrency > 0 {
 		opts = append(opts, runtime.WithMaxToolConcurrency(cfg.Tools.MaxConcurrency))
 	}
-	if cfg.Tools.Timeout > 0 {
+	if cfg.Tools.Timeout != 0 {
 		opts = append(opts, runtime.WithToolTimeout(cfg.Tools.Timeout))
 	}
 	if len(cfg.Model.Interceptors) > 0 {
@@ -713,20 +677,11 @@ func buildRuntimeOptions(
 	if len(cfg.Prompt.StepReminders) > 0 {
 		opts = append(opts, runtime.WithStepReminders(cfg.Prompt.StepReminders...))
 	}
-	if cfg.Safety.Approver != nil {
-		opts = append(opts, runtime.WithApprover(cfg.Safety.Approver))
+	if cfg.Permission.Approver != nil {
+		opts = append(opts, runtime.WithApprover(cfg.Permission.Approver))
 	}
-	if len(cfg.Limits.StopConditions) > 0 {
-		opts = append(opts, runtime.WithStopConditions(cfg.Limits.StopConditions...))
-	}
-	if cfg.Limits.MaxSteps > 0 {
-		opts = append(opts, runtime.WithMaxSteps(cfg.Limits.MaxSteps))
-	}
-	if cfg.Limits.MaxTotalTokens > 0 {
-		opts = append(opts, runtime.WithMaxTotalTokens(cfg.Limits.MaxTotalTokens))
-	}
-	if cfg.Limits.DoomLoopLimit > 0 {
-		opts = append(opts, runtime.WithDoomLoopLimit(cfg.Limits.DoomLoopLimit))
+	if len(cfg.Stop.StopConditions) > 0 {
+		opts = append(opts, runtime.WithExclusiveStopConditions(cfg.Stop.StopConditions...))
 	}
 	if cfg.Session.Compactor != nil {
 		opts = append(opts, runtime.WithCompactor(cfg.Session.Compactor))
@@ -734,27 +689,18 @@ func buildRuntimeOptions(
 	if cfg.Session.CompactTrigger != nil {
 		opts = append(opts, runtime.WithCompactTrigger(cfg.Session.CompactTrigger))
 	}
-	if cfg.Session.HistoryView != nil {
-		opts = append(opts, runtime.WithHistoryView(cfg.Session.HistoryView))
-	}
-	if cfg.Session.TokenEstimator != nil {
-		opts = append(opts, runtime.WithTokenEstimator(cfg.Session.TokenEstimator))
-	}
-	if cfg.Session.AsyncCompaction {
-		opts = append(opts, runtime.WithAsyncCompaction(true))
-	}
 	if len(sinks) > 0 {
 		opts = append(opts, runtime.WithEventSinks(sinks...))
 	}
 	return opts
 }
 
-func resolveProviderAndModel(prov runtime.Provider, routerCfg provider.RouterConfig, modelName string) (runtime.Provider, *provider.Router, string, int) {
-	var router *provider.Router
+func resolveLLMProviderAndModel(prov runtime.LLMProvider, routerCfg llmprovider.RouterConfig, modelName string) (runtime.LLMProvider, *llmprovider.Router, string, int) {
+	var router *llmprovider.Router
 	if prov == nil {
-		router = provider.BuildRouter(routerCfg)
+		router = llmprovider.BuildRouter(routerCfg)
 		prov = router
-	} else if r, ok := prov.(*provider.Router); ok {
+	} else if r, ok := prov.(*llmprovider.Router); ok {
 		router = r
 	}
 	model := strings.TrimSpace(modelName)

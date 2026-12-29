@@ -429,14 +429,10 @@ func acpToolTitleAndKind(call *runtime.ToolCall) (title, kind string) {
 		if call.ReadOnly {
 			kind = "read"
 		}
-		if call.Meta != nil {
-			if t, _ := call.Meta["title"].(string); strings.TrimSpace(t) != "" {
-				title = strings.TrimSpace(t)
-			} else if srv, _ := call.Meta["mcp_server"].(string); srv != "" {
-				if toolName, _ := call.Meta["mcp_tool"].(string); toolName != "" {
-					title = srv + " / " + toolName
-				}
-			}
+		if t := strings.TrimSpace(call.Title); t != "" {
+			title = t
+		} else if call.Server != "" && call.RemoteName != "" {
+			title = call.Server + " / " + call.RemoteName
 		}
 		if title == name && strings.Contains(name, "__") {
 			if srv, toolName, ok := strings.Cut(name, "__"); ok && srv != "" && toolName != "" {

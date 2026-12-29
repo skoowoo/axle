@@ -379,6 +379,15 @@ func prepareToolCall(ctx context.Context, t Tool, call ToolCall) (ToolSpec, Tool
 	spec := t.Spec()
 	call.Destructive = call.Destructive || spec.Annotations.Destructive
 	call.ReadOnly = call.ReadOnly || isReadOnlyTool(ctx, t, call)
+	if call.Title == "" {
+		call.Title = spec.Annotations.Title
+	}
+	if call.RemoteName == "" {
+		call.RemoteName = spec.Annotations.RemoteName
+	}
+	if call.Server == "" {
+		call.Server = spec.Annotations.Server
+	}
 	if ri, ok := t.(ResourceInspector); ok {
 		call.Resources = ri.InspectResources(call.Input)
 	}

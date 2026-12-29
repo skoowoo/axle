@@ -66,7 +66,9 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	if timeout <= 0 {
 		timeout = cfg.DefaultTimeout
 	}
-	if timeout <= 0 {
+	if timeout < 0 {
+		timeout = 0
+	} else if timeout == 0 {
 		timeout = 2 * time.Minute
 	}
 	rtCfg.Timeout = 0 // per-call timeout is enforced via context in Run

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -95,8 +96,8 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 
 	var gatedCalls atomic.Int32
 	h, err := Open(ctx, Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Disable: true},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 		Tools: ToolsConfig{
 			Static: []runtime.Tool{
 				NewFuncTool("wait_tool", "Blocks until released", func(_ context.Context, _ struct{}) (string, error) {
@@ -113,10 +114,10 @@ func TestSessionHandleLifecycleAndOperations(t *testing.T) {
 				}),
 			},
 		},
-		Safety: SafetyConfig{
-			Mode: ModeStandard,
-			Policies: []runtime.PermissionPolicy{
-				runtime.PermissionPolicyFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{Mode: ModeStandard},
+			Checkers: []runtime.PermissionChecker{
+				runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 					if call.Name == "gated_tool" {
 						return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "need approval"}, nil
 					}

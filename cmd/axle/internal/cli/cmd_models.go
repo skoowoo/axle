@@ -7,7 +7,7 @@ import (
 
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
-	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/spf13/cobra"
 )
@@ -50,7 +50,7 @@ func newModelsCmd() *cobra.Command {
 				}
 			}
 			if len(list) == 0 {
-				fmt.Fprintf(stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(provider.APIKeyEnvNames(), ", "))
+				fmt.Fprintf(stderr, "No configured providers found. Set %s, or ~/.config/axle/config.toml.\n", strings.Join(llmprovider.APIKeyEnvNames(), ", "))
 				return nil
 			}
 			for _, m := range list {

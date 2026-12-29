@@ -81,25 +81,13 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 			destructive := explicitDestructiveTrue || (!explicitReadOnly && !explicitDestructiveFalse)
 			// Never mark a destructive tool as read-only even if a server sets both hints.
 			readOnly := explicitReadOnly && !explicitDestructiveTrue
-			meta := map[string]any{
-				"mcp_server": cfg.Name,
-				"mcp_tool":   t.Name,
-			}
 			var title string
-			if t.Annotations != nil {
-				if t.Annotations.Title != "" {
-					title = t.Annotations.Title
-					meta["title"] = title
-				}
-				if t.Annotations.OpenWorldHint != nil {
-					meta["openWorldHint"] = *t.Annotations.OpenWorldHint
-				}
-				if t.Annotations.IdempotentHint {
-					meta["idempotentHint"] = true
-				}
+			if t.Annotations != nil && t.Annotations.Title != "" {
+				title = t.Annotations.Title
 			}
 			discovered = append(discovered, &remoteTool{
 				session:           cs,
+				serverName:        cfg.Name,
 				remoteName:        t.Name,
 				exposedName:       exposedName,
 				title:             title,
@@ -107,7 +95,6 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 				schema:            schemaBytes,
 				readOnly:          readOnly,
 				destructive:       destructive,
-				meta:              meta,
 				timeout:           callTimeout,
 				sendProgressToken: sendProgressToken,
 			})
@@ -181,11 +168,6 @@ func toolAllowed(cfg ServerConfig, name string) bool {
 			return false
 		}
 	}
-	for _, pat := range cfg.DenyTools {
-		if matchToolPattern(pat, name) {
-			return false
-		}
-	}
 	return true
 }
 
@@ -199,6 +181,7 @@ func matchToolPattern(pattern, name string) bool {
 
 type remoteTool struct {
 	session           *mcp.ClientSession
+	serverName        string
 	remoteName        string
 	exposedName       string
 	title             string
@@ -206,7 +189,6 @@ type remoteTool struct {
 	schema            json.RawMessage
 	readOnly          bool
 	destructive       bool
-	meta              map[string]any
 	timeout           time.Duration
 	sendProgressToken bool
 }
@@ -220,8 +202,9 @@ func (r *remoteTool) Spec() runtime.ToolSpec {
 		Annotations: runtime.ToolAnnotations{
 			Title:       r.title,
 			Destructive: r.destructive,
+			RemoteName:  r.remoteName,
+			Server:      r.serverName,
 		},
-		Meta: r.meta,
 	}
 }
 

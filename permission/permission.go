@@ -2,7 +2,7 @@
 //
 // It owns all three-way permission decisions (runtime.PermissionAllow /
 // PermissionAsk / PermissionDeny), the four built-in modes (readonly /
-// supervised / standard / permissive), declarative delta PolicyConfigs, and the
+// supervised / standard / permissive), declarative delta Rules, and the
 // binary execution hooks plugged into agsh.
 //
 // Hard filesystem, network, and environment boundaries live in agsh; permission
@@ -39,7 +39,7 @@ var (
 		"shutdown", "reboot", "halt", "poweroff",
 	}
 	hardDenyReadPaths  = []string{"~/.config/axle"}
-	hardDenyWritePaths = []string{".axle/policy.json", ".git/hooks", ".git/config", "~/.config/axle"}
+	hardDenyWritePaths = []string{".axle/permissions.json", ".axle/policy.json", ".git/hooks", ".git/config", "~/.config/axle"}
 	standardAskCmds    = []string{
 		"git push",
 		"npm publish",
@@ -117,51 +117,51 @@ func ParseMode(s string) (Mode, bool) {
 	}
 }
 
-// Preset returns the canonical PolicyConfig starting point for mode.
-// Callers can customize any field and pass it via axle.SafetyConfig.PolicyConfig.
-func Preset(mode Mode) (PolicyConfig, bool) {
+// Preset returns the canonical Rules starting point for mode.
+// Callers can customize any field and pass it via axle.PermissionConfig.Rules.
+func Preset(mode Mode) (Rules, bool) {
 	parsed, ok := ParseMode(string(mode))
 	if !ok {
-		return PolicyConfig{}, false
+		return Rules{}, false
 	}
 	net := "all"
 	if parsed == ModeReadOnly {
 		net = "none"
 	}
-	return PolicyConfig{
+	return Rules{
 		Mode: parsed,
-		Sandbox: SandboxPolicyConfig{
+		Sandbox: SandboxRules{
 			Backend: "auto",
 			Network: net,
 		},
-		Path: PathPolicyConfig{
+		Path: PathRules{
 			DefaultRead: "allow",
 		},
 	}, true
 }
 
-// SubAgentPreset returns the autonomous, zero-approval PolicyConfig preset for
+// SubAgentPreset returns the autonomous, zero-approval Rules preset for
 // isolated sub-agents: ModeStandard baseline (Ask verdicts fail closed), broad
 // non-sensitive reads (DefaultRead: "allow" with sensitive paths hard-denied),
 // outbound network disabled ("none"), and writes strictly confined to the
 // ephemeral workspace (IsolateWrites: true).
-func SubAgentPreset(allowReadPaths ...string) PolicyConfig {
-	return PolicyConfig{
+func SubAgentPreset(allowReadPaths ...string) Rules {
+	return Rules{
 		Mode: ModeStandard,
-		Sandbox: SandboxPolicyConfig{
+		Sandbox: SandboxRules{
 			Backend:       "auto",
 			Network:       "none",
 			IsolateWrites: true,
 		},
-		Path: PathPolicyConfig{
+		Path: PathRules{
 			DefaultRead: "allow",
 			AllowRead:   append([]string(nil), allowReadPaths...),
 		},
 	}
 }
 
-// LabelForPolicy returns a concise display label for a declarative PolicyConfig.
-func LabelForPolicy(fc PolicyConfig) string {
+// ModeLabel returns a concise display label for a declarative Rules.
+func ModeLabel(fc Rules) string {
 	m, err := fc.EffectiveMode()
 	if err != nil {
 		return "custom"
@@ -188,19 +188,19 @@ func (e *Engine) ApplyMode(mode Mode) error {
 	return nil
 }
 
-// NewModePolicy returns a workspace-agnostic PermissionPolicy for mode.
+// NewModeChecker returns a workspace-agnostic PermissionChecker for mode.
 // Bash is evaluated statically because no agsh hooks are attached.
-func NewModePolicy(mode Mode) runtime.PermissionPolicy {
+func NewModeChecker(mode Mode) runtime.PermissionChecker {
 	return NewEngine(EngineConfig{Mode: mode, PreflightShell: true})
 }
 
 // DenyOnAsk wraps base so any PermissionAsk verdict is converted to PermissionDeny.
 // It guarantees non-interactive execution (such as autonomous sub-agents) never
 // prompts for human approval or suspends waiting for confirmation.
-func DenyOnAsk(base runtime.PermissionPolicy) runtime.PermissionPolicy {
-	return runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+func DenyOnAsk(base runtime.PermissionChecker) runtime.PermissionChecker {
+	return runtime.PermissionCheckerFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 		if base == nil {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "no permission policy configured"}, nil
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "no permission checker configured"}, nil
 		}
 		dec, err := base.Evaluate(ctx, call, spec)
 		if err != nil {

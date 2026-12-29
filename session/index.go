@@ -18,8 +18,8 @@ const (
 )
 
 type sessionIndexDoc struct {
-	Version  int                `json:"version"`
-	Sessions map[string]Summary `json:"sessions"`
+	Version  int                    `json:"version"`
+	Sessions map[string]SessionInfo `json:"sessions"`
 }
 
 func (s *JSONLStore) indexPath() string {
@@ -38,13 +38,13 @@ func (s *JSONLStore) withIndexLockUnlocked(fn func()) {
 }
 
 func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
-	doc := sessionIndexDoc{Version: 1, Sessions: map[string]Summary{}}
+	doc := sessionIndexDoc{Version: 1, Sessions: map[string]SessionInfo{}}
 	b, err := os.ReadFile(s.indexPath())
 	if err != nil || len(b) == 0 {
 		return doc
 	}
 	if err := json.Unmarshal(b, &doc); err != nil || doc.Sessions == nil {
-		return sessionIndexDoc{Version: 1, Sessions: map[string]Summary{}}
+		return sessionIndexDoc{Version: 1, Sessions: map[string]SessionInfo{}}
 	}
 	return doc
 }
@@ -52,7 +52,7 @@ func (s *JSONLStore) loadIndexUnlocked() sessionIndexDoc {
 func (s *JSONLStore) saveIndexUnlocked(doc sessionIndexDoc) {
 	doc.Version = 1
 	if doc.Sessions == nil {
-		doc.Sessions = map[string]Summary{}
+		doc.Sessions = map[string]SessionInfo{}
 	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -87,7 +87,7 @@ func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.
 		doc := s.loadIndexUnlocked()
 		sum, exists := doc.Sessions[sessionID]
 		if !exists {
-			sum = Summary{ID: sessionID}
+			sum = SessionInfo{ID: sessionID}
 		}
 		applyRecordToSummary(&sum, rec)
 		if p, err := s.path(sessionID); err == nil {
@@ -105,8 +105,8 @@ func (s *JSONLStore) updateIndexForRecordUnlocked(sessionID string, rec runtime.
 	})
 }
 
-func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) Summary {
-	sum := Summary{ID: sessionID}
+func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) SessionInfo {
+	sum := SessionInfo{ID: sessionID}
 	p, err := s.path(sessionID)
 	if err != nil {
 		return sum
@@ -137,7 +137,7 @@ func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) Summary {
 	return sum
 }
 
-func applyRecordToSummary(sum *Summary, rec runtime.Record) {
+func applyRecordToSummary(sum *SessionInfo, rec runtime.Record) {
 	if rec.ForkedFrom != nil && sum.ForkedFrom == nil {
 		cp := *rec.ForkedFrom
 		sum.ForkedFrom = &cp

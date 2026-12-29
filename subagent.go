@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
@@ -42,18 +42,17 @@ const (
 //   - Isolated ephemeral workspace: each invocation gets a fresh temporary directory cleaned up
 //     automatically on return. Writes are strictly confined to the temp dir; reads default to
 //     broad non-sensitive host access plus auto-inherited parent workspace read-only paths
-//     (customize via PolicyConfig or PathRules using the same permission model as the main agent).
+//     (customize via Rules or PathRules using the same permission model as the main agent).
 //   - Automatic observability & accounting: child events forward to the parent's EventSink as
 //     runtime.EventSubAgent, and token usage rolls up into the parent's TotalUsage and MaxTotalTokens.
 type SubAgentConfig struct {
 	Name        string // tool name exposed to parent (default: "subagent")
 	Description string // tool description shown to parent model
 
-	// Model & Provider
-	Model     string                  // e.g. "deepseek/deepseek-flash"; inferred from Router when empty
-	Provider  runtime.Provider        // custom Provider or shared *Router (takes precedence over Router)
-	Router    provider.RouterConfig   // built-in multi-provider configuration
-	Reasoning runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
+	// Model & LLMProvider (pass a shared *Router or custom LLMProvider)
+	Model       string                  // e.g. "deepseek/deepseek-flash"
+	LLMProvider runtime.LLMProvider     // custom LLMProvider or shared *Router
+	Reasoning   runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
 	Instructions string                // optional role/domain specialization appended after DefaultSubAgentInstructions
@@ -62,34 +61,30 @@ type SubAgentConfig struct {
 
 	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
 	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
-	//   - ReadOnlyPaths: additional host directories or files mounted read-only (zero copy).
+	//   - ReadOnlyDirs: additional host directories or files mounted read-only (zero copy).
 	//   - CopyPaths: host directories or files copied into each invocation's temp workspace.
 	//   - Files: in-memory files (relative path -> content) seeded into each invocation's temp workspace.
 	DisableWorkspace bool
-	ReadOnlyPaths    []string
+	ReadOnlyDirs     []string
 	CopyPaths        []string
 	Files            map[string][]byte
 
-	// Guardrails & Policy (tighter defaults than the main agent; zero interactive approval)
-	PolicyConfig   *permission.PolicyConfig // optional declarative policy override (Ask rules upgraded to Deny; defaults to permission.SubAgentPreset)
-	MaxSteps       int                      // default: DefaultSubAgentMaxSteps (16)
-	MaxTotalTokens int                      // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
-	MaxDuration    time.Duration            // optional per-invocation wall-clock cap
-	Network        string                   // "" (default: "none") | "all"
-
-	AgentOptions []runtime.Option
+	// Permissions (tighter defaults than the main agent; zero interactive approval)
+	Rules          *permission.Rules // optional declarative rules override (Ask rules upgraded to Deny; defaults to permission.SubAgentPreset)
+	MaxSteps       int               // default: DefaultSubAgentMaxSteps (16)
+	MaxTotalTokens int               // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
+	MaxDuration    time.Duration     // optional per-invocation wall-clock cap
 }
 
 // SubAgentTool is an autonomous, workspace-isolated sub-agent implementing runtime.Tool.
 // Callers may attach additional read-only paths, copied host paths, or seeded in-memory
-// files at any time via AddReadOnlyPaths, AddCopyPaths, and AddFile.
+// files at any time via AddReadOnlyDirs, AddCopyPaths, and AddFile.
 type SubAgentTool struct {
 	cfg           SubAgentConfig
 	spec          runtime.ToolSpec
-	prov          runtime.Provider
+	prov          runtime.LLMProvider
 	model         string
 	contextWindow int
-	network       string
 	skills        []runtime.SkillSource
 	extraTools    []runtime.Tool
 
@@ -102,12 +97,13 @@ type SubAgentTool struct {
 // NewSubAgentTool validates cfg and returns an autonomous sub-agent tool ready to pass
 // into Config.Tools or runtime.WithTools.
 func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
-	prov, _, model, contextWindow := resolveProviderAndModel(cfg.Provider, cfg.Router, cfg.Model)
+	prov, _, model, contextWindow := resolveLLMProviderAndModel(cfg.LLMProvider, llmprovider.RouterConfig{}, cfg.Model)
 
-	netMode := strings.TrimSpace(cfg.Network)
-	if netMode != "" {
-		if _, ok := agsh.ParseNetworkMode(netMode); !ok {
-			return nil, fmt.Errorf("axle: invalid subagent network mode %q", cfg.Network)
+	if cfg.Rules != nil {
+		if rawNet := strings.TrimSpace(cfg.Rules.Sandbox.Network); rawNet != "" {
+			if _, ok := agsh.ParseNetworkMode(rawNet); !ok {
+				return nil, fmt.Errorf("axle: invalid subagent sandbox.network %q (want all or none)", rawNet)
+			}
 		}
 	}
 
@@ -142,9 +138,9 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 	// Outbound network access with bash enables external side effects, so only
 	// mark the sub-agent tool as ReadOnly when network is disabled (default "none")
 	// or workspace/bash is disabled, and all extra tools are read-only.
-	effectiveNet := netMode
-	if effectiveNet == "" && cfg.PolicyConfig != nil {
-		effectiveNet = strings.TrimSpace(cfg.PolicyConfig.Sandbox.Network)
+	effectiveNet := ""
+	if cfg.Rules != nil {
+		effectiveNet = strings.TrimSpace(cfg.Rules.Sandbox.Network)
 	}
 	readOnly := cfg.DisableWorkspace || effectiveNet == "" || effectiveNet == "none"
 	for _, t := range cfg.Tools {
@@ -161,9 +157,9 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		extraTools = append(extraTools, t)
 	}
 
-	if cfg.PolicyConfig != nil {
-		cp := *cfg.PolicyConfig
-		cfg.PolicyConfig = &cp
+	if cfg.Rules != nil {
+		cp := *cfg.Rules
+		cfg.Rules = &cp
 	}
 
 	st := &SubAgentTool{
@@ -171,7 +167,6 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		prov:          prov,
 		model:         model,
 		contextWindow: contextWindow,
-		network:       netMode,
 		skills:        skills,
 		extraTools:    extraTools,
 		files:         map[string][]byte{},
@@ -194,7 +189,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		},
 	}
 
-	if err := st.AddReadOnlyPaths(cfg.ReadOnlyPaths...); err != nil {
+	if err := st.AddReadOnlyDirs(cfg.ReadOnlyDirs...); err != nil {
 		return nil, err
 	}
 	if err := st.AddCopyPaths(cfg.CopyPaths...); err != nil {
@@ -210,9 +205,9 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 
 func (t *SubAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
-// AddReadOnlyPaths mounts additional host directories or files read-only into
+// AddReadOnlyDirs mounts additional host directories or files read-only into
 // future invocations of this sub-agent (zero copy; writes are denied).
-func (t *SubAgentTool) AddReadOnlyPaths(paths ...string) error {
+func (t *SubAgentTool) AddReadOnlyDirs(paths ...string) error {
 	return t.addNormalizedPaths(&t.roPaths, "read-only", paths...)
 }
 
@@ -332,7 +327,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	var tools []runtime.Tool
 	var copiedNames []string
 	var seededNames []string
-	var policy runtime.PermissionPolicy
+	var checker runtime.PermissionChecker
 
 	var defaultReadDeny bool
 	if !t.cfg.DisableWorkspace {
@@ -354,7 +349,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "populate workspace files: " + err.Error(), IsError: true}, nil
 		}
 
-		subFC := normalizeSubAgentPolicyConfig(t.cfg.PolicyConfig, roPaths, t.network)
+		subFC := normalizeSubAgentRules(t.cfg.Rules, roPaths)
 		defaultReadDeny = strings.EqualFold(strings.TrimSpace(subFC.Path.DefaultRead), string(runtime.PermissionDeny))
 
 		// Confine temporary files and toolchain caches inside the ephemeral workspace
@@ -375,19 +370,20 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 				"GOCACHE":        subGoCacheDir,
 			},
 			skills: t.skills,
-			safety: SafetyConfig{
-				PolicyConfig: &subFC,
-				Approver:     runtime.DenyApprover(),
+			permission: PermissionConfig{
+				Rules:    &subFC,
+				Approver: runtime.DenyApprover(),
 			},
+			toolTimeout: runtime.DefaultToolTimeout,
 		})
 		if err != nil {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent workspace: " + err.Error(), IsError: true}, nil
 		}
 		closeShell = wsAsm.closeShell
 		tools = wsAsm.tools
-		policy = subAgentPolicy(wsAsm.policy)
+		checker = subAgentChecker(wsAsm.checker)
 	} else {
-		policy = subAgentPolicy(runtime.PermissionPolicyFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		checker = subAgentChecker(runtime.PermissionCheckerFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 		}))
 	}
@@ -408,14 +404,8 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		maxSteps = DefaultSubAgentMaxSteps
 	}
 
-	// Apply caller AgentOptions first so sub-agent isolation, zero-approval
-	// policy, and ephemeral session invariants cannot be silently overridden.
-	var opts []runtime.Option
-	if len(t.cfg.AgentOptions) > 0 {
-		opts = append(opts, t.cfg.AgentOptions...)
-	}
-	opts = append(opts,
-		runtime.WithProvider(t.prov),
+	opts := []runtime.Option{
+		runtime.WithLLMProvider(t.prov),
 		runtime.WithModel(t.model),
 		runtime.WithContextWindow(t.contextWindow),
 		runtime.WithReasoning(t.cfg.Reasoning),
@@ -426,13 +416,12 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
 		runtime.WithCompactor(&session.SummaryCompactor{}),
 		runtime.WithTools(tools...),
-		runtime.WithPermissionPolicy(policy),
-		runtime.WithApprover(runtime.DenyApprover()),
+		runtime.WithPermissionChecker(checker),
 		runtime.WithMaxSteps(maxSteps),
 		runtime.WithSessionStore(session.NewMemoryStore()),
-	)
+	}
 	if wsNote != "" {
-		opts = append(opts, runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, _ runtime.RunState) (string, error) {
+		opts = append(opts, runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 			return wsNote, nil
 		})))
 	}
@@ -454,15 +443,15 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent: " + err.Error(), IsError: true}, nil
 	}
 
-	delegate, err := tool.NewSubAgentTool(t.spec.Name, t.spec.Description, ag, t.spec.ReadOnly)
+	delegate, err := tool.WrapAgent(t.spec.Name, t.spec.Description, ag, t.spec.ReadOnly)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
 	}
 	return delegate.Execute(ctx, call)
 }
 
-func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
-	return permission.DenyOnAsk(runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+func subAgentChecker(base runtime.PermissionChecker) runtime.PermissionChecker {
+	return permission.DenyOnAsk(runtime.PermissionCheckerFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 		if spec.Annotations.Destructive {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive tool is forbidden inside sub-agents: " + call.Name}, nil
 		}
@@ -470,8 +459,8 @@ func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 	}))
 }
 
-func normalizeSubAgentPolicyConfig(custom *permission.PolicyConfig, roPaths []string, network string) permission.PolicyConfig {
-	var fc permission.PolicyConfig
+func normalizeSubAgentRules(custom *permission.Rules, roPaths []string) permission.Rules {
+	var fc permission.Rules
 	if custom == nil {
 		fc = permission.SubAgentPreset(roPaths...)
 	} else {
@@ -486,9 +475,6 @@ func normalizeSubAgentPolicyConfig(custom *permission.PolicyConfig, roPaths []st
 		if strings.TrimSpace(fc.Sandbox.Network) == "" {
 			fc.Sandbox.Network = "none"
 		}
-	}
-	if network != "" {
-		fc.Sandbox.Network = network
 	}
 	return fc
 }

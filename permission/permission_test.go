@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
@@ -11,10 +12,10 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-func TestModePolicyAndDenyOnAsk(t *testing.T) {
+func TestModeEngineAndDenyOnAsk(t *testing.T) {
 	ctx := context.Background()
 
-	sup := permission.NewModePolicy(permission.ModeSupervised)
+	sup := permission.NewModeChecker(permission.ModeSupervised)
 	if v, _ := sup.Evaluate(ctx, runtime.ToolCall{Name: "read"}, runtime.ToolSpec{Name: "read", ReadOnly: true}); v.Action != runtime.PermissionAllow {
 		t.Fatalf("supervised mode should allow read-only tool, got %+v", v)
 	}
@@ -28,7 +29,7 @@ func TestModePolicyAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("supervised mode should ask on write, got %+v", v)
 	}
 
-	ro := permission.NewModePolicy(permission.ModeReadOnly)
+	ro := permission.NewModeChecker(permission.ModeReadOnly)
 	if v, _ := ro.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionDeny {
 		t.Fatalf("readonly mode should deny write, got %+v", v)
 	}
@@ -36,7 +37,7 @@ func TestModePolicyAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("readonly mode should deny mutating bash, got %+v", v)
 	}
 
-	std := permission.NewModePolicy(permission.ModeStandard)
+	std := permission.NewModeChecker(permission.ModeStandard)
 	if v, _ := std.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
 		t.Fatalf("standard mode should allow workspace write, got %+v", v)
 	}
@@ -90,7 +91,7 @@ func TestModePolicyAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("standard mode should ask on destructive MCP tool, got %+v", v)
 	}
 
-	perm := permission.NewModePolicy(permission.ModePermissive)
+	perm := permission.NewModeChecker(permission.ModePermissive)
 	if v, _ := perm.Evaluate(ctx, runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); v.Action != runtime.PermissionAllow {
 		t.Fatalf("permissive mode should allow write, got %+v", v)
 	}
@@ -224,7 +225,7 @@ func TestUnifiedEngineFileToolsAndModeSwitching(t *testing.T) {
 		t.Fatalf("expected .git/hooks edit to remain denied in supervised mode, got %+v", v)
 	}
 
-	// Readonly PolicyConfig denies writes uniformly for edit/write.
+	// Readonly Rules denies writes uniformly for edit/write.
 	roFC, _ := permission.Preset(permission.ModeReadOnly)
 	roEng, err := roFC.BuildEngine(cwd)
 	if err != nil {
@@ -241,7 +242,7 @@ func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 
 	// 1. User-authored delta JSON with explicit ask=["git push"] survives ApplyMode(permissive),
 	//    while explicit allow=["rm -rf tmp"] overrides ModeStandard's destructive category Ask.
-	userCfg, err := permission.ParsePolicy([]byte(`{
+	userCfg, err := permission.ParseRules([]byte(`{
 		"mode": "standard",
 		"command": {
 			"allow": ["rm -rf tmp"],
@@ -293,17 +294,17 @@ func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 		t.Fatalf("expected explicit AllowCommand(git push) to override preset ask, got %+v", dec)
 	}
 
-	// 3. BuildEngine protects ~/.config/axle even when constructed from a minimal delta PolicyConfig.
+	// 3. BuildEngine protects ~/.config/axle even when constructed from a minimal delta Rules.
 	deltaEng, err := userCfg.BuildEngine(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dec := deltaEng.EvalFile(agsh.FileRequest{Path: agsh.ExpandHome("~/.config/axle/config.toml"), Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
-		t.Fatalf("expected custom PolicyConfig engine to deny reading ~/.config/axle, got %+v", dec)
+		t.Fatalf("expected custom Rules engine to deny reading ~/.config/axle, got %+v", dec)
 	}
 }
 
-func TestSubAgentPresetAndDefaultReadPolicy(t *testing.T) {
+func TestSubAgentPresetAndDefaultReadAccess(t *testing.T) {
 	fc := permission.SubAgentPreset("/opt/docs")
 	if fc.Mode != permission.ModeStandard || fc.Path.DefaultRead != "allow" || fc.Sandbox.Network != "none" || !fc.Sandbox.IsolateWrites {
 		t.Fatalf("expected SubAgentPreset broad non-sensitive reads + strict write/net lockdown: %+v", fc)
@@ -312,7 +313,7 @@ func TestSubAgentPresetAndDefaultReadPolicy(t *testing.T) {
 		t.Fatalf("unexpected AllowRead: %+v", fc.Path.AllowRead)
 	}
 
-	// Verify binary Path.DefaultRead ("allow" | "deny") in PolicyConfig.BuildEngine.
+	// Verify binary Path.DefaultRead ("allow" | "deny") in Rules.BuildEngine.
 	ws := t.TempDir()
 	ext := filepath.Join(t.TempDir(), "ext.txt")
 
@@ -393,7 +394,7 @@ func TestEvalScriptDynamicArgsUnderStandardPreFlight(t *testing.T) {
 }
 
 func TestEvaluateDoesNotBypassReadOnlyByToolName(t *testing.T) {
-	std := permission.NewModePolicy(permission.ModeStandard)
+	std := permission.NewModeChecker(permission.ModeStandard)
 	// A custom tool shadowing the name "read" with ReadOnly=false and Destructive=true
 	// must NOT be allowed via tool-name heuristics.
 	dec, err := std.Evaluate(
@@ -404,7 +405,7 @@ func TestEvaluateDoesNotBypassReadOnlyByToolName(t *testing.T) {
 	if err != nil || dec.Action != runtime.PermissionAsk {
 		t.Fatalf("expected destructive custom tool named 'read' to require Ask, got dec=%+v err=%v", dec, err)
 	}
-	ro := permission.NewModePolicy(permission.ModeReadOnly)
+	ro := permission.NewModeChecker(permission.ModeReadOnly)
 	decRO, err := ro.Evaluate(
 		context.Background(),
 		runtime.ToolCall{Name: "read"},
@@ -430,4 +431,69 @@ func TestEngineBashAdmissionDefersToHooksUnlessPreflight(t *testing.T) {
 	if err != nil || dec.Action != runtime.PermissionAsk {
 		t.Fatalf("preflight bash should ask on destructive command, got dec=%+v err=%v", dec, err)
 	}
+}
+
+func TestEngineEvaluatesPoliciesBeforeMode(t *testing.T) {
+	eng := permission.NewEngine(permission.EngineConfig{
+		Mode: permission.ModeStandard,
+		Checkers: []runtime.PermissionChecker{
+			runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+				if call.Name == "delete_order" {
+					return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "blocked by policy"}, nil
+				}
+				return runtime.PermissionDecision{Action: runtime.PermissionPass}, nil
+			}),
+		},
+	})
+	dec, err := eng.Evaluate(context.Background(), runtime.ToolCall{Name: "delete_order"}, runtime.ToolSpec{Name: "delete_order"})
+	if err != nil || dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected policy deny ahead of standard allow, got dec=%+v err=%v", dec, err)
+	}
+	dec, err = eng.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
+	if err != nil || dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected PermissionPass to fall through to standard write allow, got dec=%+v err=%v", dec, err)
+	}
+}
+
+func TestEngineSetCheckersConcurrentAndPreservedAcrossApplyMode(t *testing.T) {
+	denySpecial := runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		if call.Name == "special" {
+			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "blocked"}, nil
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionPass}, nil
+	})
+	eng := permission.NewEngine(permission.EngineConfig{
+		Mode:     permission.ModeStandard,
+		Checkers: []runtime.PermissionChecker{denySpecial},
+	})
+	if err := eng.ApplyMode(permission.ModePermissive); err != nil {
+		t.Fatalf("ApplyMode: %v", err)
+	}
+	dec, err := eng.Evaluate(context.Background(), runtime.ToolCall{Name: "special"}, runtime.ToolSpec{Name: "special"})
+	if err != nil || dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected checker preserved across ApplyMode, got dec=%+v err=%v", dec, err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			eng.SetCheckers([]runtime.PermissionChecker{denySpecial})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = eng.ApplyMode(permission.ModeStandard)
+			_ = eng.ApplyMode(permission.ModePermissive)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _ = eng.Evaluate(context.Background(), runtime.ToolCall{Name: "special"}, runtime.ToolSpec{Name: "special"})
+		}
+	}()
+	wg.Wait()
 }

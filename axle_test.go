@@ -13,8 +13,9 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -95,11 +96,11 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 
 	var sawEnd bool
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "stub/test"},
-		Tools:     ToolsConfig{Static: []runtime.Tool{lookupTool}},
-		Workspace: WorkspaceConfig{Disable: true},
-		Safety:    SafetyConfig{Mode: ModeSupervised},
-		Limits:    LimitsConfig{MaxSteps: 8},
+		Model:      ModelConfig{LLMProvider: prov, Model: "stub/test"},
+		Tools:      ToolsConfig{Static: []runtime.Tool{lookupTool}},
+		Workspace:  WorkspaceConfig{DisableWorkspace: true},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeSupervised}},
+		Stop:       StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(8)}},
 		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == runtime.EventRunEnd && ev.StopReason == runtime.StopEndTurn {
 				sawEnd = true
@@ -180,10 +181,10 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}}},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModePermissive},
+		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}}},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -220,9 +221,9 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: t.TempDir()},
-		Safety:    SafetyConfig{Mode: permission.ModePermissive},
+		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: t.TempDir()},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -262,10 +263,10 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}}},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModePermissive},
+		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}}},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -326,12 +327,12 @@ func TestOpenPolicyDenyReadBlocksBothReadAndBash(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety: SafetyConfig{
-			Mode: permission.ModePermissive,
-			PolicyConfig: &permission.PolicyConfig{
-				Path: permission.PathPolicyConfig{
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{
+				Mode: permission.ModePermissive,
+				Path: permission.PathRules{
 					DenyRead: []string{"secret.txt"},
 				},
 			},
@@ -390,12 +391,12 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Prompt:    PromptConfig{DisableProjectContext: true},
-		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModePermissive},
-		Limits:    LimitsConfig{MaxSteps: 5},
+		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Prompt:     PromptConfig{ProjectContext: prompt.NoProjectContext()},
+		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
+		Stop:       StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(5)}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +410,7 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(prov.last.System.StaticPrefix, "secret repo rule") {
-		t.Fatalf("DisableProjectContext did not suppress AGENTS.md:\n%s", prov.last.System.StaticPrefix)
+		t.Fatalf("NoProjectContext did not suppress AGENTS.md:\n%s", prov.last.System.StaticPrefix)
 	}
 	got, _ := os.ReadFile(skillPath)
 	if string(got) != "original-skill" {
@@ -426,9 +427,9 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Prompt:    PromptConfig{Instructions: "Pure business agent."},
-		Workspace: WorkspaceConfig{Disable: true},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -448,9 +449,9 @@ func TestOpenDisableWorkspaceDoesNotCreateTempDirOrBuiltins(t *testing.T) {
 	// Explicitly passing Cwd still injects <environment> even when workspace tools are disabled.
 	customCwd := t.TempDir()
 	h2, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Prompt:    PromptConfig{Instructions: "Custom workspace agent."},
-		Workspace: WorkspaceConfig{Cwd: customCwd, Disable: true},
+		Workspace: WorkspaceConfig{Cwd: customCwd, DisableWorkspace: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -503,9 +504,9 @@ func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModeReadOnly},
+		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeReadOnly}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -545,10 +546,10 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	}}
 
 	rt, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety: SafetyConfig{
-			Mode: permission.ModeSupervised,
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{Mode: permission.ModeSupervised},
 			Approver: runtime.ApproverFunc(func(_ context.Context, call runtime.ToolCall, _ string) (bool, error) {
 				approvedCmds = append(approvedCmds, permission.ExtractBashCommand(call.Input))
 				return true, nil
@@ -604,9 +605,9 @@ func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *t
 	// 8/10 agsh baseline: normal workspace writes run autonomously, while destructive
 	// operations (rm -rf) prompt exactly once via the bridged Approver.
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety: SafetyConfig{
+		Permission: PermissionConfig{
 			Approver: runtime.ApproverFunc(func(_ context.Context, _ runtime.ToolCall, _ string) (bool, error) {
 				prompts++
 				return true, nil
@@ -655,7 +656,7 @@ func TestOpenEmptyCwdCreatesAndCleansUpIsolatedTempWorkspace(t *testing.T) {
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Model: ModelConfig{Provider: prov, Name: "mock/test"},
+		Model: ModelConfig{LLMProvider: prov, Model: "mock/test"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -689,9 +690,9 @@ func TestSetPermissionModeSyncsPermissionEngine(t *testing.T) {
 	cwd := t.TempDir()
 	fc, _ := permission.Preset(permission.ModeStandard)
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{PolicyConfig: &fc},
+		Model:      ModelConfig{LLMProvider: &scriptedProvider{}, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &fc},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -734,15 +735,16 @@ func TestSetPermissionModeSyncsPermissionEngine(t *testing.T) {
 	}
 }
 
-func TestOpenLayersSafetyModeOverShellFileConfig(t *testing.T) {
+func TestOpenRulesModeOverridesPreset(t *testing.T) {
 	cwd := t.TempDir()
 	fc, _ := permission.Preset(permission.ModeStandard)
+	fc.Mode = permission.ModeReadOnly
 	fc.Command.Allow = append(fc.Command.Allow, "customtool")
 
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModeReadOnly, PolicyConfig: &fc},
+		Model:      ModelConfig{LLMProvider: &scriptedProvider{}, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &fc},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -754,7 +756,7 @@ func TestOpenLayersSafetyModeOverShellFileConfig(t *testing.T) {
 		t.Fatal("expected live policy engine")
 	}
 	if !eng.IsReadOnly() || eng.DefaultCommand() != runtime.PermissionDeny || eng.DefaultWrite() != runtime.PermissionDeny {
-		t.Fatalf("expected Safety.Mode=readonly layered onto FileConfig at Open, got cmd=%v write=%v ro=%v",
+		t.Fatalf("expected Rules.Mode=readonly compiled at Open, got cmd=%v write=%v ro=%v",
 			eng.DefaultCommand(), eng.DefaultWrite(), eng.IsReadOnly())
 	}
 	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"customtool", "run"}, Cwd: cwd}); dec.Action != runtime.PermissionAllow {
@@ -803,9 +805,9 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 
 	// Single long-lived Harness opened with an interactive Approver (would allow if called).
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety: SafetyConfig{
+		Permission: PermissionConfig{
 			Approver: runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 				return true, nil
 			}),
@@ -871,9 +873,9 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 		}
 	}}
 	hBare, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: toollessProv, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Disable: true},
-		Safety:    SafetyConfig{Mode: permission.ModeStandard},
+		Model:      ModelConfig{LLMProvider: toollessProv, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{DisableWorkspace: true},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeStandard}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -888,22 +890,22 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 }
 
 func TestOpenSharedRouterInheritsDefaultModel(t *testing.T) {
-	// Long-lived server pattern: caller builds one shared *provider.Router and passes
+	// Long-lived server pattern: caller builds one shared *llmprovider.Router and passes
 	// only Config.Provider without repeating Config.Model or Config.Router.
-	r := provider.BuildRouter(provider.RouterConfig{
+	r := llmprovider.BuildRouter(llmprovider.RouterConfig{
 		DefaultModel: "deepseek/deepseek-flash",
-		DeepSeek:     provider.EndpointConfig{APIKey: "sk-test"},
+		DeepSeek:     llmprovider.EndpointConfig{APIKey: "sk-test"},
 	})
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: r},
-		Workspace: WorkspaceConfig{Disable: true},
+		Model:     ModelConfig{LLMProvider: r},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer h.Close()
 	if h.Router != r {
-		t.Fatal("expected h.Router to preserve shared *provider.Router")
+		t.Fatal("expected h.Router to preserve shared *llmprovider.Router")
 	}
 	if h.Agent.ContextWindow() != 1_000_000 {
 		t.Fatalf("expected context window inferred from router DefaultModel (deepseek-flash = 1M), got %d", h.Agent.ContextWindow())
@@ -921,8 +923,8 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 
 	// 1. Rollback cleans up already-registered OnClose hooks if a later Extension fails.
 	_, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Disable: true},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	},
 		ExtensionFunc(func(_ context.Context, r ExtensionRegistrar) error {
 			r.OnClose(func() error {
@@ -945,8 +947,8 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 	// 2. Successful Open runs OnClose hooks in LIFO order on Close().
 	order = nil
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Disable: true},
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	},
 		ExtensionFunc(func(_ context.Context, r ExtensionRegistrar) error {
 			r.OnClose(func() error { order = append(order, "first"); return nil })
@@ -1031,9 +1033,9 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 
 	var jobCheckOutput string
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov},
-		Workspace: WorkspaceConfig{Cwd: ws},
-		Safety:    SafetyConfig{Mode: ModeStandard},
+		Model:      ModelConfig{LLMProvider: prov},
+		Workspace:  WorkspaceConfig{Cwd: ws},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeStandard}},
 		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "c2" {
 				jobCheckOutput = ev.ToolResult.Content
@@ -1114,7 +1116,7 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Model: ModelConfig{Provider: prov},
+		Model: ModelConfig{LLMProvider: prov},
 		Tools: ToolsConfig{MaxConcurrency: 10},
 		Workspace: WorkspaceConfig{
 			Cwd:          ws,
@@ -1123,7 +1125,7 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 				OutputLimit: 256,
 			},
 		},
-		Safety: SafetyConfig{Mode: ModeStandard},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeStandard}},
 		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "r1" {
 				readArtifactResult = ev.ToolResult.Content
@@ -1214,8 +1216,8 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 
 	h, err := Open(context.Background(), Config{
 		Model: ModelConfig{
-			Provider: prov,
-			Name:     "mock/test",
+			LLMProvider: prov,
+			Model:       "mock/test",
 			Interceptors: []runtime.ModelInterceptor{
 				func(next runtime.StreamFunc) runtime.StreamFunc {
 					return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
@@ -1226,11 +1228,11 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 			},
 		},
 		Prompt: PromptConfig{
-			Sections: []string{"<domain>Always verify facts.</domain>"},
-			RunReminders: []runtime.RunReminder{runtime.RunReminderFunc(func(_ context.Context, _ runtime.RunState) (string, error) {
+			Instructions: "Always verify facts.",
+			RunReminders: []runtime.RunReminder{runtime.RunReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 				return "RUN-MEM-42", nil
 			})},
-			StepReminders: []runtime.StepReminder{runtime.StepReminderFunc(func(_ context.Context, _ runtime.StepState) (string, error) {
+			StepReminders: []runtime.StepReminder{runtime.StepReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 				return "STEP-PROBE-OK", nil
 			})},
 		},
@@ -1256,10 +1258,10 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 				Audit:    agsh.AuditFunc(func(agsh.AuditEvent) { shellAuditCount.Add(1) }),
 			},
 		},
-		Safety: SafetyConfig{
-			Mode: ModeSupervised,
-			PolicyConfig: &permission.PolicyConfig{
-				Command: permission.CommandPolicyConfig{Allow: []string{"kv"}},
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{
+				Mode:    ModeSupervised,
+				Command: permission.CommandRules{Allow: []string{"kv"}},
 			},
 		},
 		Sinks: []EventSink{
@@ -1288,7 +1290,7 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 		t.Fatalf("expected dynamic tool and agsh builtin output, got %q", res.Message.Text())
 	}
 	if !strings.Contains(capturedSys, "Always verify facts.") {
-		t.Fatalf("expected Prompt.Sections in StaticPrefix, got:\n%s", capturedSys)
+		t.Fatalf("expected Prompt.Instructions in StaticPrefix, got:\n%s", capturedSys)
 	}
 	if !strings.Contains(capturedTail, "RUN-MEM-42") || !strings.Contains(capturedTail, "STEP-PROBE-OK") {
 		t.Fatalf("expected run/step reminders, got:\n%s", capturedTail)
@@ -1299,7 +1301,7 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 	}
 }
 
-func TestOpenSafetyLayeredPoliciesPreserveAgshAndModeSwitch(t *testing.T) {
+func TestOpenPermissionCheckersPreserveAgshAndModeSwitch(t *testing.T) {
 	dir := t.TempDir()
 	var deleteCalls, approverSeen atomic.Int32
 
@@ -1339,7 +1341,7 @@ func TestOpenSafetyLayeredPoliciesPreserveAgshAndModeSwitch(t *testing.T) {
 	}}
 
 	h, err := Open(context.Background(), Config{
-		Model: ModelConfig{Provider: prov, Name: "mock/test"},
+		Model: ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Tools: ToolsConfig{
 			Static: []runtime.Tool{NewFuncTool("delete_order", "Delete order", func(_ context.Context, in struct {
 				ID string `json:"id"`
@@ -1349,10 +1351,10 @@ func TestOpenSafetyLayeredPoliciesPreserveAgshAndModeSwitch(t *testing.T) {
 			})},
 		},
 		Workspace: WorkspaceConfig{Cwd: dir},
-		Safety: SafetyConfig{
-			Mode: ModeStandard,
-			Policies: []runtime.PermissionPolicy{
-				runtime.PermissionPolicyFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{Mode: ModeStandard},
+			Checkers: []runtime.PermissionChecker{
+				runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 					if call.Name == "delete_order" {
 						return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "confirm order deletion"}, nil
 					}
@@ -1403,24 +1405,26 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 
 	// 1. SubAgentTool with outbound network must NOT advertise ReadOnly=true.
 	subNet, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "net_agent",
-		Provider: &scriptedProvider{},
-		Model:    "mock/test",
-		Network:  "all",
+		Name:        "net_agent",
+		LLMProvider: &scriptedProvider{},
+		Model:       "mock/test",
+		Rules: &permission.Rules{
+			Sandbox: permission.SandboxRules{Network: "all"},
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewSubAgentTool: %v", err)
 	}
 	if subNet.Spec().ReadOnly {
-		t.Fatal("sub-agent with Network=all must not advertise ReadOnly=true")
+		t.Fatal("sub-agent with Sandbox.Network=all must not advertise ReadOnly=true")
 	}
 
-	// 2. SubAgentConfig.AgentOptions cannot override sub-agent zero-approval policy.
+	// 2. Sub-agent zero-approval policy denies destructive tools.
 	var destructiveRan atomic.Int32
 	subGuard, err := NewSubAgentTool(SubAgentConfig{
 		Name:             "guarded_sub",
 		DisableWorkspace: true,
-		Provider: &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		LLMProvider: &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
 			if call == 0 {
 				return []runtime.ModelEvent{
 					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
@@ -1441,12 +1445,6 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 				return "boom", nil
 			}, ToolDestructive()),
 		},
-		// Attempt to bypass sub-agent policy via AgentOptions: must be overridden by subAgentPolicy.
-		AgentOptions: []runtime.Option{
-			runtime.WithPermissionPolicy(runtime.PermissionPolicyFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
-				return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-			})),
-		},
 	})
 	if err != nil {
 		t.Fatalf("NewSubAgentTool guarded: %v", err)
@@ -1456,27 +1454,27 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 		t.Fatalf("subagent execute: res=%+v err=%v", resSub, err)
 	}
 	if destructiveRan.Load() != 0 {
-		t.Fatalf("AgentOptions bypassed sub-agent destructive tool guard: ran=%d", destructiveRan.Load())
+		t.Fatalf("sub-agent destructive tool guard failed: ran=%d", destructiveRan.Load())
 	}
 
-	// 3. Safety.PolicyConfig sandbox/read settings are compiled into the live policy engine and PathGuard.
+	// 3. Permission.Rules sandbox/read settings are compiled into the live permission engine and PathGuard.
 	cwd := t.TempDir()
 	restrictedFC, _ := permission.Preset(permission.ModeStandard)
 	restrictedFC.Path.DefaultRead = "deny"
 	restrictedFC.Sandbox.Network = "none"
 	h, err := Open(ctx, Config{
-		Model:     ModelConfig{Provider: &scriptedProvider{}, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{PolicyConfig: &restrictedFC},
+		Model:      ModelConfig{LLMProvider: &scriptedProvider{}, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &restrictedFC},
 	})
 	if err != nil {
-		t.Fatalf("Open with Safety.PolicyConfig overrides: %v", err)
+		t.Fatalf("Open with Permission.Rules overrides: %v", err)
 	}
 	defer h.Close()
 
 	eng := h.PermissionEngine()
 	if eng == nil || eng.PathGuard() == nil || eng.PathGuard().DefaultRead() != agsh.ReadDeny {
-		t.Fatal("expected Safety.PolicyConfig.Path.DefaultRead=deny compiled into PathGuard")
+		t.Fatal("expected Permission.Rules.Path.DefaultRead=deny compiled into PathGuard")
 	}
 	// Switching from readonly -> standard must preserve user's explicit sandbox.network="none".
 	if err := h.SetPermissionMode(permission.ModeReadOnly); err != nil {
@@ -1489,7 +1487,7 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 		t.Fatalf("expected explicit sandbox.network=none preserved across SetPermissionMode, got %q", got)
 	}
 
-	// 4. SuspendApprover preserves custom Safety.PolicyConfig rules on bash pre-flight.
+	// 4. SuspendApprover preserves custom Permission.Rules on bash pre-flight.
 	customFC, _ := permission.Preset(permission.ModeStandard)
 	customFC.Command.Deny = append(customFC.Command.Deny, "customblocked")
 	provSusp := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
@@ -1507,9 +1505,9 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 		}
 	}}
 	hSusp, err := Open(ctx, Config{
-		Model:     ModelConfig{Provider: provSusp, Name: "mock/test"},
-		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{PolicyConfig: &customFC, Approver: runtime.SuspendApprover()},
+		Model:      ModelConfig{LLMProvider: provSusp, Model: "mock/test"},
+		Workspace:  WorkspaceConfig{Cwd: cwd},
+		Permission: PermissionConfig{Rules: &customFC, Approver: runtime.SuspendApprover()},
 	})
 	if err != nil {
 		t.Fatalf("Open SuspendApprover + custom FileConfig: %v", err)
@@ -1522,5 +1520,49 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 	}
 	if rSusp.StopReason != runtime.StopEndTurn || !strings.Contains(strings.ToLower(rSusp.Message.Text()), "deny:customblocked") {
 		t.Fatalf("expected custom FileConfig deny rule enforced under SuspendApprover, got stop=%s text=%q", rSusp.StopReason, rSusp.Message.Text())
+	}
+}
+
+func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
+	failTool := NewFuncTool("broken", "always fails", func(context.Context, struct{}) (string, error) {
+		return "", fmt.Errorf("connection refused")
+	}, ToolReadOnly())
+
+	makeCall := func(id string) []runtime.ModelEvent {
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: id, Name: "broken", Input: json.RawMessage(`{}`)}},
+			{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+		}
+	}
+	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		if call < 4 {
+			return makeCall(fmt.Sprintf("c%d", call+1))
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "gave up"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	h, err := Open(context.Background(), Config{
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
+		Tools:     ToolsConfig{Static: []runtime.Tool{failTool}},
+		Stop:      StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(8)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	res, err := h.Run(context.Background(), runtime.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("retry")},
+		NoPersist: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StopReason != runtime.StopEndTurn || res.Message.Text() != "gave up" {
+		t.Fatalf("exclusive StopConditions without RepeatFailLimit must not stop the run, got stop=%s text=%q steps=%d", res.StopReason, res.Message.Text(), res.Steps)
 	}
 }

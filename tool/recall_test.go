@@ -78,7 +78,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 	freshRecs := []runtime.Record{
 		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("check cmd/gateway/retry.go")}}},
 	}
-	got, err := rem.Remind(ctx, runtime.RunState{
+	got, err := rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("update cmd/gateway/retry.go")},
 		Records:   freshRecs,
@@ -97,7 +97,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 	}
 
 	// Mentioning something ONLY in the verbatim active tail must stay silent.
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("change active_visible_file.go")},
 		Records:   compactedRecs,
@@ -107,7 +107,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 	}
 
 	// Generic chatter must stay silent.
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("please check this and continue")},
 		Records:   compactedRecs,
@@ -117,7 +117,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 	}
 
 	// Mentioning archived file path must surface exact record_id=u1 cue.
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("revisit cmd/gateway/retry.go backoff")},
 		Records:   compactedRecs,
@@ -127,7 +127,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 	}
 
 	// Mentioning archived CJK topic must surface record_id=u2 cue.
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("回头再确认一下数据库分片的方案")},
 		Records:   compactedRecs,
@@ -157,7 +157,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 		},
 		{ID: "cp1", Seq: 2, Kind: runtime.RecordCompact, Summary: "Compacted."},
 	}
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("check cmd/worker/scheduler.go")},
 		Records:   blobRecs,
@@ -224,7 +224,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 	}
 
 	// 1. Mixed CJK+ASCII without spaces must still extract paths & camelCase identifiers cleanly.
-	got, err := rem.Remind(ctx, runtime.RunState{
+	got, err := rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-mix",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("看一下runtime/compact.go的报错")},
 		Records:   records,
@@ -233,7 +233,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 		t.Fatalf("expected mixed CJK+path without spaces to cue u3, got %q err=%v", got, err)
 	}
 
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-mix",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("修改CompactState逻辑")},
 		Records:   records,
@@ -243,7 +243,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 	}
 
 	// 2. CJK 2-gram matching must hit partial/rephrased Chinese phrases (e.g. "数据库分片策略怎么改").
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-mix",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("之前说的数据库分片策略怎么改")},
 		Records:   records,
@@ -253,7 +253,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 	}
 
 	// 3. CamelCase sub-token matching: "SQL" matches "PostgreSQL".
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-mix",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("check SQL billing setup")},
 		Records:   records,
@@ -263,7 +263,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 	}
 
 	// 4. ASCII word boundaries: "port" must NOT false-match "import"/"report"/"export"/"support".
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-mix",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("check port 200")},
 		Records:   records,
@@ -279,7 +279,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 		{ID: "cp1", Seq: 3, Kind: runtime.RecordCompact, Summary: "Archived."},
 	}
 
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-cjk",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("キャッシュ設定はどうなった？")},
 		Records:   panCJKRecords,
@@ -288,7 +288,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 		t.Fatalf("expected Japanese Katakana cue for jp1, got %q err=%v", got, err)
 	}
 
-	got, err = rem.Remind(ctx, runtime.RunState{
+	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s-cjk",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("샤딩 전략 어떻게 바꿀까?")},
 		Records:   panCJKRecords,
@@ -298,7 +298,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 	}
 
 	for _, casual := range []string{"これを確認してください", "이것을 다시 확인해 주세요"} {
-		got, err = rem.Remind(ctx, runtime.RunState{
+		got, err = rem.Remind(ctx, runtime.ReminderState{
 			SessionID: "s-cjk",
 			Input:     []runtime.ContentBlock{runtime.TextBlock(casual)},
 			Records:   panCJKRecords,
@@ -382,5 +382,63 @@ func TestRecallToolUsesBlobPrefixReaderWithoutFullRead(t *testing.T) {
 	}
 	if wrapped.prefixCalls != 2 || wrapped.fullCalls != 0 {
 		t.Fatalf("expected 2 ReadBlobPrefix calls and 0 full ReadBlob calls, got prefix=%d full=%d", wrapped.prefixCalls, wrapped.fullCalls)
+	}
+}
+
+type countingCompactedStore struct {
+	*session.JSONLStore
+	loadCalls int
+}
+
+func (s *countingCompactedStore) Load(ctx context.Context, sessionID string) ([]runtime.Record, error) {
+	s.loadCalls++
+	return s.JSONLStore.Load(ctx, sessionID)
+}
+
+func TestRecallToolSourceAvoidsPerStepDiskLoads(t *testing.T) {
+	ctx := context.Background()
+	rawStore, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, err := rawStore.OpenOrCreate(ctx, "s-cache", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawStore.Append(ctx, sid, runtime.Record{
+		ID:      "u1",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hello")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &countingCompactedStore{JSONLStore: rawStore}
+	src := tool.NewRecallToolSource(store)
+
+	// Uncompacted session: HasCompactedHistory caches false without calling Load.
+	tools, err := src.Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid})
+	if err != nil || len(tools) != 0 {
+		t.Fatalf("expected no recall tool before compaction, got %v err=%v", tools, err)
+	}
+	tools, err = src.Tools(ctx, runtime.ToolSourceState{Step: 2, SessionID: sid})
+	if err != nil || len(tools) != 0 {
+		t.Fatalf("expected no recall tool on step 2, got %v err=%v", tools, err)
+	}
+
+	// Appending a compaction checkpoint flips the cached state without calling Load.
+	if err := rawStore.Append(ctx, sid, runtime.Record{
+		ID:      "cp1",
+		Kind:    runtime.RecordCompact,
+		Summary: "Compacted summary.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tools, err = src.Tools(ctx, runtime.ToolSourceState{Step: 3, SessionID: sid})
+	if err != nil || len(tools) != 1 || tools[0].Spec().Name != "recall_history" {
+		t.Fatalf("expected recall_history after compaction, got %v err=%v", tools, err)
+	}
+	if store.loadCalls != 0 {
+		t.Fatalf("expected 0 Load calls via HasCompactedHistory fast path, got %d", store.loadCalls)
 	}
 }

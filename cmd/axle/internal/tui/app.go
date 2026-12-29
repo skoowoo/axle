@@ -14,11 +14,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/observe"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skill"
 )
 
 type Config struct {
@@ -27,6 +28,7 @@ type Config struct {
 	Models          host.ModelCatalog
 	Sessions        host.SessionCatalog
 	MCP             host.MCPInspector
+	Skills          []runtime.SkillSource
 	Bridge          *Bridge
 	ContextRecorder *observe.ContextRecorder
 	Cwd             string
@@ -464,10 +466,8 @@ func (a *App) renderSkillCard(sk runtime.SkillMeta) string {
 	if len(sk.AllowedTools) > 0 {
 		sb.WriteString(a.theme.Muted.Render("  allowed-tools: ") + strings.Join(sk.AllowedTools, ", ") + "\n")
 	}
-	if a.cfg.Agent != nil {
-		if res := a.cfg.Agent.SkillResources(context.Background(), sk.Name); len(res) > 0 {
-			sb.WriteString(a.theme.Muted.Render("  resources: ") + strings.Join(res, ", ") + "\n")
-		}
+	if res := skill.ListResources(context.Background(), sk.Name, a.cfg.Skills...); len(res) > 0 {
+		sb.WriteString(a.theme.Muted.Render("  resources: ") + strings.Join(res, ", ") + "\n")
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
@@ -529,7 +529,7 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 			for _, tl := range tools {
 				sp := tl.Spec()
 				name := sp.Name
-				if r, _ := sp.Meta["mcp_tool"].(string); r != "" {
+				if r := strings.TrimSpace(sp.Annotations.RemoteName); r != "" {
 					name = r
 				}
 				tag := ""
@@ -586,27 +586,27 @@ func (a *App) handleRenameSlash(args []string) tea.Cmd {
 
 func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	if a.cfg.Bridge == nil {
-		return a.println(a.theme.Muted.Render("· agsh policy bridge is not active"))
+		return a.println(a.theme.Muted.Render("· permission bridge is not active"))
 	}
 	if len(args) > 0 {
-		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/policy.json or ~/.config/axle/policy.json to customize rules)"))
+		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/permissions.json or ~/.config/axle/permissions.json to customize rules)"))
 	}
 	cfgPath, saved, sess := a.cfg.Bridge.PermissionSummary()
 	var sb strings.Builder
-	sb.WriteString(a.theme.Bold.Render("Active Security Policy (agsh)") + "\n")
+	sb.WriteString(a.theme.Bold.Render("Active Permissions") + "\n")
 	if cfgPath != "" {
 		sb.WriteString(a.theme.Muted.Render("  config: ") + ShortenHome(cfgPath) + "\n")
 	} else {
-		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/policy.json or ~/.config/axle/policy.json to customize)\n")
+		sb.WriteString(a.theme.Muted.Render("  config: ") + "built-in default (create .axle/permissions.json or ~/.config/axle/permissions.json to customize)\n")
 	}
 	if len(saved) > 0 {
-		sb.WriteString(a.theme.Muted.Render("  saved to policy.json: ") + strings.Join(saved, ", ") + "\n")
+		sb.WriteString(a.theme.Muted.Render("  saved to permissions.json: ") + strings.Join(saved, ", ") + "\n")
 	}
 	if len(sess) > 0 {
 		sb.WriteString(a.theme.Muted.Render("  session allows: ") + strings.Join(sess, ", ") + "\n")
 	}
 	if len(saved) == 0 && len(sess) == 0 {
-		sb.WriteString(a.theme.Muted.Render("  approve with [a] session or [p] save to policy.json"))
+		sb.WriteString(a.theme.Muted.Render("  approve with [a] session or [p] save to permissions.json"))
 	}
 	return a.println(strings.TrimRight(sb.String(), "\n"))
 }
@@ -737,7 +737,7 @@ func (a *App) openPicker(p *Picker) {
 
 func (a *App) openModelPicker() tea.Cmd {
 	if len(a.cachedModels) == 0 {
-		return a.println(a.theme.Warning.Render("· no configured providers found; set " + strings.Join(provider.APIKeyEnvNames(), " / ")))
+		return a.println(a.theme.Warning.Render("· no configured providers found; set " + strings.Join(llmprovider.APIKeyEnvNames(), " / ")))
 	}
 	items := make([]PickerItem, 0, len(a.cachedModels))
 	for _, m := range a.cachedModels {
@@ -763,7 +763,7 @@ func (a *App) openModelPicker() tea.Cmd {
 	return nil
 }
 
-func (a *App) openSessionPicker(sessions []session.Summary) {
+func (a *App) openSessionPicker(sessions []session.SessionInfo) {
 	items := make([]PickerItem, 0, len(sessions))
 	for _, s := range sessions {
 		short := s.ID

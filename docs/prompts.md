@@ -32,7 +32,7 @@ Axle separates session-stable instructions from per-run dynamic context to **max
 | 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents always start with `prompt.DefaultSubAgentInstructions` and append custom `SubAgentConfig.Instructions` after it) |
 | 2 | `Environment` | `WithCwd`, `WithExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories (`prompt.SubAgentComposer` keeps static `Host` while moving the random temp path into an ephemeral `RunReminder`) |
 | 3 | `Tools` | Registered tools & `WithMaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
-| 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `WithProjectContext(nil)` to disable) |
+| 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `prompt.NoProjectContext()` or `WithProjectContext(nil)` to disable) |
 | 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |
 
 ---
@@ -41,11 +41,11 @@ Axle separates session-stable instructions from per-run dynamic context to **max
 
 ### Pattern A: Static Role & Domain Instructions
 
-Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping all other sections intact (maps to `axle.Config.Instructions` and CLI `--system-prompt` / `--system-prompt-file`):
+Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping all other sections intact (maps to `axle.Config.Prompt.Instructions` and CLI `--system-prompt` / `--system-prompt-file`):
 
 ```go
 ag, _ := runtime.New(
-    runtime.WithProvider(router),
+    runtime.WithLLMProvider(router),
     runtime.WithInstructions("You are a Go code review assistant. Focus strictly on real bugs and concurrency risks."),
 )
 ```
@@ -56,13 +56,13 @@ Inject changing state at the request tail as `<system-reminder>` without mutatin
 
 ```go
 ag, _ := runtime.New(
-    runtime.WithProvider(router),
+    runtime.WithLLMProvider(router),
     // Evaluated once per Run; automatically active across every step of the run:
-    runtime.WithRunReminders(runtime.RunReminderFunc(func(ctx context.Context, st runtime.RunState) (string, error) {
+    runtime.WithRunReminders(runtime.RunReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
         return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil
     })),
     // Evaluated before each model step; applies only to that single step:
-    runtime.WithStepReminders(runtime.StepReminderFunc(func(ctx context.Context, st runtime.StepState) (string, error) {
+    runtime.WithStepReminders(runtime.StepReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
         return "", nil
     })),
 )

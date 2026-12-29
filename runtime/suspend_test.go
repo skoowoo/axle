@@ -63,14 +63,14 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		}
 	}
 
-	pol := runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
+	pol := runtime.PermissionCheckerFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 		switch call.Name {
 		case "read_info", "notify":
 			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 		case "deploy":
 			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "deploy requires human signoff"}, nil
 		default:
-			return permission.NewModePolicy(permission.ModeSupervised).Evaluate(ctx, call, spec)
+			return permission.NewModeChecker(permission.ModeSupervised).Evaluate(ctx, call, spec)
 		}
 	})
 
@@ -91,11 +91,11 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag1, err := runtime.New(
-		runtime.WithProvider(prov1),
+		runtime.WithLLMProvider(prov1),
 		runtime.WithProjectContext(nil),
 		runtime.WithSessionStore(store1),
 		runtime.WithTools(makeTools()...),
-		runtime.WithPermissionPolicy(pol),
+		runtime.WithPermissionChecker(pol),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -142,11 +142,11 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag2, err := runtime.New(
-		runtime.WithProvider(prov2),
+		runtime.WithLLMProvider(prov2),
 		runtime.WithProjectContext(nil),
 		runtime.WithSessionStore(store2),
 		runtime.WithTools(makeTools()...),
-		runtime.WithPermissionPolicy(pol),
+		runtime.WithPermissionChecker(pol),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -235,10 +235,10 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(delTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -294,10 +294,10 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(ciTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
 	)
 	if err != nil {
@@ -368,7 +368,7 @@ func TestCancelPendingUnblocksSessionForNewRuns(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(asyncTool),
 	)

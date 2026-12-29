@@ -81,10 +81,10 @@ func TestAgentToolLoopAndMemFS(t *testing.T) {
 
 	var locations []runtime.Location
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithModel("script/mock"),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				locations = append(locations, ev.ToolResult.Locations...)
@@ -126,7 +126,7 @@ func TestCustomCompactorAndJSONLSession(t *testing.T) {
 
 	compacted := false
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithSessionStore(store),
 		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 1, "step_limit"
@@ -179,7 +179,7 @@ func TestCustomCompactorAndJSONLSession(t *testing.T) {
 	}
 }
 
-func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
+func TestPermissionCheckerReadOnlyDeniesWrite(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -196,9 +196,9 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeReadOnly)),
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeReadOnly)),
 	)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -215,8 +215,8 @@ func TestPermissionPolicyReadOnlyDeniesWrite(t *testing.T) {
 
 func TestConcurrentReadOnlyBatch(t *testing.T) {
 	memFS := workspace.NewMemFS(map[string]string{
-		"/provider/presets.go": "func NewDeepSeek() {}\n",
-		"/provider/router.go":  "type Router struct{}\n",
+		"/llmprovider/presets.go": "func NewDeepSeek() {}\n",
+		"/llmprovider/router.go":  "type Router struct{}\n",
 	})
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -224,12 +224,12 @@ func TestConcurrentReadOnlyBatch(t *testing.T) {
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 					ID:    "tc-r1",
 					Name:  "read",
-					Input: json.RawMessage(`{"path":"/provider/presets.go"}`),
+					Input: json.RawMessage(`{"path":"/llmprovider/presets.go"}`),
 				}},
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 					ID:    "tc-r2",
 					Name:  "read",
-					Input: json.RawMessage(`{"path":"/provider/router.go"}`),
+					Input: json.RawMessage(`{"path":"/llmprovider/router.go"}`),
 				}},
 				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			},
@@ -242,9 +242,9 @@ func TestConcurrentReadOnlyBatch(t *testing.T) {
 
 	var toolResults []runtime.ToolResult
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				toolResults = append(toolResults, *ev.ToolResult)
@@ -287,9 +287,9 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
 		runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
 			return s.StepsSinceLastCompact >= 2, "step_limit"
 		})),
@@ -339,7 +339,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 	}
 }
 
-func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
+func TestDefaultPermissionCheckerDeniesMutatingTools(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
 	prov := &scriptProvider{
 		turns: [][]runtime.ModelEvent{
@@ -355,8 +355,8 @@ func TestDefaultPermissionPolicyDeniesMutatingTools(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
 	)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -387,9 +387,9 @@ func TestApproverErrorFailsRun(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
-		runtime.WithTools(tool.DefaultBuiltins(memFS, nil)...),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(tool.DefaultWorkspaceTools(memFS, nil)...),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			return false, errors.New("approval required for write; re-run with --permission-mode bypass")
 		})),
@@ -426,7 +426,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 		},
 	}
 	agPure, err := runtime.New(
-		runtime.WithProvider(provNoDisk),
+		runtime.WithLLMProvider(provNoDisk),
 		runtime.WithCwd(dir),
 	)
 	if err != nil {
@@ -448,7 +448,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithCwd(dir),
 		runtime.WithProjectContext(prompt.ProjectContextSource()),
 	)
@@ -488,7 +488,7 @@ func (p *flakyRetryProvider) Stream(_ context.Context, _ runtime.ModelRequest) (
 func TestEventRunIDRetryStatusAndNoStreamingNoise(t *testing.T) {
 	var events []runtime.Event
 	ag, err := runtime.New(
-		runtime.WithProvider(&flakyRetryProvider{}),
+		runtime.WithLLMProvider(&flakyRetryProvider{}),
 		runtime.WithRetryPolicy(runtime.RetryPolicyFunc(func(attempt int, err error) runtime.RetryDecision {
 			return runtime.RetryDecision{Retry: attempt == 0, Delay: time.Millisecond}
 		})),
@@ -541,7 +541,7 @@ func TestEventEmitDoesNotBlockAcrossConcurrentSessions(t *testing.T) {
 	doneB := make(chan struct{})
 
 	ag, err := runtime.New(
-		runtime.WithProvider(&scriptProvider{
+		runtime.WithLLMProvider(&scriptProvider{
 			turns: [][]runtime.ModelEvent{
 				{{Type: runtime.ModelEventTextDelta, Delta: "a"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 				{{Type: runtime.ModelEventTextDelta, Delta: "b"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
@@ -633,9 +633,9 @@ func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithTools(inspectTool),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModeSupervised)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
 			return true, nil // default interactive approver allows
 		})),
@@ -691,8 +691,8 @@ func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
 		t.Fatalf("expected DenyApprover override to block tool in run 2, events=%+v", run2Events)
 	}
 
-	// 3. SetProvider swaps provider hot and EventError emits typed ErrorKind & Retryable.
-	ag.SetProvider(failingProvider{err: classifiedTestErr{kind: runtime.ErrKindAuth, retryable: false, msg: "invalid token"}})
+	// 3. SetLLMProvider swaps LLM provider hot and EventError emits typed ErrorKind & Retryable.
+	ag.SetLLMProvider(failingProvider{err: classifiedTestErr{kind: runtime.ErrKindAuth, retryable: false, msg: "invalid token"}})
 	var errEv *runtime.Event
 	res3, err := ag.Run(context.Background(), runtime.RunInput{
 		SessionID: "s-err",
@@ -748,7 +748,7 @@ func TestReasoningEffortNormalizationAndDefault(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "c"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(runtime.WithProvider(prov))
+	ag, err := runtime.New(runtime.WithLLMProvider(prov))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,15 +773,15 @@ func TestReasoningEffortNormalizationAndDefault(t *testing.T) {
 }
 
 func TestPermissionFailClosedOnPassAndUnknownAction(t *testing.T) {
-	// 1. ComposePermissionPolicies with all-Pass policies must return PermissionAsk (fail-closed without approver).
-	composed := runtime.ComposePermissionPolicies(
-		runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+	// 1. ComposePermissionCheckers with all-Pass policies must return PermissionAsk (fail-closed without approver).
+	composed := runtime.ComposePermissionCheckers(
+		runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			return runtime.PermissionDecision{Action: runtime.PermissionPass}, nil
 		}),
 	)
 	dec, err := composed.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
 	if err != nil || dec.Action != runtime.PermissionAsk {
-		t.Fatalf("expected all-Pass ComposePermissionPolicies to return Ask, got dec=%+v err=%v", dec, err)
+		t.Fatalf("expected all-Pass ComposePermissionCheckers to return Ask, got dec=%+v err=%v", dec, err)
 	}
 
 	// 2. Dispatch must fail closed on zero-value PermissionPass and unknown invalid actions.
@@ -808,9 +808,9 @@ func TestPermissionFailClosedOnPassAndUnknownAction(t *testing.T) {
 				},
 			}
 			ag, err := runtime.New(
-				runtime.WithProvider(prov),
+				runtime.WithLLMProvider(prov),
 				runtime.WithTools(customTool),
-				runtime.WithPermissionPolicy(runtime.PermissionPolicyFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+				runtime.WithPermissionChecker(runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
 					return runtime.PermissionDecision{Action: tc.action}, nil
 				})),
 			)
@@ -833,7 +833,7 @@ func TestZeroDefaultLimitsAndContextWindowReset(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(runtime.WithProvider(prov))
+	ag, err := runtime.New(runtime.WithLLMProvider(prov))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -866,6 +866,52 @@ func TestZeroDefaultLimitsAndContextWindowReset(t *testing.T) {
 	}
 }
 
+func TestDefaultApproverIsDenyApprover(t *testing.T) {
+	executed := false
+	customTool := tool.NewFunc("danger", "test danger tool", func(context.Context, struct{}) (string, error) {
+		executed = true
+		return "ran", nil
+	})
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "tc-1", Name: "danger", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithTools(customTool),
+		runtime.WithPermissionChecker(runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "needs approval"}, nil
+		})),
+		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {
+			return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				ap, ok := runtime.RunApproverFromContext(ctx)
+				if !ok {
+					t.Fatal("expected default Approver on run context")
+				}
+				allowed, aerr := ap.Approve(ctx, runtime.ToolCall{Name: "danger"}, "needs approval")
+				if aerr != nil || allowed {
+					t.Fatalf("default Approver must deny Ask, allowed=%v err=%v", allowed, aerr)
+				}
+				return next(ctx, req)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("go")}}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if executed {
+		t.Fatal("default Approver must fail closed and skip the tool")
+	}
+}
+
 func TestRunApproverFromContextUsesEffectiveApprover(t *testing.T) {
 	defaultApprover := runtime.DenyApprover()
 	override := runtime.SuspendApprover()
@@ -882,7 +928,7 @@ func TestRunApproverFromContextUsesEffectiveApprover(t *testing.T) {
 		},
 	}}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithModel("script/mock"),
 		runtime.WithApprover(defaultApprover),
 		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {

@@ -67,10 +67,10 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	var steerEvents []runtime.Event
 	var evMu sync.Mutex
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(toolA, toolB),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSteer {
 				evMu.Lock()
@@ -213,7 +213,7 @@ func TestFollowUpRunsAfterTurnCompletion(t *testing.T) {
 
 	var err error
 	ag, err = runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
@@ -238,7 +238,7 @@ func TestSteerNoLostMessageRace(t *testing.T) {
 			replies: []string{"r1", "r2"},
 		}
 		ag, err := runtime.New(
-			runtime.WithProvider(prov),
+			runtime.WithLLMProvider(prov),
 			runtime.WithProjectContext(nil),
 		)
 		if err != nil {

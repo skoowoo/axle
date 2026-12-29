@@ -8,9 +8,9 @@ Axle talks to multiple LLM providers through a **zero-dependency HTTP/SSE transp
 
 ```text
 Agent (runtime.ModelRequest)
-  └── provider.Router         # Resolves "provider/model" & aliases
+  └── llmprovider.Router      # Resolves "llm/model" & aliases
         └── HTTPProvider      # Pool, proxy, auth, errors, models
-              ├── AuthProvider # Bearer / custom header / OAuth / KMS
+              ├── Auth         # Bearer / custom header / OAuth / KMS
               └── WireCodec    # OpenAI / Anthropic / Gemini / custom
 ```
 
@@ -20,28 +20,28 @@ Agent (runtime.ModelRequest)
 
 ---
 
-## 2. Built-In Providers
+## 2. Built-In LLM Providers
 
-Listed in default precedence order (`provider.BuiltinProviders()`):
+Listed in default precedence order (`llmprovider.BuiltinProviders()`):
 
-| Provider ID | Protocol Family | Default Model | Environment Variable(s) | Notes |
+| LLM ID | Protocol Family | Default Model | Environment Variable(s) | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `deepseek` | OpenAI dialect (`DialectDeepSeek`) | `deepseek-flash` | `DEEPSEEK_API_KEY` | `thinking` toggle, `reasoning_effort`, tool-turn `reasoning_content` echo, `<think>` splitting |
 | `anthropic` | Anthropic Messages API | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` | Native `cache_control` breakpoints, `thinking.budget_tokens`, `output_config.format` (`json_schema`) |
 | `openai` | OpenAI Chat Completions | `gpt-5` | `OPENAI_API_KEY` | `max_completion_tokens`, `reasoning_effort`, native `json_schema` structured outputs |
-| `google` | Gemini `streamGenerateContent` | `gemini-2.5-pro` | `GEMINI_API_KEY` | Native `thinkingConfig`, sanitized `responseSchema`, SSE stream decoding |
+| `gemini` | Gemini `streamGenerateContent` | `gemini-2.5-pro` | `GEMINI_API_KEY` | Native `thinkingConfig`, sanitized `responseSchema`, SSE stream decoding |
 | `opencode-go` | OpenCode Go gateway | `kimi-k3` | `OPENCODE_API_KEY` | Subscription gateway (Kimi / GLM / MiniMax / Qwen, etc.); attaches `x-opencode-session` and `User-Agent`, discovers models and context windows via `/v1/models` |
 | `compat` | Any OpenAI-compatible API | `default` *(configurable)* | `AXLE_COMPAT_BASE_URL`, `AXLE_COMPAT_API_KEY`, `AXLE_COMPAT_MODEL` | Ollama, vLLM, LiteLLM, OneAPI, or internal gateways; enabled when `base_url` is set (`api_key` optional) |
 
 ### 2.1 Go SDK Configuration
 
 ```go
-cfg := provider.RouterConfig{
+cfg := llmprovider.RouterConfig{
 	DefaultModel: "deepseek/deepseek-flash",
-	DeepSeek:     provider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
-	Anthropic:    provider.EndpointConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")},
-	OpenCodeGo:   provider.EndpointConfig{APIKey: os.Getenv("OPENCODE_API_KEY")},
-	Compat: provider.EndpointConfig{
+	DeepSeek:     llmprovider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+	Anthropic:    llmprovider.EndpointConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")},
+	OpenCodeGo:   llmprovider.EndpointConfig{APIKey: os.Getenv("OPENCODE_API_KEY")},
+	Compat: llmprovider.EndpointConfig{
 		BaseURL: "http://localhost:11434/v1",
 		Model:   "qwen2.5-coder:32b",
 	},
@@ -50,10 +50,10 @@ cfg := provider.RouterConfig{
 // Optional: backfill unset fields from process env vars only (never reads ~/.config/axle)
 cfg = cfg.WithEnv()
 
-router := provider.BuildRouter(cfg)
+router := llmprovider.BuildRouter(cfg)
 ```
 
-Pass `cfg` directly via `axle.Config.Router`. When `DefaultModel` is empty, `InferDefaultModel()` selects the default model of the first configured provider in the priority order above.
+Pass `cfg` directly via `axle.Config.Model.Router`. When `DefaultModel` is empty, `InferDefaultModel()` selects the default model of the first configured provider in the priority order above.
 
 ### 2.2 CLI Configuration (`~/.config/axle/config.toml`)
 
@@ -65,10 +65,10 @@ Start from [config.toml.example](../config.toml.example). When loading CLI confi
 
 ### 3.1 Addressing and Aliases
 
-Model specs use `"<provider>/<model>"` (omitting `<provider>/` targets the `Router`'s default provider). Define semantic aliases once and pass them directly in `RunInput.Model`:
+Model specs use `"<llm>/<model>"` (omitting `<llm>/` targets the `Router`'s default LLM provider). Define semantic aliases once and pass them directly in `RunInput.Model`:
 
 ```go
-router := provider.BuildRouter(cfg)
+router := llmprovider.BuildRouter(cfg)
 router.Alias("fast", "deepseek/deepseek-flash")
 router.Alias("smart", "anthropic/claude-opus-4-5")
 router.Alias("local", "compat/qwen2.5-coder:32b")
@@ -87,7 +87,7 @@ Live results are automatically merged with static presets to populate `Label`, `
 | `Router.LookupPresetModel(spec)` | No | Returns `false` on miss | Zero-latency context window lookup during `axle.Open` |
 | `Router.ListModels(ctx)` | Yes (concurrent) | Falls back to static presets per failing provider | TUI model picker (`/model`) |
 | `Router.ListModelsReport(ctx)` | Yes (concurrent) | Returns merged list + per-provider error map | `axle models` diagnostics and health checks |
-| `HTTPProvider.FetchModels(ctx)` | Yes (5s timeout) | Returns `*provider.APIError` directly | Probing a single provider's key and connectivity |
+| `HTTPProvider.FetchModels(ctx)` | Yes (5s timeout) | Returns `*llmprovider.APIError` directly | Probing a single provider's key and connectivity |
 
 ---
 
@@ -112,9 +112,9 @@ Key normalization guarantees:
 - **Unified token accounting**: Every built-in provider normalizes `Usage.InputTokens` to total input tokens inclusive of cache reads and writes, so `Usage.PromptTokens()` never double-counts `CacheReadTokens` or `CacheWriteTokens`.
 - **Structured output retries**: On codecs that degrade to `json_object`, `runtime.RunTyped[T]` enforces strict decoding and feeds validation errors back for automatic retries.
 
-### 4.1 Unified Error Classification (`provider.APIError` & `runtime.ClassifyError`)
+### 4.1 Unified Error Classification (`llmprovider.APIError` & `runtime.ClassifyError`)
 
-HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*provider.APIError` (inspectable via `provider.IsErrorKind(err, provider.ErrKindRateLimit)` or `runtime.ClassifyError(err)`):
+HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials normalize into `*llmprovider.APIError` (inspectable via `llmprovider.IsErrorKind(err, llmprovider.ErrKindRateLimit)` or `runtime.ClassifyError(err)`):
 
 | `ErrorKind` | Trigger Condition | Runtime Behavior |
 | :--- | :--- | :--- |
@@ -133,11 +133,11 @@ HTTP 4xx/5xx responses, stream errors, network failures, and missing credentials
 Use for Ollama, vLLM, LiteLLM, Azure, or internal proxies by customizing `OpenAIDialect` and registering on the `Router`:
 
 ```go
-local := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+local := llmprovider.NewOpenAICompat(llmprovider.OpenAICompatConfig{
 	ProviderID:   "ollama",
 	BaseURL:      "http://localhost:11434/v1",
 	DefaultModel: "qwen2.5-coder:32b",
-	Dialect: &provider.OpenAIDialect{
+	Dialect: &llmprovider.OpenAIDialect{
 		Path:               "/chat/completions",
 		MaxTokensField:     "max_tokens",
 		IncludeStreamUsage: true,
@@ -146,7 +146,7 @@ local := provider.NewOpenAICompat(provider.OpenAICompatConfig{
 	},
 })
 
-router := provider.BuildRouter(cfg)
+router := llmprovider.BuildRouter(cfg)
 router.Register(local)
 // Addressable as "ollama/qwen2.5-coder:32b"
 ```
@@ -156,11 +156,11 @@ router.Register(local)
 Sign requests or refresh short-lived OAuth2 / KMS / per-tenant tokens on every call without restarting the agent:
 
 ```go
-corpGateway := provider.NewHTTPProvider(provider.HTTPConfig{
+corpGateway := llmprovider.NewHTTPProvider(llmprovider.HTTPConfig{
 	ID:           "corp",
 	BaseURL:      "https://llm-gateway.internal/v1",
 	DefaultModel: "corp-coder-v1",
-	Auth: provider.AuthFunc(func(ctx context.Context, req *http.Request) error {
+	Auth: llmprovider.AuthFunc(func(ctx context.Context, req *http.Request) error {
 		tok, err := tokenManager.GetToken(ctx)
 		if err != nil {
 			return err
@@ -169,12 +169,12 @@ corpGateway := provider.NewHTTPProvider(provider.HTTPConfig{
 		req.Header.Set("X-Tenant-ID", tenantID)
 		return nil
 	}),
-	Codec: provider.OpenAICodec{Dialect: provider.DialectOpenAI},
+	Codec: llmprovider.OpenAICodec{Dialect: llmprovider.DialectOpenAI},
 })
 ```
 
 ### 5.3 Option C: Custom Protocols & Interceptors
 
-- **HTTP/SSE protocols**: Implement `provider.WireCodec` (`EncodeRequest` / `DecodeStream`)—plus optional `provider.ModelListCodec` (`EncodeListModels` / `DecodeListModels`)—and pass it to `provider.NewHTTPProvider` to inherit pooling, proxies, timeouts, auth, preset merging, and error classification.
-- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement the 3-method `runtime.Provider` (`ID`, `Stream`, `ListModels`) and pass it via `axle.Config.Provider` or `runtime.WithProvider`.
-- **Cross-cutting interception**: Wrap `Provider.Stream` with `runtime.WithModelInterceptors` for audit logging, cross-provider fallback, rate limiting, or custom caching without modifying any provider.
+- **HTTP/SSE protocols**: Implement `llmprovider.WireCodec` (`EncodeRequest` / `DecodeStream`)—plus optional `llmprovider.ModelListCodec` (`EncodeListModels` / `DecodeListModels`)—and pass it to `llmprovider.NewHTTPProvider` to inherit pooling, proxies, timeouts, auth, preset merging, and error classification.
+- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement `runtime.LLMProvider` (`ID`, `Stream`) and pass it via `axle.Config.Model.LLMProvider` or `runtime.WithLLMProvider`. Optionally implement `runtime.ModelLister` (`ListModels`) when the backend can enumerate models.
+- **Cross-cutting interception**: Wrap `LLMProvider.Stream` with `runtime.WithModelInterceptors` for audit logging, cross-provider fallback, rate limiting, or custom caching without modifying any LLM provider.

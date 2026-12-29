@@ -58,7 +58,7 @@ func newSessionsListCmd() *cobra.Command {
 			}
 			if store == nil {
 				if outFormat == FormatJSON {
-					return writeJSONDoc(stdout, []session.Summary{})
+					return writeJSONDoc(stdout, []session.SessionInfo{})
 				}
 				return nil
 			}
@@ -71,7 +71,7 @@ func newSessionsListCmd() *cobra.Command {
 				if nerr != nil {
 					wantCwd = filepath.Clean(cwdFilter)
 				}
-				var filtered []session.Summary
+				var filtered []session.SessionInfo
 				for _, s := range list {
 					if s.Cwd != "" && filepath.Clean(s.Cwd) == wantCwd {
 						filtered = append(filtered, s)
@@ -84,7 +84,7 @@ func newSessionsListCmd() *cobra.Command {
 			}
 			if outFormat == FormatJSON {
 				if list == nil {
-					list = []session.Summary{}
+					list = []session.SessionInfo{}
 				}
 				return writeJSONDoc(stdout, list)
 			}
@@ -388,7 +388,7 @@ func renderSessionShow(w io.Writer, id string, recs []runtime.Record, verbose, s
 	}
 }
 
-func renderSessionsList(w io.Writer, list []session.Summary, styled bool, width int) {
+func renderSessionsList(w io.Writer, list []session.SessionInfo, styled bool, width int) {
 	var th tui.Theme
 	if styled {
 		th = tui.DefaultTheme()
@@ -405,7 +405,7 @@ func renderSessionsList(w io.Writer, list []session.Summary, styled bool, width 
 	titleWidth := max(width-6, 36)
 
 	// Display oldest-to-newest so the most recent sessions stay right above the shell prompt.
-	ordered := make([]session.Summary, len(list))
+	ordered := make([]session.SessionInfo, len(list))
 	for i := range list {
 		ordered[i] = list[len(list)-1-i]
 	}
@@ -457,7 +457,7 @@ func shortID(id string) string {
 
 // displaySessionIDs returns compact 12-char IDs for list rendering, expanding
 // any colliding entries to their full ID so two distinct sessions never render identically.
-func displaySessionIDs(list []session.Summary) []string {
+func displaySessionIDs(list []session.SessionInfo) []string {
 	counts := make(map[string]int, len(list))
 	for _, s := range list {
 		counts[shortID(s.ID)]++

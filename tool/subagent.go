@@ -15,11 +15,11 @@ type subAgentTool struct {
 	sub  *runtime.Agent
 }
 
-// NewSubAgentTool wraps an assembled *runtime.Agent as a standard runtime.Tool.
+// WrapAgent wraps an assembled *runtime.Agent as a standard runtime.Tool.
 // Each invocation runs in an isolated ephemeral session (NoPersist: true) so a
 // single *runtime.Agent instance can be safely reused across concurrent calls, returning
 // only the final distilled answer to the parent agent.
-func NewSubAgentTool(name, description string, sub *runtime.Agent, readOnly bool) (runtime.Tool, error) {
+func WrapAgent(name, description string, sub *runtime.Agent, readOnly bool) (runtime.Tool, error) {
 	if sub == nil {
 		return nil, errors.New("tool: subagent is required")
 	}

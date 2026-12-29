@@ -12,7 +12,7 @@ import (
 )
 
 // ModelCatalog is the narrow model discovery contract shared by TUI and ACP.
-// *provider.Router satisfies it directly.
+// *llmprovider.Router satisfies it directly.
 type ModelCatalog interface {
 	ListModels(ctx context.Context) ([]runtime.ModelInfo, error)
 	LookupModel(ctx context.Context, modelID string) (runtime.ModelInfo, bool)
@@ -73,7 +73,7 @@ type SessionInfo struct {
 
 // SessionCatalog is the narrow session browsing/renaming contract for interactive surfaces.
 type SessionCatalog interface {
-	List() ([]session.Summary, error)
+	List() ([]session.SessionInfo, error)
 	Rename(ctx context.Context, sessionID, title string) error
 }
 
@@ -91,7 +91,7 @@ func NewSessionService(store *session.JSONLStore) *SessionService {
 	return &SessionService{store: store}
 }
 
-func (s *SessionService) List() ([]session.Summary, error) {
+func (s *SessionService) List() ([]session.SessionInfo, error) {
 	if s == nil || s.store == nil {
 		return nil, nil
 	}

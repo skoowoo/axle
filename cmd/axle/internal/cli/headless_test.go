@@ -13,19 +13,21 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 )
 
-func TestResolvePolicyFilePrecedence(t *testing.T) {
+func TestResolveRulesFilePrecedence(t *testing.T) {
 	ws := t.TempDir()
 	homeDir := t.TempDir()
-	homeCfg := filepath.Join(homeDir, "policy.json")
-	projCfg := filepath.Join(ws, ".axle", "policy.json")
+	homeCfg := filepath.Join(homeDir, "permissions.json")
+	projCfg := filepath.Join(ws, ".axle", "permissions.json")
 	explicitCfg := filepath.Join(t.TempDir(), "custom.json")
 
 	// 1. Neither project nor home exists -> built-in standard preset.
-	fc, label, loaded, err := host.ResolvePolicyFileWithHome("", ws, homeCfg)
+	fc, label, loaded, err := host.ResolveRulesFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Mode != "standard" || label != "standard" || loaded != "" {
 		t.Fatalf("expected built-in standard default, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
@@ -35,49 +37,76 @@ func TestResolvePolicyFilePrecedence(t *testing.T) {
 	if err := os.WriteFile(bareAllowCfg, []byte(`{"command":{"allow":["go test"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, bareLabel, _, err := host.ResolvePolicyFileWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "standard" {
+	if _, bareLabel, _, err := host.ResolveRulesFileWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "standard" {
 		t.Fatalf("expected standard label for delta policy without mode, got %q err=%v", bareLabel, err)
 	}
 
-	// 2. Home ~/.config/axle/policy.json exists, cwd has no .axle/policy.json -> loads home.
+	// 2. Home ~/.config/axle/permissions.json exists, cwd has no .axle/permissions.json -> loads home.
 	if err := os.WriteFile(homeCfg, []byte(`{"mode":"supervised","command":{"allow":["go test"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
+	fc, label, loaded, err = host.ResolveRulesFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Mode != "supervised" || label != "supervised" || loaded != homeCfg {
-		t.Fatalf("expected home policy.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
+		t.Fatalf("expected home permissions.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
-	// 3. Project <cwd>/.axle/policy.json takes precedence over home.
+	// 3. Project <cwd>/.axle/permissions.json takes precedence over home.
 	if err := os.MkdirAll(filepath.Dir(projCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(projCfg, []byte(`{"mode":"readonly"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
+	fc, label, loaded, err = host.ResolveRulesFileWithHome("", ws, homeCfg)
 	if err != nil || fc.Mode != "readonly" || label != "readonly" || loaded != projCfg {
-		t.Fatalf("expected project .axle/policy.json precedence, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
+		t.Fatalf("expected project .axle/permissions.json precedence, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
-	// 4. Explicit --policy-config overrides project and home.
+	// 4. Explicit --permission-rules overrides project and home.
 	if err := os.WriteFile(explicitCfg, []byte(`{"mode":"permissive","command":{"ask":["git push"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fc, label, loaded, err = host.ResolvePolicyFileWithHome(explicitCfg, ws, homeCfg)
+	fc, label, loaded, err = host.ResolveRulesFileWithHome(explicitCfg, ws, homeCfg)
 	if err != nil || fc.Mode != "permissive" || label != "permissive" || loaded != explicitCfg {
-		t.Fatalf("expected explicit --policy-config override, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
+		t.Fatalf("expected explicit --permission-rules override, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
 	// 5. Missing explicit path fails fast.
-	if _, _, _, err := host.ResolvePolicyFileWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg); err == nil {
-		t.Fatal("expected error for missing explicit --policy-config")
+	if _, _, _, err := host.ResolveRulesFileWithHome(filepath.Join(ws, "missing.json"), ws, homeCfg); err == nil {
+		t.Fatal("expected error for missing explicit --permission-rules")
+	}
+
+	// 6. Legacy .axle/policy.json loads when permissions.json is absent.
+	legacyWS := t.TempDir()
+	legacyProj := filepath.Join(legacyWS, ".axle", "policy.json")
+	if err := os.MkdirAll(filepath.Dir(legacyProj), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyProj, []byte(`{"mode":"supervised"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fc, label, loaded, err = host.ResolveRulesFileWithHome("", legacyWS, filepath.Join(t.TempDir(), "permissions.json"))
+	if err != nil || fc.Mode != "supervised" || label != "supervised" || loaded != legacyProj {
+		t.Fatalf("expected legacy project policy.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
+	}
+
+	// 7. Project permissions.json still wins over legacy policy.json.
+	if err := os.MkdirAll(filepath.Join(legacyWS, ".axle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newProj := filepath.Join(legacyWS, ".axle", "permissions.json")
+	if err := os.WriteFile(newProj, []byte(`{"mode":"readonly"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fc, label, loaded, err = host.ResolveRulesFileWithHome("", legacyWS, filepath.Join(t.TempDir(), "permissions.json"))
+	if err != nil || fc.Mode != "readonly" || label != "readonly" || loaded != newProj {
+		t.Fatalf("expected permissions.json over legacy policy.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 }
 
 func TestHeadlessPolicyApproverFailsClosed(t *testing.T) {
-	ok, err := headlessPolicyApprover().Approve(context.Background(), runtime.ToolCall{Name: "write"}, "network command")
-	if ok || err == nil || !strings.Contains(err.Error(), ".axle/policy.json") || !strings.Contains(err.Error(), "--policy-config") {
+	ok, err := headlessApprover().Approve(context.Background(), runtime.ToolCall{Name: "write"}, "network command")
+	if ok || err == nil || !strings.Contains(err.Error(), ".axle/permissions.json") || !strings.Contains(err.Error(), "--permission-rules") {
 		t.Fatalf("expected fail-closed permission policy guidance, ok=%v err=%v", ok, err)
 	}
 	kind, retryable := runtime.ClassifyError(err)
@@ -108,8 +137,8 @@ func TestHeadlessRunError(t *testing.T) {
 	if err := headlessRunError(&runtime.RunResult{StopReason: "suspended"}); err == nil {
 		t.Fatal("expected suspended to fail the headless process")
 	}
-	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopDoomLoop}); err == nil {
-		t.Fatal("expected doom_loop to fail the headless process")
+	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopRepeatFail}); err == nil {
+		t.Fatal("expected repeat_fail to fail the headless process")
 	}
 	if err := headlessRunError(&runtime.RunResult{StopReason: runtime.StopMaxDuration}); err == nil {
 		t.Fatal("expected max_duration to fail the headless process")
@@ -467,7 +496,7 @@ func TestExecuteUnifiedErrorFormatsAndExitCodes(t *testing.T) {
 	if out.Len() != 0 {
 		t.Fatalf("expected empty stdout, got %q", out.String())
 	}
-	if strings.Count(errBuf.String(), "no model provider configured") != 1 || !strings.Contains(errBuf.String(), "error [auth]:") {
+	if strings.Count(errBuf.String(), "no LLM provider configured") != 1 || !strings.Contains(errBuf.String(), "error [auth]:") {
 		t.Fatalf("expected single formatted auth error on stderr, got %q", errBuf.String())
 	}
 
@@ -614,17 +643,17 @@ func TestCLISubcommandTrimmingAndValidations(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	code = executeWithIO(context.Background(), []string{"hello", "world"}, strings.NewReader(""), &out, &errBuf)
-	if code != ExitUsage || !strings.Contains(errBuf.String(), "no model provider configured") {
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "no LLM provider configured") {
 		t.Fatalf("expected positional prompt to enter headless mode (missing provider error), code=%d stderr=%q", code, errBuf.String())
 	}
 	t.Setenv("AXLE_COMPAT_BASE_URL", "http://localhost:11434/v1")
 
-	// 2d. `axle config set-model` rejects malformed model IDs without provider/model slash.
+	// 2d. `axle config set-model` rejects malformed model IDs without llm/model slash.
 	out.Reset()
 	errBuf.Reset()
 	code = executeWithIO(context.Background(), []string{"config", "set-model", "just-a-name"}, strings.NewReader(""), &out, &errBuf)
-	if code != ExitUsage || !strings.Contains(errBuf.String(), "provider/model") {
-		t.Fatalf("expected provider/model validation error, code=%d stderr=%q", code, errBuf.String())
+	if code != ExitUsage || !strings.Contains(errBuf.String(), "llm/model") {
+		t.Fatalf("expected llm/model validation error, code=%d stderr=%q", code, errBuf.String())
 	}
 
 	// 3. `axle mcp add` rejects malformed --header / --env and conflicting --url + stdio command.
@@ -747,7 +776,7 @@ func TestLoadAndRunOutputSchemaValidation(t *testing.T) {
 	sink.SetSuppressStdout(true)
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithEventSinks(sink),
 	)
@@ -830,5 +859,34 @@ func TestCLIReasoningFlagDefaultAndValidation(t *testing.T) {
 	err := cmd2.Execute()
 	if err == nil || !strings.Contains(err.Error(), "invalid --reasoning") {
 		t.Fatalf("expected invalid --reasoning error for legacy value, got %v", err)
+	}
+}
+
+func TestCLIMaxDurationFlagAndTimeoutAlias(t *testing.T) {
+	cmd := NewRootCmd()
+	maxDuration := cmd.Flags().Lookup("max-duration")
+	if maxDuration == nil {
+		t.Fatal("missing --max-duration")
+	}
+	timeout := cmd.Flags().Lookup("timeout")
+	if timeout == nil || !timeout.Hidden {
+		t.Fatal("expected hidden --timeout alias")
+	}
+}
+
+func TestCLINoWorkspaceAppliesPermissionMode(t *testing.T) {
+	rules := noWorkspaceRules(permission.ModeReadOnly)
+	h, err := host.Open(context.Background(), host.Config{
+		Config:           axlecfg.Config{DefaultModel: "deepseek/deepseek-flash"},
+		DisableWorkspace: true,
+		DisableSession:   true,
+		Rules:            rules,
+	})
+	if err != nil {
+		t.Fatalf("host.Open: %v", err)
+	}
+	defer h.Close()
+	if got := h.PermissionEngine().Mode(); got != permission.ModeReadOnly {
+		t.Fatalf("expected ModeReadOnly with DisableWorkspace=true, got %q", got)
 	}
 }

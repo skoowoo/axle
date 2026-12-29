@@ -156,7 +156,7 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 }
 ```
 
-> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.PolicyConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp): a `mode` baseline plus `sandbox` / `path` / `command` / `env` deltas. Shell runtime knobs such as `timeout`, `output`, and `audit_log` stay on this standalone `agsh.FileConfig` schema, or on `axle.Config.Workspace.Shell` when embedding.
+> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative rules files use [`permission.Rules`](./permissions.md#6-declarative-rules-files--cli-mode-override-cli--tui--acp): a `mode` baseline plus `sandbox` / `path` / `command` / `env` deltas. Shell runtime knobs such as `timeout`, `output`, and `audit_log` stay on this standalone `agsh.FileConfig` schema, or on `axle.Config.Workspace.Shell` when embedding.
 
 ---
 
@@ -179,4 +179,4 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 | `agsh.Sandbox` (`agsh.SandboxProfile`) | `Sandbox.Backend` | Custom OS/process isolation backend (`Capabilities`, `WrapCommand`) |
 | `agsh.AuditSink` (`AuditFunc`, `MultiAuditSink`) | `Audit` | Structured execution & file audit consumer (fan out multiple sinks with `agsh.MultiAuditSink`) |
 
-> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `DefaultTimeout`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`, `SandboxBackend`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`), and pass security policy (`Mode`, `PolicyConfig`, `Policies`, `Approver`) via `axle.Config.Safety`.
+> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`). Bash inherits `Tools.Timeout`. Pass permission rules (`Rules` including `Mode` and `Sandbox.Backend`, `Checkers`, `Approver`) via `axle.Config.Permission`.

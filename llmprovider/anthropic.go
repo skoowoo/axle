@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"encoding/json"
@@ -126,12 +126,6 @@ func buildAnthropicSystem(sys runtime.SystemPrompt) []map[string]any {
 			"type":          "text",
 			"text":          sys.StaticPrefix,
 			"cache_control": map[string]string{"type": "ephemeral"},
-		})
-	}
-	if strings.TrimSpace(sys.DynamicSuffix) != "" {
-		out = append(out, map[string]any{
-			"type": "text",
-			"text": sys.DynamicSuffix,
 		})
 	}
 	return out

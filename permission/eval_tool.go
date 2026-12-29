@@ -10,7 +10,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// Evaluate implements runtime.PermissionPolicy for all tools.
+// Evaluate implements runtime.PermissionChecker for all tools.
 //
 // Synchronous bash is admitted here and enforced after expansion by agsh hooks.
 // SuspendApprover and engines built with PreflightShell evaluate bash statically
@@ -18,6 +18,17 @@ import (
 func (e *Engine) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
 	if e == nil {
 		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "no permission engine"}, nil
+	}
+	if snap := e.snap.Load(); snap != nil {
+		for _, checker := range snap.checkers {
+			dec, err := checker.Evaluate(ctx, call, spec)
+			if err != nil {
+				return dec, err
+			}
+			if dec.Action != runtime.PermissionPass {
+				return dec, nil
+			}
+		}
 	}
 	if spec.Annotations.Interactive {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil

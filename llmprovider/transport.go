@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"bytes"
@@ -11,8 +11,8 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// AuthProvider supplies credentials dynamically (env, static key, OAuth refresh, KMS, etc.).
-type AuthProvider interface {
+// Auth supplies credentials dynamically (env, static key, OAuth refresh, KMS, etc.).
+type Auth interface {
 	Apply(ctx context.Context, req *http.Request) error
 }
 
@@ -20,7 +20,7 @@ type AuthFunc func(ctx context.Context, req *http.Request) error
 
 func (f AuthFunc) Apply(ctx context.Context, req *http.Request) error { return f(ctx, req) }
 
-func BearerAuth(providerID, key string) AuthProvider {
+func BearerAuth(providerID, key string) Auth {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
 			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
@@ -30,7 +30,7 @@ func BearerAuth(providerID, key string) AuthProvider {
 	})
 }
 
-func OptionalBearerAuth(key string) AuthProvider {
+func OptionalBearerAuth(key string) Auth {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
@@ -39,7 +39,7 @@ func OptionalBearerAuth(key string) AuthProvider {
 	})
 }
 
-func HeaderAuth(providerID, header, key string) AuthProvider {
+func HeaderAuth(providerID, header, key string) Auth {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
 			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
@@ -75,12 +75,12 @@ type HTTPConfig struct {
 	DefaultModel string
 	Headers      map[string]string
 	Models       []runtime.ModelInfo
-	Auth         AuthProvider
+	Auth         Auth
 	Codec        WireCodec
 	HTTPClient   *http.Client
 }
 
-// HTTPProvider implements runtime.Provider by composing HTTPConfig + WireCodec + AuthProvider.
+// HTTPProvider implements runtime.LLMProvider by composing HTTPConfig + WireCodec + Auth.
 type HTTPProvider struct {
 	cfg HTTPConfig
 }

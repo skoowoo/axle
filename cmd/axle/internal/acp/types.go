@@ -51,7 +51,7 @@ type rpcError struct {
 type MCPServerInfo = host.MCPServerInfo
 
 // SessionFactory creates an Agent for a session given its runtime parameters.
-type SessionConfig struct {
+type SessionParams struct {
 	SessionID          string
 	Cwd                string
 	Model              string
@@ -76,7 +76,6 @@ type MCPServerSpec struct {
 	Command             string            `json:"command,omitempty"`
 	Args                []string          `json:"args,omitempty"`
 	AllowTools          []string          `json:"allowTools,omitempty"`
-	DenyTools           []string          `json:"denyTools,omitempty"`
 	EnableNotifications bool              `json:"enableNotifications,omitempty"`
 	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty"`
 	Env                 []struct {
@@ -94,7 +93,6 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 		Command             string          `json:"command,omitempty"`
 		Args                []string        `json:"args,omitempty"`
 		AllowTools          []string        `json:"allowTools,omitempty"`
-		DenyTools           []string        `json:"denyTools,omitempty"`
 		EnableNotifications bool            `json:"enableNotifications,omitempty"`
 		TimeoutSeconds      int             `json:"timeoutSeconds,omitempty"`
 		Env                 []struct {
@@ -111,7 +109,6 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	m.Command = raw.Command
 	m.Args = raw.Args
 	m.AllowTools = raw.AllowTools
-	m.DenyTools = raw.DenyTools
 	m.EnableNotifications = raw.EnableNotifications
 	m.TimeoutSeconds = raw.TimeoutSeconds
 	m.Env = raw.Env
@@ -139,7 +136,7 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type SessionFactory func(ctx context.Context, cfg SessionConfig) (*runtime.Agent, func(), error)
+type SessionFactory func(ctx context.Context, cfg SessionParams) (*runtime.Agent, func(), error)
 
 // SessionInfo is one entry returned by session/list.
 type SessionInfo = host.SessionInfo
@@ -161,7 +158,7 @@ type clientCaps struct {
 
 type activeSession struct {
 	mu           sync.Mutex
-	cfg          SessionConfig
+	cfg          SessionParams
 	ag           *runtime.Agent
 	cleanup      func()
 	mcpInspector func() []MCPServerInfo

@@ -58,7 +58,7 @@ func (p *metaTestProvider) Stream(_ context.Context, _ runtime.ModelRequest) (ru
 func TestExecuteToolMergesSpecMetaForApprover(t *testing.T) {
 	var seenCall runtime.ToolCall
 	ag, err := runtime.New(
-		runtime.WithProvider(&metaTestProvider{}),
+		runtime.WithLLMProvider(&metaTestProvider{}),
 		runtime.WithModel("stub/m"),
 		runtime.WithTools(stubTool{spec: runtime.ToolSpec{
 			Name:        "github__delete_repo",

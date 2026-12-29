@@ -36,8 +36,8 @@
           │                      │                      │
           ▼                      ▼                      ▼
 ┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
-│ Capabilities      │  │ Safety            │  │ Context           │
-│   LLM Providers   │  │   Permission      │  │   Prompt          │
+│ Capabilities      │  │ Permission        │  │ Context           │
+│   LLM Providers   │  │   Engine          │  │   Prompt          │
 │   Tools           │  │   FS / Exec       │  │   Session         │
 │   MCP             │  │   agsh            │  │                   │
 │   Skills          │  │                   │  │                   │
@@ -45,7 +45,7 @@
 ```
 
 - `runtime/` is a pure orchestration kernel with zero UI, CLI, or OS dependencies.
-- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Limits`, `Session`, `Sinks`); optional packages like `mcpclient` plug in via `runtime.Extension` (`mcpclient.WithServers`), and advanced customization imports focused subpackages (`runtime`, `permission`, `tool`, `observe`, etc.) directly.
+- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Permission`, `Stop`, `Session`, `Sinks`); optional packages like `mcpclient` plug in via `runtime.Extension` (`mcpclient.WithServers`), and advanced customization imports focused subpackages (`runtime`, `permission`, `tool`, `observe`, etc.) directly.
 - `cmd/axle/` is a separate Go module isolating `internal/{config,host,cli,tui,acp}` and all CLI/TUI dependencies from SDK consumers.
 - File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `workspace.AgshExec` (`agsh/`), governed by a single `permission.Engine` + `agsh.PathGuard` boundary.
 
@@ -106,8 +106,8 @@ axle -p "Summarize this repo" --permission-mode readonly
 git diff | axle -p "Review this diff" --output-schema '{"type":"object","properties":{"risk":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}}},"required":["risk","issues"]}'
 
 # Single JSON summary or real-time NDJSON event stream for subprocess integration
-axle -p "List all Go packages" --format json --max-steps 8 --timeout 2m
-axle -p "List all Go packages" --format stream-json --max-steps 8 --timeout 2m
+axle -p "List all Go packages" --format json --max-steps 8 --max-duration 2m
+axle -p "List all Go packages" --format stream-json --max-steps 8 --max-duration 2m
 
 # Multi-turn session continuity or stateless tool-less runs
 axle -p "Analyze runtime/loop.go" --session-id review-42
@@ -145,12 +145,12 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 
 | Guide | Topics |
 | :--- | :--- |
-| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Limits`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
+| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Workspace`, `Permission`, `Stop`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
 | [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSONL, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
 | [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
-| [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
+| [Permissions & Security](./docs/permissions.md) | Permission modes, custom rules, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
 | [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context debugging |
 | [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `NewFuncTool` / `NewResultTool`, overrides, dynamic `ToolSource`, MCP, interceptors |
 | [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, cache-warm rolling compaction, `recall_history`, blob GC, custom stores |
-| [Providers & Routing](./docs/providers.md) | Built-in providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
+| [LLM Providers & Routing](./docs/llmprovider.md) | Built-in LLM providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
 | [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |

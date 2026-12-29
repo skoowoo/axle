@@ -37,15 +37,15 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	var order []runtime.EventType
 	var stepEndMsgs []string
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(echoTool),
 		runtime.WithInstructions("You are a Go security auditor. Always cite file and line numbers."),
-		runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, st runtime.RunState) (string, error) {
+		runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
 			runCalls.Add(1)
 			return "<memory>User prefers concise Chinese.</memory>", nil
 		})),
-		runtime.WithStepReminders(runtime.StepReminderFunc(func(_ context.Context, st runtime.StepState) (string, error) {
+		runtime.WithStepReminders(runtime.StepReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
 			stepCalls.Add(1)
 			if st.Step == 1 {
 				return fmt.Sprintf("<step_notice step=%d>one-shot step 1 notice</step_notice>", st.Step), nil
@@ -97,7 +97,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	if !strings.HasPrefix(sys0.StaticPrefix, "You are a Go security auditor. Always cite file and line numbers.") {
 		t.Fatalf("unexpected StaticPrefix start: %q", sys0.StaticPrefix)
 	}
-	if sys0.StaticPrefix != sys1.StaticPrefix || sys0.DynamicSuffix != "" || sys1.DynamicSuffix != "" {
+	if sys0.StaticPrefix != sys1.StaticPrefix {
 		t.Fatalf("SystemPrompt drifted across steps: step1=%+v step2=%+v", sys0, sys1)
 	}
 

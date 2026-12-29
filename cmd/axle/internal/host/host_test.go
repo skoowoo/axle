@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
@@ -160,5 +161,23 @@ func TestHostOpenRegistersSubAgentToolByDefault(t *testing.T) {
 		if sp.Name == "subagent" {
 			t.Fatalf("did not expect subagent tool when DisableWorkspace=true")
 		}
+	}
+}
+
+func TestLoadRulesModeOverrideWritesRulesMode(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "permissions.json")
+	if err := os.WriteFile(policyPath, []byte(`{"mode":"standard","command":{"allow":["customtool"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := LoadRules(policyPath, dir, permission.ModeReadOnly)
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	if pol.Rules == nil || pol.Rules.Mode != permission.ModeReadOnly {
+		t.Fatalf("expected --permission-mode to write Rules.Mode, got %+v", pol.Rules)
+	}
+	if len(pol.Rules.Command.Allow) != 1 || pol.Rules.Command.Allow[0] != "customtool" {
+		t.Fatalf("expected file allow rules preserved, got %+v", pol.Rules.Command.Allow)
 	}
 }

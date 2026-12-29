@@ -106,13 +106,13 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 	strictFC := permission.SubAgentPreset()
 	strictFC.Path.DefaultRead = "deny"
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:          "analyzer",
-		Description:   "Analyze attached docs and fixtures",
-		Provider:      subProv,
-		Model:         "mock/sub",
-		PolicyConfig:  &strictFC,
-		ReadOnlyPaths: []string{roDir},
-		CopyPaths:     []string{copyDir},
+		Name:         "analyzer",
+		Description:  "Analyze attached docs and fixtures",
+		LLMProvider:  subProv,
+		Model:        "mock/sub",
+		Rules:        &strictFC,
+		ReadOnlyDirs: []string{roDir},
+		CopyPaths:    []string{copyDir},
 		Files: map[string][]byte{
 			"notes/checklist.md": []byte("SEEDED_CHECKLIST"),
 		},
@@ -120,7 +120,7 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sub.AddReadOnlyPaths(roSingleFile); err != nil {
+	if err := sub.AddReadOnlyDirs(roSingleFile); err != nil {
 		t.Fatal(err)
 	}
 	if err := sub.AddCopyPaths(copyFile); err != nil {
@@ -151,10 +151,10 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 	var mu sync.Mutex
 	var subEvents int
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: parentProv, Name: "mock/parent"},
-		Tools:     ToolsConfig{Static: []runtime.Tool{sub}},
-		Workspace: WorkspaceConfig{Disable: true},
-		Safety:    SafetyConfig{Mode: permission.ModeSupervised}, // parent must auto-allow isolated read-only subagent without prompting
+		Model:      ModelConfig{LLMProvider: parentProv, Model: "mock/parent"},
+		Tools:      ToolsConfig{Static: []runtime.Tool{sub}},
+		Workspace:  WorkspaceConfig{DisableWorkspace: true},
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}}, // parent must auto-allow isolated read-only subagent without prompting
 		Sinks: []EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSubAgent {
 				mu.Lock()
@@ -274,10 +274,10 @@ func TestSubAgentAgshZeroApprovalAndConfinement(t *testing.T) {
 	strictFC := permission.SubAgentPreset()
 	strictFC.Path.DefaultRead = "deny"
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:         "shell_worker",
-		Provider:     subProv,
-		Model:        "mock/sub",
-		PolicyConfig: &strictFC,
+		Name:        "shell_worker",
+		LLMProvider: subProv,
+		Model:       "mock/sub",
+		Rules:       &strictFC,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +347,7 @@ func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 
 	sub, err := NewSubAgentTool(SubAgentConfig{
 		Name:         "worker",
-		Provider:     subProv,
+		LLMProvider:  subProv,
 		Model:        "mock/sub",
 		Instructions: "Focus strictly on Go concurrency bugs.",
 	})
@@ -372,9 +372,9 @@ func TestSubAgentConcurrentInvocationsGetDistinctTempWorkspaces(t *testing.T) {
 	}
 
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: parentProv, Name: "mock/parent"},
+		Model:     ModelConfig{LLMProvider: parentProv, Model: "mock/parent"},
 		Tools:     ToolsConfig{Static: []runtime.Tool{sub}},
-		Workspace: WorkspaceConfig{Disable: true},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -448,11 +448,11 @@ func TestSubAgentDefaultBroadReadAndAutoInheritedParentWorkspace(t *testing.T) {
 		},
 	}
 
-	// Note: no ReadOnlyPaths configured — parent workspace is inherited automatically and default broad read is active.
+	// Note: no ReadOnlyDirs configured — parent workspace is inherited automatically and default broad read is active.
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "subagent",
-		Provider: subProv,
-		Model:    "mock/sub",
+		Name:        "subagent",
+		LLMProvider: subProv,
+		Model:       "mock/sub",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -474,7 +474,7 @@ func TestSubAgentDefaultBroadReadAndAutoInheritedParentWorkspace(t *testing.T) {
 	}
 
 	h, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: parentProv, Name: "mock/parent"},
+		Model:     ModelConfig{LLMProvider: parentProv, Model: "mock/parent"},
 		Tools:     ToolsConfig{Static: []runtime.Tool{sub}},
 		Workspace: WorkspaceConfig{Cwd: parentDir},
 	})
@@ -568,9 +568,9 @@ func TestSubAgentDefaultBroadReadStillDeniesSensitivePaths(t *testing.T) {
 	}
 
 	sub, err := NewSubAgentTool(SubAgentConfig{
-		Name:     "subagent",
-		Provider: subProv,
-		Model:    "mock/sub",
+		Name:        "subagent",
+		LLMProvider: subProv,
+		Model:       "mock/sub",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -609,46 +609,48 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 	prov := &concurrentMockProvider{fn: func(int, runtime.ModelRequest) []runtime.ModelEvent { return nil }}
 
 	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Files:    map[string][]byte{"../escape.txt": []byte("nope")},
+		LLMProvider: prov,
+		Files:       map[string][]byte{"../escape.txt": []byte("nope")},
 	}); err == nil {
 		t.Fatalf("expected path traversal error for ../escape.txt")
 	}
 	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Files:    map[string][]byte{"/abs/file.txt": []byte("nope")},
+		LLMProvider: prov,
+		Files:       map[string][]byte{"/abs/file.txt": []byte("nope")},
 	}); err == nil {
 		t.Fatalf("expected absolute path error for /abs/file.txt")
 	}
 	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider: prov,
-		Network:  "bogus",
+		LLMProvider: prov,
+		Rules: &permission.Rules{
+			Sandbox: permission.SandboxRules{Network: "bogus"},
+		},
 	}); err == nil {
 		t.Fatalf("expected error for invalid network mode")
 	}
 	if _, err := NewSubAgentTool(SubAgentConfig{
-		Provider:  prov,
-		Reasoning: "xhigh",
+		LLMProvider: prov,
+		Reasoning:   "xhigh",
 	}); err == nil {
 		t.Fatalf("expected error for invalid subagent reasoning effort")
 	}
 	if _, err := Open(context.Background(), Config{
-		Model:     ModelConfig{Provider: prov, Reasoning: "off"},
-		Workspace: WorkspaceConfig{Disable: true},
+		Model:     ModelConfig{LLMProvider: prov, Reasoning: "off"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	}); err == nil {
 		t.Fatalf("expected error for invalid Open reasoning effort")
 	}
 
 	var gotDefaultReasoning ReasoningEffort
 	h, err := Open(context.Background(), Config{
-		Model: ModelConfig{Provider: &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
+		Model: ModelConfig{LLMProvider: &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
 			gotDefaultReasoning = req.Reasoning
 			return []runtime.ModelEvent{
 				{Type: runtime.ModelEventTextDelta, Delta: "ok"},
 				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 			}
 		}}},
-		Workspace: WorkspaceConfig{Disable: true},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	})
 	if err != nil {
 		t.Fatalf("Open default reasoning: %v", err)
@@ -661,7 +663,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("default reasoning = %q, want %q", gotDefaultReasoning, runtime.ReasoningMedium)
 	}
 
-	pol := permission.DenyOnAsk(permission.NewModePolicy(permission.ModeSupervised))
+	pol := permission.DenyOnAsk(permission.NewModeChecker(permission.ModeSupervised))
 	dec, err := pol.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"})
 	if err != nil {
 		t.Fatal(err)
@@ -675,5 +677,37 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 	}
 	if decRO.Action != runtime.PermissionAllow {
 		t.Fatalf("expected DenyOnAsk to preserve Allow, got %+v", decRO)
+	}
+}
+
+func TestSubAgentExecuteRejectsNestedContextEarly(t *testing.T) {
+	called := false
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name: "nested_guard",
+		LLMProvider: &concurrentMockProvider{fn: func(int, runtime.ModelRequest) []runtime.ModelEvent {
+			called = true
+			return nil
+		}},
+		Model: "mock/sub",
+		// Nonexistent CopyPaths would fail during workspace setup if Execute did not reject nested calls upfront.
+		CopyPaths: []string{filepath.Join(t.TempDir(), "does-not-exist")},
+	})
+	if err != nil {
+		t.Fatalf("NewSubAgentTool: %v", err)
+	}
+	nestedCtx := runtime.WithSubAgentContext(context.Background(), "parent", "c1")
+	res, err := sub.Execute(nestedCtx, runtime.ToolCall{
+		ID:    "c2",
+		Name:  "nested_guard",
+		Input: json.RawMessage(`{"task":"nested"}`),
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Content, "nested sub-agents are not allowed") {
+		t.Fatalf("expected nested rejection before workspace setup, got %+v", res)
+	}
+	if called {
+		t.Fatal("nested sub-agent must reject before invoking provider")
 	}
 }

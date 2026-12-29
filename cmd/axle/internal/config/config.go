@@ -12,9 +12,9 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/skoowoo/axle/agsh"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 )
@@ -42,7 +42,8 @@ type Config struct {
 	DeepSeek   ProviderKeyConfig `toml:"deepseek"`
 	Anthropic  ProviderKeyConfig `toml:"anthropic"`
 	OpenAI     ProviderKeyConfig `toml:"openai"`
-	Google     ProviderKeyConfig `toml:"google"`
+	Gemini     ProviderKeyConfig `toml:"gemini"`
+	Google     ProviderKeyConfig `toml:"google"` // legacy alias for [gemini]
 	OpenCodeGo ProviderKeyConfig `toml:"opencode-go"`
 
 	Compat struct {
@@ -66,17 +67,25 @@ func ConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "axle", "config.toml"), nil
 }
 
-// PolicyConfigPath returns axle's user-level permission policy path (~/.config/axle/policy.json).
-func PolicyConfigPath() (string, error) {
+// RulesPath returns axle's user-level permission rules path (~/.config/axle/permissions.json).
+func RulesPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "axle", "policy.json"), nil
+	return filepath.Join(home, ".config", "axle", "permissions.json"), nil
 }
 
-// ProjectPolicyConfigPath returns the workspace-local permission policy path (<cwd>/.axle/policy.json).
-func ProjectPolicyConfigPath(cwd string) string {
+// ProjectRulesPath returns the workspace-local permission rules path (<cwd>/.axle/permissions.json).
+func ProjectRulesPath(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	return filepath.Join(cwd, ".axle", "permissions.json")
+}
+
+// ProjectLegacyRulesPath returns the legacy workspace-local rules path (<cwd>/.axle/policy.json).
+func ProjectLegacyRulesPath(cwd string) string {
 	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
@@ -134,9 +143,6 @@ func SaveMCPServerAt(path string, sc mcpclient.ServerConfig) error {
 		if len(sc.AllowTools) > 0 {
 			entry["allow_tools"] = sc.AllowTools
 		}
-		if len(sc.DenyTools) > 0 {
-			entry["deny_tools"] = sc.DenyTools
-		}
 		if sc.EnableNotifications {
 			entry["enable_notifications"] = true
 		}
@@ -176,9 +182,9 @@ func RemoveMCPServerAt(path, name string) (bool, error) {
 	return removed, err
 }
 
-// SavePolicyAllow persists a TUI command approval scope (e.g. "bash:go test")
-// as a minimal delta inside policy.json without flattening mode presets.
-func SavePolicyAllow(path, scopeKey string) error {
+// SaveRulesAllow persists a TUI command approval scope (e.g. "bash:go test")
+// as a minimal delta inside permissions.json without flattening mode presets.
+func SaveRulesAllow(path, scopeKey string) error {
 	scopeKey = strings.TrimSpace(scopeKey)
 	if scopeKey == "" || strings.TrimSpace(path) == "" {
 		return nil
@@ -191,7 +197,7 @@ func SavePolicyAllow(path, scopeKey string) error {
 	if prefix == "" {
 		return nil
 	}
-	return permission.MutatePolicyFile(path, func(fc *permission.PolicyConfig) {
+	return permission.MutateRulesFile(path, func(fc *permission.Rules) {
 		// Remove any matching explicit Ask rule so the persisted Allow takes effect on reload.
 		if len(fc.Command.Ask) > 0 {
 			kept := fc.Command.Ask[:0]
@@ -385,11 +391,12 @@ func LoadWithBaseStrict(base Config, overrides map[string]string) (Config, error
 	return cfg, parseErr
 }
 
-func (c *Config) applyRouterConfig(rc provider.RouterConfig) {
+func (c *Config) applyRouterConfig(rc llmprovider.RouterConfig) {
 	c.DefaultModel = rc.DefaultModel
 	c.DeepSeek.APIKey = rc.DeepSeek.APIKey
 	c.Anthropic.APIKey = rc.Anthropic.APIKey
 	c.OpenAI.APIKey = rc.OpenAI.APIKey
+	c.Gemini.APIKey = rc.Gemini.APIKey
 	c.Google.APIKey = rc.Google.APIKey
 	c.OpenCodeGo.APIKey = rc.OpenCodeGo.APIKey
 	c.Compat.APIKey = rc.Compat.APIKey
@@ -425,23 +432,33 @@ func mergeConfig(dst *Config, src Config) {
 	}
 }
 
-// HasProvider reports whether at least one model provider is configured.
-func (c Config) HasProvider() bool {
-	return c.RouterConfig(nil).HasProvider()
+// HasLLMProvider reports whether at least one LLM provider is configured.
+func (c Config) HasLLMProvider() bool {
+	return c.RouterConfig(nil).HasLLMProvider()
 }
 
-// RouterConfig converts a CLI Config into a pure-Go provider.RouterConfig.
-func (c Config) RouterConfig(client *http.Client) provider.RouterConfig {
-	return provider.RouterConfig{
+// RouterConfig converts a CLI Config into a pure-Go llmprovider.RouterConfig.
+func (c Config) RouterConfig(client *http.Client) llmprovider.RouterConfig {
+	return llmprovider.RouterConfig{
 		DefaultModel: c.DefaultModel,
 		HTTPClient:   client,
-		DeepSeek:     provider.EndpointConfig{APIKey: c.DeepSeek.APIKey},
-		Anthropic:    provider.EndpointConfig{APIKey: c.Anthropic.APIKey},
-		OpenAI:       provider.EndpointConfig{APIKey: c.OpenAI.APIKey},
-		Google:       provider.EndpointConfig{APIKey: c.Google.APIKey},
-		OpenCodeGo:   provider.EndpointConfig{APIKey: c.OpenCodeGo.APIKey},
-		Compat:       provider.EndpointConfig{APIKey: c.Compat.APIKey, BaseURL: c.Compat.BaseURL, Model: c.Compat.Model},
+		DeepSeek:     llmprovider.EndpointConfig{APIKey: c.DeepSeek.APIKey},
+		Anthropic:    llmprovider.EndpointConfig{APIKey: c.Anthropic.APIKey},
+		OpenAI:       llmprovider.EndpointConfig{APIKey: c.OpenAI.APIKey},
+		Gemini:       llmprovider.EndpointConfig{APIKey: firstNonEmpty(c.Gemini.APIKey, c.Google.APIKey)},
+		Google:       llmprovider.EndpointConfig{APIKey: c.Google.APIKey},
+		OpenCodeGo:   llmprovider.EndpointConfig{APIKey: c.OpenCodeGo.APIKey},
+		Compat:       llmprovider.EndpointConfig{APIKey: c.Compat.APIKey, BaseURL: c.Compat.BaseURL, Model: c.Compat.Model},
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {

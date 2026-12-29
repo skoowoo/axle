@@ -6,7 +6,7 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 
 ## 1. Built-In Workspace Tools
 
-`axle.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultBuiltins(fs, exec)`):
+`axle.Open` registers 4 workspace tools by default (also composable directly via `tool.DefaultWorkspaceTools(fs, exec)`):
 
 | Tool | Side-Effect / Role | Scheduling (`Concurrency`) | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -14,7 +14,7 @@ Built-in workspace tools, custom Go tools, and remote MCP tools all implement `r
 | `edit` | Mutating | Exclusive barrier (default) | Exact snippet replacement (supports multiple edits per call) |
 | `write` | Mutating | Exclusive barrier (default) | Create or overwrite a file |
 | `bash` | Dynamic read-only / mutating (`Shell`) | Parallel when pure read-only; Exclusive barrier when mutating | Run stateless shell commands inside `agsh` (each call starts fresh at workspace root; `&` background jobs persist as real OS processes managed via `jobs`/`wait`/`kill` and cleaned up on `Close()`; overflowing output spills lazily to a readable artifact file) |
-| `ask_user` | Read-only (`Interactive`) | Exclusive barrier (auto-enforced for `Interactive`) | Auto-registered when `axle.Config.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans; exempt from single-call `toolTimeout` |
+| `ask_user` | Interactive | Exclusive barrier (auto-enforced for `Interactive`) | Auto-registered when `axle.Config.Tools.QuestionPrompter` is non-nil (default in TUI) to clarify ambiguities or confirm plans; exempt from single-call `toolTimeout` |
 | `subagent` | Isolated auxiliary (`SubAgent`) | Parallel (`ToolConcurrencyParallel`) | Delegate focused auxiliary work to an isolated sub-agent with its own ephemeral writable temp workspace; exempt from single-call `toolTimeout` (governed by `MaxSteps`/`MaxDuration`/parent `ctx`) |
 
 > **Tool Classification & Two-Phase Wave Scheduling**: Axle keeps **side-effect/permission traits** (`ReadOnly`, `Annotations.Destructive`, `Annotations.Shell`/`Interactive`/`SubAgent`) orthogonal from **scheduling concurrency** (`Annotations.Concurrency`: `ToolConcurrencyDefault`, `ToolConcurrencyParallel`, `ToolConcurrencyExclusive`). By default, `Interactive` tools always run exclusively, static or dynamic (`runtime.ReadOnlyClassifier`) read-only tools run in parallel, and mutating tools run as exclusive barriers; tools with isolated state (such as `subagent`, even when network-enabled) declare `ToolConcurrencyParallel`. Each contiguous parallel wave executes in two phases: **Phase 1 (sequential admission)** evaluates permissions and runs any interactive/async approval in call order so approval UIs never race and `Suspend` checkpoints stay exact; **Phase 2 (concurrent execution)** runs all admitted calls in parallel bounded by `WithMaxToolConcurrency` (default: 8).
@@ -57,7 +57,7 @@ deleteNote := tool.NewResultFunc(
 )
 
 ag, _ := runtime.New(
-    runtime.WithProvider(router),
+    runtime.WithLLMProvider(router),
     runtime.WithTools(weatherTool, deleteNote),
 )
 ```
@@ -72,8 +72,8 @@ Tool registration **deduplicates by `Name` — later registrations win**. Overri
 
 ```go
 ag, _ := runtime.New(
-    runtime.WithProvider(router),
-    runtime.WithTools(tool.DefaultBuiltins(fs, exec)...),
+    runtime.WithLLMProvider(router),
+    runtime.WithTools(tool.DefaultWorkspaceTools(fs, exec)...),
     runtime.WithTools(myCustomReadTool), // Name "read" replaces the built-in read tool
 )
 ```
@@ -84,7 +84,7 @@ ag, _ := runtime.New(
 
 ### Step-Dynamic Tools
 
-Implement `runtime.ToolSource` to vary exposed tools per step using typed `runtime.ToolSourceState` (`Step`, `SessionID`, `HasSkills`, `HasCompactedHistory`, and caller `Meta`):
+Implement `runtime.ToolSource` to vary exposed tools per step using typed `runtime.ToolSourceState` (`Step`, `SessionID`, and caller `Meta`):
 
 ```go
 type StageTools struct{}
@@ -101,7 +101,7 @@ func (StageTools) Tools(ctx context.Context, state runtime.ToolSourceState) ([]r
 
 `mcpclient.WithServers` attaches Streamable HTTP, SSE (with custom headers and OAuth2), and Stdio MCP servers directly to `axle.Open` with automatic cleanup on `h.Close()`, or call `mcpclient.Connect` directly with `runtime.New`:
 
-> **Protocol scope**: Axle's MCP client intentionally supports **MCP Tools only** (`tools/list`, `tools/call`, tool annotations such as `readOnlyHint`/`destructiveHint`, `allow_tools`/`deny_tools` filtering, multimodal tool results including embedded resources/links returned by tool calls, progress notifications, and `tools/list_changed` refresh). Standalone **MCP Resources** (`resources/*`), **MCP Prompts** (`prompts/*`), and **MCP Sampling/Roots** are intentionally **not supported** — use Agent Skills (`SKILL.md`) for reusable prompt workflows and tools for data access.
+> **Protocol scope**: Axle's MCP client intentionally supports **MCP Tools only** (`tools/list`, `tools/call`, tool annotations such as `readOnlyHint`/`destructiveHint`, `allow_tools` filtering, multimodal tool results including embedded resources/links returned by tool calls, progress notifications, and `tools/list_changed` refresh). Standalone **MCP Resources** (`resources/*`), **MCP Prompts** (`prompts/*`), and **MCP Sampling/Roots** are intentionally **not supported** — use Agent Skills (`SKILL.md`) for reusable prompt workflows and tools for data access.
 
 ```go
 // With axle.Open (recommended):
@@ -121,7 +121,7 @@ mgr, err := mcpclient.Connect(ctx, "0.1.0", servers, mcpclient.ConnectOptions{Be
 defer mgr.Close()
 
 ag, _ := runtime.New(
-    runtime.WithProvider(router),
+    runtime.WithLLMProvider(router),
     runtime.WithToolSources(mgr),
 )
 ```
@@ -131,5 +131,5 @@ ag, _ := runtime.New(
 ## 5. Interceptors, Permissions & Truncation
 
 - **Interceptors**: `runtime.WithToolInterceptors(mw)` wraps execution like HTTP middleware for audit logging, timing, argument rewriting, or error wrapping.
-- **Permissions & Approvals**: `runtime.WithPermissionPolicy(...)` returns `Allow`, `Deny`, or `Ask`; `Ask` delegates to `runtime.WithApprover(...)` (and fails closed if unset). See [Permissions, Approvals & Security Boundaries](./permissions.md).
-- **Output Truncation**: `runtime.WithOutputTruncator(...)` caps oversized outputs before they hit the context window; `runtime.DefaultOutputTruncator` trims UTF-8 safely at 32KB while preserving head and tail.
+- **Permissions & Approvals**: `runtime.WithPermissionChecker(...)` returns `Allow`, `Deny`, or `Ask`; `Ask` delegates to `runtime.WithApprover(...)` (and fails closed if unset). See [Permissions, Approvals & Security Boundaries](./permissions.md).
+- **Output Truncation**: oversized tool outputs are capped by `runtime.DefaultOutputTruncator` (UTF-8 safe, 32KB, preserving head and tail) before they hit the context window.

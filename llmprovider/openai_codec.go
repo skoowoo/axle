@@ -1,4 +1,4 @@
-package provider
+package llmprovider
 
 import (
 	"encoding/json"
@@ -277,7 +277,7 @@ func (c OpenAICodec) DecodeListModels(body []byte) ([]runtime.ModelInfo, error) 
 
 func encodeOpenAIMessages(sys runtime.SystemPrompt, msgs []runtime.Message, d OpenAIDialect, hasTools bool) []map[string]any {
 	var out []map[string]any
-	sysText := strings.TrimSpace(strings.TrimSpace(sys.StaticPrefix) + "\n\n" + strings.TrimSpace(sys.DynamicSuffix))
+	sysText := strings.TrimSpace(sys.StaticPrefix)
 	if sysText != "" {
 		out = append(out, map[string]any{"role": "system", "content": sysText})
 	}

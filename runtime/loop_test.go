@@ -37,11 +37,11 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(panicTool, slowTool),
 		runtime.WithToolTimeout(30*time.Millisecond),
-		runtime.WithPermissionPolicy(permission.NewModePolicy(permission.ModePermissive)),
+		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestToolPanicRecoveryAndTimeout(t *testing.T) {
 	}
 }
 
-func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
+func TestRepeatFailLimitAndTokenBudgetGuardrails(t *testing.T) {
 	failTool := tool.NewFunc("broken", "always fails", func(context.Context, struct{}) (string, error) {
 		return "", errors.New("connection refused")
 	}, tool.WithReadOnly())
@@ -88,10 +88,10 @@ func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
 		turns: [][]runtime.ModelEvent{makeCall("c1"), makeCall("c2"), makeCall("c3")},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(failTool),
-		runtime.WithDoomLoopLimit(2),
+		runtime.WithRepeatFailLimit(2),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -102,8 +102,8 @@ func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if res.StopReason != "doom_loop" || res.Steps != 2 {
-		t.Fatalf("expected doom_loop at step 2, got stopReason=%q steps=%d", res.StopReason, res.Steps)
+	if res.StopReason != "repeat_fail" || res.Steps != 2 {
+		t.Fatalf("expected repeat_fail at step 2, got stopReason=%q steps=%d", res.StopReason, res.Steps)
 	}
 
 	// Token budget test.
@@ -118,11 +118,11 @@ func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
 		},
 	}
 	ag2, _ := runtime.New(
-		runtime.WithProvider(prov2),
+		runtime.WithLLMProvider(prov2),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(failTool),
 		runtime.WithMaxTotalTokens(1000),
-		runtime.WithDoomLoopLimit(0),
+		runtime.WithRepeatFailLimit(-1),
 	)
 	res2, err := ag2.Run(context.Background(), runtime.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("budget")},
@@ -132,6 +132,29 @@ func TestDoomLoopAndTokenBudgetGuardrails(t *testing.T) {
 	}
 	if res2.StopReason != "token_budget" || res2.Steps != 1 {
 		t.Fatalf("expected token_budget after step 1, got stopReason=%q steps=%d", res2.StopReason, res2.Steps)
+	}
+
+	prov3 := &scriptProvider{
+		turns: [][]runtime.ModelEvent{makeCall("z1"), makeCall("z2"), makeCall("z3")},
+	}
+	ag3, err := runtime.New(
+		runtime.WithLLMProvider(prov3),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(failTool),
+		runtime.WithRepeatFailLimit(0),
+		runtime.WithMaxSteps(0),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3, err := ag3.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("retry")},
+	})
+	if err != nil {
+		t.Fatalf("Run zero sugar: %v", err)
+	}
+	if res3.StopReason != "repeat_fail" || res3.Steps != 3 {
+		t.Fatalf("zero WithRepeatFailLimit/WithMaxSteps must keep defaults, got stopReason=%q steps=%d", res3.StopReason, res3.Steps)
 	}
 }
 
@@ -215,7 +238,7 @@ func TestReactiveContextOverflowCompactsAndRetries(t *testing.T) {
 	prov := &overflowOnceProvider{}
 	compacted := false
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
 			compacted = true
@@ -264,7 +287,7 @@ func (p *concurrentCheckProvider) Stream(_ context.Context, _ runtime.ModelReque
 
 func TestSameSessionRunsSerialize(t *testing.T) {
 	prov := &concurrentCheckProvider{}
-	ag, _ := runtime.New(runtime.WithProvider(prov), runtime.WithProjectContext(nil))
+	ag, _ := runtime.New(runtime.WithLLMProvider(prov), runtime.WithProjectContext(nil))
 
 	var wg sync.WaitGroup
 	for i := 0; i < 3; i++ {
@@ -298,7 +321,7 @@ func TestMaxStepsWrapUpReminder(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithProvider(prov),
+		runtime.WithLLMProvider(prov),
 		runtime.WithProjectContext(nil),
 		runtime.WithTools(noopTool),
 		runtime.WithMaxSteps(4),
@@ -338,4 +361,141 @@ func TestMaxStepsWrapUpReminder(t *testing.T) {
 	if prov.reqs[0].System.StaticPrefix != prov.reqs[3].System.StaticPrefix || len(prov.reqs[0].Tools) != len(prov.reqs[3].Tools) {
 		t.Fatalf("step budget notice must not mutate StaticPrefix or Tools")
 	}
+}
+
+func TestExclusiveStopConditionsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.T) {
+	// 1. RepeatFailLimit inside WithExclusiveStopConditions must still trigger the pre-cutoff warning.
+	failTool := tool.NewFunc("broken", "always fails", func(context.Context, struct{}) (string, error) {
+		return "", errors.New("boom")
+	}, tool.WithReadOnly())
+	makeCall := func(id string) []runtime.ModelEvent {
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: id, Name: "broken", Input: json.RawMessage(`{}`)}},
+			{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+		}
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{makeCall("c1"), makeCall("c2"), makeCall("c3")},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(failTool),
+		runtime.WithExclusiveStopConditions(append(runtime.DefaultStopConditions(), runtime.MaxTotalTokens(100_000))...),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("run")},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.StopReason != runtime.StopRepeatFail || res.Steps != 3 {
+		t.Fatalf("expected StopRepeatFail at step 3, got stopReason=%q steps=%d", res.StopReason, res.Steps)
+	}
+	if len(prov.reqs) < 3 {
+		t.Fatalf("expected 3 requests, got %d", len(prov.reqs))
+	}
+	thirdTail := prov.reqs[2].Messages[len(prov.reqs[2].Messages)-1].Text()
+	if !strings.Contains(thirdTail, "Failure repetition notice") {
+		t.Fatalf("expected repeat-fail warning reminder before 3rd attempt, got: %q", thirdTail)
+	}
+
+	// 2. MaxTotalTokens inside WithExclusiveStopConditions must enforce live sub-agent token budget.
+	ping := tool.NewFunc("ping", "ping", func(context.Context, struct{}) (string, error) {
+		return "pong", nil
+	}, tool.WithReadOnly())
+	subProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "s1", Name: "ping", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 600, OutputTokens: 100}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "should not reach step 2"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	subAg, err := runtime.New(
+		runtime.WithLLMProvider(subProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(ping),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTool, err := tool.WrapAgent("worker", "work", subAg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "worker", Input: json.RawMessage(`{"task":"go"}`)}},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 100, OutputTokens: 20}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "parent step 2"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	parentAg, err := runtime.New(
+		runtime.WithLLMProvider(parentProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(subTool),
+		runtime.WithExclusiveStopConditions(
+			runtime.MaxSteps(10),
+			runtime.MaxTotalTokens(500),
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pRes, err := parentAg.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("delegate")},
+	})
+	if err != nil {
+		t.Fatalf("parent Run: %v", err)
+	}
+	if pRes.StopReason != runtime.StopTokenBudget {
+		t.Fatalf("expected parent StopTokenBudget, got %q", pRes.StopReason)
+	}
+	if len(subProv.reqs) != 1 {
+		t.Fatalf("expected sub-agent to stop live after 1 step once parent token budget was exceeded, got %d requests", len(subProv.reqs))
+	}
+}
+
+func TestSetAsyncCompactionConcurrentSafe(t *testing.T) {
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(&concurrentCheckProvider{}),
+		runtime.WithProjectContext(nil),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			ag.SetAsyncCompaction(i%2 == 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			_, _ = ag.Run(context.Background(), runtime.RunInput{
+				Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+			})
+		}
+	}()
+	wg.Wait()
 }

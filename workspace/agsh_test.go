@@ -18,7 +18,7 @@ import (
 type testExecOpts struct {
 	cwd            string
 	mode           permission.Mode
-	fileConfig     *permission.PolicyConfig
+	fileConfig     *permission.Rules
 	approver       runtime.Approver
 	outputLimit    int
 	artifactDir    string
@@ -28,7 +28,7 @@ type testExecOpts struct {
 
 func newTestAgshExec(t *testing.T, opts testExecOpts) (*workspace.AgshExec, *permission.Engine) {
 	t.Helper()
-	var fc permission.PolicyConfig
+	var fc permission.Rules
 	if opts.fileConfig != nil {
 		fc = *opts.fileConfig
 	}
@@ -342,6 +342,7 @@ func TestStandardPresetAutonomyAndBoundaries(t *testing.T) {
 		"rm -rf ./",
 		"rm -Rf ..",
 		"echo bad > .git/config",
+		"echo '{}' > .axle/permissions.json",
 		"echo '{}' > .axle/policy.json",
 	} {
 		r, err := allowExec.Run(context.Background(), workspace.ExecRequest{Command: hardDenied})
@@ -438,7 +439,7 @@ func TestLocalFSAllowsTempWriteAndReadConsistentWithPathGuard(t *testing.T) {
 	}
 }
 
-func TestLocalFSDelegatesReadPolicyToPathGuard(t *testing.T) {
+func TestLocalFSDelegatesReadAccessToPathGuard(t *testing.T) {
 	ws := t.TempDir()
 	ext := t.TempDir()
 	extFile := filepath.Join(ext, "note.txt")
