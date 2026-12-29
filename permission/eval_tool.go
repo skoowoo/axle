@@ -26,10 +26,10 @@ func (e *Engine) PreFlightPolicy() runtime.PermissionPolicy {
 }
 
 func (e *Engine) evaluateTool(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec, preFlightShell bool) (runtime.PermissionDecision, error) {
-	if runtime.IsInteractiveTool(spec) {
+	if spec.Annotations.Interactive {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
-	if runtime.IsShellTool(spec) {
+	if spec.Annotations.Shell {
 		if preFlightShell || isRunSuspendApprover(ctx) {
 			return e.evaluateBashPreFlight(call.Input), nil
 		}
@@ -49,7 +49,7 @@ func (e *Engine) evaluateTool(ctx context.Context, call runtime.ToolCall, spec r
 	case runtime.PermissionDeny:
 		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "policy forbids " + call.Name}, nil
 	case runtime.PermissionAllow:
-		if isDestructiveSpec(spec) {
+		if spec.Annotations.Destructive {
 			act := e.EvalCategory(agsh.CategoryDestructive)
 			if act == runtime.PermissionDeny {
 				return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "policy forbids destructive tool: " + call.Name}, nil
@@ -60,7 +60,7 @@ func (e *Engine) evaluateTool(ctx context.Context, call runtime.ToolCall, spec r
 		}
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	default:
-		if isDestructiveSpec(spec) {
+		if spec.Annotations.Destructive {
 			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
 		}
 		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
@@ -260,8 +260,4 @@ func resolvePolicyPath(cwd, target string) string {
 		return filepath.Clean(target)
 	}
 	return filepath.Clean(filepath.Join(cwd, target))
-}
-
-func isDestructiveSpec(spec runtime.ToolSpec) bool {
-	return runtime.IsDestructiveTool(spec)
 }

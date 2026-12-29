@@ -1,48 +1,38 @@
 # AGENTS.md
 
-First-principles guide for working on `axle`.
+Essential principles and rules for working in this repository.
 
-## 1. What `axle` Is
+## Architecture
 
-`axle` is an embeddable Go AI agent harness built from three `go.work` modules:
+- **Minimal core**: Keep the root library low-dependency, with no UI/CLI dependencies, no implicit home-directory reads, and no startup network calls.
+- **Modular & layered**: Organize code into high-cohesion, low-coupling modules arranged in clear, unidirectional layers—one owner per concept, keeping the core agent loop free of OS/filesystem and sibling imports, security policy separate from execution, and the shell sandbox policy-free.
+- **Typed contracts**: Express cross-layer semantics through typed structs and narrow interfaces, never magic map keys or hardcoded name switches.
+- **Developer experience first**: Design public surfaces—SDK entry points, CLI, TUI, and protocol interfaces—to be intuitive, ergonomic, and predictable out of the box.
+- **Safe defaults**: Default to isolated temporary workspaces, zero-approval non-nesting sub-agents, and fail-closed permission checks.
+- **Coherent evolution**: Evaluate every bug fix, feature, and change against the global design—never pile on local patches or special-case workarounds; fix root causes cleanly within the architecture or refactor the affected boundary so the codebase stays coherent over time.
 
-- **Root SDK** (`github.com/skoowoo/axle`): minimal-dependency Go library (`axle.Open` and `runtime.New`) with zero UI/CLI/TOML dependencies, zero implicit `$HOME` reads, and zero startup network calls.
-- **`agsh/`**: standalone sandboxed shell execution submodule (AST parsing, PathGuard, OS sandbox, objective facts).
-- **`cmd/axle/`**: standalone CLI, TUI, and ACP surfaces module with shared host wiring in `cmd/axle/internal/host`.
+## Coding
 
-## 2. First-Principles Engineering
+- **Readability & measured encapsulation**: Solve the real problem directly; encapsulate where it clarifies intent, avoid speculative layers or pass-through wrappers, and prefer deleting code over adding indirection.
+- **Single source of truth**: Eliminate duplicate implementations and split configuration paths.
+- **Prompt cache stability**: Keep static system prompt prefixes byte-stable; attach dynamic state at the tail.
+- **Safety & concurrency**: Slice strings on UTF-8 rune boundaries, validate external paths/IDs/symlinks against escape, and release locks before invoking callbacks or emitting events.
 
-- **Start from the real problem, not a framework**: Write the simplest direct solution that fits the actual data flow. Prefer subtracting code over adding layers, flags, or speculative abstractions.
-- **One owner per concept**:
-  - `runtime/` owns the pure agent loop and narrow port interfaces (never imports `os`, `path/filepath`, or other internal Axle packages).
-  - `permission/` owns all security policy, rule evaluation, mode presets, and `Controller` orchestration (never imports `workspace/`; `agsh/` stays policy-free).
-  - `workspace/` owns filesystem and shell execution (`AgshExec` is a pure executor; never imports `permission/`).
-  - `session/` owns linear append-only JSONL + blob storage and compaction (branch via `Fork`; never imports `tool/`).
-  - `observe/` owns context inspection, dumps, and diagnostics (not `prompt/`).
-  - `mcpclient/` attaches via `runtime.Extension` (never imports root `axle`).
-  - `axle` (root package) is a thin assembly root with a small entry-point alias surface (`aliases.go`); advanced customization imports focused subpackages directly.
-  - `cmd/axle/internal/host` owns shared CLI/TUI/ACP host services (config/policy loading, sessions, models, MCP snapshots, workspace root checks).
-- **Typed contracts over string conventions**: Express cross-layer semantics through typed structs and small companion interfaces (e.g. `ToolSpec.Annotations`, `runtime.ResourceInspector`, `runtime.Extension`), never magic `Meta[...]` keys or hardcoded tool-name switches.
-- **Single source of truth**: Eliminate duplicate implementations, dead wrappers, and split configuration paths.
+## Documentation
 
-## 3. Practical Invariants
+- Keep documentation in sync whenever public APIs, defaults, CLI/protocol behavior, or architectural boundaries change.
+- Document contracts, usage, and design intent; avoid mirroring volatile internal code details.
+- Maintain one canonical home per topic—link rather than duplicate across documents.
+- Keep examples concise and verified against current APIs and flags.
 
-- **Prompt cache stability**: Keep system prompt static prefixes byte-stable across runs and steps; attach dynamic state as ephemeral tail reminders.
-- **Safe defaults**: Empty `Cwd` uses an isolated temp workspace cleaned up on `Close()`. Sub-agents are always zero-approval, non-nesting, and workspace-isolated.
-- **Safety & concurrency**: Use UTF-8 safe slicing (`runtime.AlignUTF8End` / `AlignUTF8Start`), validate external paths/IDs/symlinks against escape, release locks before invoking callbacks or emitting events, and verify with `-race`.
-- **Keep docs in sync**: Update `README.md` and `docs/*.md` whenever public APIs, defaults, or boundaries change.
+## Testing
 
-## 4. Verification
+- Format with `gofmt`, and run `go vet`, `go build`, and `go test -race -count=1 ./...` across all Go modules in the workspace before finishing.
+- Run ACP subprocess integration tests (ensuring they are not skipped) and headless CLI real-task verification when validating end-to-end runtime, protocol, or host changes.
+- Add or update unit tests for every behavioral change or bug fix.
 
-```sh
-gofmt -w .
-go vet ./... && go build ./... && go test -race -count=1 ./...
-(cd cmd/axle && go vet ./... && go build ./... && go test -race -count=1 ./...)
-(cd agsh && go vet ./... && go test -race -count=1 ./...)
-```
+## Git
 
-## 5. Git Rules
-
-- **One-line commit messages**: Single concise, imperative English line (no multi-line bodies).
-- **Do not push** unless explicitly requested.
-- **Do not commit** unrequested build artifacts (e.g. compiled `axle` binary).
+- Use a single-line, concise, imperative English commit message (no multi-line body).
+- Do not push unless explicitly requested.
+- Do not commit build artifacts or temporary files.

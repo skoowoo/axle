@@ -257,14 +257,3 @@ func WithStepReminders(reminders ...StepReminder) Option {
 		}
 	}
 }
-
-func WithDefaultRetry(maxAttempts int, baseDelay time.Duration) Option {
-	return func(a *Agent) {
-		a.retry = RetryPolicyFunc(func(attempt int, err error) RetryDecision {
-			if attempt >= maxAttempts || err == nil || !retryableError(err) {
-				return RetryDecision{}
-			}
-			return RetryDecision{Retry: true, Delay: baseDelay * time.Duration(1<<attempt)}
-		})
-	}
-}

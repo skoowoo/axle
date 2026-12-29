@@ -18,7 +18,7 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		return nil, ErrNoPendingAction
 	}
 
-	unlock, err := a.lockSession(ctx, in.SessionID)
+	unlock, err := a.locks.acquire(ctx, in.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +83,8 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	}
 
 	a.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Step: resumedStep, Status: "resuming", Meta: meta})
-	sq := a.registerActiveRun(in.SessionID)
-	defer a.unregisterActiveRun(in.SessionID, sq)
+	sq := a.active.register(in.SessionID)
+	defer a.active.unregister(in.SessionID, sq)
 
 	l := a.newLoop(ctx, loopConfig{
 		started:        resumeStarted,
@@ -127,14 +127,13 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 		}
 		allCompleted := append([]ToolResult(nil), completedList...)
 		allCompleted = append(allCompleted, sig.Completed...)
-		return l.persistSuspend(ctx, suspendPersistInput{
-			Kind:           sig.Kind,
-			Call:           sig.Call,
-			Err:            sig.Err,
-			AssistantMsgID: cp.Action.AssistantMsgID,
-			Completed:      allCompleted,
-			Remaining:      sig.Remaining,
-			OriginalOrder:  cp.OriginalOrder,
+		return l.persistSuspend(ctx, cp.Action.AssistantMsgID, &toolSuspendSignal{
+			Kind:          sig.Kind,
+			Call:          sig.Call,
+			Err:           sig.Err,
+			Completed:     allCompleted,
+			Remaining:     sig.Remaining,
+			OriginalOrder: cp.OriginalOrder,
 		})
 	}
 

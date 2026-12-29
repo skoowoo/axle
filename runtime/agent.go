@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	DefaultContextWindow      = 200_000
 	DefaultMaxSteps           = 64
 	DefaultToolTimeout        = 5 * time.Minute
 	DefaultMaxToolConcurrency = 8
@@ -130,11 +129,12 @@ func (l *agentLive) getContextWindow() int {
 }
 
 func (l *agentLive) setContextWindow(tokens int) {
-	if tokens > 0 {
-		l.mu.Lock()
-		l.contextWindow = tokens
-		l.mu.Unlock()
+	if tokens < 0 {
+		tokens = 0
 	}
+	l.mu.Lock()
+	l.contextWindow = tokens
+	l.mu.Unlock()
 }
 
 func (l *agentLive) getPermission() PermissionPolicy {
@@ -194,29 +194,25 @@ type Agent struct {
 }
 
 func New(opts ...Option) (*Agent, error) {
-	e := &Agent{
+	a := &Agent{
 		agentConfig: agentConfig{
 			reasoning:          DefaultReasoning,
-			maxTokens:          8192,
 			maxSteps:           DefaultMaxSteps,
 			toolTimeout:        DefaultToolTimeout,
 			maxToolConcurrency: DefaultMaxToolConcurrency,
 			doomLoopLimit:      DefaultDoomLoopLimit,
 		},
-		live: agentLive{
-			contextWindow: 200_000,
-		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
-			opt(e)
+			opt(a)
 		}
 	}
-	if e.live.provider == nil {
+	if a.live.provider == nil {
 		return nil, errors.New("axle: provider is required")
 	}
-	e.fillDefaults()
-	return e, nil
+	a.fillDefaults()
+	return a, nil
 }
 
 func (a *Agent) ContextWindow() int {
@@ -246,7 +242,7 @@ func (a *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 	if strings.TrimSpace(sourceSessionID) == "" {
 		return "", errors.New("axle: source session id is required")
 	}
-	unlock, err := a.lockSession(ctx, sourceSessionID)
+	unlock, err := a.locks.acquire(ctx, sourceSessionID)
 	if err != nil {
 		return "", err
 	}
@@ -353,10 +349,6 @@ func (a *Agent) fillDefaults() {
 	}
 }
 
-func (a *Agent) lockSession(ctx context.Context, sessionID string) (func(), error) {
-	return a.locks.acquire(ctx, sessionID)
-}
-
 // resolveTools collects static and dynamic tools, deduplicating by name so later
 // registrations cleanly override earlier ones (e.g. overriding a built-in tool).
 func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, hasSkills, hasCompacted bool, meta map[string]any) ([]Tool, error) {
@@ -389,7 +381,7 @@ func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, ha
 			continue
 		}
 		spec := t.Spec()
-		if inSubAgent && (IsSubAgentTool(spec) || IsInteractiveTool(spec)) {
+		if inSubAgent && (spec.Annotations.SubAgent || spec.Annotations.Interactive) {
 			continue
 		}
 		name := spec.Name
@@ -405,7 +397,22 @@ func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, ha
 
 // Skills returns the deduplicated list of Agent Skills currently visible to this Agent.
 func (a *Agent) Skills(ctx context.Context) []SkillMeta {
-	return a.collectSkills(ctx)
+	seen := map[string]struct{}{}
+	var out []SkillMeta
+	for _, src := range a.skillSources {
+		list, err := src.List(ctx)
+		if err != nil {
+			continue
+		}
+		for _, sk := range list {
+			if _, dup := seen[sk.Name]; dup {
+				continue
+			}
+			seen[sk.Name] = struct{}{}
+			out = append(out, sk)
+		}
+	}
+	return out
 }
 
 // SkillResources returns relative companion resource paths for the named skill, if available.
@@ -429,25 +436,6 @@ func (a *Agent) SkillResources(ctx context.Context, name string) []string {
 		return nil
 	}
 	return nil
-}
-
-func (a *Agent) collectSkills(ctx context.Context) []SkillMeta {
-	seen := map[string]struct{}{}
-	var out []SkillMeta
-	for _, src := range a.skillSources {
-		list, err := src.List(ctx)
-		if err != nil {
-			continue
-		}
-		for _, sk := range list {
-			if _, dup := seen[sk.Name]; dup {
-				continue
-			}
-			seen[sk.Name] = struct{}{}
-			out = append(out, sk)
-		}
-	}
-	return out
 }
 
 type runCtxKey struct{}

@@ -31,7 +31,7 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	var unlock func()
 	if !ephemeral && in.SessionID != "" {
 		var lerr error
-		unlock, lerr = a.lockSession(ctx, in.SessionID)
+		unlock, lerr = a.locks.acquire(ctx, in.SessionID)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -49,7 +49,7 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	rc.sessionID = sessionID
 	if !ephemeral && unlock == nil {
 		var lerr error
-		unlock, lerr = a.lockSession(ctx, sessionID)
+		unlock, lerr = a.locks.acquire(ctx, sessionID)
 		if lerr != nil {
 			return nil, lerr
 		}
@@ -112,8 +112,8 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 
 	a.emit(ctx, Event{Type: EventRunStart, SessionID: sessionID, Status: "working", Meta: meta})
 	if !ephemeral {
-		l.sq = a.registerActiveRun(sessionID)
-		defer a.unregisterActiveRun(sessionID, l.sq)
+		l.sq = a.active.register(sessionID)
+		defer a.active.unregister(sessionID, l.sq)
 	}
 
 	return l.run(ctx)
@@ -220,7 +220,7 @@ type loop struct {
 func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 	// Snapshot skills and project context once per Run to avoid repeated disk IO
 	// and keep StaticPrefix stable across steps for prompt caching.
-	runSkills := a.collectSkills(ctx)
+	runSkills := a.Skills(ctx)
 	var projectCtx string
 	if a.projectContext != nil {
 		projectCtx = a.projectContext.Load(ctx, a.cwd)
@@ -478,15 +478,7 @@ func (l *loop) handleToolCalls(ctx context.Context, toolMap map[string]Tool, cal
 	resultBlocks, suspSig, dispatchErr := l.agent.dispatchTools(ctx, l.sessionID, l.steps, toolMap, calls, l.sq, l.usageAcc)
 	l.totalUsage.Add(l.usageAcc.drainSubUsage())
 	if suspSig != nil {
-		out, err := l.persistSuspend(ctx, suspendPersistInput{
-			Kind:           suspSig.Kind,
-			Call:           suspSig.Call,
-			Err:            suspSig.Err,
-			AssistantMsgID: assistantMsgID,
-			Completed:      suspSig.Completed,
-			Remaining:      suspSig.Remaining,
-			OriginalOrder:  suspSig.OriginalOrder,
-		})
+		out, err := l.persistSuspend(ctx, assistantMsgID, suspSig)
 		return true, out, err
 	}
 
@@ -604,7 +596,15 @@ func (l *loop) appendRecord(ctx context.Context, rec Record) error {
 }
 
 func (l *loop) maybeCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, keepFrom string) error {
-	updated, cUsage, err := l.agent.maybeCompact(ctx, compactRequest{
+	return l.applyCompact(ctx, sysPrompt, tools, keepFrom, "")
+}
+
+func (l *loop) forceCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, reason string) error {
+	return l.applyCompact(ctx, sysPrompt, tools, l.userRecID, reason)
+}
+
+func (l *loop) applyCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, keepFrom, forceReason string) error {
+	req := compactRequest{
 		store:     l.store,
 		sessionID: l.sessionID,
 		step:      l.steps,
@@ -615,33 +615,17 @@ func (l *loop) maybeCompact(ctx context.Context, sysPrompt SystemPrompt, tools [
 		lastUsage: l.lastUsage,
 		meta:      l.meta,
 		keepFrom:  keepFrom,
-	})
-	if cUsage != nil {
-		l.recordUsage(*cUsage)
 	}
-	if err != nil {
-		return err
+	var (
+		updated []Record
+		cUsage  *Usage
+		err     error
+	)
+	if forceReason != "" {
+		updated, cUsage, err = l.agent.forceCompact(ctx, req, forceReason)
+	} else {
+		updated, cUsage, err = l.agent.maybeCompact(ctx, req)
 	}
-	if len(updated) > len(l.records) {
-		l.records = updated
-		l.hasCompacted = true
-	}
-	return nil
-}
-
-func (l *loop) forceCompact(ctx context.Context, sysPrompt SystemPrompt, tools []ToolSpec, reason string) error {
-	updated, cUsage, err := l.agent.forceCompact(ctx, compactRequest{
-		store:     l.store,
-		sessionID: l.sessionID,
-		step:      l.steps,
-		model:     l.model,
-		sysPrompt: sysPrompt,
-		tools:     tools,
-		records:   l.records,
-		lastUsage: l.lastUsage,
-		meta:      l.meta,
-		keepFrom:  l.userRecID,
-	}, reason)
 	if cUsage != nil {
 		l.recordUsage(*cUsage)
 	}

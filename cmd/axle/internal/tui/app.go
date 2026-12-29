@@ -987,14 +987,17 @@ func (a *App) statusBar() string {
 	if a.cfg.Agent != nil {
 		cw = a.cfg.Agent.ContextWindow()
 	}
-	ctxStr := fmt.Sprintf("ctx %s/%s", formatTokens(a.lastInputTokens), formatTokens(cw))
-	if cw > 0 && a.lastInputTokens > 0 {
-		pct := float64(a.lastInputTokens) / float64(cw)
-		switch {
-		case pct >= 0.85:
-			ctxStr = a.theme.Danger.Render(ctxStr)
-		case pct >= 0.70:
-			ctxStr = a.theme.Warning.Render(ctxStr)
+	ctxStr := fmt.Sprintf("ctx %s", formatTokens(a.lastInputTokens))
+	if cw > 0 {
+		ctxStr = fmt.Sprintf("ctx %s/%s", formatTokens(a.lastInputTokens), formatTokens(cw))
+		if a.lastInputTokens > 0 {
+			pct := float64(a.lastInputTokens) / float64(cw)
+			switch {
+			case pct >= 0.85:
+				ctxStr = a.theme.Danger.Render(ctxStr)
+			case pct >= 0.70:
+				ctxStr = a.theme.Warning.Render(ctxStr)
+			}
 		}
 	}
 	parts := []string{dot + " " + a.cfg.Model}

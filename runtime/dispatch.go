@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 // dispatchTools partitions calls into contiguous read-only waves executed
@@ -33,7 +32,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 
 	readOnly := make([]bool, len(calls))
 	for i, c := range calls {
-		readOnly[i] = isReadOnlyToolCall(ctx, toolMap, c)
+		readOnly[i] = isReadOnlyTool(ctx, toolMap[c.Name], c)
 	}
 
 	var firstFatalErr error
@@ -213,10 +212,6 @@ func isReadOnlyTool(ctx context.Context, t Tool, call ToolCall) bool {
 	return false
 }
 
-func isReadOnlyToolCall(ctx context.Context, toolMap map[string]Tool, call ToolCall) bool {
-	return isReadOnlyTool(ctx, toolMap[call.Name], call)
-}
-
 func prepareToolCall(ctx context.Context, t Tool, call ToolCall) (ToolSpec, ToolCall) {
 	spec := t.Spec()
 	call.Destructive = call.Destructive || spec.Annotations.Destructive
@@ -245,10 +240,10 @@ func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, too
 	a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &call})
 
 	if InSubAgent(ctx) {
-		if IsSubAgentTool(spec) {
+		if spec.Annotations.SubAgent {
 			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "nested sub-agents are not allowed", IsError: true}), nil
 		}
-		if IsInteractiveTool(spec) {
+		if spec.Annotations.Interactive {
 			return a.finishTool(ctx, sessionID, step, started, ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "interactive tools are disabled inside sub-agents", IsError: true}), nil
 		}
 	}
@@ -395,11 +390,7 @@ func toolBatchErrorSignature(calls []ToolCall, blocks []ContentBlock) (bool, str
 		}
 		errMsg := b.ToolResult.TextContent()
 		if len(errMsg) > 200 {
-			cut := 200
-			for cut > 0 && !utf8.RuneStart(errMsg[cut]) {
-				cut--
-			}
-			errMsg = errMsg[:cut]
+			errMsg = errMsg[:AlignUTF8End(errMsg, 200)]
 		}
 		parts = append(parts, b.ToolResult.Name+"|"+input+"|"+errMsg)
 	}

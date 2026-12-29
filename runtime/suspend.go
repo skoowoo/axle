@@ -161,16 +161,6 @@ type toolSuspendSignal struct {
 	OriginalOrder []string
 }
 
-type suspendPersistInput struct {
-	Kind           SuspendKind
-	Call           ToolCall
-	Err            *SuspendError
-	AssistantMsgID string
-	Completed      []ToolResult
-	Remaining      []ToolCall
-	OriginalOrder  []string
-}
-
 // activeCheckpoint scans the append-only session records and returns the latest
 // unresolved SuspendCheckpoint, or nil if no suspension is active.
 func activeCheckpoint(records []Record) *SuspendCheckpoint {
@@ -219,7 +209,7 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 	if sessionID == "" {
 		return ErrNoPendingAction
 	}
-	unlock, err := a.lockSession(ctx, sessionID)
+	unlock, err := a.locks.acquire(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -282,21 +272,21 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 	return err
 }
 
-func (l *loop) persistSuspend(ctx context.Context, in suspendPersistInput) (*RunResult, error) {
+func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *toolSuspendSignal) (*RunResult, error) {
 	action := PendingAction{
 		Token:          uuid.NewString(),
-		Kind:           in.Kind,
-		ToolCall:       in.Call,
-		Reason:         in.Err.Reason,
-		Payload:        in.Err.Payload,
-		AssistantMsgID: in.AssistantMsgID,
+		Kind:           sig.Kind,
+		ToolCall:       sig.Call,
+		Reason:         sig.Err.Reason,
+		Payload:        sig.Err.Payload,
+		AssistantMsgID: assistantMsgID,
 		CreatedAt:      time.Now(),
 	}
 	cp := SuspendCheckpoint{
 		Action:           action,
-		CompletedResults: in.Completed,
-		RemainingCalls:   in.Remaining,
-		OriginalOrder:    in.OriginalOrder,
+		CompletedResults: sig.Completed,
+		RemainingCalls:   sig.Remaining,
+		OriginalOrder:    sig.OriginalOrder,
 		Model:            l.model,
 		Reasoning:        l.reasoning,
 		Reminder:         l.runReminder,

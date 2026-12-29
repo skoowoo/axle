@@ -684,7 +684,7 @@ func resolveProviderAndModel(prov runtime.Provider, routerCfg provider.RouterCon
 	if (model == "" || model == "default") && router != nil {
 		model = router.DefaultModel()
 	}
-	contextWindow := runtime.DefaultContextWindow
+	contextWindow := 0
 	if router != nil && model != "" {
 		if info, ok := router.LookupPresetModel(model); ok && info.ContextWindow > 0 {
 			contextWindow = info.ContextWindow

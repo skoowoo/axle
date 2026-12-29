@@ -826,3 +826,42 @@ func TestPermissionFailClosedOnPassAndUnknownAction(t *testing.T) {
 		})
 	}
 }
+
+func TestZeroDefaultLimitsAndContextWindowReset(t *testing.T) {
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(runtime.WithProvider(prov))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ag.ContextWindow(); got != 0 {
+		t.Fatalf("default ContextWindow = %d, want 0", got)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.reqs) != 1 {
+		t.Fatalf("reqs = %d, want 1", len(prov.reqs))
+	}
+	if prov.reqs[0].MaxTokens != 0 {
+		t.Fatalf("default ModelRequest.MaxTokens = %d, want 0", prov.reqs[0].MaxTokens)
+	}
+
+	ag.SetContextWindow(128_000)
+	if got := ag.ContextWindow(); got != 128_000 {
+		t.Fatalf("ContextWindow after set = %d, want 128000", got)
+	}
+	ag.SetContextWindow(0)
+	if got := ag.ContextWindow(); got != 0 {
+		t.Fatalf("ContextWindow after reset to 0 = %d, want 0", got)
+	}
+	ag.SetContextWindow(-100)
+	if got := ag.ContextWindow(); got != 0 {
+		t.Fatalf("ContextWindow after negative set = %d, want 0", got)
+	}
+}

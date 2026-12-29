@@ -42,14 +42,8 @@ func ResolveRecordID(records []Record, target string) (int, error) {
 	}
 }
 
-// ActiveWindowRecords returns the record sequence currently visible to the LLM:
-// if a RecordCompact exists, it returns [lastCompact] followed by its preserved KeepFrom tail
-// and all subsequent records (in chronological order), excluding already-compacted older records.
-func ActiveWindowRecords(records []Record) []Record {
-	if len(records) == 0 {
-		return nil
-	}
-	lastCompact := -1
+func activeWindowBounds(records []Record) (lastCompact, keepFrom int) {
+	lastCompact = -1
 	for i := len(records) - 1; i >= 0; i-- {
 		if records[i].Kind == RecordCompact {
 			lastCompact = i
@@ -57,9 +51,9 @@ func ActiveWindowRecords(records []Record) []Record {
 		}
 	}
 	if lastCompact < 0 {
-		return records
+		return -1, 0
 	}
-	keepFrom := lastCompact + 1
+	keepFrom = lastCompact + 1
 	if id := records[lastCompact].KeepFrom; id != "" {
 		for i, r := range records {
 			if r.ID == id {
@@ -67,6 +61,20 @@ func ActiveWindowRecords(records []Record) []Record {
 				break
 			}
 		}
+	}
+	return lastCompact, keepFrom
+}
+
+// ActiveWindowRecords returns the record sequence currently visible to the LLM:
+// if a RecordCompact exists, it returns [lastCompact] followed by its preserved KeepFrom tail
+// and all subsequent records (in chronological order), excluding already-compacted older records.
+func ActiveWindowRecords(records []Record) []Record {
+	if len(records) == 0 {
+		return nil
+	}
+	lastCompact, keepFrom := activeWindowBounds(records)
+	if lastCompact < 0 {
+		return records
 	}
 	out := make([]Record, 0, len(records)-keepFrom+1)
 	out = append(out, records[lastCompact])
@@ -98,13 +106,7 @@ func projectRecords(records []Record) []Message {
 		return nil
 	}
 
-	lastCompact := -1
-	for i := len(records) - 1; i >= 0; i-- {
-		if records[i].Kind == RecordCompact {
-			lastCompact = i
-			break
-		}
-	}
+	lastCompact, keepFrom := activeWindowBounds(records)
 
 	// Find latest L1 prune watermark position (record index <= pruneIdx will have large tool outputs folded).
 	pruneIdx := -1
@@ -144,22 +146,8 @@ func projectRecords(records []Record) []Message {
 		}
 	}
 
-	if lastCompact < 0 {
-		for i, r := range records {
-			emit(i, r)
-		}
-		return sanitizeHistory(out)
-	}
-
-	emit(lastCompact, records[lastCompact])
-	keepFrom := lastCompact + 1
-	if id := records[lastCompact].KeepFrom; id != "" {
-		for i, r := range records {
-			if r.ID == id {
-				keepFrom = i
-				break
-			}
-		}
+	if lastCompact >= 0 {
+		emit(lastCompact, records[lastCompact])
 	}
 	for i := keepFrom; i < len(records); i++ {
 		if i == lastCompact {

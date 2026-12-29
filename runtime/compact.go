@@ -62,13 +62,16 @@ func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 	}
 
 	// L1: Zero-cost micro-compaction (prune older large tool outputs before invoking LLM).
+	pruneThreshold := DefaultPruneMaxTokens
 	if cw := a.ContextWindow(); cw > 0 {
+		soft := int(float64(cw) * DefaultPruneSoftRatio)
+		if pruneThreshold <= 0 || soft < pruneThreshold {
+			pruneThreshold = soft
+		}
+	}
+	if pruneThreshold > 0 {
 		if st, perr := a.buildCompactState(ctx, req, req.records); perr == nil {
-			pruneThreshold := int(float64(cw) * DefaultPruneSoftRatio)
-			if DefaultPruneMaxTokens > 0 && pruneThreshold > DefaultPruneMaxTokens {
-				pruneThreshold = DefaultPruneMaxTokens
-			}
-			if pruneThreshold > 0 && st.EstimatedTokens >= pruneThreshold {
+			if st.EstimatedTokens >= pruneThreshold {
 				if cutoff := selectPruneCutoff(req.records, req.keepFrom); cutoff != "" {
 					if pruned, aerr := appendRecord(ctx, req.store, req.sessionID, req.records, Record{
 						ID:        uuid.NewString(),
@@ -98,7 +101,8 @@ func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 	if !ok {
 		return req.records, nil, nil
 	}
-	return a.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
+	recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false)
+	return recs, usage, err
 }
 
 func (a *Agent) forceCompact(ctx context.Context, req compactRequest, reason string) ([]Record, *Usage, error) {
@@ -116,10 +120,14 @@ func (a *Agent) forceCompact(ctx context.Context, req compactRequest, reason str
 	if err != nil {
 		return req.records, nil, err
 	}
-	return a.runCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason)
+	recs, _, usage, err := a.executeCompact(ctx, req.store, req.sessionID, req.step, req.sysPrompt, req.records, cState, effectiveKeepFrom, reason, false)
+	return recs, usage, err
 }
 
-func (a *Agent) runCompact(
+// executeCompact runs a.compactor, emits compact lifecycle/usage events, and appends
+// RecordCompact. When propagateErrors is false (automatic in-loop compaction),
+// compactor errors degrade gracefully without aborting the run.
+func (a *Agent) executeCompact(
 	ctx context.Context,
 	store SessionStore,
 	sessionID string,
@@ -129,14 +137,18 @@ func (a *Agent) runCompact(
 	cState CompactState,
 	keepFrom string,
 	reason string,
-) ([]Record, *Usage, error) {
+	propagateErrors bool,
+) ([]Record, string, *Usage, error) {
 	a.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Step: step, Status: reason})
 	out, cerr := a.compactor.Compact(ctx, cState)
 	if cerr != nil {
 		kind, retryable := ClassifyError(cerr)
 		a.emit(ctx, Event{Type: EventError, SessionID: sessionID, Step: step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
 		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "failed"})
-		return records, nil, nil
+		if propagateErrors {
+			return records, "", nil, cerr
+		}
+		return records, "", nil, nil
 	}
 	if out.Usage != nil && out.Usage.Total() > 0 {
 		u := *out.Usage
@@ -144,7 +156,10 @@ func (a *Agent) runCompact(
 	}
 	if strings.TrimSpace(out.Summary) == "" {
 		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: "skipped"})
-		return records, out.Usage, nil
+		if propagateErrors {
+			return records, "", out.Usage, errors.New("axle: compactor returned empty summary")
+		}
+		return records, "", out.Usage, nil
 	}
 	records, err := appendRecord(ctx, store, sessionID, records, Record{
 		ID:        uuid.NewString(),
@@ -170,7 +185,7 @@ func (a *Agent) runCompact(
 		}
 	}
 	a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Step: step, Status: endStatus, Compact: compactInfo})
-	return records, out.Usage, err
+	return records, out.Summary, out.Usage, err
 }
 
 func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, error) {
@@ -178,7 +193,7 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if sessionID == "" {
 		return "", errors.New("axle: session id is required")
 	}
-	unlock, err := a.lockSession(ctx, sessionID)
+	unlock, err := a.locks.acquire(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
@@ -210,47 +225,8 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	if err != nil {
 		return "", err
 	}
-	a.emit(ctx, Event{Type: EventCompactStart, SessionID: sessionID, Status: "manual"})
-	out, err := a.compactor.Compact(ctx, cState)
-	if err != nil {
-		kind, retryable := ClassifyError(err)
-		a.emit(ctx, Event{Type: EventError, SessionID: sessionID, Error: "compact failed: " + err.Error(), ErrorKind: kind, Retryable: retryable})
-		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "failed"})
-		return "", err
-	}
-	if out.Usage != nil && out.Usage.Total() > 0 {
-		u := *out.Usage
-		a.emit(ctx, Event{Type: EventUsage, SessionID: sessionID, Usage: &u})
-	}
-	if strings.TrimSpace(out.Summary) == "" {
-		a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: "skipped"})
-		return "", errors.New("axle: compactor returned empty summary")
-	}
-	records, err = appendRecord(ctx, store, sessionID, records, Record{
-		ID:        uuid.NewString(),
-		Kind:      RecordCompact,
-		Summary:   out.Summary,
-		KeepFrom:  keepFrom,
-		CreatedAt: time.Now(),
-		Meta:      out.Meta,
-	})
-	var compactInfo *CompactInfo
-	endStatus := "compacted"
-	if err != nil {
-		endStatus = "failed"
-	} else {
-		afterTokens := 0
-		if afterMsgs, perr := a.historyView.Project(ctx, records); perr == nil {
-			afterTokens = a.tokenEstimator.Estimate(SystemPrompt{}, afterMsgs, Usage{})
-		}
-		compactInfo = &CompactInfo{
-			BeforeTokens: cState.EstimatedTokens,
-			AfterTokens:  afterTokens,
-			KeepFrom:     keepFrom,
-		}
-	}
-	a.emit(ctx, Event{Type: EventCompactEnd, SessionID: sessionID, Status: endStatus, Compact: compactInfo})
-	return out.Summary, err
+	_, summary, _, err := a.executeCompact(ctx, store, sessionID, 0, SystemPrompt{}, records, cState, keepFrom, "manual", true)
+	return summary, err
 }
 
 // selectPruneCutoff returns the newest RoleTool record ID outside the protected live tail

@@ -96,10 +96,6 @@ func sanitizeHistory(msgs []Message) []Message {
 // EstimateTextTokens estimates token count for text (~4 ASCII chars/token,
 // ~1.5 tokens per CJK/non-ASCII rune). Shared by compaction and context diagnostics.
 func EstimateTextTokens(s string) int {
-	return estimateTextTokens(s)
-}
-
-func estimateTextTokens(s string) int {
 	if s == "" {
 		return 0
 	}
@@ -122,29 +118,29 @@ func estimateTextTokens(s string) int {
 func estimateToolsTokens(tools []ToolSpec) int {
 	tokens := 0
 	for _, t := range tools {
-		tokens += estimateTextTokens(t.Name) + estimateTextTokens(t.Description) + len(t.InputSchema)/4 + 16
+		tokens += EstimateTextTokens(t.Name) + EstimateTextTokens(t.Description) + len(t.InputSchema)/4 + 16
 	}
 	return tokens
 }
 
 func DefaultTokenEstimator(sys SystemPrompt, msgs []Message, last Usage) int {
-	tokens := estimateTextTokens(sys.StaticPrefix) + estimateTextTokens(sys.DynamicSuffix)
+	tokens := EstimateTextTokens(sys.StaticPrefix) + EstimateTextTokens(sys.DynamicSuffix)
 	for _, m := range msgs {
 		for _, b := range m.Blocks {
-			tokens += estimateTextTokens(b.Text) + estimateTextTokens(b.Thought)
+			tokens += EstimateTextTokens(b.Text) + EstimateTextTokens(b.Thought)
 			if b.ToolCall != nil {
-				tokens += estimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4 + 8
+				tokens += EstimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4 + 8
 			}
 			if b.ToolResult != nil {
 				if len(b.ToolResult.Blocks) > 0 {
 					for _, tb := range b.ToolResult.Blocks {
-						tokens += estimateTextTokens(tb.Text)
+						tokens += EstimateTextTokens(tb.Text)
 						if tb.Type == BlockImage {
 							tokens += 1000
 						}
 					}
 				} else {
-					tokens += estimateTextTokens(b.ToolResult.Content)
+					tokens += EstimateTextTokens(b.ToolResult.Content)
 				}
 			}
 			if b.Type == BlockImage {

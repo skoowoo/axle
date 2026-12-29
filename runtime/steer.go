@@ -131,14 +131,6 @@ func (t *activeRunTable) get(sessionID string) *steerQueue {
 	return sq
 }
 
-func (a *Agent) registerActiveRun(sessionID string) *steerQueue {
-	return a.active.register(sessionID)
-}
-
-func (a *Agent) unregisterActiveRun(sessionID string, sq *steerQueue) {
-	a.active.unregister(sessionID, sq)
-}
-
 // Steer injects an immediate steering message (SteerInterrupt) into a currently
 // running session. Returns true if the session was active and accepted the message;
 // returns false if no run is active (caller can start a new Run instead).

@@ -148,7 +148,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 			continue
 		}
 		sp := t.Spec()
-		if runtime.IsSubAgentTool(sp) || runtime.IsInteractiveTool(sp) {
+		if sp.Annotations.SubAgent || sp.Annotations.Interactive {
 			continue
 		}
 		if !sp.ReadOnly {
@@ -405,13 +405,13 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 
 func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 	return permission.DenyOnAsk(runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-		if runtime.IsSubAgentTool(spec) {
+		if spec.Annotations.SubAgent {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "nested sub-agents are not allowed"}, nil
 		}
-		if runtime.IsInteractiveTool(spec) {
+		if spec.Annotations.Interactive {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "interactive tools are disabled inside sub-agents"}, nil
 		}
-		if runtime.IsDestructiveTool(spec) {
+		if spec.Annotations.Destructive {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive tool is forbidden inside sub-agents: " + call.Name}, nil
 		}
 		return base.Evaluate(ctx, call, spec)
