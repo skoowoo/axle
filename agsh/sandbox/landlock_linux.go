@@ -99,7 +99,7 @@ func (Landlock) Capabilities() Capabilities {
 		base.FSWriteLimit = true
 		base.NetworkLimit = abi >= 4
 		if abi >= 4 {
-			base.Detail = fmt.Sprintf("available (Landlock ABI v%d, FS + TCP net)", abi)
+			base.Detail = fmt.Sprintf("available (Landlock ABI v%d, FS + TCP net; UDP unrestricted)", abi)
 		} else {
 			base.Detail = fmt.Sprintf("available (Landlock ABI v%d, FS only; TCP net requires ABI v4 / Linux 6.7+)", abi)
 		}

@@ -20,9 +20,7 @@ type NetworkMode uint8
 const (
 	// NetworkAll permits unrestricted network access (default).
 	NetworkAll NetworkMode = iota
-	// NetworkLocalhost allows loopback (localhost / 127.0.0.1 / ::1) traffic only.
-	NetworkLocalhost
-	// NetworkNone blocks all IP network access.
+	// NetworkNone blocks network access at the OS sandbox layer.
 	NetworkNone
 )
 
@@ -30,8 +28,6 @@ func (m NetworkMode) String() string {
 	switch m {
 	case NetworkNone:
 		return "none"
-	case NetworkLocalhost:
-		return "localhost"
 	case NetworkAll:
 		return "all"
 	default:
@@ -55,13 +51,11 @@ func (m *NetworkMode) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ParseNetworkMode parses "none", "localhost", or "all".
+// ParseNetworkMode parses "none" or "all".
 func ParseNetworkMode(s string) (NetworkMode, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "none", "off", "disabled":
+	case "none", "off", "disabled", "deny":
 		return NetworkNone, true
-	case "localhost", "local", "loopback":
-		return NetworkLocalhost, true
 	case "all", "full", "allow":
 		return NetworkAll, true
 	default:
@@ -76,8 +70,7 @@ type Profile struct {
 	AllowWrite       bool
 	ReadablePaths    []string // extra readable paths when DefaultReadDeny is true
 	WritablePaths    []string // extra writable paths when AllowWrite is true
-	DenyTempWrite    bool     // if false (default), AllowWrite also permits os.TempDir() / /tmp
-	DenyCacheWrite   bool     // if false (default), AllowWrite also permits OS user cache dirs (os.UserCacheDir / ~/.cache)
+	IsolateWrites    bool     // when true, disables default OS-sandbox write allowance for temp (/tmp, os.TempDir) and OS/toolchain cache dirs
 	DefaultReadDeny  bool     // when true, reads outside WorkspaceRoot + ReadablePaths + system dirs are denied
 	DeniedReadPaths  []string // explicit read-denied paths
 	DeniedWritePaths []string // explicit write-denied paths (e.g. .git/hooks, .git/config)

@@ -6,48 +6,51 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
+	"github.com/skoowoo/axle/runtime"
 )
 
 func TestSavePolicyAllowRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	agshPath := filepath.Join(dir, "policy.json")
+	policyPath := filepath.Join(dir, "policy.json")
 
-	if err := SavePolicyAllow(agshPath, "bash:go test"); err != nil {
+	if err := SavePolicyAllow(policyPath, "bash:go test"); err != nil {
 		t.Fatalf("SavePolicyAllow: %v", err)
 	}
-	if err := SavePolicyAllow(agshPath, "bash:go build"); err != nil {
+	if err := SavePolicyAllow(policyPath, "bash:go build"); err != nil {
 		t.Fatalf("SavePolicyAllow 2: %v", err)
 	}
 	// Duplicate should be idempotent.
-	if err := SavePolicyAllow(agshPath, "bash:go test"); err != nil {
+	if err := SavePolicyAllow(policyPath, "bash:go test"); err != nil {
 		t.Fatalf("SavePolicyAllow dup: %v", err)
 	}
-	if err := SavePolicyAllow(agshPath, "edit"); err != nil {
-		t.Fatalf("SavePolicyAllow edit: %v", err)
-	}
-	if err := SavePolicyAllow(agshPath, "bash:git push"); err != nil {
+	if err := SavePolicyAllow(policyPath, "bash:git push"); err != nil {
 		t.Fatalf("SavePolicyAllow git push: %v", err)
 	}
 
-	fc, err := permission.LoadPolicyFile(agshPath)
+	fc, err := permission.LoadPolicyFile(policyPath)
 	if err != nil {
 		t.Fatalf("LoadPolicyFile: %v", err)
 	}
-	if fc.Command.Default != "allow" || fc.Path.DefaultWrite != "allow" || fc.Path.Root != "." || !fc.Command.DenyCatastrophicRM || !fc.Path.DenySensitivePaths {
-		t.Fatalf("expected standard baseline preserved: cmdDefault=%q writeDefault=%q root=%q catRM=%v sensitive=%v", fc.Command.Default, fc.Path.DefaultWrite, fc.Path.Root, fc.Command.DenyCatastrophicRM, fc.Path.DenySensitivePaths)
+	// Delta-only persistence: must NOT flatten preset ask/deny lists into policy.json.
+	if len(fc.Command.Ask) != 0 || len(fc.Command.Deny) != 0 {
+		t.Fatalf("expected minimal delta policy.json without flattened presets, got %+v", fc)
 	}
 	if len(fc.Command.Allow) != 3 || fc.Command.Allow[0] != "git push" || fc.Command.Allow[1] != "go build" || fc.Command.Allow[2] != "go test" {
 		t.Fatalf("unexpected command.allow: %+v", fc.Command.Allow)
 	}
-	for _, ask := range fc.Command.Ask {
-		if ask == "git push" {
-			t.Fatalf("expected git push removed from command.ask when saved to command.allow: %+v", fc.Command.Ask)
-		}
+
+	// Loading this delta policy and overriding with --permission-mode permissive must
+	// allow preset destructive commands without being blocked by flattened preset asks.
+	fc.Mode = permission.ModePermissive
+	eng, err := fc.BuildEngine(dir)
+	if err != nil {
+		t.Fatalf("BuildEngine: %v", err)
 	}
-	if len(fc.Path.AllowWrite) != 1 || fc.Path.AllowWrite[0] != "." {
-		t.Fatalf("unexpected path.allow_write: %+v", fc.Path.AllowWrite)
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "tmp"}, Cwd: dir}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected --permission-mode permissive to allow rm -rf tmp after SavePolicyAllow, got %+v", dec)
 	}
 }
 

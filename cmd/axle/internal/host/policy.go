@@ -3,19 +3,17 @@ package host
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/skoowoo/axle/agsh"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/permission"
-	"github.com/skoowoo/axle/runtime"
 )
 
 // Policy is the host-resolved declarative security policy ready to feed
 // into axle.SafetyConfig.
 type Policy struct {
 	Config     *permission.PolicyConfig
-	PathRules  []permission.PathRule
 	ModeLabel  string
 	LoadedPath string
 }
@@ -56,8 +54,8 @@ func ResolvePolicyFileWithHome(explicitPath, cwd, homePath string) (permission.P
 	return fc, string(permission.ModeStandard), "", nil
 }
 
-// LoadPolicy resolves the active FileConfig, optional mode override, and
-// write-protection rule for the loaded agsh policy file.
+// LoadPolicy resolves the active PolicyConfig, optional mode override, and
+// write-protection rule for the loaded policy file.
 func LoadPolicy(explicitPath, cwd string, permMode permission.Mode) (Policy, error) {
 	fc, modeLabel, loadedPath, err := ResolvePolicyFile(explicitPath, cwd)
 	if err != nil {
@@ -71,26 +69,18 @@ func LoadPolicy(explicitPath, cwd string, permMode permission.Mode) (Policy, err
 		}
 		modeLabel = string(permMode)
 	}
-	var pathRules []permission.PathRule
-	if loadedPath != "" {
-		pathRules = append(pathRules, permission.PathRule{
-			Name:   "deny:write:active-policy-config",
-			Action: runtime.PermissionDeny,
-			Op:     agsh.FileWrite,
-			Path:   loadedPath,
-			Reason: "modifying active policy config is denied",
-		})
+	if loadedPath != "" && !slices.Contains(fc.Path.DenyWrite, loadedPath) {
+		fc.Path.DenyWrite = append(fc.Path.DenyWrite, loadedPath)
 	}
 	return Policy{
 		Config:     &fc,
-		PathRules:  pathRules,
 		ModeLabel:  modeLabel,
 		LoadedPath: loadedPath,
 	}, nil
 }
 
 // ApplyScopeToPolicy updates a live permission.Engine when the user grants a
-// session-scoped or persistent approval in an interactive surface.
+// session-scoped approval in an interactive surface.
 func ApplyScopeToPolicy(eng *permission.Engine, scopeKey string) {
 	if eng == nil || scopeKey == "" {
 		return
@@ -102,7 +92,7 @@ func ApplyScopeToPolicy(eng *permission.Engine, scopeKey string) {
 		return
 	}
 	if scopeKey == "edit" || scopeKey == "write" {
-		eng.AllowWrite(".")
+		eng.AllowWorkspaceWrites()
 	}
 }
 

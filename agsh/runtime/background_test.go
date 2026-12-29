@@ -208,7 +208,7 @@ func TestBackgroundJobsNohupSandboxAndCloseCleanup(t *testing.T) {
 	sh := newTestShell(t, false, ws, func(c *Config) {
 		c.Sandbox = SandboxConfig{
 			Backend: sb,
-			Network: sandbox.NetworkLocalhost,
+			Network: sandbox.NetworkNone,
 		}
 	})
 
@@ -252,7 +252,7 @@ func TestBackgroundJobLateHookFailsClosedViaForegroundContext(t *testing.T) {
 	ws := t.TempDir()
 	var prompted atomic.Int32
 	sh := newTestShell(t, false, ws, func(c *Config) {
-		c.BeforeExec = func(ctx context.Context, ev ExecEvent) error {
+		c.Hooks.BeforeExec = func(ctx context.Context, ev ExecEvent) error {
 			if ev.Category == guard.CategoryReadOnly {
 				return nil
 			}

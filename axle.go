@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
@@ -74,29 +75,29 @@ type ShellConfig struct {
 // WorkspaceConfig configures the workspace directory, filesystem, and shell execution.
 // Leaving Workspace at its zero value creates an isolated temporary workspace cleaned up on Close().
 type WorkspaceConfig struct {
-	Cwd               string                          // mounted directory (empty = isolated temp workspace cleaned up on Close)
-	Disable           bool                            // disables workspace, temp dir creation, and all built-in file/shell tools
-	ExtraWritableDirs []string                        // additional writable directories beyond Cwd
-	ReadOnlyDirs      []string                        // additional read-only directories (skill dirs are auto-added)
-	FS                workspace.FS                    // overrides default workspace.LocalFS
-	WrapFS            func(workspace.FS) workspace.FS // wraps the active FS (e.g. workspace.DenyDirs)
-	Exec              workspace.Exec                  // overrides default agsh shell executor
-	Shell             *ShellConfig                    // optional runtime knobs for built-in agsh executor
+	Cwd               string         // mounted directory (empty = isolated temp workspace cleaned up on Close)
+	Disable           bool           // disables workspace, temp dir creation, and all built-in file/shell tools
+	ExtraWritableDirs []string       // additional writable directories beyond Cwd
+	ReadOnlyDirs      []string       // additional read-only directories (skill dirs are auto-added)
+	FS                workspace.FS   // overrides default workspace.LocalFS
+	Exec              workspace.Exec // overrides default agsh shell executor
+	Shell             *ShellConfig   // optional runtime knobs for built-in agsh executor
 }
 
-// SafetyConfig configures permissions, declarative policies, approvals, and execution budgets.
+// SafetyConfig configures permissions, declarative policies, and approvals.
 type SafetyConfig struct {
-	Mode           permission.Mode            // readonly | supervised | standard (default) | permissive
-	PolicyConfig   *permission.PolicyConfig   // optional declarative JSON policy & shell config (overrides Mode preset when set alone)
-	CommandRules   []permission.CommandRule   // optional explicit command permission rules (Allow/Ask/Deny)
-	PathRules      []permission.PathRule      // optional explicit path permission rules (Allow/Ask/Deny)
-	Policies       []runtime.PermissionPolicy // layered ahead of Mode/agsh policy; return PermissionPass to fall through
-	Policy         runtime.PermissionPolicy   // full replacement for Mode/agsh PermissionPolicy (overrides Mode and Policies)
-	Approver       runtime.Approver           // sync/async approval handler (nil fails closed on Ask; use runtime.SuspendApprover for async)
-	StopConditions []runtime.StopCondition    // custom run termination guards (e.g. runtime.MaxDuration)
-	MaxSteps       int                        // per-run step cap (default 64)
-	MaxTotalTokens int                        // cumulative per-run token cap (includes sub-agent rollup)
-	DoomLoopLimit  int                        // consecutive identical tool-failure cutoff (default 3)
+	Mode         permission.Mode            // readonly | supervised | standard (default) | permissive
+	PolicyConfig *permission.PolicyConfig   // optional declarative delta policy & OS sandbox config
+	Policies     []runtime.PermissionPolicy // layered ahead of Mode/agsh policy; return PermissionPass to fall through
+	Approver     runtime.Approver           // sync/async approval handler (nil fails closed on Ask; use runtime.SuspendApprover for async)
+}
+
+// LimitsConfig configures per-run execution budgets and termination guards.
+type LimitsConfig struct {
+	MaxSteps       int                     // per-run step cap (default 64)
+	MaxTotalTokens int                     // cumulative per-run token cap (includes sub-agent rollup)
+	DoomLoopLimit  int                     // consecutive identical tool-failure cutoff (default 3)
+	StopConditions []runtime.StopCondition // custom run termination guards (e.g. runtime.MaxDuration)
 }
 
 // SessionConfig configures conversation persistence and context compaction.
@@ -118,6 +119,7 @@ type Config struct {
 	Tools     ToolsConfig
 	Workspace WorkspaceConfig
 	Safety    SafetyConfig
+	Limits    LimitsConfig
 	Session   SessionConfig
 	Sinks     []runtime.EventSink // lifecycle event subscribers
 }
@@ -146,12 +148,16 @@ func (r *extensionRegistrar) OnClose(fn func() error) {
 
 // Harness is an assembled Agent plus the resources Open created.
 type Harness struct {
-	Agent      *runtime.Agent
-	Router     *provider.Router
-	Store      runtime.SessionStore
-	controller *permission.Controller
-	cwd        string
-	close      func() error
+	Agent           *runtime.Agent
+	Router          *provider.Router
+	Store           runtime.SessionStore
+	modeMu          sync.Mutex
+	engine          *permission.Engine
+	agshExec        *workspace.AgshExec
+	layeredPolicies []runtime.PermissionPolicy
+	explicitNetwork *agsh.NetworkMode
+	cwd             string
+	close           func() error
 }
 
 // Cwd returns the active workspace directory (empty when Workspace.Disable is true).
@@ -162,20 +168,17 @@ func (h *Harness) Cwd() string {
 	return h.cwd
 }
 
-// Run executes one agent turn, delegating directly to h.Agent.Run.
+// Run executes one agent turn on the session named by in.SessionID.
 func (h *Harness) Run(ctx context.Context, in runtime.RunInput) (*runtime.RunResult, error) {
 	if h == nil || h.Agent == nil {
 		return nil, errors.New("axle: harness is not initialized")
 	}
-	return h.Agent.Run(ctx, in)
+	return h.Session(in.SessionID).Run(ctx, in)
 }
 
 // RunText is a convenience wrapper for running a single text prompt on sessionID.
 func (h *Harness) RunText(ctx context.Context, sessionID, text string) (*runtime.RunResult, error) {
-	return h.Run(ctx, runtime.RunInput{
-		SessionID: sessionID,
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock(text)},
-	})
+	return h.Session(sessionID).RunText(ctx, text)
 }
 
 // Resume continues a suspended session from its persisted checkpoint.
@@ -183,27 +186,61 @@ func (h *Harness) Resume(ctx context.Context, in runtime.ResumeInput) (*runtime.
 	if h == nil || h.Agent == nil {
 		return nil, errors.New("axle: harness is not initialized")
 	}
-	return h.Agent.Resume(ctx, in)
+	return h.Session(in.SessionID).Resume(ctx, in)
 }
 
 // SetPermissionMode updates the active restriction level across the Agent,
 // backing permission.Engine, PathGuard, and agsh OS sandbox atomically.
-// When Safety.Policy is set, SetPermissionMode updates the OS sandbox and
-// PathGuard posture while preserving the custom Safety.Policy.
 func (h *Harness) SetPermissionMode(mode permission.Mode) error {
-	if h == nil || h.controller == nil {
+	if h == nil {
 		return nil
 	}
-	return h.controller.SetMode(mode)
+	parsed, ok := permission.ParseMode(string(mode))
+	if !ok {
+		return fmt.Errorf("unknown permission mode: %q (want readonly|supervised|standard|permissive)", mode)
+	}
+
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+
+	if h.engine != nil {
+		if err := h.engine.ApplyMode(parsed); err != nil {
+			return err
+		}
+	} else if h.Agent != nil {
+		h.Agent.SetPermissionPolicy(composeLayeredPolicies(h.layeredPolicies, permission.NewModePolicy(parsed)))
+	}
+
+	if h.agshExec != nil {
+		allowWrite := parsed != permission.ModeReadOnly
+		nextNet := agsh.NetworkAll
+		if !allowWrite {
+			nextNet = agsh.NetworkNone
+		} else if h.explicitNetwork != nil {
+			nextNet = *h.explicitNetwork
+		}
+		h.agshExec.SetAllowWrite(allowWrite)
+		h.agshExec.SetNetworkMode(nextNet)
+	}
+	return nil
 }
 
 // PermissionEngine returns the live *permission.Engine backing this Harness
-// (nil when workspace/bash is disabled or a custom Exec is injected).
+// (nil when Workspace.Disable is true).
 func (h *Harness) PermissionEngine() *permission.Engine {
-	if h == nil || h.controller == nil {
+	if h == nil {
 		return nil
 	}
-	return h.controller.Engine()
+	return h.engine
+}
+
+// ShellEnvironmentInfo returns a factual snapshot of the built-in agsh shell's
+// sandbox capabilities, active boundaries, and any degradation warning.
+func (h *Harness) ShellEnvironmentInfo() agsh.EnvironmentInfo {
+	if h == nil || h.agshExec == nil {
+		return agsh.EnvironmentInfo{}
+	}
+	return h.agshExec.EnvironmentInfo()
 }
 
 // Close releases registered Extension resources (such as MCP connections), shell
@@ -288,7 +325,6 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 		readOnlyDirs:      cfg.Workspace.ReadOnlyDirs,
 		skills:            skills,
 		fs:                cfg.Workspace.FS,
-		wrapFS:            cfg.Workspace.WrapFS,
 		exec:              cfg.Workspace.Exec,
 		shell:             cfg.Workspace.Shell,
 		safety:            cfg.Safety,
@@ -307,23 +343,25 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 	}
 
 	composer := buildPromptComposer(cfg.Prompt)
-	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, ephemeralCwd, composer, store, tools, skills, reg.toolSources, sinks, wsAssembly.controller.Policy())
+	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, ephemeralCwd, composer, store, tools, skills, reg.toolSources, sinks, wsAssembly.policy)
 
 	ag, err := runtime.New(opts...)
 	if err != nil {
 		cleanupOnErr(reg.closers, wsAssembly.closeShell)
 		return nil, err
 	}
-	wsAssembly.controller.BindPolicySetter(ag.SetPermissionPolicy)
 
 	closers := reg.closers
 	closeShell := wsAssembly.closeShell
 	return &Harness{
-		Agent:      ag,
-		Router:     router,
-		Store:      store,
-		controller: wsAssembly.controller,
-		cwd:        cwd,
+		Agent:           ag,
+		Router:          router,
+		Store:           store,
+		engine:          wsAssembly.engine,
+		agshExec:        wsAssembly.agshExec,
+		layeredPolicies: wsAssembly.layeredPolicies,
+		explicitNetwork: wsAssembly.explicitNetwork,
+		cwd:             cwd,
 		close: func() error {
 			var errs []error
 			if err := ag.Close(); err != nil {
@@ -354,35 +392,58 @@ type workspaceAssemblyParams struct {
 	disableWorkspace  bool
 	extraWritableDirs []string
 	readOnlyDirs      []string
-	unrestrictedRead  bool
+	envSet            map[string]string
 	skills            []runtime.SkillSource
 	fs                workspace.FS
-	wrapFS            func(workspace.FS) workspace.FS
 	exec              workspace.Exec
 	shell             *ShellConfig
 	safety            SafetyConfig
 }
 
 type workspaceAssembly struct {
-	tools      []runtime.Tool
-	controller *permission.Controller
-	closeShell func() error
+	tools           []runtime.Tool
+	engine          *permission.Engine
+	policy          runtime.PermissionPolicy
+	layeredPolicies []runtime.PermissionPolicy
+	explicitNetwork *agsh.NetworkMode
+	agshExec        *workspace.AgshExec
+	closeShell      func() error
 }
 
 // assembleWorkspace is the single workspace/policy/shell/FS assembly primitive
 // shared by both axle.Open and axle.NewSubAgentTool.
 func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspaceAssembly, error) {
-	isSuspend := runtime.IsSuspendApprover(p.safety.Approver)
-	enforcement := permission.ShellEnforcementNone
-	if !p.disableWorkspace && p.exec == nil {
-		switch {
-		case p.safety.Policy != nil:
-			enforcement = permission.ShellEnforcementCustomPolicy
-		case isSuspend:
-			enforcement = permission.ShellEnforcementPreFlight
-		default:
-			enforcement = permission.ShellEnforcementDelegated
+	var fc permission.PolicyConfig
+	if p.safety.PolicyConfig != nil {
+		fc = *p.safety.PolicyConfig
+	}
+	effectiveMode, err := fc.EffectiveMode()
+	if err != nil {
+		return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
+	}
+	if p.safety.Mode != "" {
+		parsed, ok := permission.ParseMode(string(p.safety.Mode))
+		if !ok {
+			return workspaceAssembly{}, fmt.Errorf("axle: unknown permission mode %q (want readonly|supervised|standard|permissive)", p.safety.Mode)
 		}
+		effectiveMode = parsed
+		fc.Mode = parsed
+	} else if fc.Mode == "" {
+		fc.Mode = effectiveMode
+	}
+
+	var layered []runtime.PermissionPolicy
+	for _, pol := range p.safety.Policies {
+		if pol != nil {
+			layered = append(layered, pol)
+		}
+	}
+
+	if p.disableWorkspace {
+		return workspaceAssembly{
+			policy:          composeLayeredPolicies(layered, permission.NewModePolicy(effectiveMode)),
+			layeredPolicies: layered,
+		}, nil
 	}
 
 	roDirs := append([]string(nil), p.readOnlyDirs...)
@@ -390,41 +451,57 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 		roDirs = append(roDirs, skillDirsFromSource(ctx, src)...)
 	}
 
-	ctrl, err := permission.NewController(permission.ControllerConfig{
-		Cwd:               p.cwd,
-		PolicyConfig:      p.safety.PolicyConfig,
-		Mode:              p.safety.Mode,
-		ExtraReadableDirs: roDirs,
-		ExtraWritableDirs: p.extraWritableDirs,
-		CommandRules:      p.safety.CommandRules,
-		PathRules:         p.safety.PathRules,
-		LayeredPolicies:   p.safety.Policies,
-		CustomPolicy:      p.safety.Policy,
-		Enforcement:       enforcement,
-		DisableWorkspace:  p.disableWorkspace,
-	})
+	cwd := strings.TrimSpace(p.cwd)
+	if cwd == "" {
+		cwd, err = os.Getwd()
+		if err != nil {
+			return workspaceAssembly{}, fmt.Errorf("axle permission: getwd: %w", err)
+		}
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return workspaceAssembly{}, fmt.Errorf("axle permission: abs cwd: %w", err)
+	}
+	absCwd = filepath.Clean(absCwd)
+
+	eng, err := fc.BuildEngineWithDirs(absCwd, roDirs, p.extraWritableDirs)
 	if err != nil {
 		return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
 	}
 
-	if p.disableWorkspace {
-		return workspaceAssembly{controller: ctrl}, nil
+	var explicitNet *agsh.NetworkMode
+	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
+		if nm, ok := agsh.ParseNetworkMode(rawNet); ok {
+			explicitNet = &nm
+		}
 	}
 
 	var closeShell func() error
 	var agExecRef *workspace.AgshExec
 	bashExec := p.exec
 	if bashExec == nil {
-		rtCfg := ctrl.ShellConfig()
+		rtCfg, err := fc.BuildShellConfig(absCwd, eng)
+		if err != nil {
+			return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
+		}
+		if len(p.envSet) > 0 {
+			merged := make(map[string]string, len(rtCfg.Env.Set)+len(p.envSet))
+			for k, v := range rtCfg.Env.Set {
+				merged[k] = v
+			}
+			for k, v := range p.envSet {
+				merged[k] = v
+			}
+			rtCfg.Env.Set = merged
+		}
 		if p.shell != nil && p.shell.SandboxBackend != nil {
 			rtCfg.Sandbox.Backend = p.shell.SandboxBackend
 		}
-		var hookApprover runtime.Approver
-		if enforcement == permission.ShellEnforcementDelegated || isSuspend {
-			hookApprover = p.safety.Approver
-		}
 		agCfg := workspace.AgshConfig{
 			Shell: rtCfg,
+			BuildHooks: func(aud agsh.AuditSink) agsh.Hooks {
+				return permission.NewShellHooks(eng, p.safety.Approver, aud)
+			},
 		}
 		if p.shell != nil {
 			agCfg.Builtins = p.shell.Builtins
@@ -437,18 +514,8 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 		}
 		agExec, err := workspace.NewAgshExec(agCfg)
 		if err != nil {
-			if rtCfg.Audit != nil {
-				_ = rtCfg.Audit.Close()
-			}
 			return workspaceAssembly{}, fmt.Errorf("axle agsh: %w", err)
 		}
-		hooks := permission.NewShellHooks(ctrl.Engine(), hookApprover, agExec.AuditSink())
-		agExec.SetHooks(workspace.AgshHooks{
-			BeforeRun:  hooks.BeforeRun,
-			BeforeExec: hooks.BeforeExec,
-			BeforeFile: hooks.BeforeFile,
-		})
-		ctrl.BindShell(agExec)
 		closeShell = agExec.Close
 		agExecRef = agExec
 		bashExec = agExec
@@ -456,30 +523,33 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 
 	var fs workspace.FS = p.fs
 	if fs == nil {
-		localFS := workspace.NewLocalFS(p.cwd, p.extraWritableDirs...)
-		if len(roDirs) > 0 {
-			localFS.WithReadOnlyDirs(roDirs...)
-		}
-		if agExecRef != nil && agExecRef.ArtifactDir() != "" {
-			localFS.WithReadOnlyDirs(agExecRef.ArtifactDir())
-		}
-		if p.unrestrictedRead {
-			localFS.WithUnrestrictedRead()
-		}
-		if pg := ctrl.PathGuard(); pg != nil {
-			localFS.WithPathGuard(pg)
-		}
-		fs = localFS
-	}
-	if p.wrapFS != nil {
-		fs = p.wrapFS(fs)
+		fs = workspace.NewLocalFS(absCwd, p.extraWritableDirs...).WithPathGuard(eng.PathGuard())
 	}
 
+	if p.exec != nil {
+		eng.EnableShellPreflight()
+	}
+	var basePolicy runtime.PermissionPolicy = eng
+
 	return workspaceAssembly{
-		tools:      tool.DefaultBuiltins(fs, bashExec),
-		controller: ctrl,
-		closeShell: closeShell,
+		tools:           tool.DefaultBuiltins(fs, bashExec),
+		engine:          eng,
+		policy:          composeLayeredPolicies(layered, basePolicy),
+		layeredPolicies: layered,
+		explicitNetwork: explicitNet,
+		agshExec:        agExecRef,
+		closeShell:      closeShell,
 	}, nil
+}
+
+func composeLayeredPolicies(layers []runtime.PermissionPolicy, base runtime.PermissionPolicy) runtime.PermissionPolicy {
+	if len(layers) == 0 {
+		return base
+	}
+	chain := make([]runtime.PermissionPolicy, 0, len(layers)+1)
+	chain = append(chain, layers...)
+	chain = append(chain, base)
+	return runtime.ComposePermissionPolicies(chain...)
 }
 
 func resolveWorkspaceDir(ws WorkspaceConfig) (cwd, ephemeral string, err error) {
@@ -646,17 +716,17 @@ func buildRuntimeOptions(
 	if cfg.Safety.Approver != nil {
 		opts = append(opts, runtime.WithApprover(cfg.Safety.Approver))
 	}
-	if len(cfg.Safety.StopConditions) > 0 {
-		opts = append(opts, runtime.WithStopConditions(cfg.Safety.StopConditions...))
+	if len(cfg.Limits.StopConditions) > 0 {
+		opts = append(opts, runtime.WithStopConditions(cfg.Limits.StopConditions...))
 	}
-	if cfg.Safety.MaxSteps > 0 {
-		opts = append(opts, runtime.WithMaxSteps(cfg.Safety.MaxSteps))
+	if cfg.Limits.MaxSteps > 0 {
+		opts = append(opts, runtime.WithMaxSteps(cfg.Limits.MaxSteps))
 	}
-	if cfg.Safety.MaxTotalTokens > 0 {
-		opts = append(opts, runtime.WithMaxTotalTokens(cfg.Safety.MaxTotalTokens))
+	if cfg.Limits.MaxTotalTokens > 0 {
+		opts = append(opts, runtime.WithMaxTotalTokens(cfg.Limits.MaxTotalTokens))
 	}
-	if cfg.Safety.DoomLoopLimit > 0 {
-		opts = append(opts, runtime.WithDoomLoopLimit(cfg.Safety.DoomLoopLimit))
+	if cfg.Limits.DoomLoopLimit > 0 {
+		opts = append(opts, runtime.WithDoomLoopLimit(cfg.Limits.DoomLoopLimit))
 	}
 	if cfg.Session.Compactor != nil {
 		opts = append(opts, runtime.WithCompactor(cfg.Session.Compactor))

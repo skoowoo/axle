@@ -45,9 +45,9 @@
 ```
 
 - `runtime/` is a pure orchestration kernel with zero UI, CLI, or OS dependencies.
-- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`); optional packages like `mcpclient` plug in via `runtime.Extension` (`mcpclient.WithServers`), and advanced customization imports focused subpackages (`runtime`, `permission`, `tool`, `observe`, etc.) directly.
+- `axle` (root package `github.com/skoowoo/axle`) assembles `runtime/` with sensible defaults into a minimal-dependency Go SDK organized by domain resource (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Limits`, `Session`, `Sinks`); optional packages like `mcpclient` plug in via `runtime.Extension` (`mcpclient.WithServers`), and advanced customization imports focused subpackages (`runtime`, `permission`, `tool`, `observe`, etc.) directly.
 - `cmd/axle/` is a separate Go module isolating `internal/{config,host,cli,tui,acp}` and all CLI/TUI dependencies from SDK consumers.
-- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `workspace.AgshExec` (`agsh/`), governed by a single `permission.Controller` + `agsh.PathGuard` boundary.
+- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `workspace.AgshExec` (`agsh/`), governed by a single `permission.Engine` + `agsh.PathGuard` boundary.
 
 ## Go SDK Quickstart
 
@@ -145,7 +145,7 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 
 | Guide | Topics |
 | :--- | :--- |
-| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
+| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Workspace`, `Safety`, `Limits`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
 | [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSONL, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
 | [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
 | [Permissions & Security](./docs/permissions.md) | Permission modes, custom policies, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |

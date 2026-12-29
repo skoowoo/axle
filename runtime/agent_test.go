@@ -865,3 +865,59 @@ func TestZeroDefaultLimitsAndContextWindowReset(t *testing.T) {
 		t.Fatalf("ContextWindow after negative set = %d, want 0", got)
 	}
 }
+
+func TestRunApproverFromContextUsesEffectiveApprover(t *testing.T) {
+	defaultApprover := runtime.DenyApprover()
+	override := runtime.SuspendApprover()
+	var sawDefault, sawOverride bool
+
+	prov := &scriptProvider{turns: [][]runtime.ModelEvent{
+		{
+			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		},
+		{
+			{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		},
+	}}
+	ag, err := runtime.New(
+		runtime.WithProvider(prov),
+		runtime.WithModel("script/mock"),
+		runtime.WithApprover(defaultApprover),
+		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {
+			return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+				ap, ok := runtime.RunApproverFromContext(ctx)
+				if !ok {
+					t.Fatal("expected effective Approver on run context")
+				}
+				if runtime.IsSuspendApprover(ap) {
+					sawOverride = true
+				} else {
+					sawDefault = true
+				}
+				return next(ctx, req)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "s-approver-default",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
+	}); err != nil {
+		t.Fatalf("default run: %v", err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "s-approver-override",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
+		Approver:  override,
+	}); err != nil {
+		t.Fatalf("override run: %v", err)
+	}
+	if !sawDefault || !sawOverride {
+		t.Fatalf("expected default and override Approver on context, default=%v override=%v", sawDefault, sawOverride)
+	}
+}

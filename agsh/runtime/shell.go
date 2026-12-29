@@ -89,16 +89,11 @@ type Shell struct {
 	pathGuard         *guard.PathGuard
 	classifier        *guard.Classifier
 	allowWrite        atomic.Bool
-	manageTempWrite   bool
-	beforeRun         func(ctx context.Context, script, cwd string) (context.Context, error)
-	beforeExec        func(ctx context.Context, ev ExecEvent) error
-	beforeFile        func(ctx context.Context, ev FileEvent) error
-	beforeDir         func(ctx context.Context, ev DirEvent) error
+	hooks             Hooks
 	sandbox           sandbox.Sandbox
 	sandboxName       string
 	networkMode       atomic.Uint32
-	denyTempWrite     bool
-	denyCacheWrite    bool
+	isolateWrites     bool
 	scrubSensitiveEnv bool
 	envFilter         *sandbox.EnvFilter
 	builtins          *builtin.Registry
@@ -127,16 +122,18 @@ func New(cfg Config) (*Shell, error) {
 	}
 	absDir = filepath.Clean(absDir)
 
+	isolateWrites := cfg.Sandbox.IsolateWrites
 	pg := cfg.PathGuard
-	manageTempWrite := false
 	if pg == nil {
-		manageTempWrite = !cfg.Sandbox.DenyTempWrite
 		pg = guard.NewPathGuard(guard.PathGuardConfig{
 			Root:           absDir,
-			AllowTempWrite: !cfg.ReadOnly && !cfg.Sandbox.DenyTempWrite,
+			AllowTempWrite: !cfg.ReadOnly && !isolateWrites,
 		})
 	} else {
-		manageTempWrite = pg.TempWriteAllowed() && !cfg.Sandbox.DenyTempWrite
+		if !cfg.ReadOnly && !pg.TempWriteAllowed() {
+			isolateWrites = true
+		}
+		pg.SetTempWriteAllowed(!cfg.ReadOnly && !isolateWrites)
 	}
 
 	cls := cfg.Classifier
@@ -176,15 +173,10 @@ func New(cfg Config) (*Shell, error) {
 		jobs:              newBgRegistry(),
 		pathGuard:         pg,
 		classifier:        cls,
-		manageTempWrite:   manageTempWrite,
-		beforeRun:         cfg.BeforeRun,
-		beforeExec:        cfg.BeforeExec,
-		beforeFile:        cfg.BeforeFile,
-		beforeDir:         cfg.BeforeDir,
+		hooks:             cfg.Hooks,
 		sandbox:           sb,
 		sandboxName:       sbName,
-		denyTempWrite:     cfg.Sandbox.DenyTempWrite,
-		denyCacheWrite:    cfg.Sandbox.DenyCacheWrite,
+		isolateWrites:     isolateWrites,
 		scrubSensitiveEnv: cfg.Env.DenySensitive,
 		envFilter:         egressFilter,
 		builtins:          cfg.Builtins,
@@ -259,8 +251,8 @@ func (s *Shell) Run(ctx context.Context, script string) Result {
 		bgCollector: bgCollector,
 	})
 
-	if s.beforeRun != nil {
-		nextCtx, hookErr := s.beforeRun(runCtx, script, s.dir)
+	if s.hooks.BeforeRun != nil {
+		nextCtx, hookErr := s.hooks.BeforeRun(runCtx, script, s.dir)
 		if hookErr != nil {
 			blk := wrapBlockError("run", script, hookErr)
 			res.ExitCode = 126
@@ -425,11 +417,11 @@ func (s *Shell) PathGuard() *guard.PathGuard {
 }
 
 // SetAllowWrite dynamically toggles shell & OS sandbox write posture (and /tmp
-// write allowance on PathGuard when enabled) for future commands.
+// write allowance on PathGuard when not isolated) for future commands.
 func (s *Shell) SetAllowWrite(allow bool) {
 	s.allowWrite.Store(allow)
-	if s.pathGuard != nil && s.manageTempWrite {
-		s.pathGuard.SetTempWriteAllowed(allow && !s.denyTempWrite)
+	if s.pathGuard != nil {
+		s.pathGuard.SetTempWriteAllowed(allow && !s.isolateWrites)
 	}
 }
 
@@ -442,6 +434,11 @@ func (s *Shell) AllowWrite() bool {
 // external commands spawned by this Shell.
 func (s *Shell) SetNetworkMode(mode sandbox.NetworkMode) {
 	s.networkMode.Store(uint32(mode))
+}
+
+// NetworkMode returns the active OS sandbox network mode for this Shell.
+func (s *Shell) NetworkMode() sandbox.NetworkMode {
+	return sandbox.NetworkMode(s.networkMode.Load())
 }
 
 // BackgroundJobs returns a snapshot of all currently tracked background OS jobs

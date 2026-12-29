@@ -120,7 +120,12 @@ func TestStatelessSessionAndCDBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sh := newTestShell(t, true, ws)
+	sh := newTestShell(t, true, ws, func(c *Config) {
+		c.PathGuard = guard.NewPathGuard(guard.PathGuardConfig{
+			Root:        ws,
+			DefaultRead: guard.ReadDeny,
+		})
+	})
 
 	r1 := sh.Run(context.Background(), `export GREETING="hello-agsh"; cd sub && echo "$GREETING:$(basename "$PWD")"`)
 	if r1.ExitCode != 0 || strings.TrimSpace(r1.Stdout.Text) != "hello-agsh:sub" {
@@ -137,7 +142,7 @@ func TestStatelessSessionAndCDBoundary(t *testing.T) {
 
 	r3 := sh.Run(context.Background(), `cd ../..`)
 	if !r3.Denied {
-		t.Fatalf("cd outside root must be denied")
+		t.Fatalf("cd outside root under DefaultRead=ReadDeny must be denied")
 	}
 }
 
@@ -147,7 +152,7 @@ func TestBinaryHooksAndCustomErrorPropagation(t *testing.T) {
 	var seen []ExecEvent
 
 	sh := newTestShell(t, false, ws, func(c *Config) {
-		c.BeforeExec = func(_ context.Context, ev ExecEvent) error {
+		c.Hooks.BeforeExec = func(_ context.Context, ev ExecEvent) error {
 			seen = append(seen, ev)
 			if len(ev.Argv) > 0 && ev.Argv[0] == "rm" {
 				return sentinelErr
@@ -293,7 +298,7 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 		}
 		c.Sandbox = SandboxConfig{
 			Backend: rec,
-			Network: sandbox.NetworkLocalhost,
+			Network: sandbox.NetworkNone,
 		}
 		c.Audit = audit.FuncSink(func(e audit.Event) {
 			if e.Kind == audit.KindExec {
@@ -316,7 +321,7 @@ func TestRuntimeEnvScrubbingAndSandboxProfile(t *testing.T) {
 		t.Fatalf("expected 1 sandbox profile, got %d", len(rec.profiles))
 	}
 	p := rec.profiles[0]
-	if p.AllowWrite || p.Network != sandbox.NetworkLocalhost || len(p.DeniedWritePaths) != 2 || p.WorkspaceRoot != ws {
+	if p.AllowWrite || p.Network != sandbox.NetworkNone || len(p.DeniedWritePaths) != 2 || p.WorkspaceRoot != ws {
 		t.Fatalf("unexpected sandbox profile: %+v", p)
 	}
 	if len(execEvents) != 1 || execEvents[0].Sandbox != "mock-sandbox" {

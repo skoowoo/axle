@@ -26,7 +26,7 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	model := a.resolveModel(in.Model)
 	reasoning := a.resolveReasoning(a.reasoning, in.Reasoning)
 	meta := cloneMeta(in.Meta)
-	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
+	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, a.effectiveApprover(in.Approver), meta)
 
 	var unlock func()
 	if !ephemeral && in.SessionID != "" {

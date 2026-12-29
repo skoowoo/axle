@@ -26,19 +26,28 @@ type testExecOpts struct {
 	defaultTimeout time.Duration
 }
 
-func newTestAgshExec(t *testing.T, opts testExecOpts) (*workspace.AgshExec, *permission.Controller) {
+func newTestAgshExec(t *testing.T, opts testExecOpts) (*workspace.AgshExec, *permission.Engine) {
 	t.Helper()
-	ctrl, err := permission.NewController(permission.ControllerConfig{
-		Cwd:          opts.cwd,
-		Mode:         opts.mode,
-		PolicyConfig: opts.fileConfig,
-		Enforcement:  permission.ShellEnforcementDelegated,
-	})
+	var fc permission.PolicyConfig
+	if opts.fileConfig != nil {
+		fc = *opts.fileConfig
+	}
+	if opts.mode != "" {
+		fc.Mode = opts.mode
+	}
+	eng, err := fc.BuildEngine(opts.cwd)
 	if err != nil {
-		t.Fatalf("NewController: %v", err)
+		t.Fatalf("BuildEngine: %v", err)
+	}
+	shCfg, err := fc.BuildShellConfig(opts.cwd, eng)
+	if err != nil {
+		t.Fatalf("BuildShellConfig: %v", err)
 	}
 	exec, err := workspace.NewAgshExec(workspace.AgshConfig{
-		Shell:          ctrl.ShellConfig(),
+		Shell: shCfg,
+		BuildHooks: func(aud agsh.AuditSink) agsh.Hooks {
+			return permission.NewShellHooks(eng, opts.approver, aud)
+		},
 		OutputLimit:    opts.outputLimit,
 		ArtifactDir:    opts.artifactDir,
 		AuditLog:       opts.auditLog,
@@ -47,14 +56,21 @@ func newTestAgshExec(t *testing.T, opts testExecOpts) (*workspace.AgshExec, *per
 	if err != nil {
 		t.Fatalf("NewAgshExec: %v", err)
 	}
-	h := permission.NewShellHooks(ctrl.Engine(), opts.approver, exec.AuditSink())
-	exec.SetHooks(workspace.AgshHooks{
-		BeforeRun:  h.BeforeRun,
-		BeforeExec: h.BeforeExec,
-		BeforeFile: h.BeforeFile,
-	})
-	ctrl.BindShell(exec)
-	return exec, ctrl
+	return exec, eng
+}
+
+func applyTestMode(t *testing.T, eng *permission.Engine, exec *workspace.AgshExec, mode permission.Mode) {
+	t.Helper()
+	if err := eng.ApplyMode(mode); err != nil {
+		t.Fatalf("ApplyMode(%s): %v", mode, err)
+	}
+	allowWrite := mode != permission.ModeReadOnly
+	exec.SetAllowWrite(allowWrite)
+	if allowWrite {
+		exec.SetNetworkMode(agsh.NetworkAll)
+	} else {
+		exec.SetNetworkMode(agsh.NetworkNone)
+	}
 }
 
 func TestAgshExecReadOnlyBlocksDynamicBypassAndRedirects(t *testing.T) {
@@ -124,7 +140,7 @@ func TestAgshExecWorkspaceBoundaryAndSanitization(t *testing.T) {
 	outside := t.TempDir()
 
 	fc, _ := permission.Preset(permission.ModePermissive)
-	fc.Sandbox.DenyTempWrite = true
+	fc.Sandbox.IsolateWrites = true
 	exec, _ := newTestAgshExec(t, testExecOpts{
 		cwd:         ws,
 		fileConfig:  &fc,
@@ -301,9 +317,6 @@ func TestStandardPresetAutonomyAndBoundaries(t *testing.T) {
 	if fc.Path.DefaultRead != "" && fc.Path.DefaultRead != "allow" {
 		t.Fatalf("expected standard preset default_read=allow, got %q", fc.Path.DefaultRead)
 	}
-	if !fc.Path.DenySensitivePaths {
-		t.Fatalf("expected standard preset DenySensitivePaths=true")
-	}
 	outsideFile := filepath.Join(string(filepath.Separator), "nonexistent-outside-root", "outside.txt")
 	if r, err := exec.Run(context.Background(), workspace.ExecRequest{Command: "echo bad > " + outsideFile}); err != nil || r.ExitCode != 126 {
 		t.Fatalf("expected outside write redirect blocked, got res=%+v err=%v", r, err)
@@ -365,8 +378,8 @@ func TestLocalFSWithAgshPathGuard(t *testing.T) {
 	pg := agsh.NewPathGuard(agsh.PathGuardConfig{
 		Root: ws,
 		Rules: []agsh.BoundaryRule{
-			{Deny: false, Op: agsh.FileReadAny, Path: extRead},
-			{Deny: true, Op: agsh.FileReadAny, Path: "*.env"},
+			{Deny: false, Op: agsh.FileRead, Path: extRead},
+			{Deny: true, Op: agsh.FileRead, Path: "*.env"},
 		},
 	})
 	fs := workspace.NewLocalFS(ws).WithPathGuard(pg)
@@ -388,10 +401,10 @@ func TestLocalFSAllowsTempWriteAndReadConsistentWithPathGuard(t *testing.T) {
 
 	// 1. Standard preset (AllowTempWrite=true): LocalFS write/read in /tmp succeeds.
 	fc, _ := permission.Preset(permission.ModeStandard)
-	exec, ctrl := newTestAgshExec(t, testExecOpts{fileConfig: &fc, cwd: ws})
+	exec, eng := newTestAgshExec(t, testExecOpts{fileConfig: &fc, cwd: ws})
 	defer exec.Close()
 
-	fs := workspace.NewLocalFS(ws).WithPathGuard(ctrl.PathGuard())
+	fs := workspace.NewLocalFS(ws).WithPathGuard(eng.PathGuard())
 	if err := fs.WriteFile(target, []byte("print('ok')\n"), 0o644); err != nil {
 		t.Fatalf("expected LocalFS WriteFile to /tmp allowed under standard preset: %v", err)
 	}
@@ -400,29 +413,32 @@ func TestLocalFSAllowsTempWriteAndReadConsistentWithPathGuard(t *testing.T) {
 		t.Fatalf("expected LocalFS ReadFile from /tmp allowed under standard preset: data=%q err=%v", got, err)
 	}
 
-	// 2. Switching live to ModeReadOnly disables temp writes and reads in LocalFS.
-	if err := ctrl.SetMode(permission.ModeReadOnly); err != nil {
-		t.Fatalf("SetMode(readonly): %v", err)
-	}
+	// 2. Switching live to ModeReadOnly disables temp writes in LocalFS while keeping non-sensitive reads aligned with DefaultRead=allow.
+	applyTestMode(t, eng, exec, permission.ModeReadOnly)
 	if err := fs.WriteFile(target, []byte("nope"), 0o644); err == nil {
 		t.Fatalf("expected LocalFS WriteFile to /tmp denied after SetMode(readonly)")
 	}
-	if _, err := fs.ReadFile(target); err == nil {
-		t.Fatalf("expected LocalFS ReadFile from /tmp denied after SetMode(readonly)")
+	if _, err := fs.ReadFile(target); err != nil {
+		t.Fatalf("expected non-sensitive ReadFile from /tmp allowed under DefaultRead=allow even in readonly mode, got %v", err)
 	}
 
-	// 3. DenyTempWrite=true blocks /tmp in LocalFS even under standard mode.
+	// 3. IsolateWrites=true blocks /tmp writes in LocalFS even under standard mode,
+	//    and DefaultRead=deny blocks /tmp reads too.
 	fcNoTmp, _ := permission.Preset(permission.ModeStandard)
-	fcNoTmp.Sandbox.DenyTempWrite = true
-	execNoTmp, ctrlNoTmp := newTestAgshExec(t, testExecOpts{fileConfig: &fcNoTmp, cwd: ws})
+	fcNoTmp.Sandbox.IsolateWrites = true
+	fcNoTmp.Path.DefaultRead = "deny"
+	execNoTmp, engNoTmp := newTestAgshExec(t, testExecOpts{fileConfig: &fcNoTmp, cwd: ws})
 	defer execNoTmp.Close()
-	fsNoTmp := workspace.NewLocalFS(ws).WithPathGuard(ctrlNoTmp.PathGuard())
+	fsNoTmp := workspace.NewLocalFS(ws).WithPathGuard(engNoTmp.PathGuard())
 	if err := fsNoTmp.WriteFile(target, []byte("nope"), 0o644); err == nil {
-		t.Fatalf("expected LocalFS WriteFile to /tmp denied when DenyTempWrite=true")
+		t.Fatalf("expected LocalFS WriteFile to /tmp denied when IsolateWrites=true")
+	}
+	if _, err := fsNoTmp.ReadFile(target); err == nil {
+		t.Fatalf("expected LocalFS ReadFile from /tmp denied when IsolateWrites=true and DefaultRead=deny")
 	}
 }
 
-func TestLocalFSUnrestrictedReadFailsClosedWithoutPathGuard(t *testing.T) {
+func TestLocalFSDelegatesReadPolicyToPathGuard(t *testing.T) {
 	ws := t.TempDir()
 	ext := t.TempDir()
 	extFile := filepath.Join(ext, "note.txt")
@@ -430,22 +446,22 @@ func TestLocalFSUnrestrictedReadFailsClosedWithoutPathGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Without a PathGuard, WithUnrestrictedRead must fail closed to workspace roots.
-	fsNoGuard := workspace.NewLocalFS(ws).WithUnrestrictedRead()
+	// Without a PathGuard, standalone LocalFS confines reads to workspace roots.
+	fsNoGuard := workspace.NewLocalFS(ws)
 	if _, err := fsNoGuard.ReadFile(extFile); err == nil {
-		t.Fatalf("expected LocalFS WithUnrestrictedRead without PathGuard to fail closed")
+		t.Fatalf("expected standalone LocalFS without PathGuard to fail closed outside workspace")
 	}
 
-	// With PathGuard(DefaultRead=ReadDeny), reads remain confined even when WithUnrestrictedRead is set.
+	// With PathGuard(DefaultRead=ReadDeny), reads remain confined to workspace roots.
 	pgStrict := agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws, DefaultRead: agsh.ReadDeny})
-	fsStrict := workspace.NewLocalFS(ws).WithUnrestrictedRead().WithPathGuard(pgStrict)
+	fsStrict := workspace.NewLocalFS(ws).WithPathGuard(pgStrict)
 	if _, err := fsStrict.ReadFile(extFile); err == nil {
 		t.Fatalf("expected LocalFS to honor PathGuard.DefaultRead=ReadDeny")
 	}
 
-	// With PathGuard(DefaultRead=ReadAllow), non-denied reads succeed while denied paths are blocked.
+	// With PathGuard(DefaultRead=ReadAllow), non-denied reads succeed identically to bash.
 	pgBroad := agsh.NewPathGuard(agsh.PathGuardConfig{Root: ws, DefaultRead: agsh.ReadAllow})
-	fsBroad := workspace.NewLocalFS(ws).WithUnrestrictedRead().WithPathGuard(pgBroad)
+	fsBroad := workspace.NewLocalFS(ws).WithPathGuard(pgBroad)
 	if b, err := fsBroad.ReadFile(extFile); err != nil || string(b) != "hello" {
 		t.Fatalf("expected LocalFS to allow non-denied external read with PathGuard(DefaultRead=ReadAllow): data=%q err=%v", b, err)
 	}
@@ -455,7 +471,7 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 	ws := t.TempDir()
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 
-	exec, ctrl := newTestAgshExec(t, testExecOpts{
+	exec, eng := newTestAgshExec(t, testExecOpts{
 		cwd:            ws,
 		mode:           permission.ModePermissive,
 		auditLog:       auditPath,
@@ -478,9 +494,7 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 		t.Fatalf("expected running background job and log output, got res=%+v err=%v", r2, err)
 	}
 
-	if err := ctrl.SetMode(permission.ModeReadOnly); err != nil {
-		t.Fatalf("SetMode(readonly): %v", err)
-	}
+	applyTestMode(t, eng, exec, permission.ModeReadOnly)
 	if rRO, err := exec.Run(context.Background(), workspace.ExecRequest{Command: `echo x > blocked.txt`}); err != nil || rRO.ExitCode != 126 {
 		t.Fatalf("expected readonly mode to block writes on live shell, got res=%+v err=%v", rRO, err)
 	}
@@ -513,7 +527,7 @@ func TestAgshExecBackgroundJobsAndApplyMode(t *testing.T) {
 
 func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) {
 	ws := t.TempDir()
-	exec, ctrl := newTestAgshExec(t, testExecOpts{
+	exec, eng := newTestAgshExec(t, testExecOpts{
 		cwd:         ws,
 		mode:        permission.ModePermissive,
 		outputLimit: 256,
@@ -526,15 +540,11 @@ func TestAgshExecEnvironmentInfoReadOnlyAndArtifactSpillLifecycle(t *testing.T) 
 	if desc := exec.ToolDescription(); desc != "Execute a shell command in the workspace." {
 		t.Fatalf("unexpected ToolDescription: %q", desc)
 	}
-	if err := ctrl.SetMode(permission.ModeReadOnly); err != nil {
-		t.Fatalf("SetMode(readonly): %v", err)
-	}
+	applyTestMode(t, eng, exec, permission.ModeReadOnly)
 	if descRO := exec.ToolDescription(); !strings.Contains(descRO, "read-only") {
 		t.Fatalf("expected read-only in ToolDescription, got %q", descRO)
 	}
-	if err := ctrl.SetMode(permission.ModePermissive); err != nil {
-		t.Fatalf("SetMode(permissive): %v", err)
-	}
+	applyTestMode(t, eng, exec, permission.ModePermissive)
 	if !exec.IsReadOnlyCommand("ls -la") {
 		t.Fatalf("expected ls -la classified read-only")
 	}

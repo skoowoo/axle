@@ -23,8 +23,7 @@
   "sandbox": {
     "backend": "auto",
     "network": "all",
-    "deny_temp_write": false,
-    "deny_cache_write": false
+    "isolate_writes": false
   },
   "output": {
     "max_bytes": 32768,

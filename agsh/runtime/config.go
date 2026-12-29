@@ -25,18 +25,19 @@ type ExecEvent struct {
 	CategoryReason string
 }
 
-// FileEvent describes a shell-level filesystem access (redirection, source, stat, readdir).
+// FileEvent describes a shell-level filesystem access (redirection, source).
 type FileEvent struct {
-	Path          string
-	Op            guard.FileOp
-	Cwd           string
-	ExplicitAllow bool // true when PathGuard matched an explicit allow rule
+	Path string
+	Op   guard.FileOp
+	Cwd  string
 }
 
-// DirEvent describes a cd/pushd directory change.
-type DirEvent struct {
-	Target string
-	Cwd    string
+// Hooks bundles the binary host guard hooks invoked by Shell during execution.
+// Return nil to allow, or any error to block (preserving the error verbatim on Result.Err).
+type Hooks struct {
+	BeforeRun  func(ctx context.Context, script, cwd string) (context.Context, error)
+	BeforeExec func(ctx context.Context, ev ExecEvent) error
+	BeforeFile func(ctx context.Context, ev FileEvent) error
 }
 
 // EnvConfig controls shell environment inheritance, explicit variable overrides,
@@ -71,11 +72,9 @@ type SandboxConfig struct {
 	// Network controls child-process network access inside OS sandboxes.
 	// Zero value (sandbox.NetworkAll) permits unrestricted network access.
 	Network sandbox.NetworkMode
-	// DenyTempWrite disables the default OS-sandbox write allowance for os.TempDir() / /tmp.
-	DenyTempWrite bool
-	// DenyCacheWrite disables the default OS-sandbox write allowance for OS user cache dirs
-	// (os.UserCacheDir() and ~/.cache / $XDG_CACHE_HOME).
-	DenyCacheWrite bool
+	// IsolateWrites disables the default OS-sandbox write allowance for temp dirs
+	// (/tmp, os.TempDir()) and OS/toolchain cache dirs (~/.cache, GOCACHE, GOMODCACHE).
+	IsolateWrites bool
 }
 
 // Config configures a Shell instance.
@@ -103,12 +102,8 @@ type Config struct {
 	// OS sandbox AllowWrite=false). Toggleable live via Shell.SetAllowWrite.
 	ReadOnly bool
 
-	// Binary host hooks: return nil to allow, or any error to block execution
-	// (preserving the error verbatim on Result.Err).
-	BeforeRun  func(ctx context.Context, script, cwd string) (context.Context, error)
-	BeforeExec func(ctx context.Context, ev ExecEvent) error
-	BeforeFile func(ctx context.Context, ev FileEvent) error
-	BeforeDir  func(ctx context.Context, ev DirEvent) error
+	// Hooks plugs binary host guard hooks into script, command, and file execution.
+	Hooks Hooks
 
 	// Env controls environment inheritance, overrides, and child-process filtering.
 	Env EnvConfig

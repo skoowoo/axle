@@ -25,15 +25,13 @@ type FS interface {
 }
 
 // LocalFS restricts file access to cwd and optional extra allowed roots.
-// When bound to an agsh.PathGuard via WithPathGuard, it also enforces all
-// allow_read / allow_write / deny_read / deny_write / sensitive-path rules
-// uniformly across read, edit, and write.
+// When bound to an agsh.PathGuard via WithPathGuard, PathGuard is the single
+// authority for all read/write boundaries across read, edit, write, and bash.
 type LocalFS struct {
-	cwd              string
-	allowDirs        []string
-	readOnlyDirs     []string
-	unrestrictedRead bool
-	pathGuard        *agsh.PathGuard
+	cwd          string
+	allowDirs    []string
+	readOnlyDirs []string
+	pathGuard    *agsh.PathGuard
 }
 
 func NewLocalFS(cwd string, extraDirs ...string) *LocalFS {
@@ -55,8 +53,8 @@ func (l *LocalFS) WithPathGuard(pg *agsh.PathGuard) *LocalFS {
 	return l
 }
 
-// WithReadOnlyDirs grants read/stat/walk access to additional directories without allowing writes.
-// Useful for external skill directories or shared reference roots outside the writable workspace.
+// WithReadOnlyDirs grants read/stat/walk access to additional directories without allowing writes
+// when LocalFS is used standalone (without a bound PathGuard).
 func (l *LocalFS) WithReadOnlyDirs(dirs ...string) *LocalFS {
 	for _, d := range dirs {
 		d = strings.TrimSpace(d)
@@ -65,16 +63,6 @@ func (l *LocalFS) WithReadOnlyDirs(dirs ...string) *LocalFS {
 		}
 		l.readOnlyDirs = append(l.readOnlyDirs, realRoot(d))
 	}
-	return l
-}
-
-// WithUnrestrictedRead delegates read boundary enforcement to the bound
-// PathGuard when PathGuard.DefaultRead() == agsh.ReadAllow (still enforcing
-// DenySensitivePaths and explicit DenyRead rules while keeping all writes
-// strictly confined to allowDirs). If no PathGuard is bound or
-// PathGuard.DefaultRead() == agsh.ReadDeny, reads fail closed to workspace roots.
-func (l *LocalFS) WithUnrestrictedRead() *LocalFS {
-	l.unrestrictedRead = true
 	return l
 }
 
@@ -110,32 +98,21 @@ func (l *LocalFS) resolveForOp(p string, op agsh.FileOp) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if op == agsh.FileWrite {
-		if inAnyRoot(real, l.readOnlyDirs) && !inAnyRoot(real, l.allowDirs) {
-			return "", fmt.Errorf("path %q is in a read-only directory", p)
-		}
-		if l.pathGuard != nil {
-			chk := l.pathGuard.Check(agsh.FileRequest{Path: real, Op: op, Cwd: l.cwd})
-			if !chk.Allowed {
-				return "", errors.New(chk.Reason)
-			}
-			if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) {
-				return real, nil
-			}
-		}
-		if !inAnyRoot(real, l.allowDirs) {
-			return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
-		}
-		return real, nil
-	}
 	if l.pathGuard != nil {
 		chk := l.pathGuard.Check(agsh.FileRequest{Path: real, Op: op, Cwd: l.cwd})
 		if !chk.Allowed {
 			return "", errors.New(chk.Reason)
 		}
-		if chk.Explicit || l.pathGuard.IsAllowedTempPath(real) || (l.unrestrictedRead && l.pathGuard.DefaultRead() == agsh.ReadAllow) {
-			return real, nil
+		return real, nil
+	}
+	if op == agsh.FileWrite {
+		if inAnyRoot(real, l.readOnlyDirs) && !inAnyRoot(real, l.allowDirs) {
+			return "", fmt.Errorf("path %q is in a read-only directory", p)
 		}
+		if !inAnyRoot(real, l.allowDirs) {
+			return "", fmt.Errorf("path %q is outside allowed workspace directories", p)
+		}
+		return real, nil
 	}
 	if !l.isAllowed(real) {
 		return "", fmt.Errorf("path %q is outside allowed workspace directories", p)

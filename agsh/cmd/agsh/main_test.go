@@ -168,6 +168,33 @@ func TestExampleConfigIsValid(t *testing.T) {
 	}
 }
 
+func TestCLIDefaultSafePostureWithoutConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OPENAI_API_KEY", "sk-must-be-scrubbed")
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_rsa"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws := t.TempDir()
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"--cwd=" + ws, "-c", `echo "k=$OPENAI_API_KEY"`}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || strings.TrimSpace(stdout.String()) != "k=" {
+		t.Fatalf("expected sensitive env scrubbed by default: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--cwd=" + ws, "-c", `cat < "$HOME/.ssh/id_rsa"`}, strings.NewReader(""), &stdout, &stderr)
+	if code != 126 {
+		t.Fatalf("expected sensitive path read denied by default: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestCLIDoctor(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 

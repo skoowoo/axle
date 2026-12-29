@@ -33,7 +33,7 @@ func TestSeatbeltKernelEnforcement(t *testing.T) {
 		WorkspaceRoot:    ws,
 		Dir:              ws,
 		AllowWrite:       true,
-		DenyTempWrite:    true, // explicitly verify workspace-only write containment
+		IsolateWrites:    true, // explicitly verify workspace-only write containment
 		DefaultReadDeny:  false,
 		DeniedReadPaths:  []string{secretDir},
 		DeniedWritePaths: []string{gitHooksDir, filepath.Join(ws, ".git", "config")},
@@ -117,8 +117,7 @@ func TestSeatbeltKernelDefaultReadDeny(t *testing.T) {
 		Dir:             ws,
 		AllowWrite:      true,
 		DefaultReadDeny: true,
-		DenyTempWrite:   true,
-		DenyCacheWrite:  true,
+		IsolateWrites:   true,
 		ReadablePaths:   []string{allowed},
 		Network:         NetworkNone,
 	}

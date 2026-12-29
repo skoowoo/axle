@@ -70,7 +70,9 @@ func main() {
 			Cwd: cwd,
 		},
 		Safety: axle.SafetyConfig{
-			Mode:           axle.ModeStandard,
+			Mode: axle.ModeStandard,
+		},
+		Limits: axle.LimitsConfig{
 			MaxTotalTokens: 120_000, // enforced live across parent + all concurrent sub-agents
 		},
 		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {

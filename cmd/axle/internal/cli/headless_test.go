@@ -26,47 +26,47 @@ func TestResolvePolicyFilePrecedence(t *testing.T) {
 
 	// 1. Neither project nor home exists -> built-in standard preset.
 	fc, label, loaded, err := host.ResolvePolicyFileWithHome("", ws, homeCfg)
-	if err != nil || fc.Command.Default != "allow" || fc.Path.DefaultWrite != "allow" || label != "standard" || loaded != "" || !fc.Command.DenyCatastrophicRM || len(fc.Command.AskCategories) == 0 || len(fc.Command.Deny) == 0 {
-		t.Fatalf("expected built-in standard default, got cmdDef=%q writeDef=%q label=%q loaded=%q denyCatRM=%v askCats=%v deny=%d err=%v", fc.Command.Default, fc.Path.DefaultWrite, label, loaded, fc.Command.DenyCatastrophicRM, fc.Command.AskCategories, len(fc.Command.Deny), err)
+	if err != nil || fc.Mode != "standard" || label != "standard" || loaded != "" {
+		t.Fatalf("expected built-in standard default, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
-	// 1b. Custom declarative config displays as "custom" (no heuristic guessing).
+	// 1b. Delta policy omitting "mode" defaults cleanly to "standard".
 	bareAllowCfg := filepath.Join(t.TempDir(), "bare-allow.json")
-	if err := os.WriteFile(bareAllowCfg, []byte(`{"command":{"default":"allow"},"path":{"default_write":"allow"}}`), 0o600); err != nil {
+	if err := os.WriteFile(bareAllowCfg, []byte(`{"command":{"allow":["go test"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, bareLabel, _, err := host.ResolvePolicyFileWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "custom" {
-		t.Fatalf("expected custom label, got %q err=%v", bareLabel, err)
+	if _, bareLabel, _, err := host.ResolvePolicyFileWithHome(bareAllowCfg, ws, homeCfg); err != nil || bareLabel != "standard" {
+		t.Fatalf("expected standard label for delta policy without mode, got %q err=%v", bareLabel, err)
 	}
 
 	// 2. Home ~/.config/axle/policy.json exists, cwd has no .axle/policy.json -> loads home.
-	if err := os.WriteFile(homeCfg, []byte(`{"command":{"default":"deny","allow":["go test"]},"path":{"default_write":"ask"}}`), 0o600); err != nil {
+	if err := os.WriteFile(homeCfg, []byte(`{"mode":"supervised","command":{"allow":["go test"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
-	if err != nil || fc.Command.Default != "deny" || label != "custom" || loaded != homeCfg {
-		t.Fatalf("expected home policy.json, got cmdDef=%q label=%q loaded=%q err=%v", fc.Command.Default, label, loaded, err)
+	if err != nil || fc.Mode != "supervised" || label != "supervised" || loaded != homeCfg {
+		t.Fatalf("expected home policy.json, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
 	// 3. Project <cwd>/.axle/policy.json takes precedence over home.
 	if err := os.MkdirAll(filepath.Dir(projCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(projCfg, []byte(`{"command":{"default":"deny","allow_categories":["readonly"]},"path":{"root":".","default_write":"deny"}}`), 0o600); err != nil {
+	if err := os.WriteFile(projCfg, []byte(`{"mode":"readonly"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fc, label, loaded, err = host.ResolvePolicyFileWithHome("", ws, homeCfg)
-	if err != nil || fc.Command.Default != "deny" || fc.Path.DefaultWrite != "deny" || label != "readonly" || loaded != projCfg {
-		t.Fatalf("expected project .axle/policy.json precedence, got cmdDef=%q writeDef=%q label=%q loaded=%q err=%v", fc.Command.Default, fc.Path.DefaultWrite, label, loaded, err)
+	if err != nil || fc.Mode != "readonly" || label != "readonly" || loaded != projCfg {
+		t.Fatalf("expected project .axle/policy.json precedence, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
 	// 4. Explicit --policy-config overrides project and home.
-	if err := os.WriteFile(explicitCfg, []byte(`{"command":{"default":"ask","allow":["git commit"]}}`), 0o600); err != nil {
+	if err := os.WriteFile(explicitCfg, []byte(`{"mode":"permissive","command":{"ask":["git push"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fc, label, loaded, err = host.ResolvePolicyFileWithHome(explicitCfg, ws, homeCfg)
-	if err != nil || fc.Command.Default != "ask" || loaded != explicitCfg {
-		t.Fatalf("expected explicit --policy-config override, got cmdDef=%q loaded=%q err=%v", fc.Command.Default, loaded, err)
+	if err != nil || fc.Mode != "permissive" || label != "permissive" || loaded != explicitCfg {
+		t.Fatalf("expected explicit --policy-config override, got mode=%q label=%q loaded=%q err=%v", fc.Mode, label, loaded, err)
 	}
 
 	// 5. Missing explicit path fails fast.

@@ -76,6 +76,7 @@ func RunTyped[T any](ctx context.Context, h *Harness, in RunInput, opts ...Typed
 	if h == nil || h.Agent == nil {
 		return nil, errors.New("axle: harness is not initialized")
 	}
+	in.SessionID = h.Session(in.SessionID).ID()
 	return runtime.RunTyped[T](ctx, h.Agent, in, opts...)
 }
 

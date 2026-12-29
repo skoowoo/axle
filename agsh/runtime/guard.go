@@ -112,19 +112,6 @@ func (s *Shell) callGuard(ctx context.Context, args []string) ([]string, error) 
 				})
 			}
 		}
-		if s.beforeDir != nil {
-			if err := s.beforeDir(ctx, DirEvent{Target: target, Cwd: hc.Dir}); err != nil {
-				blk := wrapBlockError("dir", target, err)
-				s.logAudit(ctx, audit.Event{
-					Kind:   audit.KindDirChange,
-					Cwd:    hc.Dir,
-					Path:   target,
-					Action: "deny",
-					Reason: blk.Reason,
-				})
-				return nil, interp.Fatal(126, blk)
-			}
-		}
 
 	case "jobs":
 		out := make([]string, len(args))
@@ -206,8 +193,8 @@ func (s *Shell) execGuardMiddleware(next interp.ExecHandlerFunc) interp.ExecHand
 		}
 
 		cat, catReason := s.classifier.Classify(evalArgs)
-		if s.beforeExec != nil {
-			if err := s.beforeExec(ctx, ExecEvent{
+		if s.hooks.BeforeExec != nil {
+			if err := s.hooks.BeforeExec(ctx, ExecEvent{
 				Argv:           evalArgs,
 				Cwd:            hc.Dir,
 				Category:       cat,
@@ -401,12 +388,11 @@ func isVirtualJobID(s string) bool {
 
 func (s *Shell) buildSandboxProfile(dir string, env []string) sandbox.Profile {
 	prof := sandbox.Profile{
-		Dir:            dir,
-		Env:            env,
-		AllowWrite:     s.allowWrite.Load(),
-		DenyTempWrite:  s.denyTempWrite,
-		DenyCacheWrite: s.denyCacheWrite,
-		Network:        sandbox.NetworkMode(s.networkMode.Load()),
+		Dir:           dir,
+		Env:           env,
+		AllowWrite:    s.allowWrite.Load(),
+		IsolateWrites: s.isolateWrites,
+		Network:       sandbox.NetworkMode(s.networkMode.Load()),
 	}
 	if s.pathGuard != nil {
 		prof.WorkspaceRoot = s.pathGuard.Root()
@@ -473,12 +459,11 @@ func (s *Shell) openGuard(ctx context.Context, path string, flag int, perm os.Fi
 		})
 	}
 
-	if s.beforeFile != nil && abs != "/dev/null" {
-		if err := s.beforeFile(ctx, FileEvent{
-			Path:          abs,
-			Op:            op,
-			Cwd:           hc.Dir,
-			ExplicitAllow: chk.Explicit,
+	if s.hooks.BeforeFile != nil && abs != "/dev/null" {
+		if err := s.hooks.BeforeFile(ctx, FileEvent{
+			Path: abs,
+			Op:   op,
+			Cwd:  hc.Dir,
 		}); err != nil {
 			blk := wrapBlockError("file", abs, err)
 			s.logAudit(ctx, audit.Event{
@@ -510,12 +495,12 @@ func (s *Shell) readDirGuard(ctx context.Context, path string) ([]fs.DirEntry, e
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
 	if s.pathGuard != nil {
-		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileReadDir, Cwd: hc.Dir}); !chk.Allowed {
+		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileRead, Cwd: hc.Dir}); !chk.Allowed {
 			s.logAudit(ctx, audit.Event{
 				Kind:   audit.KindFileStat,
 				Cwd:    hc.Dir,
 				Path:   abs,
-				Op:     guard.FileReadDir.String(),
+				Op:     "readdir",
 				Action: "deny",
 				Rule:   chk.Rule,
 				Reason: chk.Reason,
@@ -530,7 +515,7 @@ func (s *Shell) statGuard(ctx context.Context, path string, followSymlinks bool)
 	hc := interp.HandlerCtx(ctx)
 	abs := resolveAbs(hc.Dir, path)
 	if s.pathGuard != nil {
-		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileStat, Cwd: hc.Dir}); !chk.Allowed {
+		if chk := s.pathGuard.Check(guard.FileRequest{Path: abs, Op: guard.FileRead, Cwd: hc.Dir}); !chk.Allowed {
 			return nil, &os.PathError{Op: "stat", Path: path, Err: fs.ErrPermission}
 		}
 	}

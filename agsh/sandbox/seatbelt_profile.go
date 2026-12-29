@@ -59,12 +59,12 @@ func compileSeatbeltProfile(p Profile) (string, error) {
 				return "", err
 			}
 		}
-		if !p.DenyTempWrite {
-			if err := emitReadSubpath(os.TempDir()); err != nil {
-				return "", err
+		if !p.IsolateWrites {
+			for _, tmpDir := range []string{"/private/tmp", "/tmp", os.TempDir()} {
+				if err := emitReadSubpath(tmpDir); err != nil {
+					return "", err
+				}
 			}
-		}
-		if !p.DenyCacheWrite {
 			for _, cd := range defaultCacheDirs() {
 				if err := emitReadSubpath(cd); err != nil {
 					return "", err
@@ -133,18 +133,38 @@ func compileSeatbeltProfile(p Profile) (string, error) {
 	}
 
 	// --- 3. Network Rules ---
-	// Always allow local unix domain sockets (used by Go/system DNS/IPC helpers).
-	sb.WriteString("(allow network* (local unix))\n")
-	sb.WriteString("(allow network* (remote unix))\n")
 	switch p.Network {
 	case NetworkAll:
 		sb.WriteString("(allow network*)\n")
-	case NetworkLocalhost:
-		sb.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
-		sb.WriteString("(allow network-inbound (local ip \"localhost:*\"))\n")
-		sb.WriteString("(allow network-bind (local ip \"localhost:*\"))\n")
 	case NetworkNone:
 		// All IP network access remains denied by (deny default).
+		// Allow only local unix socket binding and essential system/workspace sockets
+		// (blocking arbitrary host daemon sockets such as /var/run/docker.sock).
+		sb.WriteString("(allow network* (local unix))\n")
+		for _, sock := range darwinSafeUnixSockets {
+			if err := writeUnixSocketLiteralRule(&sb, "allow", "network-outbound", sock); err != nil {
+				return "", err
+			}
+		}
+		if p.WorkspaceRoot != "" {
+			for _, expanded := range expandPathVariants(p.WorkspaceRoot) {
+				if err := writeUnixSocketSubpathRule(&sb, "allow", "network-outbound", expanded); err != nil {
+					return "", err
+				}
+			}
+		}
+		if !p.IsolateWrites {
+			for _, tmp := range []string{"/tmp", os.TempDir()} {
+				if tmp == "" {
+					continue
+				}
+				for _, expanded := range expandPathVariants(tmp) {
+					if err := writeUnixSocketSubpathRule(&sb, "allow", "network-outbound", expanded); err != nil {
+						return "", err
+					}
+				}
+			}
+		}
 	}
 
 	return sb.String(), nil
@@ -166,11 +186,9 @@ func collectWritablePaths(p Profile) []string {
 	}
 
 	add(p.WorkspaceRoot)
-	if !p.DenyTempWrite {
+	if !p.IsolateWrites {
 		add(os.TempDir())
 		add("/tmp")
-	}
-	if !p.DenyCacheWrite {
 		for _, cd := range defaultCacheDirs() {
 			add(cd)
 		}
@@ -244,6 +262,36 @@ func writeLiteralRule(sb *strings.Builder, verb, op, path string) error {
 	return nil
 }
 
+func writeUnixSocketLiteralRule(sb *strings.Builder, verb, op, path string) error {
+	quoted, err := quoteSBPLString(path)
+	if err != nil {
+		return err
+	}
+	sb.WriteByte('(')
+	sb.WriteString(verb)
+	sb.WriteByte(' ')
+	sb.WriteString(op)
+	sb.WriteString(" (remote unix-socket (path-literal ")
+	sb.WriteString(quoted)
+	sb.WriteString(")))\n")
+	return nil
+}
+
+func writeUnixSocketSubpathRule(sb *strings.Builder, verb, op, path string) error {
+	quoted, err := quoteSBPLString(path)
+	if err != nil {
+		return err
+	}
+	sb.WriteByte('(')
+	sb.WriteString(verb)
+	sb.WriteByte(' ')
+	sb.WriteString(op)
+	sb.WriteString(" (remote unix-socket (subpath ")
+	sb.WriteString(quoted)
+	sb.WriteString(")))\n")
+	return nil
+}
+
 // quoteSBPLString safely quotes a path literal for SBPL, rejecting control
 // characters (NUL/CR/LF) that could break rule boundaries.
 func quoteSBPLString(s string) (string, error) {
@@ -273,6 +321,11 @@ var darwinSafeDevices = []string{
 	"/dev/dtracehelper",
 }
 
+var darwinSafeUnixSockets = []string{
+	"/private/var/run/syslog",
+	"/var/run/syslog",
+}
+
 var darwinSystemReadDirs = []string{
 	"/System",
 	"/usr",
@@ -286,6 +339,4 @@ var darwinSystemReadDirs = []string{
 	"/private/var/db",
 	"/private/var/run",
 	"/private/var/select",
-	"/private/tmp",
-	"/tmp",
 }

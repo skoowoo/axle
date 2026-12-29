@@ -35,7 +35,7 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 		},
 		Sandbox: SandboxConfig{
 			Backend: sandbox.Auto(),
-			Network: sandbox.NetworkLocalhost,
+			Network: sandbox.NetworkAll,
 		},
 		Output: output.BudgetConfig{
 			MaxBytes:    32 * 1024,
@@ -52,7 +52,7 @@ func TestShellEnvironmentInfoAndToolDescription(t *testing.T) {
 	if info.Shell != "agsh" || info.Stateful || info.ReadOnly || !info.ScrubSensitiveEnv {
 		t.Fatalf("unexpected EnvironmentInfo: %+v", info)
 	}
-	if info.Network != "localhost" || !info.ArtifactSpill {
+	if info.Network != "all" || !info.ArtifactSpill {
 		t.Fatalf("unexpected sandbox/output fields: %+v", info)
 	}
 	if len(info.Builtins) != 2 || info.Builtins[0] != "atool" || info.Builtins[1] != "ztool" {

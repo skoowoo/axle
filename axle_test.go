@@ -16,7 +16,6 @@ import (
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/provider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/workspace"
 )
 
 type stubProvider struct {
@@ -99,7 +98,8 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 		Model:     ModelConfig{Provider: prov, Name: "stub/test"},
 		Tools:     ToolsConfig{Static: []runtime.Tool{lookupTool}},
 		Workspace: WorkspaceConfig{Disable: true},
-		Safety:    SafetyConfig{Mode: ModeSupervised, MaxSteps: 8},
+		Safety:    SafetyConfig{Mode: ModeSupervised},
+		Limits:    LimitsConfig{MaxSteps: 8},
 		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
 			if ev.Type == runtime.EventRunEnd && ev.StopReason == runtime.StopEndTurn {
 				sawEnd = true
@@ -292,18 +292,30 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	}
 }
 
-func TestOpenWrapFSCanDenyPaths(t *testing.T) {
+func TestOpenPolicyDenyReadBlocksBothReadAndBash(t *testing.T) {
 	cwd := t.TempDir()
 	secret := filepath.Join(cwd, "secret.txt")
 	if err := os.WriteFile(secret, []byte("nope"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	outside := t.TempDir()
+	publicNote := filepath.Join(outside, "note.txt")
+	if err := os.WriteFile(publicNote, []byte("public-outside-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	prov := &scriptedProvider{next: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
 		if call == 0 {
+			readOut, _ := json.Marshal(map[string]string{"path": publicNote})
 			return []runtime.ModelEvent{
 				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
 					ID: "r1", Name: "read", Input: json.RawMessage(`{"path":"secret.txt"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"cat < secret.txt"}`),
+				}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "r2", Name: "read", Input: readOut,
 				}},
 				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
 			}
@@ -314,14 +326,16 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 		}
 	}}
 	rt, err := Open(context.Background(), Config{
-		Model: ModelConfig{Provider: prov, Name: "mock/test"},
-		Workspace: WorkspaceConfig{
-			Cwd: cwd,
-			WrapFS: func(fs workspace.FS) workspace.FS {
-				return denyFS{inner: fs, deny: secret}
+		Model:     ModelConfig{Provider: prov, Name: "mock/test"},
+		Workspace: WorkspaceConfig{Cwd: cwd},
+		Safety: SafetyConfig{
+			Mode: permission.ModePermissive,
+			PolicyConfig: &permission.PolicyConfig{
+				Path: permission.PathPolicyConfig{
+					DenyRead: []string{"secret.txt"},
+				},
 			},
 		},
-		Safety: SafetyConfig{Mode: permission.ModePermissive},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -329,22 +343,24 @@ func TestOpenWrapFSCanDenyPaths(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret")},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
 		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	blocked := false
-	for _, msg := range lastToolResults(prov.last) {
-		if strings.Contains(msg, "denied") {
-			blocked = true
-		}
-		if strings.Contains(msg, "nope") {
-			t.Fatal("WrapFS allowed denied file contents")
-		}
+	results := lastToolResults(prov.last)
+	if len(results) != 3 {
+		t.Fatalf("expected 3 tool results, got %v", results)
 	}
-	if !blocked {
-		t.Fatalf("expected WrapFS deny error, got %v", lastToolResults(prov.last))
+	if strings.Contains(results[0], "nope") || !strings.Contains(strings.ToLower(results[0]), "deny") {
+		t.Fatalf("expected read tool blocked on secret.txt, got %q", results[0])
+	}
+	if strings.Contains(results[1], "nope") || !strings.Contains(strings.ToLower(results[1]), "deny") {
+		t.Fatalf("expected bash redirect blocked on secret.txt, got %q", results[1])
+	}
+	// Main agent read tool is aligned with DefaultRead=allow for non-sensitive outside files.
+	if !strings.Contains(results[2], "public-outside-ok") {
+		t.Fatalf("expected read tool aligned with DefaultRead=allow for non-sensitive outside file, got %q", results[2])
 	}
 }
 
@@ -378,7 +394,8 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 		Prompt:    PromptConfig{DisableProjectContext: true},
 		Tools:     ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
 		Workspace: WorkspaceConfig{Cwd: cwd},
-		Safety:    SafetyConfig{Mode: permission.ModePermissive, MaxSteps: 5},
+		Safety:    SafetyConfig{Mode: permission.ModePermissive},
+		Limits:    LimitsConfig{MaxSteps: 5},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -459,60 +476,6 @@ func lastToolResults(req runtime.ModelRequest) []string {
 	}
 	return out
 }
-
-type denyFS struct {
-	inner workspace.FS
-	deny  string
-}
-
-func (d denyFS) Resolve(path string) (string, error) {
-	abs, err := d.inner.Resolve(path)
-	if err != nil {
-		return "", err
-	}
-	deny := d.deny
-	if resolved, err := filepath.EvalSymlinks(deny); err == nil {
-		deny = resolved
-	}
-	if abs == deny {
-		return "", errDenied
-	}
-	return abs, nil
-}
-
-func (d denyFS) Open(path string) (io.ReadCloser, error) {
-	if _, err := d.Resolve(path); err != nil {
-		return nil, err
-	}
-	return d.inner.Open(path)
-}
-
-func (d denyFS) Stat(path string) (os.FileInfo, error) {
-	if _, err := d.Resolve(path); err != nil {
-		return nil, err
-	}
-	return d.inner.Stat(path)
-}
-
-func (d denyFS) ReadFile(path string) ([]byte, error) {
-	if _, err := d.Resolve(path); err != nil {
-		return nil, err
-	}
-	return d.inner.ReadFile(path)
-}
-
-func (d denyFS) WriteFile(path string, data []byte, perm os.FileMode) error {
-	if _, err := d.Resolve(path); err != nil {
-		return err
-	}
-	return d.inner.WriteFile(path, data, perm)
-}
-
-var errDenied = errString("denied")
-
-type errString string
-
-func (e errString) Error() string { return string(e) }
 
 func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	cwd := t.TempDir()
@@ -1294,8 +1257,10 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 			},
 		},
 		Safety: SafetyConfig{
-			Mode:         ModeSupervised,
-			CommandRules: []permission.CommandRule{{Action: runtime.PermissionAllow, Prefix: "kv"}},
+			Mode: ModeSupervised,
+			PolicyConfig: &permission.PolicyConfig{
+				Command: permission.CommandPolicyConfig{Allow: []string{"kv"}},
+			},
 		},
 		Sinks: []EventSink{
 			EventSinkFunc(func(ev Event) {
@@ -1512,6 +1477,16 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 	eng := h.PermissionEngine()
 	if eng == nil || eng.PathGuard() == nil || eng.PathGuard().DefaultRead() != agsh.ReadDeny {
 		t.Fatal("expected Safety.PolicyConfig.Path.DefaultRead=deny compiled into PathGuard")
+	}
+	// Switching from readonly -> standard must preserve user's explicit sandbox.network="none".
+	if err := h.SetPermissionMode(permission.ModeReadOnly); err != nil {
+		t.Fatalf("SetPermissionMode(readonly): %v", err)
+	}
+	if err := h.SetPermissionMode(permission.ModeStandard); err != nil {
+		t.Fatalf("SetPermissionMode(standard): %v", err)
+	}
+	if got := h.ShellEnvironmentInfo().Network; got != "none" {
+		t.Fatalf("expected explicit sandbox.network=none preserved across SetPermissionMode, got %q", got)
 	}
 
 	// 4. SuspendApprover preserves custom Safety.PolicyConfig rules on bash pre-flight.

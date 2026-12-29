@@ -9,14 +9,14 @@ Zero Docker, zero daemon.
 `agsh` focuses strictly on **shell mechanism and objective facts**:
 - POSIX/Bash execution, real OS background jobs (`&`, `jobs`, `wait`, `kill`), bounded output spilling, and custom Go builtins.
 - Containerless OS sandboxing (macOS Seatbelt / Linux Landlock) and binary workspace `PathGuard` (symlink-aware path boundaries & sensitive-path protection).
-- Objective command/script analysis (`Classifier`, `NormalizeCommandArgv`, `Inspect`, `IsReadOnlyScript`) and binary host hooks (`BeforeRun`, `BeforeExec`, `BeforeFile`, `BeforeDir`).
+- Objective command/script analysis (`Classifier`, `NormalizeCommandArgv`, `Inspect`, `IsReadOnlyScript`) and binary host hooks (`agsh.Hooks`: `BeforeRun`, `BeforeExec`, `BeforeFile`).
 
 Higher-level agent permission policies (`Allow`/`Ask`/`Deny`, presets/modes, and human approval workflows) live in Axle's [`permission/`](./permissions.md) package (or in your own Go host hooks) — `agsh` stays free of agent business vocabulary.
 
 ### Highlights
 
-- **Post-Expansion Binary Hooks** — Intercepts scripts (`BeforeRun`), commands (`BeforeExec`, with post-expansion `argv` and objective risk category), file accesses (`BeforeFile`), and directory changes (`BeforeDir`). Return `nil` to allow or any `error` to block (wrapped errors are preserved via `BlockError.Unwrap()`).
-- **Containerless OS Sandbox** — Enforces workspace file boundaries, read-only posture, and network modes (`all` / `localhost` / `none`) natively via macOS Seatbelt and Linux Landlock.
+- **Post-Expansion Binary Hooks (`agsh.Hooks`)** — Intercepts scripts (`BeforeRun`), commands (`BeforeExec`, with post-expansion `argv` and objective risk category), and shell file opens (`BeforeFile`). Return `nil` to allow or any `error` to block (wrapped errors are preserved via `BlockError.Unwrap()`).
+- **Containerless OS Sandbox** — Enforces workspace file boundaries, read-only posture, and network modes (`all` / `none`) natively via macOS Seatbelt and Linux Landlock.
 - **Built-In Secret & Hang Protection** — Blocks sensitive host paths (SSH/AWS/Docker credentials, `.git/hooks`), scrubs secret environment variables, and disables interactive prompts.
 - **Agent-Ready Runtime** — Two-layer runtime: stateless per-`Run` shell execution (zero cwd/env drift) backed by a top-level `Shell` manager that tracks real OS background jobs and cleans up all process groups automatically on `Close()`, plus bounded output with artifact spilling, structured JSONL audit logs, and custom Go builtins.
 - **Embed-First** — Standalone Go module (`github.com/skoowoo/axle/agsh`) with a single-import API that never reads disk configs implicitly.
@@ -72,14 +72,16 @@ auditSink, _ := agsh.OpenAuditFile(filepath.Join(ws, ".agsh/audit.jsonl"))
 sh, err := agsh.New(agsh.Config{
 	Dir:       ws,
 	PathGuard: pg,
-	BeforeExec: func(ctx context.Context, ev agsh.ExecEvent) error {
-		if ev.Category == agsh.CategoryDestructive {
-			return fmt.Errorf("destructive command blocked: %v", ev.Argv)
-		}
-		return nil
+	Hooks: agsh.Hooks{
+		BeforeExec: func(ctx context.Context, ev agsh.ExecEvent) error {
+			if ev.Category == agsh.CategoryDestructive {
+				return fmt.Errorf("destructive command blocked: %v", ev.Argv)
+			}
+			return nil
+		},
 	},
 	Env:     agsh.EnvConfig{NonInteractive: true, DenySensitive: true},
-	Sandbox: agsh.SandboxConfig{Backend: sb, Network: agsh.NetworkLocalhost},
+	Sandbox: agsh.SandboxConfig{Backend: sb, Network: agsh.NetworkNone},
 	Audit:   auditSink,
 	Output:  agsh.OutputConfig{MaxBytes: 32 * 1024, MaxLines: 500, Sanitize: true},
 	Timeout: 2 * time.Minute,
@@ -154,7 +156,7 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 }
 ```
 
-> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.PolicyConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp) which embeds the same `path`/`env`/`sandbox`/`output` knobs alongside command `allow`/`ask`/`deny` rules.
+> When using Axle's CLI/TUI/ACP or Go SDK (`axle.Open`), declarative policy files use [`permission.PolicyConfig`](./permissions.md#6-declarative-policy-files--cli-mode-override-cli--tui--acp): a `mode` baseline plus `sandbox` / `path` / `command` / `env` deltas. Shell runtime knobs such as `timeout`, `output`, and `audit_log` stay on this standalone `agsh.FileConfig` schema, or on `axle.Config.Workspace.Shell` when embedding.
 
 ---
 
@@ -162,7 +164,7 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 
 | Type | Key Methods / Fields |
 | :--- | :--- |
-| **`PathGuard`** | `Check(FileRequest) CheckResult`, `CheckDirChange(dir)`, `AddRule`, `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `SetTempWriteAllowed` |
+| **`PathGuard`** | `Check(FileRequest) PathCheck`, `CheckDirChange(dir)`, `AddRule`, `AllowRead`, `AllowWrite`, `DenyRead`, `DenyWrite`, `SetTempWriteAllowed` |
 | **`Classifier`** | `Classify(argv) (CommandCategory, string)`, `IsAlwaysReadOnly(argv)`, `SetCategory(prefix, cat)` |
 | **`Shell`** | `Run(ctx, script)`, `Inspect(script)`, `IsReadOnlyScript(script)`, `EnvironmentInfo()`, `Dir()`, `SetAllowWrite(bool)`, `SetNetworkMode(mode)`, `BackgroundJobs()`, `WaitBackground()`, `Reset()`, `Close()` |
 | **`Result`** | `RunID`, `ExitCode`, `Cwd`, `DurationMs`, `TimedOut`, `Denied`, `DenyReason`, `BackgroundJobs`, `Stdout`/`Stderr` (`Text`, `Truncated`, `ArtifactPath`), `Err` |
@@ -171,10 +173,10 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 
 | Hook | Field on `agsh.Config` | Purpose |
 | :--- | :--- | :--- |
-| `BeforeRun` / `BeforeExec` / `BeforeFile` / `BeforeDir` | `BeforeRun`, `BeforeExec`, `BeforeFile`, `BeforeDir` | Binary host guard hooks (`nil` allows; returned `error` blocks and unwraps via `BlockError`) |
+| `agsh.Hooks` (`BeforeRun` / `BeforeExec` / `BeforeFile`) | `Hooks` | Binary host guard hooks (`nil` allows; returned `error` blocks and unwraps via `BlockError`) |
 | `agsh.BuiltinRegistry` (`agsh.BuiltinFunc`) | `Builtins` | Register pure-Go in-process commands participating in POSIX pipes and redirections |
 | `*agsh.PathGuard` / `*agsh.Classifier` | `PathGuard`, `Classifier` | Workspace path boundaries and objective command risk classification |
 | `agsh.Sandbox` (`agsh.SandboxProfile`) | `Sandbox.Backend` | Custom OS/process isolation backend (`Capabilities`, `WrapCommand`) |
 | `agsh.AuditSink` (`AuditFunc`, `MultiAuditSink`) | `Audit` | Structured execution & file audit consumer (fan out multiple sinks with `agsh.MultiAuditSink`) |
 
-> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `DefaultTimeout`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`, `SandboxBackend`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`), and pass policy rules (`PolicyConfig`, `CommandRules`, `PathRules`, `Mode`) via `axle.Config.Safety`.
+> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `DefaultTimeout`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`, `SandboxBackend`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`), and pass security policy (`Mode`, `PolicyConfig`, `Policies`, `Approver`) via `axle.Config.Safety`.

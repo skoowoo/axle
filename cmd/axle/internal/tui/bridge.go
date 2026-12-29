@@ -268,7 +268,7 @@ func (b *Bridge) Approver() runtime.Approver {
 			}
 		}
 		p := b.prog
-		canPersist := b.policy.AllowAlways != nil && (strings.HasPrefix(scopeKey, "bash:") || scopeKey == "edit" || scopeKey == "write")
+		canPersist := b.policy.AllowAlways != nil && strings.HasPrefix(scopeKey, "bash:")
 		b.mu.Unlock()
 		if p == nil {
 			if err := ctx.Err(); err != nil {

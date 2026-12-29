@@ -42,10 +42,9 @@ type EnvFileConfig struct {
 }
 
 type SandboxFileConfig struct {
-	Backend        string `json:"backend,omitempty"`
-	Network        string `json:"network,omitempty"`
-	DenyTempWrite  bool   `json:"deny_temp_write,omitempty"`
-	DenyCacheWrite bool   `json:"deny_cache_write,omitempty"`
+	Backend       string `json:"backend,omitempty"`
+	Network       string `json:"network,omitempty"`
+	IsolateWrites bool   `json:"isolate_writes,omitempty"`
 }
 
 type OutputFileConfig struct {
@@ -115,41 +114,31 @@ func (fc FileConfig) BuildPathGuard(dir string, readOnly bool) *PathGuard {
 		}
 	}
 
-	var pathRules []BoundaryRule
-	add := func(deny bool, op FileOp, list []string) {
-		for _, p := range list {
-			pathRules = append(pathRules, BoundaryRule{Deny: deny, Op: op, Path: p})
-		}
-	}
+	var deniedPaths []string
 	if fc.Path.DenySensitivePaths {
-		add(true, FileAny, DefaultSensitivePaths())
+		deniedPaths = DefaultSensitivePaths()
 	}
-	add(true, FileReadAny, fc.Path.DenyRead)
-	add(true, FileWrite, fc.Path.DenyWrite)
-	add(false, FileReadAny, fc.Path.AllowRead)
-	add(false, FileWrite, fc.Path.AllowWrite)
-
 	defaultRead, _ := ParseReadPolicy(fc.Path.DefaultRead)
-	if root == "" && len(pathRules) == 0 && defaultRead == ReadAllow {
+	if root == "" && len(deniedPaths) == 0 &&
+		len(fc.Path.AllowRead) == 0 && len(fc.Path.AllowWrite) == 0 &&
+		len(fc.Path.DenyRead) == 0 && len(fc.Path.DenyWrite) == 0 &&
+		defaultRead == ReadAllow {
 		return nil
 	}
 	return NewPathGuard(PathGuardConfig{
 		Root:           root,
 		DefaultRead:    defaultRead,
-		AllowTempWrite: !readOnly && !fc.Sandbox.DenyTempWrite,
-		Rules:          pathRules,
+		AllowRead:      fc.Path.AllowRead,
+		AllowWrite:     fc.Path.AllowWrite,
+		DenyRead:       fc.Path.DenyRead,
+		DenyWrite:      fc.Path.DenyWrite,
+		DeniedPaths:    deniedPaths,
+		AllowTempWrite: !readOnly && !fc.Sandbox.IsolateWrites,
 	})
 }
 
 // BuildConfig compiles FileConfig into a runtime Config ready for agsh.New.
 func (fc FileConfig) BuildConfig(cwdOverride string, readOnlyOverride bool) (Config, error) {
-	return fc.BuildConfigWithPathGuard(cwdOverride, readOnlyOverride, nil)
-}
-
-// BuildConfigWithPathGuard compiles FileConfig into a runtime Config using pg
-// when non-nil (avoiding redundant PathGuard compilation when the host already
-// built one via BuildPathGuard).
-func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverride bool, pg *PathGuard) (Config, error) {
 	dir, err := fc.ResolveDir(cwdOverride)
 	if err != nil {
 		return Config{}, err
@@ -171,8 +160,9 @@ func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverri
 	}
 
 	var sb Sandbox
-	if name := strings.TrimSpace(fc.Sandbox.Backend); name != "" {
-		resolved, rerr := ResolveSandbox(name)
+	backendName := strings.TrimSpace(fc.Sandbox.Backend)
+	if backendName != "" {
+		resolved, rerr := ResolveSandbox(backendName)
 		if rerr != nil {
 			return Config{}, rerr
 		}
@@ -183,11 +173,14 @@ func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverri
 	if s := strings.TrimSpace(fc.Sandbox.Network); s != "" {
 		nm, ok := ParseNetworkMode(s)
 		if !ok {
-			return Config{}, fmt.Errorf("invalid sandbox.network %q (want all, localhost, or none)", s)
+			return Config{}, fmt.Errorf("invalid sandbox.network %q (want all or none)", s)
 		}
 		netMode = nm
 	} else if readOnly {
 		netMode = NetworkNone
+	}
+	if strings.EqualFold(backendName, "strict") && netMode == NetworkNone && sb != nil && !sb.Capabilities().NetworkLimit {
+		return Config{}, fmt.Errorf("strict sandbox with network=none requires kernel network isolation (%s)", sb.Capabilities().Detail)
 	}
 
 	var aud AuditSink
@@ -207,9 +200,7 @@ func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverri
 		}
 	}
 
-	if pg == nil {
-		pg = fc.BuildPathGuard(dir, readOnly)
-	}
+	pg := fc.BuildPathGuard(dir, readOnly)
 	if artDir != "" && pg != nil {
 		pg.AllowRead(artDir)
 	}
@@ -226,10 +217,9 @@ func (fc FileConfig) BuildConfigWithPathGuard(cwdOverride string, readOnlyOverri
 			Deny:           fc.Env.Deny,
 		},
 		Sandbox: SandboxConfig{
-			Backend:        sb,
-			Network:        netMode,
-			DenyTempWrite:  fc.Sandbox.DenyTempWrite,
-			DenyCacheWrite: fc.Sandbox.DenyCacheWrite,
+			Backend:       sb,
+			Network:       netMode,
+			IsolateWrites: fc.Sandbox.IsolateWrites,
 		},
 		Audit: aud,
 		Output: OutputConfig{

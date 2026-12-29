@@ -319,6 +319,22 @@ func NewRootCmd() *cobra.Command {
 			}
 			defer h.Close()
 
+			if sbWarn := h.ShellEnvironmentInfo().SandboxWarning; sbWarn != "" {
+				startupNotices = append(startupNotices, sbWarn)
+				if isOneShot {
+					switch outFormat {
+					case FormatStreamJSON:
+						streamSink.EmitWarning("sandbox", sbWarn, nil)
+					case FormatJSON:
+						jsonWarnings = append(jsonWarnings, sbWarn)
+					default:
+						if verbosity >= 1 {
+							fmt.Fprintf(stderr, "· %s\n", sbWarn)
+						}
+					}
+				}
+			}
+
 			if bridge != nil {
 				persistPath := policy.LoadedPath
 				if persistPath == "" {
@@ -349,6 +365,7 @@ func NewRootCmd() *cobra.Command {
 			if !isOneShot {
 				return tui.Run(tui.Config{
 					Agent:           h.Agent,
+					Harness:         h.Harness,
 					Models:          h.ModelCatalog(),
 					Sessions:        h.SessionCatalog(),
 					MCP:             h.MCPInspector(),
@@ -401,6 +418,7 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			if len(schemaBytes) > 0 {
+				runIn.SessionID = h.Session(sessionID).ID()
 				typedRes, runErr := runHeadlessWithSchema(runCtx, h.Agent, runIn, schemaBytes, resolvedSchema)
 				if flush != nil {
 					flush()
@@ -432,7 +450,7 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			res, runErr := h.Agent.Run(runCtx, runIn)
+			res, runErr := h.Session(sessionID).Run(runCtx, runIn)
 			if flush != nil {
 				flush()
 			}

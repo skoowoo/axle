@@ -239,10 +239,12 @@ func TestUnifiedEngineFileToolsAndModeSwitching(t *testing.T) {
 func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 	ws := t.TempDir()
 
-	// 1. User-authored JSON with explicit ask=["git push"] must survive ApplyMode(permissive).
+	// 1. User-authored delta JSON with explicit ask=["git push"] survives ApplyMode(permissive),
+	//    while explicit allow=["rm -rf tmp"] overrides ModeStandard's destructive category Ask.
 	userCfg, err := permission.ParsePolicy([]byte(`{
+		"mode": "standard",
 		"command": {
-			"default": "allow",
+			"allow": ["rm -rf tmp"],
 			"ask": ["git push"]
 		}
 	}`))
@@ -253,11 +255,28 @@ func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Specific allow beats ModeStandard's preset destructive Ask.
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "tmp"}, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected explicit allow 'rm -rf tmp' to override preset destructive ask, got %+v", dec)
+	}
+	// Other destructive commands still Ask under ModeStandard.
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "build"}, Cwd: ws}); dec.Action != runtime.PermissionAsk {
+		t.Fatalf("expected 'rm -rf build' to still ask under ModeStandard, got %+v", dec)
+	}
+	// Immutable red lines cannot be overridden even by explicit allow.
+	eng.AllowCommand("sudo")
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"sudo", "ls"}, Cwd: ws}); dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected immutable hard deny 'sudo' to stay denied, got %+v", dec)
+	}
 	if err := eng.ApplyMode(permission.ModePermissive); err != nil {
 		t.Fatal(err)
 	}
 	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"git", "push", "origin", "main"}, Cwd: ws}); dec.Action != runtime.PermissionAsk {
 		t.Fatalf("expected user-authored ask rule for git push preserved across ApplyMode(permissive), got %+v", dec)
+	}
+	// Preset ask (rm -rf build) is cleared cleanly by ApplyMode(permissive).
+	if dec := eng.EvalCommand(agsh.CommandRequest{Argv: []string{"rm", "-rf", "build"}, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected preset destructive ask cleared after ApplyMode(permissive), got %+v", dec)
 	}
 
 	// 2. Session AllowCommand("git push") overrides ModeStandard preset ask without needing UI shadow caches.
@@ -274,53 +293,42 @@ func TestApplyModePreservesUserExplicitRulesAndSessionGrants(t *testing.T) {
 		t.Fatalf("expected explicit AllowCommand(git push) to override preset ask, got %+v", dec)
 	}
 
-	// 3. Controller protects ~/.config/axle even when constructed from a custom PolicyConfig.
-	ctrl, err := permission.NewController(permission.ControllerConfig{
-		Cwd:          ws,
-		PolicyConfig: &userCfg,
-		Enforcement:  permission.ShellEnforcementDelegated,
-	})
+	// 3. BuildEngine protects ~/.config/axle even when constructed from a minimal delta PolicyConfig.
+	deltaEng, err := userCfg.BuildEngine(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dec := ctrl.Engine().EvalFile(agsh.FileRequest{Path: agsh.ExpandHome("~/.config/axle/config.toml"), Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
-		t.Fatalf("expected custom PolicyConfig controller to deny reading ~/.config/axle, got %+v", dec)
+	if dec := deltaEng.EvalFile(agsh.FileRequest{Path: agsh.ExpandHome("~/.config/axle/config.toml"), Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
+		t.Fatalf("expected custom PolicyConfig engine to deny reading ~/.config/axle, got %+v", dec)
 	}
 }
 
-func TestSubAgentPresetLocksDownAskAndSandbox(t *testing.T) {
+func TestSubAgentPresetAndDefaultReadPolicy(t *testing.T) {
 	fc := permission.SubAgentPreset("/opt/docs")
-	if len(fc.Command.Ask) != 0 || len(fc.Command.AskCategories) != 0 || len(fc.Path.AskRead) != 0 || len(fc.Path.AskWrite) != 0 {
-		t.Fatalf("expected SubAgentPreset to upgrade all Ask rules to Deny: %+v", fc)
-	}
-	if fc.Path.DefaultRead != "allow" || !fc.Path.DenySensitivePaths || fc.Sandbox.Network != "none" || !fc.Sandbox.DenyTempWrite {
-		t.Fatalf("expected SubAgentPreset broad non-sensitive reads + strict write/net lockdown: path=%+v sandbox=%+v", fc.Path, fc.Sandbox)
+	if fc.Mode != permission.ModeStandard || fc.Path.DefaultRead != "allow" || fc.Sandbox.Network != "none" || !fc.Sandbox.IsolateWrites {
+		t.Fatalf("expected SubAgentPreset broad non-sensitive reads + strict write/net lockdown: %+v", fc)
 	}
 	if len(fc.Path.AllowRead) != 1 || fc.Path.AllowRead[0] != "/opt/docs" {
 		t.Fatalf("unexpected AllowRead: %+v", fc.Path.AllowRead)
 	}
 
-	// Verify symmetrical Path.DefaultRead ("allow" | "ask" | "deny") in PolicyConfig.BuildEngine.
+	// Verify binary Path.DefaultRead ("allow" | "deny") in PolicyConfig.BuildEngine.
 	ws := t.TempDir()
 	ext := filepath.Join(t.TempDir(), "ext.txt")
 
-	fcAsk, _ := permission.Preset(permission.ModeStandard)
-	fcAsk.Path.DefaultRead = "ask"
-	fcAsk.Sandbox.DenyTempWrite = true
-	engAsk, err := fcAsk.BuildEngine(ws)
+	fcAllow, _ := permission.Preset(permission.ModeStandard)
+	fcAllow.Path.DefaultRead = "allow"
+	engAllow, err := fcAllow.BuildEngine(ws)
 	if err != nil {
-		t.Fatalf("BuildEngine(default_read=ask): %v", err)
+		t.Fatalf("BuildEngine(default_read=allow): %v", err)
 	}
-	if dec := engAsk.EvalFile(agsh.FileRequest{Path: filepath.Join(ws, "in.txt"), Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAllow {
-		t.Fatalf("expected read inside workspace allowed under default_read=ask, got %+v", dec)
-	}
-	if dec := engAsk.EvalFile(agsh.FileRequest{Path: ext, Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAsk {
-		t.Fatalf("expected read outside workspace to Ask under default_read=ask, got %+v", dec)
+	if dec := engAllow.EvalFile(agsh.FileRequest{Path: ext, Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAllow {
+		t.Fatalf("expected non-sensitive outside read allowed under default_read=allow, got %+v", dec)
 	}
 
 	fcDeny, _ := permission.Preset(permission.ModeStandard)
 	fcDeny.Path.DefaultRead = "deny"
-	fcDeny.Sandbox.DenyTempWrite = true
+	fcDeny.Sandbox.IsolateWrites = true
 	engDeny, err := fcDeny.BuildEngine(ws)
 	if err != nil {
 		t.Fatalf("BuildEngine(default_read=deny): %v", err)
@@ -329,14 +337,16 @@ func TestSubAgentPresetLocksDownAskAndSandbox(t *testing.T) {
 		t.Fatalf("expected read outside workspace Denied under default_read=deny, got %+v", dec)
 	}
 
-	fcBad, _ := permission.Preset(permission.ModeStandard)
-	fcBad.Path.DefaultRead = "bogus"
-	if _, err := fcBad.BuildEngine(ws); err == nil {
-		t.Fatalf("expected error for invalid path.default_read")
+	for _, bad := range []string{"ask", "bogus"} {
+		fcBad, _ := permission.Preset(permission.ModeStandard)
+		fcBad.Path.DefaultRead = bad
+		if _, err := fcBad.BuildEngine(ws); err == nil {
+			t.Fatalf("expected error for invalid path.default_read %q", bad)
+		}
 	}
 }
 
-func TestEngineRemovePathRuleSymmetric(t *testing.T) {
+func TestPathGuardRemoveRuleOnEngine(t *testing.T) {
 	ws := t.TempDir()
 	fc, _ := permission.Preset(permission.ModeStandard)
 	eng, err := fc.BuildEngine(ws)
@@ -344,93 +354,41 @@ func TestEngineRemovePathRuleSymmetric(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng.AddPathRule(
-		permission.PathRule{Name: "ask-cfg", Action: runtime.PermissionAsk, Op: agsh.FileWrite, Path: "config.yaml"},
-		permission.PathRule{Name: "deny-secret", Action: runtime.PermissionDeny, Op: agsh.FileReadAny, Path: "secret.txt"},
-	)
-	if dec := eng.EvalFile(agsh.FileRequest{Path: "config.yaml", Op: agsh.FileWrite, Cwd: ws}); dec.Action != runtime.PermissionAsk {
-		t.Fatalf("expected Ask before RemovePathRule, got %+v", dec)
-	}
+	eng.PathGuard().AddRule(agsh.BoundaryRule{Name: "deny-secret", Deny: true, Op: agsh.FileRead, Path: "secret.txt"})
 	if dec := eng.EvalFile(agsh.FileRequest{Path: "secret.txt", Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionDeny {
-		t.Fatalf("expected Deny before RemovePathRule, got %+v", dec)
+		t.Fatalf("expected Deny before RemoveRule, got %+v", dec)
 	}
-
-	if !eng.RemovePathRule("ask-cfg") {
-		t.Fatal("expected RemovePathRule(ask-cfg) to return true")
+	if !eng.PathGuard().RemoveRule("deny-secret") {
+		t.Fatal("expected PathGuard.RemoveRule(deny-secret) to return true")
 	}
-	if !eng.RemovePathRule("deny-secret") {
-		t.Fatal("expected RemovePathRule(deny-secret) to return true")
-	}
-	if eng.RemovePathRule("nonexistent") {
-		t.Fatal("expected RemovePathRule(nonexistent) to return false")
-	}
-
-	if dec := eng.EvalFile(agsh.FileRequest{Path: "config.yaml", Op: agsh.FileWrite, Cwd: ws}); dec.Action != runtime.PermissionAllow {
-		t.Fatalf("expected Allow after removing Ask path rule, got %+v", dec)
+	if eng.PathGuard().RemoveRule("nonexistent") {
+		t.Fatal("expected PathGuard.RemoveRule(nonexistent) to return false")
 	}
 	if dec := eng.EvalFile(agsh.FileRequest{Path: "secret.txt", Op: agsh.FileRead, Cwd: ws}); dec.Action != runtime.PermissionAllow {
 		t.Fatalf("expected Allow after removing Deny path rule, got %+v", dec)
 	}
 }
 
-type fakeShellTarget struct {
-	allowWrite bool
-	netMode    agsh.NetworkMode
-}
-
-func (f *fakeShellTarget) SetAllowWrite(allow bool)          { f.allowWrite = allow }
-func (f *fakeShellTarget) SetNetworkMode(m agsh.NetworkMode) { f.netMode = m }
-
-func TestControllerSetModePreservesCustomPolicy(t *testing.T) {
+func TestEvalScriptDynamicArgsUnderStandardPreFlight(t *testing.T) {
 	ws := t.TempDir()
-	custom := runtime.PermissionPolicyFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
-		if call.Name == "special" {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "custom-rule"}, nil
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	})
-
-	ctrl, err := permission.NewController(permission.ControllerConfig{
-		Cwd:          ws,
-		Mode:         permission.ModeStandard,
-		CustomPolicy: custom,
-		Enforcement:  permission.ShellEnforcementCustomPolicy,
-	})
+	fc, _ := permission.Preset(permission.ModeStandard)
+	eng, err := fc.BuildEngine(ws)
 	if err != nil {
-		t.Fatalf("NewController: %v", err)
+		t.Fatal(err)
 	}
-	target := &fakeShellTarget{allowWrite: true, netMode: agsh.NetworkAll}
-	ctrl.BindShell(target)
-	var active runtime.PermissionPolicy = ctrl.Policy()
-	ctrl.BindPolicySetter(func(p runtime.PermissionPolicy) { active = p })
-
-	if err := ctrl.SetMode(permission.ModeReadOnly); err != nil {
-		t.Fatalf("SetMode(readonly): %v", err)
+	// Ordinary commands with dynamic args should not spuriously suspend under ModeStandard.
+	planGo := eng.EvalScript("go test ./$PKG", ws)
+	if planGo.Overall != runtime.PermissionAllow {
+		t.Fatalf("expected 'go test ./$PKG' allowed pre-flight in standard mode, got %+v", planGo)
 	}
-	if target.allowWrite || target.netMode != agsh.NetworkNone {
-		t.Fatalf("expected readonly shell posture, got allowWrite=%v net=%v", target.allowWrite, target.netMode)
+	// Rule-sensitive commands (rm, git) with dynamic args stay conservative (Ask).
+	planRM := eng.EvalScript("rm $FLAGS build", ws)
+	if planRM.Overall != runtime.PermissionAsk {
+		t.Fatalf("expected 'rm $FLAGS build' to ask pre-flight in standard mode, got %+v", planRM)
 	}
-	dec, err := active.Evaluate(context.Background(), runtime.ToolCall{Name: "special"}, runtime.ToolSpec{Name: "special"})
-	if err != nil || dec.Action != runtime.PermissionDeny || dec.Reason != "custom-rule" {
-		t.Fatalf("expected CustomPolicy preserved after SetMode, got dec=%+v err=%v", dec, err)
-	}
-
-	// CustomPolicy == nil with ShellEnforcementCustomPolicy must fall back to ModePolicy instead of nil.
-	ctrlNil, err := permission.NewController(permission.ControllerConfig{
-		Cwd:         ws,
-		Mode:        permission.ModeStandard,
-		Enforcement: permission.ShellEnforcementCustomPolicy,
-	})
-	if err != nil {
-		t.Fatalf("NewController(nil custom): %v", err)
-	}
-	var activeNil runtime.PermissionPolicy = ctrlNil.Policy()
-	ctrlNil.BindPolicySetter(func(p runtime.PermissionPolicy) { activeNil = p })
-	if err := ctrlNil.SetMode(permission.ModeReadOnly); err != nil {
-		t.Fatalf("SetMode(readonly) with nil custom: %v", err)
-	}
-	if dec, _ := activeNil.Evaluate(context.Background(), runtime.ToolCall{Name: "write"}, runtime.ToolSpec{Name: "write"}); dec.Action != runtime.PermissionDeny {
-		t.Fatalf("expected nil CustomPolicy fallback to ModeReadOnly Deny, got %+v", dec)
+	planGit := eng.EvalScript("git $SUB origin main", ws)
+	if planGit.Overall != runtime.PermissionAsk {
+		t.Fatalf("expected 'git $SUB origin main' to ask pre-flight in standard mode, got %+v", planGit)
 	}
 }
 
@@ -454,5 +412,22 @@ func TestEvaluateDoesNotBypassReadOnlyByToolName(t *testing.T) {
 	)
 	if err != nil || decRO.Action != runtime.PermissionDeny {
 		t.Fatalf("expected non-ReadOnly custom tool named 'read' to be denied in ModeReadOnly, got dec=%+v err=%v", decRO, err)
+	}
+}
+
+func TestEngineBashAdmissionDefersToHooksUnlessPreflight(t *testing.T) {
+	eng := permission.NewEngine(permission.EngineConfig{Mode: permission.ModeStandard})
+	bash := runtime.ToolSpec{Name: "bash", Annotations: runtime.ToolAnnotations{Shell: true}}
+	call := runtime.ToolCall{Name: "bash", Input: json.RawMessage(`{"command":"rm -rf build"}`)}
+
+	dec, err := eng.Evaluate(context.Background(), call, bash)
+	if err != nil || dec.Action != runtime.PermissionAllow {
+		t.Fatalf("sync bash admission should allow and defer to hooks, got dec=%+v err=%v", dec, err)
+	}
+
+	eng.EnableShellPreflight()
+	dec, err = eng.Evaluate(context.Background(), call, bash)
+	if err != nil || dec.Action != runtime.PermissionAsk {
+		t.Fatalf("preflight bash should ask on destructive command, got dec=%+v err=%v", dec, err)
 	}
 }

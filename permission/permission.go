@@ -1,12 +1,12 @@
 // Package permission is Axle's single unified permission engine.
 //
 // It owns all three-way permission decisions (runtime.PermissionAllow /
-// PermissionAsk / PermissionDeny), the four built-in presets (readonly /
-// supervised / standard / permissive), declarative policy configs, and the
+// PermissionAsk / PermissionDeny), the four built-in modes (readonly /
+// supervised / standard / permissive), declarative delta PolicyConfigs, and the
 // binary execution hooks plugged into agsh.
 //
-// Underlying agsh remains a pure execution, sandbox, and shell-fact library
-// with zero knowledge of Mode, Ask, or Approver workflows.
+// Hard filesystem, network, and environment boundaries live in agsh; permission
+// never loosens those boundaries and only layers mode/command/approval rules on top.
 package permission
 
 import (
@@ -18,7 +18,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// Mode identifies one of Axle's four built-in permission presets.
+// Mode identifies one of Axle's four built-in permission levels.
 type Mode string
 
 const (
@@ -28,7 +28,7 @@ const (
 	ModeSupervised Mode = "supervised"
 	// ModeStandard is axle's default 8/10 autonomous workspace baseline; destructive/publishing operations trigger Ask.
 	ModeStandard Mode = "standard"
-	// ModePermissive allows workspace operations without prompts while keeping minimum hard red lines and OS sandbox.
+	// ModePermissive allows workspace operations without prompts while keeping hard red lines and OS sandbox.
 	ModePermissive Mode = "permissive"
 )
 
@@ -53,13 +53,54 @@ var (
 		"cargo publish",
 	}
 
-	presetReadOnlyEngine   = mustBuildPresetEngine(ModeReadOnly)
-	presetSupervisedEngine = mustBuildPresetEngine(ModeSupervised)
-	presetStandardEngine   = mustBuildPresetEngine(ModeStandard)
-	presetPermissiveEngine = mustBuildPresetEngine(ModePermissive)
+	immutableHardDenyRules = buildHardDenyRules()
+	standardPresetAskRules = buildStandardPresetAskRules()
 )
 
-// ParseMode parses one of the four built-in preset names:
+func buildHardDenyRules() []compiledRule {
+	raw := make([]CommandRule, 0, 1+len(hardDenyCommands))
+	raw = append(raw, CommandRule{
+		Name:   "deny:catastrophic-rm",
+		Action: runtime.PermissionDeny,
+		Match: func(req agsh.CommandRequest) bool {
+			return agsh.IsCatastrophicRM(req.Argv)
+		},
+		Reason: "catastrophic recursive rm target denied",
+	})
+	for _, p := range hardDenyCommands {
+		raw = append(raw, CommandRule{Action: runtime.PermissionDeny, Prefix: p})
+	}
+	return compileRuleList(raw)
+}
+
+func buildStandardPresetAskRules() []compiledRule {
+	raw := make([]CommandRule, 0, 1+len(standardAskCmds))
+	raw = append(raw, CommandRule{
+		Name:     "preset:ask:category:destructive",
+		Action:   runtime.PermissionAsk,
+		Category: agsh.CategoryDestructive,
+	})
+	for _, p := range standardAskCmds {
+		raw = append(raw, CommandRule{
+			Name:   "preset:ask:" + p,
+			Action: runtime.PermissionAsk,
+			Prefix: p,
+		})
+	}
+	return compileRuleList(raw)
+}
+
+func compileRuleList(raw []CommandRule) []compiledRule {
+	out := make([]compiledRule, 0, len(raw))
+	for _, r := range raw {
+		if cr, ok := compileRule(r); ok {
+			out = append(out, cr)
+		}
+	}
+	return out
+}
+
+// ParseMode parses one of the four built-in mode names:
 // readonly, supervised, standard, or permissive.
 func ParseMode(s string) (Mode, bool) {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
@@ -76,221 +117,81 @@ func ParseMode(s string) (Mode, bool) {
 	}
 }
 
-// Preset returns the canonical declarative PolicyConfig for mode.
-// Callers can customize any field of the returned config and pass it via
-// axle.SafetyConfig.PolicyConfig for fine-grained control.
+// Preset returns the canonical PolicyConfig starting point for mode.
+// Callers can customize any field and pass it via axle.SafetyConfig.PolicyConfig.
 func Preset(mode Mode) (PolicyConfig, bool) {
-	base := PolicyConfig{
-		presetMode: mode,
-		Command: CommandPolicyConfig{
-			DenyCatastrophicRM: true,
-			Deny:               append([]string(nil), hardDenyCommands...),
-		},
-		Path: PathPolicyConfig{
-			Root:               ".",
-			DenyRead:           append([]string(nil), hardDenyReadPaths...),
-			DenyWrite:          append([]string(nil), hardDenyWritePaths...),
-			DenySensitivePaths: true,
-		},
-		Env: agsh.EnvFileConfig{
-			NonInteractive: true,
-			DenySensitive:  true,
-		},
-		Sandbox: agsh.SandboxFileConfig{
-			Backend: "auto",
-			Network: "all",
-		},
-	}
-
-	switch mode {
-	case ModeReadOnly:
-		base.Command.Default = string(runtime.PermissionDeny)
-		base.Command.AllowCategories = []string{"readonly"}
-		base.Path.DefaultWrite = string(runtime.PermissionDeny)
-		base.Sandbox.Network = "none"
-		return base, true
-	case ModeSupervised:
-		base.Command.Default = string(runtime.PermissionAsk)
-		base.Command.AllowCategories = []string{"readonly"}
-		base.Path.DefaultWrite = string(runtime.PermissionAsk)
-		return base, true
-	case ModeStandard:
-		base.Command.Default = string(runtime.PermissionAllow)
-		base.Command.AskCategories = []string{"destructive"}
-		base.Command.Ask = append([]string(nil), standardAskCmds...)
-		base.Path.DefaultWrite = string(runtime.PermissionAllow)
-		return base, true
-	case ModePermissive:
-		base.Command.Default = string(runtime.PermissionAllow)
-		base.Path.DefaultWrite = string(runtime.PermissionAllow)
-		return base, true
-	default:
+	parsed, ok := ParseMode(string(mode))
+	if !ok {
 		return PolicyConfig{}, false
 	}
+	net := "all"
+	if parsed == ModeReadOnly {
+		net = "none"
+	}
+	return PolicyConfig{
+		Mode: parsed,
+		Sandbox: SandboxPolicyConfig{
+			Backend: "auto",
+			Network: net,
+		},
+		Path: PathPolicyConfig{
+			DefaultRead: "allow",
+		},
+	}, true
 }
 
 // SubAgentPreset returns the autonomous, zero-approval PolicyConfig preset for
-// isolated sub-agents: starts from ModeStandard, upgrades all Ask rules to Deny,
-// allows broad non-sensitive reads by default (Path.DefaultRead: "allow" with
-// sensitive host paths and ~/.config/axle hard-denied; callers may set
-// Path.DefaultRead = "deny" for allowlist-only reads), disables outbound network,
-// and confines writes strictly to the ephemeral temp workspace (DenyTempWrite: true).
+// isolated sub-agents: ModeStandard baseline (Ask verdicts fail closed), broad
+// non-sensitive reads (DefaultRead: "allow" with sensitive paths hard-denied),
+// outbound network disabled ("none"), and writes strictly confined to the
+// ephemeral workspace (IsolateWrites: true).
 func SubAgentPreset(allowReadPaths ...string) PolicyConfig {
-	fc, _ := Preset(ModeStandard)
-	fc.Command.DenyCategories = append(fc.Command.DenyCategories, fc.Command.AskCategories...)
-	fc.Command.AskCategories = nil
-	fc.Command.Deny = append(fc.Command.Deny, fc.Command.Ask...)
-	fc.Command.Ask = nil
-	fc.Path.DefaultRead = string(runtime.PermissionAllow)
-	if len(allowReadPaths) > 0 {
-		fc.Path.AllowRead = append([]string(nil), allowReadPaths...)
+	return PolicyConfig{
+		Mode: ModeStandard,
+		Sandbox: SandboxPolicyConfig{
+			Backend:       "auto",
+			Network:       "none",
+			IsolateWrites: true,
+		},
+		Path: PathPolicyConfig{
+			DefaultRead: "allow",
+			AllowRead:   append([]string(nil), allowReadPaths...),
+		},
 	}
-	fc.Path.DenyRead = append(fc.Path.DenyRead, fc.Path.AskRead...)
-	fc.Path.AskRead = nil
-	fc.Path.DenyWrite = append(fc.Path.DenyWrite, fc.Path.AskWrite...)
-	fc.Path.AskWrite = nil
-	fc.Sandbox.Network = "none"
-	fc.Sandbox.DenyTempWrite = true
-	return fc
 }
 
-// LabelForPolicy returns a concise display label for a declarative PolicyConfig
-// without reverse-engineering user rules.
+// LabelForPolicy returns a concise display label for a declarative PolicyConfig.
 func LabelForPolicy(fc PolicyConfig) string {
-	cmdDef, okCmd := parseAction(fc.Command.Default)
-	if !okCmd {
-		cmdDef = runtime.PermissionAsk
+	m, err := fc.EffectiveMode()
+	if err != nil {
+		return "custom"
 	}
-	writeDef, okWrite := parseAction(fc.Path.DefaultWrite)
-	if !okWrite {
-		writeDef = runtime.PermissionAsk
-	}
-	if cmdDef == runtime.PermissionDeny && writeDef == runtime.PermissionDeny {
-		return string(ModeReadOnly)
-	}
-	return "custom"
+	return string(m)
 }
 
-// applyProtectedPaths enforces Axle's immutable self-protection boundaries on eng
-// (workspace policy file, git hooks/config, and ~/.config/axle) regardless of
-// whether eng was built from Preset or a custom PolicyConfig.
-func applyProtectedPaths(eng *Engine) {
-	if eng == nil {
-		return
-	}
-	var rules []PathRule
-	for _, p := range hardDenyReadPaths {
-		rules = append(rules, PathRule{
-			Name:   "deny:read:" + p,
-			Action: runtime.PermissionDeny,
-			Op:     agsh.FileReadAny,
-			Path:   p,
-			Reason: "reading " + p + " is denied",
-		})
-	}
-	for _, p := range hardDenyWritePaths {
-		rules = append(rules, PathRule{
-			Name:   "deny:write:" + p,
-			Action: runtime.PermissionDeny,
-			Op:     agsh.FileWrite,
-			Path:   p,
-			Reason: "writing to " + p + " is denied",
-		})
-	}
-	eng.AddPathRule(rules...)
-}
-
-func presetRuleKeySet(mode Mode) map[string]bool {
-	switch mode {
-	case ModeReadOnly, ModeSupervised:
-		return map[string]bool{
-			"allow:category:" + agsh.CategoryReadOnly.String(): true,
-		}
-	case ModeStandard:
-		m := make(map[string]bool, 1+len(standardAskCmds))
-		m["ask:category:"+agsh.CategoryDestructive.String()] = true
-		for _, p := range standardAskCmds {
-			m["ask:prefix:"+p] = true
-		}
-		return m
-	default:
-		return nil
-	}
-}
-
-// ApplyMode atomically replaces the engine's mode preset baseline rules and
-// defaults while preserving all explicit user rules, session approvals, and PathGuard rules.
+// ApplyMode atomically switches the engine's active mode baseline while
+// preserving all explicit user rules and PathGuard boundaries.
 func (e *Engine) ApplyMode(mode Mode) error {
 	if e == nil {
 		return nil
 	}
-	if _, ok := ParseMode(string(mode)); !ok {
+	parsed, ok := ParseMode(string(mode))
+	if !ok {
 		return fmt.Errorf("unknown permission mode: %q", mode)
 	}
-
-	switch mode {
-	case ModeReadOnly:
-		e.setPreset(runtime.PermissionDeny, runtime.PermissionDeny, []CommandRule{{
-			Name:     "preset:allow:category:readonly",
-			Action:   runtime.PermissionAllow,
-			Category: agsh.CategoryReadOnly,
-		}})
-	case ModeSupervised:
-		e.setPreset(runtime.PermissionAsk, runtime.PermissionAsk, []CommandRule{{
-			Name:     "preset:allow:category:readonly",
-			Action:   runtime.PermissionAllow,
-			Category: agsh.CategoryReadOnly,
-		}})
-	case ModeStandard:
-		rules := make([]CommandRule, 0, 1+len(standardAskCmds))
-		rules = append(rules, CommandRule{
-			Name:     "preset:ask:category:destructive",
-			Action:   runtime.PermissionAsk,
-			Category: agsh.CategoryDestructive,
-		})
-		for _, p := range standardAskCmds {
-			rules = append(rules, CommandRule{
-				Name:   "preset:ask:" + p,
-				Action: runtime.PermissionAsk,
-				Prefix: p,
-			})
-		}
-		e.setPreset(runtime.PermissionAllow, runtime.PermissionAllow, rules)
-	case ModePermissive:
-		e.setPreset(runtime.PermissionAllow, runtime.PermissionAllow, nil)
-	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := cloneEngineSnapshot(e.snap.Load())
+	next.mode = parsed
+	next.sessionAllowWrite = false
+	e.snap.Store(next)
 	return nil
 }
 
-func mustBuildPresetEngine(mode Mode) *Engine {
-	fc, ok := Preset(mode)
-	if !ok {
-		panic("invalid built-in permission mode: " + string(mode))
-	}
-	eng, err := fc.BuildEngine("")
-	if err != nil {
-		panic("build preset engine " + string(mode) + ": " + err.Error())
-	}
-	// NewModePolicy is workspace-agnostic (used with MemFS or custom Exec);
-	// do not confine virtual paths to the process working directory.
-	eng.pathGuard = nil
-	eng.cwd = ""
-	return eng
-}
-
-// NewModePolicy returns a PermissionPolicy backed by the preset engine for mode
-// (used when workspace/agsh is disabled or a custom Exec is injected).
+// NewModePolicy returns a workspace-agnostic PermissionPolicy for mode.
+// Bash is evaluated statically because no agsh hooks are attached.
 func NewModePolicy(mode Mode) runtime.PermissionPolicy {
-	switch mode {
-	case ModeReadOnly:
-		return presetReadOnlyEngine.PreFlightPolicy()
-	case ModeSupervised:
-		return presetSupervisedEngine.PreFlightPolicy()
-	case ModePermissive:
-		return presetPermissiveEngine.PreFlightPolicy()
-	default:
-		return presetStandardEngine.PreFlightPolicy()
-	}
+	return NewEngine(EngineConfig{Mode: mode, PreflightShell: true})
 }
 
 // DenyOnAsk wraps base so any PermissionAsk verdict is converted to PermissionDeny.

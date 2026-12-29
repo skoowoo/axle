@@ -64,81 +64,10 @@ func appendCompiledRules(s *engineSnapshot, rules []CommandRule) {
 	}
 }
 
-func appendPresetRules(s *engineSnapshot, rules []CommandRule) {
-	for _, r := range rules {
-		cr, ok := compileRule(r)
-		if !ok {
-			continue
-		}
-		switch r.Action {
-		case runtime.PermissionDeny:
-			s.presetDeny = append(s.presetDeny, cr)
-		case runtime.PermissionAsk:
-			s.presetAsk = append(s.presetAsk, cr)
-		case runtime.PermissionAllow:
-			s.presetAllow = append(s.presetAllow, cr)
-		}
-	}
-}
-
-func (e *Engine) appendPathRules(rules []PathRule) {
-	var askPatterns []agsh.PathPattern
-	for _, r := range rules {
-		switch r.Action {
-		case runtime.PermissionDeny:
-			if e.pathGuard != nil {
-				e.pathGuard.AddRule(agsh.BoundaryRule{
-					Name:   r.Name,
-					Deny:   true,
-					Op:     r.Op,
-					Path:   r.Path,
-					Match:  r.Match,
-					Reason: r.Reason,
-				})
-			}
-		case runtime.PermissionAllow:
-			if e.pathGuard != nil {
-				e.pathGuard.AddRule(agsh.BoundaryRule{
-					Name:   r.Name,
-					Deny:   false,
-					Op:     r.Op,
-					Path:   r.Path,
-					Match:  r.Match,
-					Reason: r.Reason,
-				})
-			}
-		case runtime.PermissionAsk:
-			name := r.Name
-			if name == "" {
-				op := r.Op
-				if op == 0 {
-					op = agsh.FileAny
-				}
-				if raw := strings.TrimSpace(r.Path); raw != "" {
-					name = "ask:" + op.String() + ":" + raw
-				} else {
-					name = "ask:" + op.String() + ":custom"
-				}
-			}
-			askPatterns = append(askPatterns, agsh.PathPattern{
-				Name:   name,
-				Op:     r.Op,
-				Path:   r.Path,
-				Match:  r.Match,
-				Reason: r.Reason,
-			})
-		}
-	}
-	if len(askPatterns) > 0 && e.askPaths != nil {
-		e.askPaths.Add(askPatterns...)
-	}
-}
-
 func cloneEngineSnapshot(old *engineSnapshot) *engineSnapshot {
 	cp := &engineSnapshot{
-		defaultCommand: old.defaultCommand,
-		defaultRead:    old.defaultRead,
-		defaultWrite:   old.defaultWrite,
+		mode:              old.mode,
+		sessionAllowWrite: old.sessionAllowWrite,
 	}
 	if len(old.denyRules) > 0 {
 		cp.denyRules = append([]compiledRule(nil), old.denyRules...)
@@ -149,34 +78,10 @@ func cloneEngineSnapshot(old *engineSnapshot) *engineSnapshot {
 	if len(old.allowRules) > 0 {
 		cp.allowRules = append([]compiledRule(nil), old.allowRules...)
 	}
-	if len(old.presetDeny) > 0 {
-		cp.presetDeny = append([]compiledRule(nil), old.presetDeny...)
-	}
-	if len(old.presetAsk) > 0 {
-		cp.presetAsk = append([]compiledRule(nil), old.presetAsk...)
-	}
-	if len(old.presetAllow) > 0 {
-		cp.presetAllow = append([]compiledRule(nil), old.presetAllow...)
-	}
 	return cp
 }
 
-func filterRules(rules []compiledRule, drop func(compiledRule) bool, removed bool) ([]compiledRule, bool) {
-	if len(rules) == 0 {
-		return nil, removed
-	}
-	out := make([]compiledRule, 0, len(rules))
-	for _, r := range rules {
-		if drop(r) {
-			removed = true
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, removed
-}
-
-func matchCommandRules(rules []compiledRule, req agsh.CommandRequest, cat agsh.CommandCategory) (compiledRule, bool) {
+func matchCommandRules(rules []compiledRule, req agsh.CommandRequest, cat agsh.CommandCategory, categoryOnly bool) (compiledRule, bool) {
 	if len(rules) == 0 || len(req.Argv) == 0 {
 		return compiledRule{}, false
 	}
@@ -186,6 +91,9 @@ func matchCommandRules(rules []compiledRule, req agsh.CommandRequest, cat agsh.C
 	normReady := false
 	for i := range rules {
 		r := &rules[i]
+		if r.isCategoryOnly() != categoryOnly {
+			continue
+		}
 		if r.hasCategory && r.category != cat {
 			continue
 		}
@@ -204,6 +112,13 @@ func matchCommandRules(rules []compiledRule, req agsh.CommandRequest, cat agsh.C
 		return *r, true
 	}
 	return compiledRule{}, false
+}
+
+func matchAllCommandRules(rules []compiledRule, req agsh.CommandRequest, cat agsh.CommandCategory) (compiledRule, bool) {
+	if r, ok := matchCommandRules(rules, req, cat, false); ok {
+		return r, true
+	}
+	return matchCommandRules(rules, req, cat, true)
 }
 
 func matchPrefix(prefix []string, base0 string, argv []string) bool {
@@ -229,4 +144,34 @@ func matchPrefix(prefix []string, base0 string, argv []string) bool {
 		}
 	}
 	return true
+}
+
+// commandMayEscalateWithDynamicArgs reports whether a command with dynamic
+// arguments could hit an Ask or Deny rule once arguments are expanded at runtime.
+func commandMayEscalateWithDynamicArgs(base0 string, s *engineSnapshot) bool {
+	switch base0 {
+	case "rm", "git", "docker", "npm", "pnpm", "yarn", "cargo":
+		return true
+	}
+	lists := [][]compiledRule{immutableHardDenyRules, s.denyRules, s.askRules}
+	if s.mode == ModeStandard {
+		lists = append(lists, standardPresetAskRules)
+	}
+	for _, list := range lists {
+		for i := range list {
+			r := &list[i]
+			if len(r.prefix) == 0 {
+				continue
+			}
+			p0 := strings.ToLower(r.prefix[0])
+			if strings.ContainsAny(p0, "*?[") {
+				if ok, _ := filepath.Match(p0, base0); ok {
+					return true
+				}
+			} else if base0 == p0 {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -156,10 +156,11 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 		},
 		Workspace: wsCfg,
 		Safety: axle.SafetyConfig{
-			Mode:           p.PermissionMode,
-			PolicyConfig:   p.Policy.Config,
-			PathRules:      p.Policy.PathRules,
-			Approver:       p.Approver,
+			Mode:         p.PermissionMode,
+			PolicyConfig: p.Policy.Config,
+			Approver:     p.Approver,
+		},
+		Limits: axle.LimitsConfig{
 			StopConditions: stopConds,
 			MaxSteps:       p.MaxSteps,
 			MaxTotalTokens: p.MaxTotalTokens,

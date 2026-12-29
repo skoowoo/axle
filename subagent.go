@@ -72,11 +72,10 @@ type SubAgentConfig struct {
 
 	// Guardrails & Policy (tighter defaults than the main agent; zero interactive approval)
 	PolicyConfig   *permission.PolicyConfig // optional declarative policy override (Ask rules upgraded to Deny; defaults to permission.SubAgentPreset)
-	PathRules      []permission.PathRule    // optional explicit path rules (Ask rules upgraded to Deny)
 	MaxSteps       int                      // default: DefaultSubAgentMaxSteps (16)
 	MaxTotalTokens int                      // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
 	MaxDuration    time.Duration            // optional per-invocation wall-clock cap
-	Network        string                   // "" (default: "none") | "localhost" | "all"
+	Network        string                   // "" (default: "none") | "all"
 
 	AgentOptions []runtime.Option
 }
@@ -165,9 +164,6 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 	if cfg.PolicyConfig != nil {
 		cp := *cfg.PolicyConfig
 		cfg.PolicyConfig = &cp
-	}
-	if len(cfg.PathRules) > 0 {
-		cfg.PathRules = append([]permission.PathRule(nil), cfg.PathRules...)
 	}
 
 	st := &SubAgentTool{
@@ -360,14 +356,27 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 
 		subFC := normalizeSubAgentPolicyConfig(t.cfg.PolicyConfig, roPaths, t.network)
 		defaultReadDeny = strings.EqualFold(strings.TrimSpace(subFC.Path.DefaultRead), string(runtime.PermissionDeny))
+
+		// Confine temporary files and toolchain caches inside the ephemeral workspace
+		// so IsolateWrites=true works cleanly without touching host /tmp or ~/.cache.
+		subTmpDir := filepath.Join(tmpDir, ".tmp")
+		subCacheDir := filepath.Join(tmpDir, ".cache")
+		subGoCacheDir := filepath.Join(subCacheDir, "go-build")
+		for _, d := range []string{subTmpDir, subCacheDir, subGoCacheDir} {
+			_ = os.MkdirAll(d, 0o755)
+		}
+
 		wsAsm, err := assembleWorkspace(ctx, workspaceAssemblyParams{
-			cwd:              tmpDir,
-			readOnlyDirs:     roPaths,
-			unrestrictedRead: true, // governed solely by PathGuard.DefaultRead()
-			skills:           t.skills,
+			cwd:          tmpDir,
+			readOnlyDirs: roPaths,
+			envSet: map[string]string{
+				"TMPDIR":         subTmpDir,
+				"XDG_CACHE_HOME": subCacheDir,
+				"GOCACHE":        subGoCacheDir,
+			},
+			skills: t.skills,
 			safety: SafetyConfig{
 				PolicyConfig: &subFC,
-				PathRules:    t.cfg.PathRules,
 				Approver:     runtime.DenyApprover(),
 			},
 		})
@@ -376,7 +385,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		}
 		closeShell = wsAsm.closeShell
 		tools = wsAsm.tools
-		policy = subAgentPolicy(wsAsm.controller.Policy())
+		policy = subAgentPolicy(wsAsm.policy)
 	} else {
 		policy = subAgentPolicy(runtime.PermissionPolicyFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
@@ -454,12 +463,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 
 func subAgentPolicy(base runtime.PermissionPolicy) runtime.PermissionPolicy {
 	return permission.DenyOnAsk(runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-		if spec.Annotations.SubAgent {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "nested sub-agents are not allowed"}, nil
-		}
-		if spec.Annotations.Interactive {
-			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "interactive tools are disabled inside sub-agents"}, nil
-		}
 		if spec.Annotations.Destructive {
 			return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "destructive tool is forbidden inside sub-agents: " + call.Name}, nil
 		}
@@ -473,30 +476,13 @@ func normalizeSubAgentPolicyConfig(custom *permission.PolicyConfig, roPaths []st
 		fc = permission.SubAgentPreset(roPaths...)
 	} else {
 		fc = *custom
-		if strings.EqualFold(strings.TrimSpace(fc.Command.Default), string(runtime.PermissionAsk)) {
-			fc.Command.Default = string(runtime.PermissionDeny)
-		}
-		if strings.EqualFold(strings.TrimSpace(fc.Path.DefaultRead), string(runtime.PermissionAsk)) {
-			fc.Path.DefaultRead = string(runtime.PermissionDeny)
-		}
-		if strings.EqualFold(strings.TrimSpace(fc.Path.DefaultWrite), string(runtime.PermissionAsk)) {
-			fc.Path.DefaultWrite = string(runtime.PermissionDeny)
-		}
-		fc.Command.DenyCategories = append(append([]string(nil), fc.Command.DenyCategories...), fc.Command.AskCategories...)
-		fc.Command.AskCategories = nil
-		fc.Command.Deny = append(append([]string(nil), fc.Command.Deny...), fc.Command.Ask...)
-		fc.Command.Ask = nil
-		fc.Path.DenyRead = append(append([]string(nil), fc.Path.DenyRead...), fc.Path.AskRead...)
-		fc.Path.AskRead = nil
-		fc.Path.DenyWrite = append(append([]string(nil), fc.Path.DenyWrite...), fc.Path.AskWrite...)
-		fc.Path.AskWrite = nil
 		fc.Path.AllowRead = append([]string(nil), fc.Path.AllowRead...)
 		for _, p := range roPaths {
 			if !slices.Contains(fc.Path.AllowRead, p) {
 				fc.Path.AllowRead = append(fc.Path.AllowRead, p)
 			}
 		}
-		fc.Sandbox.DenyTempWrite = true
+		fc.Sandbox.IsolateWrites = true
 		if strings.TrimSpace(fc.Sandbox.Network) == "" {
 			fc.Sandbox.Network = "none"
 		}

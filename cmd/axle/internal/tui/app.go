@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/observe"
@@ -22,6 +23,7 @@ import (
 
 type Config struct {
 	Agent           *runtime.Agent
+	Harness         *axle.Harness
 	Models          host.ModelCatalog
 	Sessions        host.SessionCatalog
 	MCP             host.MCPInspector
@@ -333,7 +335,7 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if len(fields) > 0 && isKnownSlashCommand(fields[0]) && fields[0] != "/help" {
 				return a, a.println(a.theme.Warning.Render("· slash commands are disabled mid-run (press Ctrl+C to stop first)"))
 			}
-			if a.cfg.Agent != nil && a.cfg.Agent.Steer(a.cfg.SessionID, runtime.TextBlock(submitted)) {
+			if a.steerRun(submitted) {
 				return a, a.println(a.theme.Accent.Render("  ↳ steer: ") + submitted)
 			}
 			return a, a.println(a.theme.Warning.Render("  · run is finishing; message not queued"))
@@ -552,10 +554,7 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 }
 
 func (a *App) handleForkSlash(args []string) tea.Cmd {
-	if a.cfg.Agent == nil {
-		return a.println(a.theme.Warning.Render("· agent is not configured"))
-	}
-	newID, err := a.cfg.Agent.Fork(context.Background(), a.cfg.SessionID, "", "")
+	newID, err := a.forkSession()
 	if err != nil {
 		return a.println(a.theme.Warning.Render("· fork failed: " + err.Error()))
 	}
@@ -716,12 +715,7 @@ func (a *App) startRun(prompt string) tea.Cmd {
 
 	userEcho := "\n" + renderUserBar(prompt, a.theme, a.width) + "\n"
 	runCmd := func() tea.Msg {
-		res, err := a.cfg.Agent.Run(runCtx, runtime.RunInput{
-			SessionID: a.cfg.SessionID,
-			Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
-			Model:     a.cfg.Model,
-			Reasoning: a.cfg.Reasoning,
-		})
+		res, err := a.runPrompt(runCtx, prompt)
 		return runDoneMsg{Result: res, Err: err}
 	}
 	return tea.Batch(tea.Println(userEcho), runCmd)
@@ -863,20 +857,17 @@ func (a *App) fetchSessionsCmd(open bool) tea.Cmd {
 
 func (a *App) loadHistoryCmd(sessionID, announce string) tea.Cmd {
 	return func() tea.Msg {
-		if a.cfg.Agent == nil || sessionID == "" {
+		if sessionID == "" {
 			return historyLoadedMsg{SessionID: sessionID, Announce: announce}
 		}
-		recs, err := a.cfg.Agent.History(context.Background(), sessionID)
+		recs, err := a.loadHistory(sessionID)
 		return historyLoadedMsg{SessionID: sessionID, Records: recs, Err: err, Announce: announce}
 	}
 }
 
 func (a *App) compactCmd() tea.Cmd {
 	return func() tea.Msg {
-		if a.cfg.Agent == nil {
-			return compactDoneMsg{Err: fmt.Errorf("agent is not configured")}
-		}
-		summary, err := a.cfg.Agent.Compact(context.Background(), a.cfg.SessionID, a.cfg.Model)
+		summary, err := a.compactSession()
 		return compactDoneMsg{Summary: summary, Err: err}
 	}
 }
@@ -1033,4 +1024,72 @@ func (a *App) statusBar() string {
 		bar += " "
 	}
 	return bar
+}
+
+func (a *App) boundSession() *axle.Session {
+	if a.cfg.Harness == nil {
+		return nil
+	}
+	id := strings.TrimSpace(a.cfg.SessionID)
+	if id == "" {
+		return nil
+	}
+	return a.cfg.Harness.Session(id)
+}
+
+func (a *App) runPrompt(ctx context.Context, prompt string) (*runtime.RunResult, error) {
+	in := runtime.RunInput{
+		SessionID: a.cfg.SessionID,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
+		Model:     a.cfg.Model,
+		Reasoning: a.cfg.Reasoning,
+	}
+	if sess := a.boundSession(); sess != nil {
+		return sess.Run(ctx, in)
+	}
+	if a.cfg.Agent == nil {
+		return nil, fmt.Errorf("agent is not configured")
+	}
+	return a.cfg.Agent.Run(ctx, in)
+}
+
+func (a *App) steerRun(text string) bool {
+	if sess := a.boundSession(); sess != nil {
+		return sess.Steer(runtime.TextBlock(text))
+	}
+	return a.cfg.Agent != nil && a.cfg.Agent.Steer(a.cfg.SessionID, runtime.TextBlock(text))
+}
+
+func (a *App) forkSession() (string, error) {
+	if sess := a.boundSession(); sess != nil {
+		forked, err := sess.Fork(context.Background(), "", "")
+		if err != nil {
+			return "", err
+		}
+		return forked.ID(), nil
+	}
+	if a.cfg.Agent == nil {
+		return "", fmt.Errorf("agent is not configured")
+	}
+	return a.cfg.Agent.Fork(context.Background(), a.cfg.SessionID, "", "")
+}
+
+func (a *App) loadHistory(sessionID string) ([]runtime.Record, error) {
+	if a.cfg.Harness != nil {
+		return a.cfg.Harness.Session(sessionID).History(context.Background())
+	}
+	if a.cfg.Agent == nil {
+		return nil, fmt.Errorf("agent is not configured")
+	}
+	return a.cfg.Agent.History(context.Background(), sessionID)
+}
+
+func (a *App) compactSession() (string, error) {
+	if sess := a.boundSession(); sess != nil {
+		return sess.Compact(context.Background(), a.cfg.Model)
+	}
+	if a.cfg.Agent == nil {
+		return "", fmt.Errorf("agent is not configured")
+	}
+	return a.cfg.Agent.Compact(context.Background(), a.cfg.SessionID, a.cfg.Model)
 }

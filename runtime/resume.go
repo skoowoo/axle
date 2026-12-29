@@ -72,7 +72,7 @@ func (a *Agent) Resume(ctx context.Context, in ResumeInput) (runRes *RunResult, 
 	}
 	meta := cloneMeta(cp.Meta)
 	maps.Copy(meta, in.Meta)
-	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, in.Approver, meta)
+	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, a.effectiveApprover(in.Approver), meta)
 
 	resumeStarted := started
 	if cp.ElapsedMs > 0 {

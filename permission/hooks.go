@@ -14,15 +14,6 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// ShellHooks bundles the binary execution hooks plugged directly into agsh.Config.
-// All Allow / Ask / Deny decisions and runtime.Approver interactions live here,
-// keeping agsh itself a pure execution and sandbox engine.
-type ShellHooks struct {
-	BeforeRun  func(ctx context.Context, script, cwd string) (context.Context, error)
-	BeforeExec func(ctx context.Context, ev agsh.ExecEvent) error
-	BeforeFile func(ctx context.Context, ev agsh.FileEvent) error
-}
-
 type preApprovedKey struct{}
 
 type preApprovedSet struct {
@@ -30,12 +21,12 @@ type preApprovedSet struct {
 	files    map[string]bool
 }
 
-// NewShellHooks builds binary agsh hooks backed by eng and Axle's unified
+// NewShellHooks builds binary agsh.Hooks backed by eng and Axle's unified
 // runtime.Approver. When a decision is PermissionAsk, it invokes the active
 // runtime.Approver directly (honoring per-run RunInput.Approver overrides,
 // post-Resume IsApprovedCall bypasses, and ForegroundContext background guards).
 // Any SuspendError or UserRejectionError returned by Approver propagates verbatim.
-func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.AuditSink) ShellHooks {
+func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.AuditSink) agsh.Hooks {
 	resolveApprover := func(ctx context.Context) runtime.Approver {
 		if runAp, ok := runtime.RunApproverFromContext(ctx); ok {
 			return runAp
@@ -253,37 +244,36 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 	}
 
 	beforeFile := func(ctx context.Context, ev agsh.FileEvent) error {
-		if eng == nil {
+		// agsh's openGuard has already enforced PathGuard (read + write bounds)
+		// and Shell.AllowWrite (read-only mode). Here we only apply the soft
+		// write approval gate (ModeSupervised).
+		if eng == nil || ev.Op != agsh.FileWrite {
 			return nil
 		}
-		dec := eng.EvalFile(agsh.FileRequest{Path: ev.Path, Op: ev.Op, Cwd: ev.Cwd})
-		switch dec.Action {
+		switch eng.DefaultWrite() {
 		case runtime.PermissionAllow:
 			return nil
 		case runtime.PermissionDeny:
-			if dec.Reason != "" {
-				return errors.New(dec.Reason)
-			}
-			return errors.New("file access denied by policy")
+			return errors.New("read-only policy blocks file write: " + ev.Path)
 		case runtime.PermissionAsk:
 			approval := &runtime.ApprovalInfo{Dangerous: false}
 			return handleAsk(
 				ctx,
 				isPreApprovedFile(ctx, ev.Path, ev.Op),
-				dec.Reason,
+				"file write requires approval: "+ev.Path,
 				"file access requires approval",
 				"shell file operation requires approval",
 				fmt.Sprintf("> %s", ev.Path),
 				approval,
 				func(approved bool, reason string) {
-					logApproval(ev.Cwd, "", ev.Path, ev.Op.String(), nil, approved, "", dec.Rule, reason)
+					logApproval(ev.Cwd, "", ev.Path, ev.Op.String(), nil, approved, "", "", reason)
 				},
 			)
 		}
 		return errors.New("file access denied by policy")
 	}
 
-	return ShellHooks{
+	return agsh.Hooks{
 		BeforeRun:  beforeRun,
 		BeforeExec: beforeExec,
 		BeforeFile: beforeFile,

@@ -10,7 +10,7 @@ import (
 )
 
 // BlockError is returned (wrapped in interp.Fatal) when PathGuard, read-only
-// posture, or a host hook (BeforeRun / BeforeExec / BeforeFile / BeforeDir)
+// posture, or a host hook (BeforeRun / BeforeExec / BeforeFile)
 // blocks an operation. Unwrap preserves the host's underlying error verbatim.
 type BlockError struct {
 	Kind   string // "run", "command", "file", "dir", "builtin"

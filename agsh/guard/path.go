@@ -10,14 +10,14 @@ import (
 	"sync/atomic"
 )
 
-// ReadPolicy controls whether reads outside Root + ReadableExtra + AllowRead
+// ReadPolicy controls whether reads outside Root + AllowRead + AllowWrite
 // are allowed by default (ReadAllow) or denied by default (ReadDeny).
 type ReadPolicy uint8
 
 const (
 	// ReadAllow permits reads outside workspace root unless matched by Deny rules (default).
 	ReadAllow ReadPolicy = iota
-	// ReadDeny confines reads strictly to Root + ReadableExtra + AllowRead.
+	// ReadDeny confines reads strictly to Root + AllowRead + AllowWrite.
 	ReadDeny
 )
 
@@ -65,8 +65,7 @@ type BoundaryRule struct {
 	Name string
 	// Deny selects whether matching blocks access (true) or explicitly permits it (false).
 	Deny bool
-	// Op selects which operations match: 0 / FileAny (read+write), FileReadAny (reads),
-	// or FileWrite (writes).
+	// Op selects which operations match: 0 / FileAny (read+write), FileRead, or FileWrite.
 	Op FileOp
 	// Path is an absolute path, root-relative path (e.g. ".git/hooks"), "~/" home path,
 	// or glob pattern (e.g. ".env*", "*.lock", "/tmp/build-*").
@@ -88,97 +87,6 @@ type compiledPathRule struct {
 	reason          string
 }
 
-// PathPattern describes an objective filesystem path matching rule (no allow/deny/ask semantics).
-type PathPattern struct {
-	Name   string
-	Op     FileOp
-	Path   string
-	Match  func(FileRequest) bool
-	Reason string
-}
-
-// PathMatch is returned when a PathMatcher matches a FileRequest.
-type PathMatch struct {
-	Name   string
-	Reason string
-}
-
-// PathMatcher evaluates FileRequests against compiled glob/prefix/symlink-aware
-// path patterns relative to a workspace root (lock-free reads, concurrent-safe mutations).
-type PathMatcher struct {
-	root string
-	mu   sync.Mutex
-	snap atomic.Pointer[[]compiledPathRule]
-}
-
-// NewPathMatcher constructs a PathMatcher anchored at root.
-func NewPathMatcher(root string, patterns ...PathPattern) *PathMatcher {
-	var cleanRoot string
-	if root != "" {
-		if abs, err := filepath.Abs(ExpandHome(root)); err == nil {
-			cleanRoot = filepath.Clean(abs)
-		}
-	}
-	m := &PathMatcher{root: cleanRoot}
-	var init []compiledPathRule
-	for _, p := range patterns {
-		if cr, ok := compilePathRule(cleanRoot, p.Name, "match", p.Op, p.Path, p.Match, p.Reason); ok {
-			init = append(init, cr)
-		}
-	}
-	m.snap.Store(&init)
-	return m
-}
-
-// Add appends one or more patterns to the matcher (concurrent-safe).
-func (m *PathMatcher) Add(patterns ...PathPattern) {
-	if m == nil || len(patterns) == 0 {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	old := *m.snap.Load()
-	next := make([]compiledPathRule, len(old), len(old)+len(patterns))
-	copy(next, old)
-	for _, p := range patterns {
-		if cr, ok := compilePathRule(m.root, p.Name, "match", p.Op, p.Path, p.Match, p.Reason); ok {
-			next = append(next, cr)
-		}
-	}
-	m.snap.Store(&next)
-}
-
-// Remove deletes all patterns matching name (concurrent-safe).
-func (m *PathMatcher) Remove(name string) bool {
-	if m == nil || name == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	old := *m.snap.Load()
-	next, removed := filterPathRules(old, name, false)
-	if removed {
-		m.snap.Store(&next)
-	}
-	return removed
-}
-
-// Match reports whether req matches any compiled pattern.
-func (m *PathMatcher) Match(req FileRequest) (PathMatch, bool) {
-	if m == nil {
-		return PathMatch{}, false
-	}
-	rules := *m.snap.Load()
-	if len(rules) == 0 {
-		return PathMatch{}, false
-	}
-	cleaned, resolved := resolveRequestPaths(m.root, req)
-	if r, ok := matchPathRules(rules, req, cleaned, resolved); ok {
-		return PathMatch{Name: r.name, Reason: r.reason}, true
-	}
-	return PathMatch{}, false
-}
-
 type pathSnapshot struct {
 	denyRules  []compiledPathRule
 	allowRules []compiledPathRule
@@ -190,10 +98,8 @@ type pathSnapshot struct {
 type PathGuard struct {
 	root           string     // cleaned absolute root (empty = no root restriction)
 	resolvedRoot   string     // symlink-resolved root when available
-	defaultRead    ReadPolicy // ReadAllow (default) or ReadDeny (outside root + ReadableExtra + AllowRead)
+	defaultRead    ReadPolicy // ReadAllow (default) or ReadDeny (outside root + allowRules)
 	allowDevNull   bool       // always allow /dev/null
-	readableExtra  []string
-	writableExtra  []string
 	tempDirs       []string
 	allowTempWrite atomic.Bool
 
@@ -202,17 +108,18 @@ type PathGuard struct {
 }
 
 // PathGuardConfig configures a PathGuard.
-// By default, PathGuard restricts writes to Root + WritableExtra (+ optional TempDirs)
+// By default, PathGuard restricts writes to Root + AllowWrite (+ optional TempDirs)
 // and permits non-denied reads (DefaultRead: ReadAllow); set DefaultRead: ReadDeny
-// or add Rules, ReadableExtra, or DeniedPaths (e.g. DefaultSensitivePaths()) to
-// tighten or expand boundaries.
+// or add AllowRead/AllowWrite/DenyRead/DenyWrite/DeniedPaths/Rules to shape boundaries.
 type PathGuardConfig struct {
 	Root           string
 	DefaultRead    ReadPolicy
-	ReadableExtra  []string
-	WritableExtra  []string
-	AllowTempWrite bool // when true, /tmp and os.TempDir() are writable (toggleable live via SetTempWriteAllowed)
-	DeniedPaths    []string
+	AllowRead      []string
+	AllowWrite     []string // grants both read and write unless overridden by DenyRead/DenyWrite
+	DenyRead       []string
+	DenyWrite      []string
+	DeniedPaths    []string // shorthand for deny read+write (e.g. DefaultSensitivePaths())
+	AllowTempWrite bool     // when true, /tmp and os.TempDir() are writable (toggleable live via SetTempWriteAllowed)
 	Rules          []BoundaryRule
 }
 
@@ -233,23 +140,38 @@ func NewPathGuard(cfg PathGuardConfig) *PathGuard {
 		}
 	}
 
-	g.readableExtra = normalizePathPrefixes(g.root, cfg.ReadableExtra)
-	g.writableExtra = normalizePathPrefixes(g.root, cfg.WritableExtra)
 	if g.root != "" {
 		rawTmp := []string{"/tmp"}
 		if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
 			rawTmp = append(rawTmp, tmp)
 		}
-		g.tempDirs = normalizePathPrefixes(g.root, rawTmp)
+		for _, p := range rawTmp {
+			cleaned := filepath.Clean(p)
+			g.tempDirs = append(g.tempDirs, cleaned)
+			if resolved, rerr := filepath.EvalSymlinks(cleaned); rerr == nil && resolved != cleaned {
+				g.tempDirs = append(g.tempDirs, filepath.Clean(resolved))
+			}
+		}
 	}
 	g.allowTempWrite.Store(cfg.AllowTempWrite)
 
 	s := &pathSnapshot{}
-	for _, p := range cfg.DeniedPaths {
-		if cr, ok := g.compilePathRule(BoundaryRule{Deny: true, Op: FileAny, Path: p}); ok {
-			s.denyRules = append(s.denyRules, cr)
+	add := func(deny bool, op FileOp, list []string) {
+		for _, p := range list {
+			if cr, ok := g.compilePathRule(BoundaryRule{Deny: deny, Op: op, Path: p}); ok {
+				if deny {
+					s.denyRules = append(s.denyRules, cr)
+				} else {
+					s.allowRules = append(s.allowRules, cr)
+				}
+			}
 		}
 	}
+	add(true, FileAny, cfg.DeniedPaths)
+	add(true, FileRead, cfg.DenyRead)
+	add(true, FileWrite, cfg.DenyWrite)
+	add(false, FileRead, cfg.AllowRead)
+	add(false, FileAny, cfg.AllowWrite)
 	g.appendPathRules(s, cfg.Rules)
 	g.snap.Store(s)
 	return g
@@ -270,48 +192,6 @@ func (g *PathGuard) TempWriteAllowed() bool {
 		return false
 	}
 	return g.allowTempWrite.Load()
-}
-
-// IsAllowedTempPath reports whether absPath lies inside an allowed temp directory
-// (/tmp or os.TempDir()) while AllowTempWrite is currently enabled.
-func (g *PathGuard) IsAllowedTempPath(absPath string) bool {
-	if g == nil || !g.allowTempWrite.Load() || len(g.tempDirs) == 0 {
-		return false
-	}
-	cleaned := filepath.Clean(absPath)
-	resolved := resolvePathForWrite(cleaned)
-	for _, tmp := range g.tempDirs {
-		if isWithin(cleaned, tmp) || isWithin(resolved, tmp) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizePathPrefixes(root string, paths []string) []string {
-	if len(paths) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(paths))
-	for _, p := range paths {
-		p = ExpandHome(strings.TrimSpace(p))
-		if p == "" {
-			continue
-		}
-		if !filepath.IsAbs(p) && root != "" {
-			p = filepath.Join(root, p)
-		}
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			continue
-		}
-		cleaned := filepath.Clean(abs)
-		out = append(out, cleaned)
-		if resolved, rerr := filepath.EvalSymlinks(cleaned); rerr == nil && resolved != cleaned {
-			out = append(out, filepath.Clean(resolved))
-		}
-	}
-	return out
 }
 
 func (g *PathGuard) compilePathRule(r BoundaryRule) (compiledPathRule, bool) {
@@ -452,17 +332,17 @@ func filterPathRules(rules []compiledPathRule, name string, removed bool) ([]com
 
 // AllowRead adds explicit read allowlist paths at runtime.
 func (g *PathGuard) AllowRead(paths ...string) *PathGuard {
-	return g.addPathOpRules(false, FileReadAny, paths)
+	return g.addPathOpRules(false, FileRead, paths)
 }
 
-// AllowWrite adds explicit write allowlist paths at runtime.
+// AllowWrite adds explicit write (and read) allowlist paths at runtime.
 func (g *PathGuard) AllowWrite(paths ...string) *PathGuard {
-	return g.addPathOpRules(false, FileWrite, paths)
+	return g.addPathOpRules(false, FileAny, paths)
 }
 
 // DenyRead adds explicit read denylist paths at runtime.
 func (g *PathGuard) DenyRead(paths ...string) *PathGuard {
-	return g.addPathOpRules(true, FileReadAny, paths)
+	return g.addPathOpRules(true, FileRead, paths)
 }
 
 // DenyWrite adds explicit write denylist paths at runtime.
@@ -494,7 +374,7 @@ func (g *PathGuard) Root() string {
 	return g.root
 }
 
-// DefaultRead returns the fallback read policy outside Root + ReadableExtra + AllowRead.
+// DefaultRead returns the fallback read policy outside Root + AllowRead + AllowWrite.
 func (g *PathGuard) DefaultRead() ReadPolicy {
 	if g == nil {
 		return ReadAllow
@@ -502,34 +382,13 @@ func (g *PathGuard) DefaultRead() ReadPolicy {
 	return g.defaultRead
 }
 
-// IsWithinReadRoot reports whether req lies inside Root, ReadableExtra,
-// WritableExtra, or an allowed temp directory.
-func (g *PathGuard) IsWithinReadRoot(req FileRequest) bool {
-	if g == nil || g.root == "" {
+func (g *PathGuard) isWithinTempOrRoot(resolved string) bool {
+	if isWithin(resolved, g.root) || isWithin(resolved, g.resolvedRoot) {
 		return true
-	}
-	cleaned, resolved := resolveRequestPaths(g.root, req)
-	return g.isWithinReadPaths(cleaned, resolved)
-}
-
-func (g *PathGuard) isWithinReadPaths(cleaned, resolved string) bool {
-	if isWithin(cleaned, g.root) || isWithin(cleaned, g.resolvedRoot) ||
-		isWithin(resolved, g.root) || isWithin(resolved, g.resolvedRoot) {
-		return true
-	}
-	for _, extra := range g.readableExtra {
-		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-			return true
-		}
-	}
-	for _, extra := range g.writableExtra {
-		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-			return true
-		}
 	}
 	if g.allowTempWrite.Load() {
 		for _, tmp := range g.tempDirs {
-			if isWithin(cleaned, tmp) || isWithin(resolved, tmp) {
+			if isWithin(resolved, tmp) {
 				return true
 			}
 		}
@@ -537,24 +396,20 @@ func (g *PathGuard) isWithinReadPaths(cleaned, resolved string) bool {
 	return false
 }
 
-// ReadablePaths returns concrete readable paths (ReadableExtra + explicit AllowRead rules)
-// for synchronization with OS sandboxes.
+// ReadablePaths returns concrete readable paths for synchronization with OS sandboxes.
 func (g *PathGuard) ReadablePaths() []string {
 	if g == nil {
 		return nil
 	}
-	s := g.snap.Load()
-	return collectConcreteRulePaths(g.readableExtra, s.allowRules, FileReadAny)
+	return collectConcreteRulePaths(g.snap.Load().allowRules, FileRead)
 }
 
-// WritablePaths returns concrete writable paths (WritableExtra + explicit AllowWrite rules)
-// for synchronization with OS sandboxes.
+// WritablePaths returns concrete writable paths for synchronization with OS sandboxes.
 func (g *PathGuard) WritablePaths() []string {
 	if g == nil {
 		return nil
 	}
-	s := g.snap.Load()
-	return collectConcreteRulePaths(g.writableExtra, s.allowRules, FileWrite)
+	return collectConcreteRulePaths(g.snap.Load().allowRules, FileWrite)
 }
 
 // DeniedReadPaths returns concrete read-denied paths for synchronization with OS sandboxes.
@@ -562,8 +417,7 @@ func (g *PathGuard) DeniedReadPaths() []string {
 	if g == nil {
 		return nil
 	}
-	s := g.snap.Load()
-	return collectConcreteRulePaths(nil, s.denyRules, FileReadAny)
+	return collectConcreteRulePaths(g.snap.Load().denyRules, FileRead)
 }
 
 // DeniedWritePaths returns concrete write-denied paths for synchronization with OS sandboxes.
@@ -571,41 +425,22 @@ func (g *PathGuard) DeniedWritePaths() []string {
 	if g == nil {
 		return nil
 	}
-	s := g.snap.Load()
-	return collectConcreteRulePaths(nil, s.denyRules, FileWrite)
+	return collectConcreteRulePaths(g.snap.Load().denyRules, FileWrite)
 }
 
-// DeniedPaths returns all concrete denied paths (read or write).
-func (g *PathGuard) DeniedPaths() []string {
-	if g == nil {
-		return nil
-	}
-	s := g.snap.Load()
-	return collectConcreteRulePaths(nil, s.denyRules, FileAny)
-}
-
-func collectConcreteRulePaths(base []string, rules []compiledPathRule, op FileOp) []string {
+func collectConcreteRulePaths(rules []compiledPathRule, op FileOp) []string {
 	var out []string
-	seen := make(map[string]struct{}, len(base)+len(rules))
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	for _, p := range base {
-		add(p)
-	}
+	seen := make(map[string]struct{}, len(rules))
 	for i := range rules {
 		r := &rules[i]
 		if r.isGlob || r.pattern == "" || r.match != nil {
 			continue
 		}
 		if r.op.Matches(op) {
-			add(r.pattern)
+			if _, ok := seen[r.pattern]; !ok {
+				seen[r.pattern] = struct{}{}
+				out = append(out, r.pattern)
+			}
 		}
 	}
 	return out
@@ -613,10 +448,9 @@ func collectConcreteRulePaths(base []string, rules []compiledPathRule, op FileOp
 
 // PathCheck is the binary boundary verdict returned by PathGuard.Check.
 type PathCheck struct {
-	Allowed  bool
-	Explicit bool   // true when an explicit rule or workspace boundary denial matched
-	Rule     string // matched rule name or "path_guard"
-	Reason   string
+	Allowed bool
+	Rule    string // matched rule name or "path_guard"
+	Reason  string
 }
 
 func resolveRequestPaths(root string, req FileRequest) (cleaned, resolved string) {
@@ -654,15 +488,15 @@ func (g *PathGuard) Check(req FileRequest) PathCheck {
 	}
 	cleaned, resolved := resolveRequestPaths(g.root, req)
 	if g.allowDevNull && cleaned == "/dev/null" {
-		return PathCheck{Allowed: true, Explicit: true, Reason: "access to /dev/null"}
+		return PathCheck{Allowed: true, Reason: "access to /dev/null"}
 	}
 
 	s := g.snap.Load()
-	if r, ok := matchPathRules(s.denyRules, req, cleaned, resolved); ok {
-		return PathCheck{Allowed: false, Explicit: true, Rule: r.name, Reason: r.reason}
+	if r, ok := matchPathRules(s.denyRules, req, cleaned, resolved, true); ok {
+		return PathCheck{Allowed: false, Rule: r.name, Reason: r.reason}
 	}
-	if r, ok := matchPathRules(s.allowRules, req, cleaned, resolved); ok {
-		return PathCheck{Allowed: true, Explicit: true, Rule: r.name, Reason: r.reason}
+	if r, ok := matchPathRules(s.allowRules, req, cleaned, resolved, false); ok {
+		return PathCheck{Allowed: true, Rule: r.name, Reason: r.reason}
 	}
 
 	if g.root == "" {
@@ -670,98 +504,55 @@ func (g *PathGuard) Check(req FileRequest) PathCheck {
 	}
 
 	if req.Op == FileWrite {
-		if isWithin(resolved, g.root) || isWithin(resolved, g.resolvedRoot) {
+		if g.isWithinTempOrRoot(resolved) {
 			return PathCheck{Allowed: true}
 		}
-		for _, extra := range g.writableExtra {
-			if isWithin(resolved, extra) {
-				return PathCheck{Allowed: true}
-			}
-		}
-		if g.allowTempWrite.Load() {
-			for _, tmp := range g.tempDirs {
-				if isWithin(resolved, tmp) {
-					return PathCheck{Allowed: true}
-				}
-			}
-		}
 		return PathCheck{
-			Allowed:  false,
-			Explicit: true,
-			Rule:     "path_guard",
-			Reason:   "write outside workspace root denied: " + cleaned,
+			Allowed: false,
+			Rule:    "path_guard",
+			Reason:  "write outside workspace root denied: " + cleaned,
 		}
 	}
 
-	// Read / ReadDir / Stat.
+	// Read.
 	if g.defaultRead == ReadDeny {
-		if g.isWithinReadPaths(cleaned, resolved) {
+		if g.isWithinTempOrRoot(resolved) {
 			return PathCheck{Allowed: true}
 		}
 		return PathCheck{
-			Allowed:  false,
-			Explicit: true,
-			Rule:     "path_guard",
-			Reason:   "read outside workspace root denied: " + cleaned,
+			Allowed: false,
+			Rule:    "path_guard",
+			Reason:  "read outside workspace root denied: " + cleaned,
 		}
 	}
 
 	return PathCheck{Allowed: true}
 }
 
-// CheckDirChange reports whether cd into absDir is permitted under the workspace root
-// and explicit read rules.
+// CheckDirChange reports whether cd into absDir is permitted under the same
+// read boundary rules as Check(FileRequest{Op: FileRead}).
 func (g *PathGuard) CheckDirChange(absDir string) (bool, string) {
 	if g == nil {
 		return true, ""
 	}
-	cleaned := filepath.Clean(absDir)
-	resolved := cleaned
-	if r, err := filepath.EvalSymlinks(cleaned); err == nil {
-		resolved = filepath.Clean(r)
-	}
-	s := g.snap.Load()
-	req := FileRequest{Path: cleaned, Op: FileReadDir}
-	if r, ok := matchPathRules(s.denyRules, req, cleaned, resolved); ok {
-		return false, r.reason
-	}
-	if g.root == "" {
+	chk := g.Check(FileRequest{Path: filepath.Clean(absDir), Op: FileRead})
+	if chk.Allowed {
 		return true, ""
 	}
-	if isWithin(cleaned, g.root) || isWithin(resolved, g.resolvedRoot) {
-		return true, ""
+	if chk.Rule == "path_guard" {
+		return false, "cd outside workspace root denied: " + filepath.Clean(absDir)
 	}
-	for _, extra := range g.writableExtra {
-		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-			return true, ""
-		}
-	}
-	if g.allowTempWrite.Load() {
-		for _, tmp := range g.tempDirs {
-			if isWithin(cleaned, tmp) || isWithin(resolved, tmp) {
-				return true, ""
-			}
-		}
-	}
-	for _, extra := range g.readableExtra {
-		if isWithin(cleaned, extra) || isWithin(resolved, extra) {
-			return true, ""
-		}
-	}
-	if _, ok := matchPathRules(s.allowRules, req, cleaned, resolved); ok {
-		return true, ""
-	}
-	return false, "cd outside workspace root denied: " + cleaned
+	return false, chk.Reason
 }
 
-func matchPathRules(rules []compiledPathRule, req FileRequest, cleaned, resolved string) (compiledPathRule, bool) {
+func matchPathRules(rules []compiledPathRule, req FileRequest, cleaned, resolved string, matchCleaned bool) (compiledPathRule, bool) {
 	for i := range rules {
 		r := &rules[i]
 		if !r.op.Matches(req.Op) {
 			continue
 		}
 		if r.pattern != "" {
-			if !matchCompiledPath(r, cleaned, resolved) {
+			if !matchCompiledPath(r, cleaned, resolved, matchCleaned) {
 				continue
 			}
 		}
@@ -773,35 +564,37 @@ func matchPathRules(rules []compiledPathRule, req FileRequest, cleaned, resolved
 	return compiledPathRule{}, false
 }
 
-func matchCompiledPath(r *compiledPathRule, cleaned, resolved string) bool {
+func matchCompiledPath(r *compiledPathRule, cleaned, resolved string, matchCleaned bool) bool {
 	if r.isGlob {
 		if r.baseOnly {
-			if ok, _ := filepath.Match(r.pattern, filepath.Base(cleaned)); ok {
+			if ok, _ := filepath.Match(r.pattern, filepath.Base(resolved)); ok {
 				return true
 			}
-			if resolved != cleaned {
-				if ok, _ := filepath.Match(r.pattern, filepath.Base(resolved)); ok {
+			if matchCleaned && resolved != cleaned {
+				if ok, _ := filepath.Match(r.pattern, filepath.Base(cleaned)); ok {
 					return true
 				}
 			}
 			return false
 		}
-		if ok, _ := filepath.Match(r.pattern, cleaned); ok {
+		if ok, _ := filepath.Match(r.pattern, resolved); ok {
 			return true
 		}
-		if resolved != cleaned {
-			if ok, _ := filepath.Match(r.pattern, resolved); ok {
+		if matchCleaned && resolved != cleaned {
+			if ok, _ := filepath.Match(r.pattern, cleaned); ok {
 				return true
 			}
 		}
 		return false
 	}
 
-	if isWithin(cleaned, r.pattern) || isWithin(resolved, r.pattern) {
+	if isWithin(resolved, r.pattern) || (r.resolvedPattern != "" && isWithin(resolved, r.resolvedPattern)) {
 		return true
 	}
-	if r.resolvedPattern != "" && (isWithin(cleaned, r.resolvedPattern) || isWithin(resolved, r.resolvedPattern)) {
-		return true
+	if matchCleaned && resolved != cleaned {
+		if isWithin(cleaned, r.pattern) || (r.resolvedPattern != "" && isWithin(cleaned, r.resolvedPattern)) {
+			return true
+		}
 	}
 	return false
 }

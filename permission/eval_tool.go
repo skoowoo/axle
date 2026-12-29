@@ -10,31 +10,24 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// Evaluate implements runtime.PermissionPolicy for all tools (delegating shell
-// tools to agsh post-expansion hooks unless running under per-run SuspendApprover).
+// Evaluate implements runtime.PermissionPolicy for all tools.
+//
+// Synchronous bash is admitted here and enforced after expansion by agsh hooks.
+// SuspendApprover and engines built with PreflightShell evaluate bash statically
+// before execution so approval can suspend or fail closed without a live shell.
 func (e *Engine) Evaluate(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-	return e.evaluateTool(ctx, call, spec, false)
-}
-
-// PreFlightPolicy returns a runtime.PermissionPolicy view of e that also evaluates
-// shell tool calls statically pre-flight (used under asynchronous SuspendApprover
-// and non-agsh hosts).
-func (e *Engine) PreFlightPolicy() runtime.PermissionPolicy {
-	return runtime.PermissionPolicyFunc(func(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec) (runtime.PermissionDecision, error) {
-		return e.evaluateTool(ctx, call, spec, true)
-	})
-}
-
-func (e *Engine) evaluateTool(ctx context.Context, call runtime.ToolCall, spec runtime.ToolSpec, preFlightShell bool) (runtime.PermissionDecision, error) {
+	if e == nil {
+		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "no permission engine"}, nil
+	}
 	if spec.Annotations.Interactive {
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if spec.Annotations.Shell {
-		if preFlightShell || isRunSuspendApprover(ctx) {
+		if e.preflightShell || isRunSuspendApprover(ctx) {
 			return e.evaluateBashPreFlight(call.Input), nil
 		}
-		// Delegated to agsh runtime hooks for post-expansion enforcement.
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+		// Hooks enforce the real command after expansion; admission only lets the call start.
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow, Reason: "shell command enforced after expansion"}, nil
 	}
 
 	if len(call.Resources) > 0 {
@@ -45,25 +38,21 @@ func (e *Engine) evaluateTool(ctx context.Context, call runtime.ToolCall, spec r
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 
-	switch e.DefaultCommand() {
-	case runtime.PermissionDeny:
-		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "policy forbids " + call.Name}, nil
-	case runtime.PermissionAllow:
-		if spec.Annotations.Destructive {
-			act := e.EvalCategory(agsh.CategoryDestructive)
-			if act == runtime.PermissionDeny {
-				return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "policy forbids destructive tool: " + call.Name}, nil
-			}
-			if act == runtime.PermissionAsk {
-				return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
-			}
-		}
-		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-	default:
+	switch e.Mode() {
+	case ModeReadOnly:
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only policy forbids " + call.Name}, nil
+	case ModeSupervised:
 		if spec.Annotations.Destructive {
 			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
 		}
 		return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for tool " + call.Name}, nil
+	case ModePermissive:
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	default: // ModeStandard
+		if spec.Annotations.Destructive {
+			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "destructive tool requires approval: " + call.Name}, nil
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 }
 
@@ -149,6 +138,7 @@ func (e *Engine) EvalScript(script, cwd string) ScriptPlan {
 		plan.Overall = runtime.PermissionDeny
 		return plan
 	}
+	s := e.snap.Load()
 	for _, c := range ins.Commands {
 		var dec CommandDecision
 		if c.Dynamic && len(c.Argv) > 0 && c.Argv[0] == "<dynamic>" {
@@ -159,9 +149,17 @@ func (e *Engine) EvalScript(script, cwd string) ScriptPlan {
 			}
 		} else {
 			dec = e.EvalCommand(agsh.CommandRequest{Argv: c.Argv, Cwd: cwd})
-			if c.Dynamic && dec.Action == runtime.PermissionAllow && !e.classifier.IsAlwaysReadOnly(c.Argv[0]) {
-				dec.Action = runtime.PermissionAsk
-				dec.Reason = "dynamic arguments on flag-sensitive command; will be enforced after runtime expansion"
+			if c.Dynamic && dec.Action == runtime.PermissionAllow {
+				base0 := agsh.CommandBaseName(c.Argv[0])
+				if defaultCommandForMode(s.mode) != runtime.PermissionAllow {
+					if !e.classifier.IsAlwaysReadOnly(c.Argv[0]) {
+						dec.Action = runtime.PermissionAsk
+						dec.Reason = "dynamic arguments on flag-sensitive command; will be enforced after runtime expansion"
+					}
+				} else if commandMayEscalateWithDynamicArgs(base0, s) {
+					dec.Action = runtime.PermissionAsk
+					dec.Reason = "dynamic arguments on rule-sensitive command; will be enforced after runtime expansion"
+				}
 			}
 		}
 		plan.Commands = append(plan.Commands, PlannedCommand{

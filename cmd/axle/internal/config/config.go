@@ -176,64 +176,39 @@ func RemoveMCPServerAt(path, name string) (bool, error) {
 	return removed, err
 }
 
-// SavePolicyAllow persists a TUI approval scope (e.g. "bash:go test", "edit", "write")
-// directly into an policy.json policy file so TUI and headless share one source of truth.
+// SavePolicyAllow persists a TUI command approval scope (e.g. "bash:go test")
+// as a minimal delta inside policy.json without flattening mode presets.
 func SavePolicyAllow(path, scopeKey string) error {
 	scopeKey = strings.TrimSpace(scopeKey)
 	if scopeKey == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
+	prefix, ok := strings.CutPrefix(scopeKey, "bash:")
+	if !ok {
+		return nil
+	}
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return nil
+	}
 	return permission.MutatePolicyFile(path, func(fc *permission.PolicyConfig) {
-		if fc.Command.Default == "" && fc.Path.DefaultWrite == "" && fc.Path.Root == "" &&
-			!fc.Command.DenyCatastrophicRM &&
-			len(fc.Command.Deny) == 0 && len(fc.Command.Allow) == 0 && len(fc.Path.AllowWrite) == 0 {
-			// Seed a brand-new policy.json from Axle's standard preset so
-			// saving a single allow scope never strips default guardrails.
-			if preset, ok := permission.Preset(permission.ModeStandard); ok {
-				*fc = preset
+		// Remove any matching explicit Ask rule so the persisted Allow takes effect on reload.
+		if len(fc.Command.Ask) > 0 {
+			kept := fc.Command.Ask[:0]
+			for _, existing := range fc.Command.Ask {
+				if strings.TrimSpace(existing) != prefix {
+					kept = append(kept, existing)
+				}
 			}
+			fc.Command.Ask = kept
 		}
-		if fc.Command.Default == "" {
-			fc.Command.Default = "allow"
-		}
-		if fc.Path.DefaultWrite == "" {
-			fc.Path.DefaultWrite = "allow"
-		}
-		if fc.Path.Root == "" {
-			fc.Path.Root = "."
-		}
-		if prefix, ok := strings.CutPrefix(scopeKey, "bash:"); ok {
-			prefix = strings.TrimSpace(prefix)
-			if prefix == "" {
+		for _, existing := range fc.Command.Allow {
+			if existing == prefix {
 				return
 			}
-			// Remove any matching Ask rule so the persisted Allow actually takes effect on reload.
-			if len(fc.Command.Ask) > 0 {
-				kept := fc.Command.Ask[:0]
-				for _, existing := range fc.Command.Ask {
-					if strings.TrimSpace(existing) != prefix {
-						kept = append(kept, existing)
-					}
-				}
-				fc.Command.Ask = kept
-			}
-			for _, existing := range fc.Command.Allow {
-				if existing == prefix {
-					return
-				}
-			}
-			fc.Command.Allow = append(fc.Command.Allow, prefix)
-			sort.Strings(fc.Command.Allow)
-			return
 		}
-		if scopeKey == "edit" || scopeKey == "write" {
-			for _, existing := range fc.Path.AllowWrite {
-				if existing == "." {
-					return
-				}
-			}
-			fc.Path.AllowWrite = append(fc.Path.AllowWrite, ".")
-		}
+		fc.Command.Allow = append(fc.Command.Allow, prefix)
+		sort.Strings(fc.Command.Allow)
 	})
 }
 

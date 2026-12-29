@@ -3,7 +3,7 @@
 //
 // Policy workflow actions (such as Allow/Ask/Deny or human approval prompts)
 // belong in the embedding host/agent, which plugs into agsh runtime hooks
-// (BeforeRun, BeforeExec, BeforeFile, BeforeDir).
+// (BeforeRun, BeforeExec, BeforeFile).
 package guard
 
 import "strings"
@@ -80,19 +80,15 @@ type CommandRequest struct {
 	Cwd  string
 }
 
-// FileOp is a bitmask describing filesystem access operations.
+// FileOp is a bitmask describing filesystem access operations (read vs write).
 type FileOp uint8
 
 const (
 	FileRead FileOp = 1 << iota
 	FileWrite
-	FileReadDir
-	FileStat
 
-	// FileReadAny matches any read-like operation (read, readdir, stat).
-	FileReadAny = FileRead | FileReadDir | FileStat
 	// FileAny matches both read and write operations.
-	FileAny = FileReadAny | FileWrite
+	FileAny = FileRead | FileWrite
 )
 
 // Matches reports whether op covers target. A zero op matches any operation (FileAny).
@@ -109,12 +105,6 @@ func (op FileOp) String() string {
 		return "read"
 	case FileWrite:
 		return "write"
-	case FileReadDir:
-		return "readdir"
-	case FileStat:
-		return "stat"
-	case FileReadAny:
-		return "read"
 	case 0, FileAny:
 		return "any"
 	default:

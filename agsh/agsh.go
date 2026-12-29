@@ -4,7 +4,7 @@
 // agsh is a pure safe shell execution & fact-classification kernel: it provides
 // POSIX/Bash execution, OS sandboxing, workspace PathGuard, AST inspection,
 // semantic command classification, output budgeting, background job management,
-// and binary execution hooks (BeforeRun, BeforeExec, BeforeFile, BeforeDir).
+// and binary execution hooks (Hooks: BeforeRun, BeforeExec, BeforeFile).
 // Business policy decisions (such as Allow/Ask/Deny and human approval flows)
 // live in the embedding host/agent.
 package agsh
@@ -25,9 +25,9 @@ import (
 type (
 	Shell           = runtime.Shell
 	Config          = runtime.Config
+	Hooks           = runtime.Hooks
 	ExecEvent       = runtime.ExecEvent
 	FileEvent       = runtime.FileEvent
-	DirEvent        = runtime.DirEvent
 	EnvConfig       = runtime.EnvConfig
 	SandboxConfig   = runtime.SandboxConfig
 	EnvironmentInfo = runtime.EnvironmentInfo
@@ -46,6 +46,12 @@ func ForegroundContext(ctx context.Context) (context.Context, func(), bool) {
 	return runtime.ForegroundContext(ctx)
 }
 
+// SandboxDegradationWarning returns a concise warning when the OS sandbox degraded
+// from auto-detection or cannot enforce the requested network mode.
+func SandboxDegradationWarning(caps Capabilities, net NetworkMode) string {
+	return runtime.SandboxDegradationWarning(caps, net)
+}
+
 // --- Shell Facts, AST Inspection & PathGuard ---
 
 type (
@@ -55,9 +61,6 @@ type (
 	FileOp            = guard.FileOp
 	ReadPolicy        = guard.ReadPolicy
 	BoundaryRule      = guard.BoundaryRule
-	PathPattern       = guard.PathPattern
-	PathMatch         = guard.PathMatch
-	PathMatcher       = guard.PathMatcher
 	PathGuard         = guard.PathGuard
 	PathGuardConfig   = guard.PathGuardConfig
 	PathCheck         = guard.PathCheck
@@ -78,12 +81,9 @@ const (
 )
 
 const (
-	FileRead    = guard.FileRead
-	FileWrite   = guard.FileWrite
-	FileReadDir = guard.FileReadDir
-	FileStat    = guard.FileStat
-	FileReadAny = guard.FileReadAny
-	FileAny     = guard.FileAny
+	FileRead  = guard.FileRead
+	FileWrite = guard.FileWrite
+	FileAny   = guard.FileAny
 )
 
 const (
@@ -96,14 +96,11 @@ func ParseCommandCategory(s string) (CommandCategory, bool) { return guard.Parse
 func CommandBaseName(arg string) string                     { return guard.CommandBaseName(arg) }
 func NormalizeCommandArgv(argv []string) []string           { return guard.NormalizeCommandArgv(argv) }
 func NewPathGuard(cfg PathGuardConfig) *PathGuard           { return guard.NewPathGuard(cfg) }
-func NewPathMatcher(root string, patterns ...PathPattern) *PathMatcher {
-	return guard.NewPathMatcher(root, patterns...)
-}
-func ExpandHome(p string) string        { return guard.ExpandHome(p) }
-func DefaultClassifier() *Classifier    { return guard.DefaultClassifier() }
-func NewClassifier() *Classifier        { return guard.NewClassifier() }
-func DefaultSensitivePaths() []string   { return guard.DefaultSensitivePaths() }
-func CommandScope(argv []string) string { return guard.CommandScope(argv) }
+func ExpandHome(p string) string                            { return guard.ExpandHome(p) }
+func DefaultClassifier() *Classifier                        { return guard.DefaultClassifier() }
+func NewClassifier() *Classifier                            { return guard.NewClassifier() }
+func DefaultSensitivePaths() []string                       { return guard.DefaultSensitivePaths() }
+func CommandScope(argv []string) string                     { return guard.CommandScope(argv) }
 func ClassifyCommand(argv []string) (CommandCategory, string) {
 	return guard.ClassifyCommand(argv)
 }
@@ -126,9 +123,8 @@ type (
 )
 
 const (
-	NetworkAll       = sandbox.NetworkAll
-	NetworkLocalhost = sandbox.NetworkLocalhost
-	NetworkNone      = sandbox.NetworkNone
+	NetworkAll  = sandbox.NetworkAll
+	NetworkNone = sandbox.NetworkNone
 )
 
 func ResolveSandbox(name string) (Sandbox, error)   { return sandbox.Resolve(name) }

@@ -66,19 +66,36 @@ func defaultCLIConfigPath() string {
 	return filepath.Join(home, ".config", "agsh", "config.json")
 }
 
+func defaultCLIConfig() agsh.FileConfig {
+	return agsh.FileConfig{
+		Path: agsh.PathFileConfig{
+			Root:               ".",
+			DenySensitivePaths: true,
+		},
+		Env: agsh.EnvFileConfig{
+			NonInteractive: true,
+			DenySensitive:  true,
+		},
+		Sandbox: agsh.SandboxFileConfig{
+			Backend: "auto",
+			Network: "all",
+		},
+	}
+}
+
 func loadCLIConfig(path string) (agsh.FileConfig, error) {
 	if path == "-" {
-		return agsh.FileConfig{}, nil
+		return defaultCLIConfig(), nil
 	}
 	if path != "" {
 		return agsh.LoadConfigFile(path)
 	}
 	defPath := defaultCLIConfigPath()
 	if defPath == "" {
-		return agsh.FileConfig{}, nil
+		return defaultCLIConfig(), nil
 	}
 	if _, err := os.Stat(defPath); os.IsNotExist(err) {
-		return agsh.FileConfig{}, nil
+		return defaultCLIConfig(), nil
 	}
 	return agsh.LoadConfigFile(defPath)
 }

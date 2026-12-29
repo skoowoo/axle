@@ -515,13 +515,24 @@ func RunInfoFromContext(ctx context.Context) (RunInfo, bool) {
 	}, true
 }
 
-// RunApproverFromContext returns the per-run Approver override attached via RunInput or ResumeInput.
+// RunApproverFromContext returns the effective Approver for the active run:
+// RunInput/ResumeInput override when set, otherwise the Agent default.
 func RunApproverFromContext(ctx context.Context) (Approver, bool) {
 	st := runContextFrom(ctx)
 	if st == nil || st.approver == nil {
 		return nil, false
 	}
 	return st.approver, true
+}
+
+func (a *Agent) effectiveApprover(override Approver) Approver {
+	if override != nil {
+		return override
+	}
+	if a == nil {
+		return nil
+	}
+	return a.approver
 }
 
 type denyApprover struct{}

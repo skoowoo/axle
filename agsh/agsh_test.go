@@ -44,12 +44,14 @@ func TestSingleImportIntegration(t *testing.T) {
 		Dir:        ws,
 		PathGuard:  pg,
 		Classifier: cls,
-		BeforeExec: func(_ context.Context, ev agsh.ExecEvent) error {
-			if ev.Category == agsh.CategoryDestructive {
-				blocked++
-				return errors.New("destructive command denied by host")
-			}
-			return nil
+		Hooks: agsh.Hooks{
+			BeforeExec: func(_ context.Context, ev agsh.ExecEvent) error {
+				if ev.Category == agsh.CategoryDestructive {
+					blocked++
+					return errors.New("destructive command denied by host")
+				}
+				return nil
+			},
 		},
 		Sandbox: agsh.SandboxConfig{
 			Backend: sb,
@@ -128,9 +130,9 @@ func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
 	tmpFile := filepath.Join("/tmp", "agsh-tmp-align-"+filepath.Base(ws)+".txt")
 	defer os.Remove(tmpFile)
 
-	// 1. Default writable (DenyTempWrite: false) allows shell redirection to /tmp and cd /tmp.
+	// 1. Default writable (IsolateWrites: false) with DefaultRead=deny allows /tmp write and cd /tmp.
 	fc := agsh.FileConfig{
-		Path:    agsh.PathFileConfig{Root: "."},
+		Path:    agsh.PathFileConfig{Root: ".", DefaultRead: "deny"},
 		Sandbox: agsh.SandboxFileConfig{Backend: "off"},
 	}
 	cfg, err := fc.BuildConfig(ws, false)
@@ -145,10 +147,10 @@ func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
 
 	res := sh.Run(context.Background(), "echo ok > "+tmpFile+" && cd /tmp && pwd")
 	if res.ExitCode != 0 || res.Denied {
-		t.Fatalf("expected /tmp write and cd /tmp allowed when DenyTempWrite=false, got exit=%d denied=%v stderr=%q", res.ExitCode, res.Denied, res.Stderr.Text)
+		t.Fatalf("expected /tmp write and cd /tmp allowed when IsolateWrites=false, got exit=%d denied=%v stderr=%q", res.ExitCode, res.Denied, res.Stderr.Text)
 	}
 
-	// Dynamic SetAllowWrite(false) immediately blocks /tmp writes and cd /tmp!
+	// Dynamic SetAllowWrite(false) immediately blocks /tmp writes and cd /tmp under DefaultRead=deny!
 	sh.SetAllowWrite(false)
 	if r := sh.Run(context.Background(), "echo no > "+tmpFile); !r.Denied {
 		t.Fatalf("expected /tmp write denied after SetAllowWrite(false), got %+v", r)
@@ -157,8 +159,8 @@ func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
 		t.Fatalf("expected cd /tmp denied after SetAllowWrite(false), got %+v", r)
 	}
 
-	// 2. DenyTempWrite: true blocks /tmp writes and cd /tmp even when writable.
-	fc.Sandbox.DenyTempWrite = true
+	// 2. IsolateWrites: true blocks /tmp writes and cd /tmp under DefaultRead=deny even when writable.
+	fc.Sandbox.IsolateWrites = true
 	cfgDenied, err := fc.BuildConfig(ws, false)
 	if err != nil {
 		t.Fatal(err)
@@ -170,10 +172,32 @@ func TestFileConfigTmpWriteAndCDAlignment(t *testing.T) {
 	defer shDenied.Close()
 
 	if r := shDenied.Run(context.Background(), "echo no > "+tmpFile); !r.Denied {
-		t.Fatalf("expected /tmp write denied when DenyTempWrite=true, got %+v", r)
+		t.Fatalf("expected /tmp write denied when IsolateWrites=true, got %+v", r)
 	}
 	if r := shDenied.Run(context.Background(), "cd /tmp"); !r.Denied {
-		t.Fatalf("expected cd /tmp denied when DenyTempWrite=true, got %+v", r)
+		t.Fatalf("expected cd /tmp denied when IsolateWrites=true, got %+v", r)
+	}
+
+	// 3. Under DefaultRead=allow, cd to non-sensitive outside dirs is aligned with read access,
+	//    while writes outside workspace remain denied.
+	fcOpen := agsh.FileConfig{
+		Path:    agsh.PathFileConfig{Root: ".", DefaultRead: "allow"},
+		Sandbox: agsh.SandboxFileConfig{Backend: "off", IsolateWrites: true},
+	}
+	cfgOpen, err := fcOpen.BuildConfig(ws, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shOpen, err := agsh.New(cfgOpen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shOpen.Close()
+	if r := shOpen.Run(context.Background(), "cd /tmp && pwd"); r.ExitCode != 0 || r.Denied {
+		t.Fatalf("expected cd /tmp allowed under DefaultRead=allow, got %+v", r)
+	}
+	if r := shOpen.Run(context.Background(), "echo no > "+tmpFile); !r.Denied {
+		t.Fatalf("expected /tmp write still denied under IsolateWrites=true, got %+v", r)
 	}
 }
 

@@ -83,10 +83,10 @@ func buildLandlockSpecWithReadDir(p Profile, readDir func(string) ([]os.DirEntry
 		for _, d := range linuxSystemReadDirs {
 			addReadRoot(d)
 		}
-		if !p.DenyTempWrite {
-			addReadRoot(os.TempDir())
-		}
-		if !p.DenyCacheWrite {
+		if !p.IsolateWrites {
+			for _, tmpDir := range []string{"/tmp", "/var/tmp", os.TempDir()} {
+				addReadRoot(tmpDir)
+			}
 			for _, cd := range defaultCacheDirs() {
 				addReadRoot(cd)
 			}
@@ -106,6 +106,14 @@ func buildLandlockSpecWithReadDir(p Profile, readDir func(string) ([]os.DirEntry
 	}
 
 	if p.AllowWrite {
+		// Exclude both DeniedWritePaths and DeniedReadPaths from WritePaths because
+		// Landlock write rules grant full handledFS (including read), so leaving a
+		// denied path inside an allowed write root would re-grant access to it.
+		var rawDeniedWrites []string
+		rawDeniedWrites = append(rawDeniedWrites, p.DeniedWritePaths...)
+		rawDeniedWrites = append(rawDeniedWrites, p.DeniedReadPaths...)
+		deniedWrites := normalizeDeniedPaths(rawDeniedWrites)
+
 		writeSeen := make(map[string]struct{}, 8)
 		addWrite := func(path string) {
 			if path == "" {
@@ -117,20 +125,26 @@ func buildLandlockSpecWithReadDir(p Profile, readDir func(string) ([]os.DirEntry
 				spec.WritePaths = append(spec.WritePaths, cleaned)
 			}
 		}
+		addWriteRoot := func(root string) {
+			if root == "" {
+				return
+			}
+			for _, allowed := range expandAllowedRootsExcludingDenied(filepath.Clean(root), deniedWrites, readDir) {
+				addWrite(allowed)
+			}
+		}
 		if p.WorkspaceRoot != "" {
-			addWrite(p.WorkspaceRoot)
+			addWriteRoot(p.WorkspaceRoot)
 		}
-		if !p.DenyTempWrite {
-			addWrite(os.TempDir())
-			addWrite("/tmp")
-		}
-		if !p.DenyCacheWrite {
+		if !p.IsolateWrites {
+			addWriteRoot(os.TempDir())
+			addWriteRoot("/tmp")
 			for _, cd := range defaultCacheDirs() {
-				addWrite(cd)
+				addWriteRoot(cd)
 			}
 		}
 		for _, wp := range p.WritablePaths {
-			addWrite(wp)
+			addWriteRoot(wp)
 		}
 		addWrite("/dev/null")
 		addWrite("/dev/zero")
@@ -272,6 +286,4 @@ var linuxSystemReadDirs = []string{
 	"/opt",
 	"/nix/store",
 	"/dev",
-	"/tmp",
-	"/var/tmp",
 }
