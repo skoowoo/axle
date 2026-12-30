@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 
+	"time"
+
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
@@ -102,7 +104,7 @@ func newMCPAddCmd() *cobra.Command {
 			sc := mcpclient.ServerConfig{
 				Name:                name,
 				AllowTools:          allowTools,
-				TimeoutSeconds:      timeoutSec,
+				Timeout:             time.Duration(timeoutSec) * time.Second,
 				EnableNotifications: notifications,
 			}
 			switch {
@@ -362,8 +364,8 @@ func renderMCPServerList(w io.Writer, servers []mcpclient.ServerConfig, verbose,
 			if len(sc.AllowTools) > 0 {
 				fmt.Fprintf(w, "    %s %s\n", render(th.Muted, "allow_tools:"), strings.Join(sc.AllowTools, ", "))
 			}
-			if sc.TimeoutSeconds > 0 {
-				fmt.Fprintf(w, "    %s %ds\n", render(th.Muted, "timeout:"), sc.TimeoutSeconds)
+			if sc.Timeout > 0 {
+				fmt.Fprintf(w, "    %s %ds\n", render(th.Muted, "timeout:"), int(sc.Timeout/time.Second))
 			}
 		}
 	}

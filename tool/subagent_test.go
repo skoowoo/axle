@@ -3,15 +3,63 @@ package tool_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
+	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/builtin"
+	"github.com/skoowoo/axle/tool/dispatch"
 )
+
+type scriptProvider struct {
+	turns [][]runtime.ModelEvent
+	reqs  []runtime.ModelRequest
+}
+
+func (p *scriptProvider) ID() string { return "script" }
+
+func (p *scriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	p.reqs = append(p.reqs, req)
+	idx := len(p.reqs) - 1
+	if idx >= len(p.turns) {
+		return &sliceStream{}, nil
+	}
+	return &sliceStream{evs: p.turns[idx]}, nil
+}
+
+type sliceStream struct {
+	evs []runtime.ModelEvent
+	pos int
+}
+
+func (s *sliceStream) Next() (runtime.ModelEvent, error) {
+	if s.pos >= len(s.evs) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.evs[s.pos]
+	s.pos++
+	return ev, nil
+}
+
+func (s *sliceStream) Close() error { return nil }
+
+func newSubTestAgent(opts ...runtime.Option) (*runtime.Agent, error) {
+	return runtime.New(append([]runtime.Option{
+		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithToolDispatcher(dispatch.New()),
+		runtime.WithLoopPolicies(policy.DefaultPolicies()...),
+	}, opts...)...)
+}
 
 func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 	subProv := &scriptProvider{
@@ -19,11 +67,10 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "Distilled finding: 3 open issues."}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	subAgent, err := runtime.New(
+	subAgent, err := newSubTestAgent(
 		runtime.WithLLMProvider(subProv),
-		runtime.WithProjectContext(nil),
-		runtime.WithMaxSteps(8),
-		runtime.WithInstructions("Return only concise bullet points."),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
+		runtime.WithPromptComposer(prompt.Static("Return only concise bullet points.")),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -52,9 +99,8 @@ func TestSubAgentToolRunsInIsolatedContext(t *testing.T) {
 		},
 	}
 
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(researchTool),
 		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 	)
@@ -108,9 +154,6 @@ type concurrentScriptProvider struct {
 }
 
 func (p *concurrentScriptProvider) ID() string { return "concurrent-script" }
-func (p *concurrentScriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
-	return nil, nil
-}
 func (p *concurrentScriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.mu.Lock()
 	call := p.idx
@@ -130,9 +173,8 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 			}
 		},
 	}
-	subAgent, err := runtime.New(
+	subAgent, err := newSubTestAgent(
 		runtime.WithLLMProvider(subProv),
-		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -159,9 +201,8 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 			}
 		},
 	}
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 	)
@@ -202,11 +243,10 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: "ping", Content: "pong"}, nil
 		},
 	}
-	budgetSub, err := runtime.New(
+	budgetSub, err := newSubTestAgent(
 		runtime.WithLLMProvider(loopSubProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
-		runtime.WithMaxSteps(10),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(10), policy.RepeatFail(3))...),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -228,11 +268,10 @@ func TestSubAgentUsageRollupAndParentTokenBudget(t *testing.T) {
 			return []runtime.ModelEvent{{Type: runtime.ModelEventDone, StopReason: "end_turn"}}
 		},
 	}
-	budgetParent, err := runtime.New(
+	budgetParent, err := newSubTestAgent(
 		runtime.WithLLMProvider(budgetParentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(budgetSubTool),
-		runtime.WithMaxTotalTokens(600), // parent=100 + 2 sub steps (300+300)=700 >= 600
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(3), policy.MaxTotalTokens(600))...), // parent=100 + 2 sub steps (300+300)=700 >= 600
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -273,9 +312,8 @@ func TestSubAgentForwardsEventsAsEventSubAgent(t *testing.T) {
 			},
 		},
 	}
-	subAgent, err := runtime.New(
+	subAgent, err := newSubTestAgent(
 		runtime.WithLLMProvider(subProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
 	)
 	if err != nil {
@@ -301,9 +339,8 @@ func TestSubAgentForwardsEventsAsEventSubAgent(t *testing.T) {
 
 	var mu sync.Mutex
 	var events []runtime.Event
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			mu.Lock()
@@ -360,7 +397,7 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "should never run"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	grandChild, err := runtime.New(runtime.WithLLMProvider(grandChildProv), runtime.WithProjectContext(nil))
+	grandChild, err := newSubTestAgent(runtime.WithLLMProvider(grandChildProv))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,9 +420,8 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "handled"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	child, err := runtime.New(
+	child, err := newSubTestAgent(
 		runtime.WithLLMProvider(childProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(nestedStatic),
 		runtime.WithToolSources(funcToolSource(func(context.Context, runtime.ToolSourceState) ([]runtime.Tool, error) {
 			return []runtime.Tool{nestedDynamic}, nil
@@ -408,9 +444,8 @@ func TestSubAgentBlocksNestedSubAgentsStructurally(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(childTool),
 	)
 	if err != nil {
@@ -462,9 +497,9 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 			return runtime.ToolResult{}, &runtime.SuspendError{Reason: "waiting for webhook"}
 		},
 	}
-	askTool := tool.NewAskUserTool(tool.QuestionPrompterFunc(func(context.Context, tool.QuestionRequest) (tool.QuestionAnswer, error) {
+	askTool := builtin.NewAskUserTool(builtin.QuestionPrompterFunc(func(context.Context, builtin.QuestionRequest) (builtin.QuestionAnswer, error) {
 		t.Errorf("ask_user must never execute inside subagent")
-		return tool.QuestionAnswer{Freeform: "yes"}, nil
+		return builtin.QuestionAnswer{Freeform: "yes"}, nil
 	}))
 
 	childProv := &scriptProvider{
@@ -477,9 +512,8 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "recovered"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	child, err := runtime.New(
+	child, err := newSubTestAgent(
 		runtime.WithLLMProvider(childProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(mutTool, suspTool, askTool),
 		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.ApproverFunc(func(context.Context, runtime.ToolCall, string) (bool, error) {
@@ -504,9 +538,8 @@ func TestSubAgentAutonomousNoApprovalNoInteractiveNoSuspend(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 	)
 	if err != nil {
@@ -574,11 +607,10 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 			},
 		},
 	}
-	subAgent, err := runtime.New(
+	subAgent, err := newSubTestAgent(
 		runtime.WithLLMProvider(subProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(ping),
-		runtime.WithMaxSteps(1),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(1), policy.RepeatFail(3))...),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -603,9 +635,8 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 			},
 		},
 	}
-	parent, err := runtime.New(
+	parent, err := newSubTestAgent(
 		runtime.WithLLMProvider(parentProv),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(subTool),
 	)
 	if err != nil {

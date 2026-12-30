@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
 )
 
@@ -15,7 +14,7 @@ func TestRenderSkillsListWrapsOnWordsAndGroupsBySource(t *testing.T) {
 	projDir := "/workspace/proj/.agents/skills"
 	userDir := "/custom/shared"
 
-	list := []runtime.SkillMeta{
+	list := []skill.Meta{
 		{
 			Name:        "design-taste-frontend",
 			Description: "Anti-slop frontend skill for landing pages, portfolios, and redesigns. The agent reads the brief, infers the right design direction, and ships interfaces that do not look templated.",

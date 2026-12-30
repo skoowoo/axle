@@ -14,6 +14,47 @@ const (
 	SteerFollowUp SteerMode = "follow_up"
 )
 
+// Steer injects an immediate steering message (SteerInterrupt) into a currently
+// running session. Returns true if the session was active and accepted the message;
+// returns false if no run is active (caller can start a new Run instead).
+func (a *Agent) Steer(sessionID string, blocks ...ContentBlock) bool {
+	return a.steerWithMode(sessionID, SteerInterrupt, blocks...)
+}
+
+// FollowUp queues a follow-up message (SteerFollowUp) to be processed immediately
+// after the active assistant turn finishes. Returns false if no run is active.
+func (a *Agent) FollowUp(sessionID string, blocks ...ContentBlock) bool {
+	return a.steerWithMode(sessionID, SteerFollowUp, blocks...)
+}
+
+// IsRunning reports whether sessionID currently has an active Run accepting steering.
+func (a *Agent) IsRunning(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	sq := a.active.get(sessionID)
+	if sq == nil {
+		return false
+	}
+	sq.mu.Lock()
+	active := !sq.closed
+	sq.mu.Unlock()
+	return active
+}
+
+func (a *Agent) steerWithMode(sessionID string, mode SteerMode, blocks ...ContentBlock) bool {
+	if sessionID == "" || len(blocks) == 0 {
+		return false
+	}
+	sq := a.active.get(sessionID)
+	if sq == nil {
+		return false
+	}
+	return sq.enqueue(mode, blocks)
+}
+
+// --- Internal Active Run Queue ---
+
 type steerMessage struct {
 	Mode   SteerMode
 	Blocks []ContentBlock
@@ -129,43 +170,4 @@ func (t *activeRunTable) get(sessionID string) *steerQueue {
 	sq := t.runs[sessionID]
 	t.mu.Unlock()
 	return sq
-}
-
-// Steer injects an immediate steering message (SteerInterrupt) into a currently
-// running session. Returns true if the session was active and accepted the message;
-// returns false if no run is active (caller can start a new Run instead).
-func (a *Agent) Steer(sessionID string, blocks ...ContentBlock) bool {
-	return a.steerWithMode(sessionID, SteerInterrupt, blocks...)
-}
-
-// FollowUp queues a follow-up message (SteerFollowUp) to be processed immediately
-// after the active assistant turn finishes. Returns false if no run is active.
-func (a *Agent) FollowUp(sessionID string, blocks ...ContentBlock) bool {
-	return a.steerWithMode(sessionID, SteerFollowUp, blocks...)
-}
-
-func (a *Agent) steerWithMode(sessionID string, mode SteerMode, blocks ...ContentBlock) bool {
-	if sessionID == "" || len(blocks) == 0 {
-		return false
-	}
-	sq := a.active.get(sessionID)
-	if sq == nil {
-		return false
-	}
-	return sq.enqueue(mode, blocks)
-}
-
-// IsRunning reports whether sessionID currently has an active Run accepting steering.
-func (a *Agent) IsRunning(sessionID string) bool {
-	if sessionID == "" {
-		return false
-	}
-	sq := a.active.get(sessionID)
-	if sq == nil {
-		return false
-	}
-	sq.mu.Lock()
-	active := !sq.closed
-	sq.mu.Unlock()
-	return active
 }

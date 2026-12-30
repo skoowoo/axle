@@ -14,13 +14,6 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type preApprovedKey struct{}
-
-type preApprovedSet struct {
-	commands map[string]bool
-	files    map[string]bool
-}
-
 // NewShellHooks builds binary agsh.Hooks backed by eng and Axle's unified
 // runtime.Approver. When a decision is PermissionAsk, it invokes the active
 // runtime.Approver directly (honoring per-run RunInput.Approver overrides,
@@ -278,6 +271,15 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		BeforeExec: beforeExec,
 		BeforeFile: beforeFile,
 	}
+}
+
+// --- Internal Approval & Formatting Helpers ---
+
+type preApprovedKey struct{}
+
+type preApprovedSet struct {
+	commands map[string]bool
+	files    map[string]bool
 }
 
 func invokeBashApprover(ctx context.Context, app runtime.Approver, displayCmd, reason string, approval *runtime.ApprovalInfo) (bool, error) {

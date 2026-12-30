@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
-	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
 	"github.com/spf13/cobra"
 )
@@ -57,7 +56,7 @@ func newSkillsListCmd() *cobra.Command {
 			}
 			if outFormat == FormatJSON {
 				if list == nil {
-					list = []runtime.SkillMeta{}
+					list = []skill.Meta{}
 				}
 				return writeJSONDoc(stdout, list)
 			}
@@ -229,10 +228,10 @@ type skillListRenderOpts struct {
 type skillGroup struct {
 	label string
 	dir   string
-	items []runtime.SkillMeta
+	items []skill.Meta
 }
 
-func renderSkillsList(w io.Writer, list []runtime.SkillMeta, opts skillListRenderOpts) {
+func renderSkillsList(w io.Writer, list []skill.Meta, opts skillListRenderOpts) {
 	width := opts.width
 	if width <= 0 {
 		width = 88
@@ -308,7 +307,7 @@ func renderSkillsList(w io.Writer, list []runtime.SkillMeta, opts skillListRende
 	}
 }
 
-func renderSkillShow(w io.Writer, meta runtime.SkillMeta, raw string, resources []string, width int) {
+func renderSkillShow(w io.Writer, meta skill.Meta, raw string, resources []string, width int) {
 	th := tui.DefaultTheme()
 	if width <= 0 {
 		width = 88
@@ -403,7 +402,7 @@ func renderSkillsValidation(w io.Writer, results []skill.ValidationResult, style
 	}
 }
 
-func groupSkillsBySource(list []runtime.SkillMeta, cwd string, extraDirs, allDirs []string) []skillGroup {
+func groupSkillsBySource(list []skill.Meta, cwd string, extraDirs, allDirs []string) []skillGroup {
 	extraSet := make(map[string]bool, len(extraDirs))
 	for _, d := range extraDirs {
 		if d = strings.TrimSpace(d); d != "" {

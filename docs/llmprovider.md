@@ -110,7 +110,7 @@ Key normalization guarantees:
 - **Cache-friendly prompt layout**: All prefix-cached providers benefit automatically from Axle's byte-stable static system prefix and ephemeral tail `<system-reminder>` messages (see [Prompt Management](./prompts.md)).
 - **Unified stop reasons**: Provider-native finish reasons (`stop`, `stop_sequence`, `length`, `content_filter`, `safety`) normalize onto `runtime.Stop*` constants (`StopEndTurn`, `StopMaxTokens`, `StopRefusal`) so callers never branch on provider quirks.
 - **Unified token accounting**: Every built-in provider normalizes `Usage.InputTokens` to total input tokens inclusive of cache reads and writes, so `Usage.PromptTokens()` never double-counts `CacheReadTokens` or `CacheWriteTokens`.
-- **Structured output retries**: On codecs that degrade to `json_object`, `runtime.RunTyped[T]` enforces strict decoding and feeds validation errors back for automatic retries.
+- **Structured output retries**: On codecs that degrade to `json_object`, `axle.RunTyped[T]` enforces strict decoding and feeds validation errors back for automatic retries.
 
 ### 4.1 Unified Error Classification (`llmprovider.APIError` & `runtime.ClassifyError`)
 
@@ -176,5 +176,5 @@ corpGateway := llmprovider.NewHTTPProvider(llmprovider.HTTPConfig{
 ### 5.3 Option C: Custom Protocols & Interceptors
 
 - **HTTP/SSE protocols**: Implement `llmprovider.WireCodec` (`EncodeRequest` / `DecodeStream`)—plus optional `llmprovider.ModelListCodec` (`EncodeListModels` / `DecodeListModels`)—and pass it to `llmprovider.NewHTTPProvider` to inherit pooling, proxies, timeouts, auth, preset merging, and error classification.
-- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement `runtime.LLMProvider` (`ID`, `Stream`) and pass it via `axle.Config.Model.LLMProvider` or `runtime.WithLLMProvider`. Optionally implement `runtime.ModelLister` (`ListModels`) when the backend can enumerate models.
+- **Non-HTTP transports (gRPC / CGO / test mocks)**: Implement `runtime.LLMProvider` (`ID`, `Stream`) and pass it via `axle.Config.Model.LLMProvider` or `runtime.WithLLMProvider`. Optionally implement `llmprovider.ModelLister` (`ListModels`) when the backend can enumerate models.
 - **Cross-cutting interception**: Wrap `LLMProvider.Stream` with `runtime.WithModelInterceptors` for audit logging, cross-provider fallback, rate limiting, or custom caching without modifying any LLM provider.

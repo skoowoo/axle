@@ -13,7 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/builtin"
 )
 
 type activeTool struct {
@@ -101,14 +101,14 @@ func (r *runView) drainPendingOnStop() {
 	r.pendingQueue = nil
 	if r.question != nil {
 		select {
-		case r.question.ReplyCh <- tool.QuestionAnswer{Cancelled: true}:
+		case r.question.ReplyCh <- builtin.QuestionAnswer{Cancelled: true}:
 		default:
 		}
 		r.question = nil
 	}
 	for _, q := range r.questionQueue {
 		select {
-		case q.ReplyCh <- tool.QuestionAnswer{Cancelled: true}:
+		case q.ReplyCh <- builtin.QuestionAnswer{Cancelled: true}:
 		default:
 		}
 	}
@@ -462,7 +462,7 @@ func sendApproval(ch chan approvalDecision, dec approvalDecision) {
 	}
 }
 
-func sendQuestion(ch chan tool.QuestionAnswer, ans tool.QuestionAnswer) {
+func sendQuestion(ch chan builtin.QuestionAnswer, ans builtin.QuestionAnswer) {
 	if ch == nil {
 		return
 	}
@@ -496,7 +496,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 	if r.qCustomMode {
 		switch msg.String() {
 		case "ctrl+c":
-			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+			sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Cancelled: true})
 			r.finishQuestion()
 			r.Cancel()
 			return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
@@ -506,7 +506,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 				r.qCustomBuf = ""
 				return true, ""
 			}
-			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+			sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Cancelled: true})
 			r.finishQuestion()
 			return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
 		case "enter":
@@ -514,7 +514,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 			if ans == "" {
 				return true, ""
 			}
-			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Freeform: ans})
+			sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Freeform: ans})
 			r.finishQuestion()
 			return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(truncateDisplay(ans, max(width/2, 24)))
 		case "backspace":
@@ -536,12 +536,12 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 
 	switch msg.String() {
 	case "ctrl+c":
-		sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+		sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Cancelled: true})
 		r.finishQuestion()
 		r.Cancel()
 		return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
 	case "esc":
-		sendQuestion(q.ReplyCh, tool.QuestionAnswer{Cancelled: true})
+		sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Cancelled: true})
 		r.finishQuestion()
 		return true, th.Muted.Render("  ? " + shortQ + " → (cancelled)")
 	case "up", "k":
@@ -562,7 +562,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 		}
 		if r.qCursor >= 0 && r.qCursor < len(q.Req.Options) {
 			chosen := q.Req.Options[r.qCursor].Label
-			sendQuestion(q.ReplyCh, tool.QuestionAnswer{Selected: chosen})
+			sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Selected: chosen})
 			r.finishQuestion()
 			return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(chosen)
 		}
@@ -572,7 +572,7 @@ func (r *runView) HandleQuestionKey(msg tea.KeyPressMsg, th Theme, width int) (b
 			idx := int(msg.Text[0] - '1')
 			if idx < len(q.Req.Options) {
 				chosen := q.Req.Options[idx].Label
-				sendQuestion(q.ReplyCh, tool.QuestionAnswer{Selected: chosen})
+				sendQuestion(q.ReplyCh, builtin.QuestionAnswer{Selected: chosen})
 				r.finishQuestion()
 				return true, th.Accent.Render("  ? ") + shortQ + th.Muted.Render(" → ") + th.Bold.Render(chosen)
 			}

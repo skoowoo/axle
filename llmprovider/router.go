@@ -488,6 +488,12 @@ func (r *Router) Stream(ctx context.Context, req runtime.ModelRequest) (runtime.
 	return p.Stream(ctx, req)
 }
 
+// ModelLister is an optional LLMProvider extension implemented by providers
+// that can enumerate models for Router.ListModels and Router.ListModelsReport.
+type ModelLister interface {
+	ListModels(ctx context.Context) ([]runtime.ModelInfo, error)
+}
+
 func (r *Router) ListModels(ctx context.Context) ([]runtime.ModelInfo, error) {
 	models, _ := r.ListModelsReport(ctx)
 	return models, nil
@@ -532,7 +538,7 @@ func (r *Router) ListModelsReport(ctx context.Context) ([]runtime.ModelInfo, map
 						list = pl.PresetModels()
 					}
 				}
-			} else if lister, ok := p.(runtime.ModelLister); ok {
+			} else if lister, ok := p.(ModelLister); ok {
 				list, err = lister.ListModels(ctx)
 				if err != nil {
 					fetchErrs[idx] = err

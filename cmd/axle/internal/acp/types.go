@@ -8,6 +8,7 @@ import (
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/skill"
 )
 
 const ProtocolVersion = 1
@@ -52,20 +53,21 @@ type MCPServerInfo = host.MCPServerInfo
 
 // SessionFactory creates an Agent for a session given its runtime parameters.
 type SessionParams struct {
-	SessionID          string
-	Cwd                string
-	Model              string
-	Reasoning          runtime.ReasoningEffort
-	PermissionMode     permission.Mode
-	Instructions       string
-	ExtraWritableDirs  []string
-	SkillsDirs         []string
-	MCPServers         []MCPServerSpec
-	ApprovalMode       string // "callback" (default) or "suspend"
-	Approver           runtime.Approver
-	Sink               runtime.EventSink
-	RegisterMCP        func(inspector func() []MCPServerInfo)
-	RegisterModeSetter func(setter func(permission.Mode) error)
+	SessionID           string
+	Cwd                 string
+	Model               string
+	Reasoning           runtime.ReasoningEffort
+	PermissionMode      permission.Mode
+	Instructions        string
+	ExtraWritableDirs   []string
+	SkillsDirs          []string
+	MCPServers          []MCPServerSpec
+	ApprovalMode        string // "callback" (default) or "suspend"
+	Approver            runtime.Approver
+	Sink                runtime.EventSink
+	RegisterMCP         func(inspector func() []MCPServerInfo)
+	RegisterModeSetter  func(setter func(permission.Mode) error)
+	RegisterSkillLister func(lister func(context.Context) []skill.Meta)
 }
 
 type MCPServerSpec struct {
@@ -163,6 +165,7 @@ type activeSession struct {
 	cleanup      func()
 	mcpInspector func() []MCPServerInfo
 	modeSetter   func(permission.Mode) error
+	skillLister  func(context.Context) []skill.Meta
 	busy         bool
 	closing      bool
 	runSeq       uint64

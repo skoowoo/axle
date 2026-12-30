@@ -16,20 +16,39 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
+// --- Controller Port & Config ---
+
+// ShellController is the optional live-shell control surface used by axle.Harness
+// to apply permission-mode write/network posture without depending on AgshExec.
+type ShellController interface {
+	SetAllowWrite(allow bool)
+	SetNetworkMode(mode agsh.NetworkMode)
+	EnvironmentInfo() agsh.EnvironmentInfo
+}
+
 // AgshConfig configures Axle's pure shell execution adapter backed by agsh.
 // Policy rules, permission modes, and approval workflows belong in package
 // permission and are plugged in via Shell.Hooks or BuildHooks.
 type AgshConfig struct {
 	Shell          agsh.Config                         // pre-compiled agsh runtime config
 	BuildHooks     func(aud agsh.AuditSink) agsh.Hooks // optional hook factory receiving the composed non-owning AuditSink
-	Builtins       *agsh.BuiltinRegistry               // optional pure-Go in-process commands exposed inside bash scripts
-	BaseEnv        []string
 	DefaultTimeout time.Duration
-	OutputLimit    int
-	ArtifactDir    string
-	AuditLog       string         // optional JSONL audit file path (opened and closed by AgshExec if Shell.Audit is nil)
-	Audit          agsh.AuditSink // optional programmatic AuditSink composed with Shell.Audit/AuditLog
+	ShellOptions
 }
+
+// ShellOptions configures runtime execution knobs of the built-in agsh shell
+// adapter (custom pure-Go builtins, environment, output limits, and audit sinks).
+// Permission rules, presets, and approval workflows belong in package permission.
+type ShellOptions struct {
+	Builtins    *agsh.BuiltinRegistry // optional pure-Go in-process commands exposed inside bash scripts
+	BaseEnv     []string
+	OutputLimit int
+	ArtifactDir string
+	AuditLog    string         // optional JSONL audit file path (opened and closed by AgshExec if Shell.Audit is nil)
+	Audit       agsh.AuditSink // optional programmatic AuditSink composed with Shell.Audit/AuditLog
+}
+
+// --- AgshExec ---
 
 // AgshExec is a thin workspace.Exec adapter over agsh.Shell with zero shadow
 // state and zero knowledge of permission modes or approval workflows.
@@ -42,6 +61,14 @@ type AgshExec struct {
 	mu    sync.Mutex
 	shell *agsh.Shell
 }
+
+var (
+	_ Exec                   = (*AgshExec)(nil)
+	_ ExecToolDescriber      = (*AgshExec)(nil)
+	_ ExecReadOnlyClassifier = (*AgshExec)(nil)
+	_ ShellController        = (*AgshExec)(nil)
+	_ io.Closer              = (*AgshExec)(nil)
+)
 
 // NewAgshExec constructs a concurrent-safe AgshExec and eagerly initializes its
 // backing *agsh.Shell from cfg.
@@ -88,9 +115,6 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 	if strings.TrimSpace(outCfg.ArtifactDir) == "" && outCfg.MaxBytes > 0 {
 		ownedArtDir = ephemeralArtifactDirPath()
 		outCfg.ArtifactDir = ownedArtDir
-	}
-	if strings.TrimSpace(outCfg.ArtifactDir) != "" && rtCfg.PathGuard != nil {
-		rtCfg.PathGuard.AllowRead(outCfg.ArtifactDir)
 	}
 	if !outCfg.Sanitize {
 		outCfg.Sanitize = true
@@ -140,103 +164,6 @@ func NewAgshExec(cfg AgshConfig) (*AgshExec, error) {
 		ownedArtifactDir: ownedArtDir,
 		shell:            sh,
 	}, nil
-}
-
-func (a *AgshExec) liveShell() *agsh.Shell {
-	if a == nil {
-		return nil
-	}
-	a.mu.Lock()
-	sh := a.shell
-	a.mu.Unlock()
-	return sh
-}
-
-// SetAllowWrite updates whether shell & OS sandbox writes are permitted.
-func (a *AgshExec) SetAllowWrite(allow bool) {
-	if sh := a.liveShell(); sh != nil {
-		sh.SetAllowWrite(allow)
-	}
-}
-
-// SetNetworkMode updates the OS sandbox network posture on the live shell.
-func (a *AgshExec) SetNetworkMode(mode agsh.NetworkMode) {
-	if sh := a.liveShell(); sh != nil {
-		sh.SetNetworkMode(mode)
-	}
-}
-
-// PathGuard returns the shared agsh.PathGuard bound to this executor.
-func (a *AgshExec) PathGuard() *agsh.PathGuard {
-	if sh := a.liveShell(); sh != nil {
-		return sh.PathGuard()
-	}
-	return a.baseCfg.PathGuard
-}
-
-// ArtifactDir returns the active output artifact directory, or "" if disabled.
-func (a *AgshExec) ArtifactDir() string {
-	if a == nil {
-		return ""
-	}
-	return a.baseCfg.Output.ArtifactDir
-}
-
-// EnvironmentInfo delegates directly to the backing agsh.Shell.
-func (a *AgshExec) EnvironmentInfo() agsh.EnvironmentInfo {
-	sh := a.liveShell()
-	if sh == nil {
-		return agsh.EnvironmentInfo{}
-	}
-	info := sh.EnvironmentInfo()
-	info.DefaultTimeout = a.defaultTimeout
-	return info
-}
-
-// ToolDescription implements ExecToolDescriber.
-func (a *AgshExec) ToolDescription() string {
-	return a.EnvironmentInfo().FormatToolDescription()
-}
-
-// IsReadOnlyCommand implements ExecReadOnlyClassifier so BashTool can dispatch
-// pure read-only shell commands concurrently while keeping mutations sequential.
-func (a *AgshExec) IsReadOnlyCommand(command string) bool {
-	if sh := a.liveShell(); sh != nil {
-		return sh.IsReadOnlyScript(command)
-	}
-	return false
-}
-
-// Close releases background processes, owned artifact directories, and any
-// executor-owned audit file sink. Safe to call multiple times.
-func (a *AgshExec) Close() error {
-	if a == nil {
-		return nil
-	}
-	a.mu.Lock()
-	sh := a.shell
-	a.shell = nil
-	ownedAudit := a.ownedAudit
-	a.ownedAudit = nil
-	artDir := a.ownedArtifactDir
-	a.ownedArtifactDir = ""
-	a.mu.Unlock()
-
-	var firstErr error
-	if sh != nil {
-		firstErr = sh.Close()
-	}
-	if artDir != "" {
-		if err := os.RemoveAll(artDir); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if ownedAudit != nil {
-		if err := ownedAudit.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
 }
 
 // Run executes req.Command via agsh and translates the structured result to ExecResult.
@@ -342,6 +269,105 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		return out, ctx.Err()
 	}
 	return out, nil
+}
+
+// Close releases background processes, owned artifact directories, and any
+// executor-owned audit file sink. Safe to call multiple times.
+func (a *AgshExec) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	sh := a.shell
+	a.shell = nil
+	ownedAudit := a.ownedAudit
+	a.ownedAudit = nil
+	artDir := a.ownedArtifactDir
+	a.ownedArtifactDir = ""
+	a.mu.Unlock()
+
+	var firstErr error
+	if sh != nil {
+		firstErr = sh.Close()
+	}
+	if artDir != "" {
+		if err := os.RemoveAll(artDir); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if ownedAudit != nil {
+		if err := ownedAudit.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SetAllowWrite updates whether shell & OS sandbox writes are permitted.
+func (a *AgshExec) SetAllowWrite(allow bool) {
+	if sh := a.liveShell(); sh != nil {
+		sh.SetAllowWrite(allow)
+	}
+}
+
+// SetNetworkMode updates the OS sandbox network posture on the live shell.
+func (a *AgshExec) SetNetworkMode(mode agsh.NetworkMode) {
+	if sh := a.liveShell(); sh != nil {
+		sh.SetNetworkMode(mode)
+	}
+}
+
+// EnvironmentInfo delegates directly to the backing agsh.Shell.
+func (a *AgshExec) EnvironmentInfo() agsh.EnvironmentInfo {
+	sh := a.liveShell()
+	if sh == nil {
+		return agsh.EnvironmentInfo{}
+	}
+	info := sh.EnvironmentInfo()
+	info.DefaultTimeout = a.defaultTimeout
+	return info
+}
+
+// ToolDescription implements ExecToolDescriber.
+func (a *AgshExec) ToolDescription() string {
+	return a.EnvironmentInfo().FormatToolDescription()
+}
+
+// IsReadOnlyCommand implements ExecReadOnlyClassifier so BashTool can dispatch
+// pure read-only shell commands concurrently while keeping mutations sequential.
+func (a *AgshExec) IsReadOnlyCommand(command string) bool {
+	if sh := a.liveShell(); sh != nil {
+		return sh.IsReadOnlyScript(command)
+	}
+	return false
+}
+
+// PathGuard returns the shared agsh.PathGuard bound to this executor.
+func (a *AgshExec) PathGuard() *agsh.PathGuard {
+	if sh := a.liveShell(); sh != nil {
+		return sh.PathGuard()
+	}
+	return a.baseCfg.PathGuard
+}
+
+// ArtifactDir returns the active output artifact directory, or "" if disabled.
+func (a *AgshExec) ArtifactDir() string {
+	if a == nil {
+		return ""
+	}
+	return a.baseCfg.Output.ArtifactDir
+}
+
+// --- Internal Helpers ---
+
+func (a *AgshExec) liveShell() *agsh.Shell {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	sh := a.shell
+	a.mu.Unlock()
+	return sh
 }
 
 func composeAuditSinks(fileSink, custom agsh.AuditSink) agsh.AuditSink {

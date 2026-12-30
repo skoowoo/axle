@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 type blockingTool struct {
@@ -67,10 +69,14 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	var steerEvents []runtime.Event
 	var evMu sync.Mutex
 	ag, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
+		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithTools(toolA, toolB),
-		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
+		runtime.WithPermissionChecker(runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
+			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+		})),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSteer {
 				evMu.Lock()
@@ -173,10 +179,6 @@ type hookProvider struct {
 
 func (p *hookProvider) ID() string { return "hook" }
 
-func (p *hookProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) {
-	return []runtime.ModelInfo{{ID: "hook/mock", Provider: "hook", Label: "Mock"}}, nil
-}
-
 func (p *hookProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
 	p.mu.Lock()
 	idx := p.calls
@@ -212,9 +214,8 @@ func TestFollowUpRunsAfterTurnCompletion(t *testing.T) {
 	}
 
 	var err error
-	ag, err = runtime.New(
+	ag, err = newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -237,9 +238,8 @@ func TestSteerNoLostMessageRace(t *testing.T) {
 		prov := &hookProvider{
 			replies: []string{"r1", "r2"},
 		}
-		ag, err := runtime.New(
+		ag, err := newTestAgent(
 			runtime.WithLLMProvider(prov),
-			runtime.WithProjectContext(nil),
 		)
 		if err != nil {
 			t.Fatal(err)

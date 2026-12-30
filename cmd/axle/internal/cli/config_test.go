@@ -89,7 +89,7 @@ func TestSaveAndRemoveMCPServer(t *testing.T) {
 }
 
 func TestMergeMCPServersPrecedence(t *testing.T) {
-	base := map[string]mcpclient.ServerConfig{
+	base := map[string]axlecfg.MCPServerConfig{
 		"b": {Type: "http", URL: "https://b.old"},
 		"a": {Type: "stdio", Command: "cmd-a"},
 	}

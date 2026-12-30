@@ -14,7 +14,10 @@ import (
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/skill"
+	"github.com/skoowoo/axle/tool/builtin"
 )
 
 func TestPickerUpDownWrapAndSelect(t *testing.T) {
@@ -292,7 +295,7 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 	cmd := app.applyPickerChoice(PickerSkill, PickerItem{
 		ID:      "deploy-app",
 		Title:   "deploy-app",
-		Payload: runtime.SkillMeta{Name: "deploy-app", Description: "Deploy services", Path: "/tmp/deploy-app/SKILL.md"},
+		Payload: skill.Meta{Name: "deploy-app", Description: "Deploy services", Path: "/tmp/deploy-app/SKILL.md"},
 	})
 	if cmd == nil {
 		t.Fatal("expected announcement cmd on skill choice")
@@ -417,11 +420,11 @@ func TestBridgePermissionHooksAndSessionScopes(t *testing.T) {
 
 func TestAskUserInteractiveCard(t *testing.T) {
 	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
-	replyCh := make(chan tool.QuestionAnswer, 1)
+	replyCh := make(chan builtin.QuestionAnswer, 1)
 	m, _ := app.Update(questionReqMsg{
-		Req: tool.QuestionRequest{
+		Req: builtin.QuestionRequest{
 			Question:      "How should I commit?",
-			Options:       []tool.QuestionOption{{Label: "Single commit"}, {Label: "Split commits"}},
+			Options:       []builtin.QuestionOption{{Label: "Single commit"}, {Label: "Split commits"}},
 			AllowFreeform: true,
 		},
 		ReplyCh: replyCh,
@@ -539,15 +542,15 @@ func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
 func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
 	app := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 
-	q1Ch := make(chan tool.QuestionAnswer, 1)
-	q2Ch := make(chan tool.QuestionAnswer, 1)
+	q1Ch := make(chan builtin.QuestionAnswer, 1)
+	q2Ch := make(chan builtin.QuestionAnswer, 1)
 	m, _ := app.Update(questionReqMsg{
-		Req:     tool.QuestionRequest{Question: "Q1?", Options: []tool.QuestionOption{{Label: "A"}}},
+		Req:     builtin.QuestionRequest{Question: "Q1?", Options: []builtin.QuestionOption{{Label: "A"}}},
 		ReplyCh: q1Ch,
 	})
 	app = m.(*App)
 	m, _ = app.Update(questionReqMsg{
-		Req:     tool.QuestionRequest{Question: "Q2?", Options: []tool.QuestionOption{{Label: "B"}}},
+		Req:     builtin.QuestionRequest{Question: "Q2?", Options: []builtin.QuestionOption{{Label: "B"}}},
 		ReplyCh: q2Ch,
 	})
 	app = m.(*App)
@@ -666,6 +669,8 @@ func (noopProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { r
 
 func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
 	ag, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(noopProvider{}),
 		runtime.WithContextWindow(200_000),
 	)
@@ -741,8 +746,8 @@ func TestHardwareCursorOnRejectAndQuestionCustomInput(t *testing.T) {
 	// Freeform ask_user mode sets hardware cursor and supports Backspace.
 	app2 := NewApp(Config{Model: "openai/gpt-5", PermissionMode: "standard"})
 	m, _ = app2.Update(questionReqMsg{
-		Req:     tool.QuestionRequest{Question: "Branch name?", AllowFreeform: true},
-		ReplyCh: make(chan tool.QuestionAnswer, 1),
+		Req:     builtin.QuestionRequest{Question: "Branch name?", AllowFreeform: true},
+		ReplyCh: make(chan builtin.QuestionAnswer, 1),
 	})
 	app2 = m.(*App)
 	m, _ = app2.Update(tea.KeyPressMsg{Text: "ux"})
@@ -943,6 +948,8 @@ func TestPermissionModeShiftTabAndSlashCommand(t *testing.T) {
 
 func TestCtrlODetailsToggleAndStatusBar(t *testing.T) {
 	ag, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(noopProvider{}),
 		runtime.WithContextWindow(100_000),
 	)

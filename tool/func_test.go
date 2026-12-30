@@ -3,48 +3,12 @@ package tool_test
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"strings"
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
-
-type scriptProvider struct {
-	turns [][]runtime.ModelEvent
-	reqs  []runtime.ModelRequest
-}
-
-func (p *scriptProvider) ID() string { return "script" }
-
-func (p *scriptProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
-
-func (p *scriptProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
-	p.reqs = append(p.reqs, req)
-	idx := len(p.reqs) - 1
-	var evs []runtime.ModelEvent
-	if idx < len(p.turns) {
-		evs = p.turns[idx]
-	}
-	return &sliceStream{evs: evs}, nil
-}
-
-type sliceStream struct {
-	evs []runtime.ModelEvent
-	idx int
-}
-
-func (s *sliceStream) Next() (runtime.ModelEvent, error) {
-	if s.idx >= len(s.evs) {
-		return runtime.ModelEvent{}, io.EOF
-	}
-	ev := s.evs[s.idx]
-	s.idx++
-	return ev, nil
-}
-
-func (s *sliceStream) Close() error { return nil }
 
 func TestFuncToolSchemaAndExecution(t *testing.T) {
 	type AddIn struct {
@@ -70,81 +34,15 @@ func TestFuncToolSchemaAndExecution(t *testing.T) {
 	if err != nil || res.IsError || res.Content != "5" {
 		t.Fatalf("unexpected result: res=%+v err=%v", res, err)
 	}
-}
 
-func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
-	type Empty struct{}
-	first := tool.NewFunc("ping", "v1", func(_ context.Context, _ Empty) (string, error) {
-		return "v1", nil
-	}, tool.WithReadOnly())
-	override := tool.NewFunc("ping", "v2", func(_ context.Context, _ Empty) (string, error) {
-		return "v2", nil
-	}, tool.WithReadOnly())
-
-	prov := &scriptProvider{
-		turns: [][]runtime.ModelEvent{
-			{
-				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "ping", Input: json.RawMessage(`{}`)}},
-				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-			},
-			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
-		},
-	}
-
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(first, override),
-	)
-	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
-	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
-		Blocks: []runtime.ContentBlock{runtime.TextBlock("call ping")},
-	}); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if len(prov.reqs[0].Tools) != 1 || prov.reqs[0].Tools[0].Description != "v2" {
-		t.Fatalf("expected single overridden tool spec v2, got: %+v", prov.reqs[0].Tools)
-	}
-	var got string
-	for _, msg := range prov.reqs[1].Messages {
-		for _, b := range msg.Blocks {
-			if b.ToolResult != nil {
-				got = b.ToolResult.Content
-			}
-		}
-	}
-	if got != "v2" {
-		t.Fatalf("expected overridden tool execution v2, got %q", got)
-	}
-}
-
-func TestPromptDecoupledFromWorkspaceToolsAndProjectContext(t *testing.T) {
-	prov := &scriptProvider{
-		turns: [][]runtime.ModelEvent{
-			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
-		},
-	}
-
-	// Pure business agent: no workspace tools, project context disabled, wrapping DefaultPromptComposer.
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
-		runtime.WithPromptComposer(runtime.PromptComposerFunc(func(ctx context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-			return runtime.MinimalPromptComposer(ctx, s)
-		})),
-	)
-	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
-	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
-		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
-	}); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	sys := prov.reqs[0].System
-	if strings.Contains(sys.StaticPrefix, "Explore with glob") {
-		t.Fatalf("workspace discipline should not be injected when no workspace tools are registered: %q", sys.StaticPrefix)
+	// Invalid JSON input returns a structured non-fatal tool error.
+	badRes, err := tl.Execute(context.Background(), runtime.ToolCall{
+		ID:    "c2",
+		Name:  "add",
+		Input: json.RawMessage(`{invalid`),
+	})
+	if err != nil || !badRes.IsError || !strings.Contains(badRes.Content, "invalid arguments") {
+		t.Fatalf("expected invalid arguments tool error, got res=%+v err=%v", badRes, err)
 	}
 }
 
@@ -153,55 +51,17 @@ func TestFuncToolPropagatesSuspendError(t *testing.T) {
 		Task string `json:"task"`
 	}
 	waitTool := tool.NewFunc("wait_external", "Suspend until external callback completes", func(_ context.Context, in WaitIn) (string, error) {
-		return "", runtime.Suspend("awaiting "+in.Task, nil)
+		return "", runtime.Suspend("awaiting "+in.Task, map[string]any{"task": in.Task})
 	})
 
-	prov := &scriptProvider{
-		turns: [][]runtime.ModelEvent{
-			{
-				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "wait_external", Input: json.RawMessage(`{"task":"ci-job"}`)}},
-				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
-			},
-			{
-				{Type: runtime.ModelEventTextDelta, Delta: "all green"},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-			},
-		},
-	}
-
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(waitTool),
-		runtime.WithPermissionChecker(runtime.PermissionCheckerFunc(func(context.Context, runtime.ToolCall, runtime.ToolSpec) (runtime.PermissionDecision, error) {
-			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-		})),
-	)
-	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
-	}
-	res, err := ag.Run(context.Background(), runtime.RunInput{
-		Blocks: []runtime.ContentBlock{runtime.TextBlock("kick off job")},
+	_, err := waitTool.Execute(context.Background(), runtime.ToolCall{
+		ID:    "c1",
+		Name:  "wait_external",
+		Input: json.RawMessage(`{"task":"ci-job"}`),
 	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.StopReason != "suspended" || res.PendingAction == nil {
-		t.Fatalf("expected suspended run, got stop=%s pending=%+v", res.StopReason, res.PendingAction)
-	}
-	if res.PendingAction.Kind != runtime.SuspendKindTool || res.PendingAction.Reason != "awaiting ci-job" {
-		t.Fatalf("unexpected pending action: %+v", res.PendingAction)
-	}
-
-	res2, err := ag.Resume(context.Background(), runtime.ResumeInput{
-		SessionID:  res.SessionID,
-		Token:      res.PendingAction.Token,
-		ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "wait_external", Content: "passed"},
-	})
-	if err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
-	if res2.PendingAction != nil || res2.Message.Text() != "all green" {
-		t.Fatalf("unexpected resumed result: %+v", res2)
+	se, ok := runtime.AsSuspendError(err)
+	if !ok || se.Reason != "awaiting ci-job" || se.Payload["task"] != "ci-job" {
+		t.Fatalf("expected SuspendError propagated verbatim, got err=%v se=%+v", err, se)
 	}
 }
 
@@ -221,6 +81,7 @@ func TestNewResultFuncOptionsAndRichResult(t *testing.T) {
 			}, nil
 		},
 		tool.WithDestructive(),
+		tool.WithConcurrency(runtime.ToolConcurrencyExclusive),
 		tool.WithMeta(map[string]any{"category": "notes"}),
 	)
 
@@ -228,8 +89,8 @@ func TestNewResultFuncOptionsAndRichResult(t *testing.T) {
 	if sp.ReadOnly {
 		t.Fatalf("expected non-readonly spec")
 	}
-	if !sp.Annotations.Destructive {
-		t.Fatalf("expected destructiveHint=true, got %+v", sp.Meta)
+	if !sp.Annotations.Destructive || sp.Annotations.Concurrency != runtime.ToolConcurrencyExclusive {
+		t.Fatalf("unexpected annotations: %+v", sp.Annotations)
 	}
 	if sp.Meta["category"] != "notes" {
 		t.Fatalf("expected custom meta category=notes, got %+v", sp.Meta)

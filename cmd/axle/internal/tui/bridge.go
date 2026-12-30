@@ -10,8 +10,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/tool"
+	sessionstore "github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/tool/builtin"
 )
 
 const deltaFlushInterval = 30 * time.Millisecond
@@ -47,8 +47,8 @@ type (
 	}
 
 	questionReqMsg struct {
-		Req     tool.QuestionRequest
-		ReplyCh chan tool.QuestionAnswer
+		Req     builtin.QuestionRequest
+		ReplyCh chan builtin.QuestionAnswer
 	}
 
 	noticeMsg struct {
@@ -63,7 +63,7 @@ type (
 	}
 
 	sessionsLoadedMsg struct {
-		Sessions []session.SessionInfo
+		Sessions []sessionstore.SessionInfo
 		Err      error
 		Open     bool
 	}
@@ -326,21 +326,21 @@ func (b *Bridge) Approver() runtime.Approver {
 	})
 }
 
-// Prompter returns a tool.QuestionPrompter that renders interactive ask_user cards in the TUI.
-func (b *Bridge) Prompter() tool.QuestionPrompter {
-	return tool.QuestionPrompterFunc(func(ctx context.Context, req tool.QuestionRequest) (tool.QuestionAnswer, error) {
+// Prompter returns a builtin.QuestionPrompter that renders interactive ask_user cards in the TUI.
+func (b *Bridge) Prompter() builtin.QuestionPrompter {
+	return builtin.QuestionPrompterFunc(func(ctx context.Context, req builtin.QuestionRequest) (builtin.QuestionAnswer, error) {
 		b.mu.Lock()
 		p := b.prog
 		b.mu.Unlock()
 		if p == nil {
 			if err := ctx.Err(); err != nil {
-				return tool.QuestionAnswer{Cancelled: true}, err
+				return builtin.QuestionAnswer{Cancelled: true}, err
 			}
-			return tool.QuestionAnswer{Cancelled: true}, nil
+			return builtin.QuestionAnswer{Cancelled: true}, nil
 		}
 
 		b.flushDeltas()
-		replyCh := make(chan tool.QuestionAnswer, 1)
+		replyCh := make(chan builtin.QuestionAnswer, 1)
 		p.Send(questionReqMsg{
 			Req:     req,
 			ReplyCh: replyCh,
@@ -348,7 +348,7 @@ func (b *Bridge) Prompter() tool.QuestionPrompter {
 
 		select {
 		case <-ctx.Done():
-			return tool.QuestionAnswer{Cancelled: true}, ctx.Err()
+			return builtin.QuestionAnswer{Cancelled: true}, ctx.Err()
 		case ans := <-replyCh:
 			return ans, nil
 		}

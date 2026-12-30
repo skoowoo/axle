@@ -12,6 +12,8 @@ import (
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skill"
 )
 
 type sessionOpenKind int
@@ -139,6 +141,10 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	cfg.RegisterModeSetter = func(fn func(permission.Mode) error) {
 		modeSetter = fn
 	}
+	var skillLister func(context.Context) []skill.Meta
+	cfg.RegisterSkillLister = func(fn func(context.Context) []skill.Meta) {
+		skillLister = fn
+	}
 
 	alreadyActive := s.getSession(sid) != nil
 
@@ -159,7 +165,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	replay := kind == sessionLoad && (p.Meta.Replay == nil || *p.Meta.Replay)
 	var records []runtime.Record
 	if replay {
-		records, err = ag.History(ctx, sid)
+		records, err = session.History(ctx, ag.SessionStore(), sid)
 		if err != nil {
 			if cleanup != nil {
 				cleanup()
@@ -175,7 +181,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 			return
 		}
 	} else if kind == sessionLoad || kind == sessionResume {
-		exists, herr := ag.HasSession(ctx, sid)
+		exists, herr := session.Exists(ctx, ag.SessionStore(), sid)
 		if herr != nil {
 			if cleanup != nil {
 				cleanup()
@@ -203,6 +209,7 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		cleanup:      cleanup,
 		mcpInspector: mcpInspector,
 		modeSetter:   modeSetter,
+		skillLister:  skillLister,
 	}
 	s.sessMu.Unlock()
 	if prevCleanup != nil {
@@ -217,7 +224,10 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if kind == sessionNew {
 		result["sessionId"] = sid
 	}
-	skillsList := ag.Skills(ctx)
+	var skillsList []skill.Meta
+	if skillLister != nil {
+		skillsList = skillLister(ctx)
+	}
 	var mcpServers []MCPServerInfo
 	if mcpInspector != nil {
 		mcpServers = mcpInspector()

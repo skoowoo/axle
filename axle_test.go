@@ -15,8 +15,16 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/skill"
+	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/dispatch"
+	"github.com/skoowoo/axle/workspace"
 )
 
 type stubProvider struct {
@@ -52,7 +60,7 @@ func (s *stubStream) Next() (runtime.ModelEvent, error) {
 }
 func (s *stubStream) Close() error { return nil }
 
-func TestRootFacadeSingleImportWorkflow(t *testing.T) {
+func TestRootBackboneWithDirectSubsystemPackages(t *testing.T) {
 	type lookupIn struct {
 		Key string `json:"key"`
 	}
@@ -61,7 +69,7 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 		Value  string `json:"value"`
 	}
 
-	lookupTool := NewFuncTool(
+	lookupTool := tool.NewFunc(
 		"lookup",
 		"Look up a key",
 		func(ctx context.Context, in lookupIn) (string, error) {
@@ -71,7 +79,7 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 			}
 			return "val:" + in.Key, nil
 		},
-		ToolReadOnly(),
+		tool.WithReadOnly(),
 	)
 
 	prov := &stubProvider{
@@ -99,9 +107,9 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 		Model:      ModelConfig{LLMProvider: prov, Model: "stub/test"},
 		Tools:      ToolsConfig{Static: []runtime.Tool{lookupTool}},
 		Workspace:  WorkspaceConfig{DisableWorkspace: true},
-		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeSupervised}},
-		Stop:       StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(8)}},
-		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}},
+		Policies:   PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8))},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventRunEnd && ev.StopReason == runtime.StopEndTurn {
 				sawEnd = true
 			}
@@ -112,9 +120,9 @@ func TestRootFacadeSingleImportWorkflow(t *testing.T) {
 	}
 	defer h.Close()
 
-	out, err := RunTyped[Report](context.Background(), h, RunInput{
+	out, err := RunTyped[Report](context.Background(), h, runtime.RunInput{
 		SessionID: "facade-1",
-		Blocks:    []ContentBlock{TextBlock("lookup alpha")},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("lookup alpha")},
 	})
 	if err != nil {
 		t.Fatalf("RunTyped: %v", err)
@@ -162,9 +170,18 @@ func (p *scriptedProvider) ListModels(context.Context) ([]runtime.ModelInfo, err
 	return nil, nil
 }
 
-type staticSkills []runtime.SkillMeta
+type staticSkills []skill.Meta
 
-func (s staticSkills) List(context.Context) ([]runtime.SkillMeta, error) { return s, nil }
+func (s staticSkills) List(context.Context) ([]skill.Meta, error) { return s, nil }
+
+func (s staticSkills) ReadSkill(_ context.Context, name, _ string) (string, error) {
+	for _, sk := range s {
+		if sk.Name == name {
+			return sk.Description, nil
+		}
+	}
+	return "", skill.ErrSkillNotFound
+}
 
 func TestOpenUsesHostSkillSource(t *testing.T) {
 	cwd := t.TempDir()
@@ -182,7 +199,7 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 	}}
 	rt, err := Open(context.Background(), Config{
 		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
-		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}}},
+		Skills:     SkillsConfig{Sources: []skill.Source{staticSkills{{Name: "host-skill", Description: "from host", Path: skillPath}}}},
 		Workspace:  WorkspaceConfig{Cwd: cwd},
 		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
 	})
@@ -192,13 +209,14 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hi")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prov.last.System.StaticPrefix, skillPath) {
-		t.Fatalf("prompt missing host skill path %q:\n%s", skillPath, prov.last.System.StaticPrefix)
+	if !strings.Contains(prov.last.System.StaticPrefix, "host-skill") || !strings.Contains(prov.last.System.StaticPrefix, "from host") {
+		t.Fatalf("prompt missing host skill catalog entry:\n%s", prov.last.System.StaticPrefix)
 	}
 }
 
@@ -231,8 +249,9 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hi")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +283,7 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	}}
 	rt, err := Open(context.Background(), Config{
 		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
-		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}}},
+		Skills:     SkillsConfig{Sources: []skill.Source{staticSkills{{Name: "outside", Description: "outside cwd", Path: skillPath}}}},
 		Workspace:  WorkspaceConfig{Cwd: cwd},
 		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
 	})
@@ -274,8 +293,9 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read skill")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("read skill")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -344,8 +364,9 @@ func TestOpenPolicyDenyReadBlocksBothReadAndBash(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -393,10 +414,10 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	rt, err := Open(context.Background(), Config{
 		Model:      ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Prompt:     PromptConfig{ProjectContext: prompt.NoProjectContext()},
-		Tools:      ToolsConfig{Skills: []runtime.SkillSource{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
+		Skills:     SkillsConfig{Sources: []skill.Source{staticSkills{{Name: "ext", Description: "ext", Path: skillPath}}}},
 		Workspace:  WorkspaceConfig{Cwd: cwd},
 		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
-		Stop:       StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(5)}},
+		Policies:   PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(5))},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -404,8 +425,9 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -514,8 +536,9 @@ func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check shell")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("check shell")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -562,8 +585,9 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("create file")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -620,8 +644,9 @@ func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *t
 	defer h.Close()
 
 	if _, err := h.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create and remove")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("create and remove")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -845,7 +870,7 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 	}
 	var resumeEvents []runtime.Event
 	approved := true
-	res3, err := h.Agent.Resume(context.Background(), runtime.ResumeInput{
+	res3, err := h.Agent.ResumeSuspended(context.Background(), runtime.ResumeInput{
 		SessionID: "im-1",
 		Token:     res2.PendingAction.Token,
 		Approved:  &approved,
@@ -926,14 +951,14 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	},
-		ExtensionFunc(func(_ context.Context, r ExtensionRegistrar) error {
+		runtime.ExtensionFunc(func(_ context.Context, r runtime.ExtensionRegistrar) error {
 			r.OnClose(func() error {
 				order = append(order, "rollback-1")
 				return nil
 			})
 			return nil
 		}),
-		ExtensionFunc(func(_ context.Context, _ ExtensionRegistrar) error {
+		runtime.ExtensionFunc(func(_ context.Context, _ runtime.ExtensionRegistrar) error {
 			return io.ErrUnexpectedEOF
 		}),
 	)
@@ -950,11 +975,11 @@ func TestOpenOptionsLifecycleAndRollback(t *testing.T) {
 		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{DisableWorkspace: true},
 	},
-		ExtensionFunc(func(_ context.Context, r ExtensionRegistrar) error {
+		runtime.ExtensionFunc(func(_ context.Context, r runtime.ExtensionRegistrar) error {
 			r.OnClose(func() error { order = append(order, "first"); return nil })
 			return nil
 		}),
-		ExtensionFunc(func(_ context.Context, r ExtensionRegistrar) error {
+		runtime.ExtensionFunc(func(_ context.Context, r runtime.ExtensionRegistrar) error {
 			r.OnClose(func() error { order = append(order, "second"); return nil })
 			return nil
 		}),
@@ -1035,8 +1060,8 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 	h, err := Open(context.Background(), Config{
 		Model:      ModelConfig{LLMProvider: prov},
 		Workspace:  WorkspaceConfig{Cwd: ws},
-		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeStandard}},
-		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeStandard}},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "c2" {
 				jobCheckOutput = ev.ToolResult.Content
 			}
@@ -1046,8 +1071,8 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	res, err := h.Run(context.Background(), RunInput{
-		Blocks: []ContentBlock{TextBlock("start server and check jobs")},
+	res, err := h.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("start server and check jobs")},
 	})
 	if err != nil || res.StopReason != runtime.StopEndTurn {
 		t.Fatalf("Run failed: res=%+v err=%v", res, err)
@@ -1121,12 +1146,12 @@ func TestOpenInjectsCleanEnvironmentBashDescriptionAndReadableArtifactSpill(t *t
 		Workspace: WorkspaceConfig{
 			Cwd:          ws,
 			ReadOnlyDirs: []string{refDir},
-			Shell: &ShellConfig{
+			Shell: &workspace.ShellOptions{
 				OutputLimit: 256,
 			},
 		},
-		Permission: PermissionConfig{Rules: &permission.Rules{Mode: ModeStandard}},
-		Sinks: []EventSink{EventSinkFunc(func(ev Event) {
+		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeStandard}},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil && ev.ToolResult.ToolCallID == "r1" {
 				readArtifactResult = ev.ToolResult.Content
 			}
@@ -1229,18 +1254,18 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 		},
 		Prompt: PromptConfig{
 			Instructions: "Always verify facts.",
-			RunReminders: []runtime.RunReminder{runtime.RunReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
+			RunReminders: []runtime.Reminder{runtime.ReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 				return "RUN-MEM-42", nil
 			})},
-			StepReminders: []runtime.StepReminder{runtime.StepReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
+			StepReminders: []runtime.Reminder{runtime.ReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 				return "STEP-PROBE-OK", nil
 			})},
 		},
 		Tools: ToolsConfig{
 			Sources: []runtime.ToolSource{runtime.ToolSourceFunc(func(_ context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
-				return []runtime.Tool{NewFuncTool("dyn_ping", "dynamic ping", func(_ context.Context, _ struct{}) (string, error) {
+				return []runtime.Tool{tool.NewFunc("dyn_ping", "dynamic ping", func(_ context.Context, _ struct{}) (string, error) {
 					return "pong-dyn", nil
-				}, ToolReadOnly())}, nil
+				}, tool.WithReadOnly())}, nil
 			})},
 			Interceptors: []runtime.ToolInterceptor{
 				func(next runtime.ToolExecFunc) runtime.ToolExecFunc {
@@ -1253,24 +1278,24 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 		},
 		Workspace: WorkspaceConfig{
 			Cwd: dir,
-			Shell: &ShellConfig{
+			Shell: &workspace.ShellOptions{
 				Builtins: builtins,
 				Audit:    agsh.AuditFunc(func(agsh.AuditEvent) { shellAuditCount.Add(1) }),
 			},
 		},
 		Permission: PermissionConfig{
 			Rules: &permission.Rules{
-				Mode:    ModeSupervised,
+				Mode:    permission.ModeSupervised,
 				Command: permission.CommandRules{Allow: []string{"kv"}},
 			},
 		},
-		Sinks: []EventSink{
-			EventSinkFunc(func(ev Event) {
+		Sinks: []runtime.EventSink{
+			runtime.EventSinkFunc(func(ev runtime.Event) {
 				if ev.Type == runtime.EventRunEnd {
 					sawSinkA.Store(true)
 				}
 			}),
-			EventSinkFunc(func(ev Event) {
+			runtime.EventSinkFunc(func(ev runtime.Event) {
 				if ev.Type == runtime.EventRunEnd {
 					sawSinkB.Store(true)
 				}
@@ -1343,7 +1368,7 @@ func TestOpenPermissionCheckersPreserveAgshAndModeSwitch(t *testing.T) {
 	h, err := Open(context.Background(), Config{
 		Model: ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Tools: ToolsConfig{
-			Static: []runtime.Tool{NewFuncTool("delete_order", "Delete order", func(_ context.Context, in struct {
+			Static: []runtime.Tool{tool.NewFunc("delete_order", "Delete order", func(_ context.Context, in struct {
 				ID string `json:"id"`
 			}) (string, error) {
 				deleteCalls.Add(1)
@@ -1352,7 +1377,7 @@ func TestOpenPermissionCheckersPreserveAgshAndModeSwitch(t *testing.T) {
 		},
 		Workspace: WorkspaceConfig{Cwd: dir},
 		Permission: PermissionConfig{
-			Rules: &permission.Rules{Mode: ModeStandard},
+			Rules: &permission.Rules{Mode: permission.ModeStandard},
 			Checkers: []runtime.PermissionChecker{
 				runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
 					if call.Name == "delete_order" {
@@ -1386,7 +1411,7 @@ func TestOpenPermissionCheckersPreserveAgshAndModeSwitch(t *testing.T) {
 		t.Fatalf("expected bash git push to remain gated by standard agsh guardrails, got: %s", r1.Message.Text())
 	}
 
-	if err := h.SetPermissionMode(ModeReadOnly); err != nil {
+	if err := h.SetPermissionMode(permission.ModeReadOnly); err != nil {
 		t.Fatalf("SetPermissionMode: %v", err)
 	}
 	if _, err := h.RunText(context.Background(), "s-perm", "turn 2"); err != nil {
@@ -1440,10 +1465,10 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 		}},
 		Model: "mock/test",
 		Tools: []runtime.Tool{
-			NewFuncTool("nuke", "Destructive tool", func(_ context.Context, _ struct{}) (string, error) {
+			tool.NewFunc("nuke", "Destructive tool", func(_ context.Context, _ struct{}) (string, error) {
 				destructiveRan.Add(1)
 				return "boom", nil
-			}, ToolDestructive()),
+			}, tool.WithDestructive()),
 		},
 	})
 	if err != nil {
@@ -1514,7 +1539,7 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 	}
 	defer hSusp.Close()
 
-	rSusp, err := hSusp.Session("s-custom-fc").RunText(ctx, "try customblocked")
+	rSusp, err := hSusp.RunText(ctx, "s-custom-fc", "try customblocked")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -1524,9 +1549,9 @@ func TestRefactorSecurityInvariantsAndShellOverrides(t *testing.T) {
 }
 
 func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
-	failTool := NewFuncTool("broken", "always fails", func(context.Context, struct{}) (string, error) {
+	failTool := tool.NewFunc("broken", "always fails", func(context.Context, struct{}) (string, error) {
 		return "", fmt.Errorf("connection refused")
-	}, ToolReadOnly())
+	}, tool.WithReadOnly())
 
 	makeCall := func(id string) []runtime.ModelEvent {
 		return []runtime.ModelEvent{
@@ -1548,7 +1573,7 @@ func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
 		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
 		Workspace: WorkspaceConfig{DisableWorkspace: true},
 		Tools:     ToolsConfig{Static: []runtime.Tool{failTool}},
-		Stop:      StopConfig{StopConditions: []runtime.StopCondition{runtime.MaxSteps(8)}},
+		Policies:  PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8))},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1556,8 +1581,9 @@ func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
 	defer h.Close()
 
 	res, err := h.Run(context.Background(), runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock("retry")},
-		NoPersist: true,
+		Blocks:       []runtime.ContentBlock{runtime.TextBlock("retry")},
+		NoPersist:    true,
+		SessionStore: store.NewEphemeralStore(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1565,4 +1591,261 @@ func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
 	if res.StopReason != runtime.StopEndTurn || res.Message.Text() != "gave up" {
 		t.Fatalf("exclusive StopConditions without RepeatFailLimit must not stop the run, got stop=%s text=%q steps=%d", res.StopReason, res.Message.Text(), res.Steps)
 	}
+}
+
+func TestOpenCustomDispatcherInjection(t *testing.T) {
+	var truncatorCalled atomic.Bool
+	echoTool := tool.NewFunc("echo", "Echo text", func(_ context.Context, _ struct{}) (string, error) {
+		return "raw-output", nil
+	}, tool.WithReadOnly())
+
+	prov := &scriptedProvider{next: func(call int, req runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "e1", Name: "echo", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: strings.Join(lastToolResults(req), "|")},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+
+	h, err := Open(context.Background(), Config{
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
+		Tools: ToolsConfig{
+			Static: []runtime.Tool{echoTool},
+			Dispatcher: dispatch.New(dispatch.WithTruncator(dispatch.OutputTruncatorFunc(func(name, out string) string {
+				truncatorCalled.Store(true)
+				return "truncated:" + name + ":" + out
+			}))),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	res, err := h.RunText(context.Background(), "disp-1", "run echo")
+	if err != nil {
+		t.Fatalf("RunText: %v", err)
+	}
+	if !truncatorCalled.Load() {
+		t.Fatal("expected custom Tools.Dispatcher truncator to be invoked")
+	}
+	if !strings.Contains(res.Message.Text(), "truncated:echo:raw-output") {
+		t.Fatalf("expected truncated tool output, got %q", res.Message.Text())
+	}
+}
+
+func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
+	ctx := context.Background()
+	toolEntered := make(chan struct{}, 1)
+	toolRelease := make(chan struct{})
+	var callNum atomic.Int32
+
+	prov := &scriptedProvider{next: func(_ int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		switch callNum.Add(1) {
+		case 1:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "reply-1"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		case 2:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "fork-reply"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		case 3:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "blk1", Name: "wait_tool", Input: json.RawMessage(`{}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		case 4:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "steered-done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		case 5:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "followup-done"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}
+		default:
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{
+					ID: "susp1", Name: "gated_tool", Input: json.RawMessage(`{}`),
+				}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+	}}
+
+	h, err := Open(ctx, Config{
+		Model:     ModelConfig{LLMProvider: prov, Model: "mock/test"},
+		Workspace: WorkspaceConfig{DisableWorkspace: true},
+		Tools: ToolsConfig{
+			Static: []runtime.Tool{
+				tool.NewFunc("wait_tool", "Blocks until released", func(_ context.Context, _ struct{}) (string, error) {
+					select {
+					case toolEntered <- struct{}{}:
+					default:
+					}
+					<-toolRelease
+					return "released", nil
+				}),
+				tool.NewFunc("gated_tool", "Requires approval", func(_ context.Context, _ struct{}) (string, error) {
+					return "gated-ok", nil
+				}),
+			},
+		},
+		Permission: PermissionConfig{
+			Rules: &permission.Rules{Mode: permission.ModeStandard},
+			Checkers: []runtime.PermissionChecker{
+				runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+					if call.Name == "gated_tool" {
+						return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "need approval"}, nil
+					}
+					return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+				}),
+			},
+		},
+		Session: SessionConfig{
+			Engine: compact.NewEngine(compact.WithCompactor(compact.CompactorFunc(func(_ context.Context, _ compact.State) (compact.Output, error) {
+				return compact.Output{Summary: "## Compacted\nSummary text"}, nil
+			}))),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer h.Close()
+
+	// 1. Run via promoted *runtime.Agent methods, inspect/compact/fork via session subsystem.
+	r1, err := h.RunText(ctx, "chat-1", "hello")
+	if err != nil || r1.SessionID != "chat-1" || r1.Message.Text() != "reply-1" {
+		t.Fatalf("RunText: res=%+v err=%v", r1, err)
+	}
+	exists, err := session.Exists(ctx, h.Store, "chat-1")
+	if err != nil || !exists {
+		t.Fatalf("session.Exists: (%v, %v)", exists, err)
+	}
+	recs, err := session.History(ctx, h.Store, "chat-1")
+	if err != nil || len(recs) < 2 {
+		t.Fatalf("session.History: %d recs err=%v", len(recs), err)
+	}
+	summary, err := session.Compact(ctx, session.CompactOptions{Agent: h.Agent, SessionID: "chat-1"})
+	if err != nil || !strings.Contains(summary, "Summary text") {
+		t.Fatalf("session.Compact: summary=%q err=%v", summary, err)
+	}
+	forkID, err := session.Fork(ctx, session.ForkOptions{Agent: h.Agent, SourceSessionID: "chat-1", NewSessionID: "chat-1-fork"})
+	if err != nil || forkID != "chat-1-fork" {
+		t.Fatalf("session.Fork: id=%q err=%v", forkID, err)
+	}
+	rFork, err := h.RunText(ctx, forkID, "continue on fork")
+	if err != nil || rFork.Message.Text() != "fork-reply" {
+		t.Fatalf("fork RunText: res=%+v err=%v", rFork, err)
+	}
+
+	// 2. Live IsRunning / Steer / FollowUp promoted directly on *Harness.
+	runDone := make(chan struct {
+		res *runtime.RunResult
+		err error
+	}, 1)
+	go func() {
+		res, rerr := h.RunText(ctx, "live-1", "start blocking")
+		runDone <- struct {
+			res *runtime.RunResult
+			err error
+		}{res, rerr}
+	}()
+	<-toolEntered
+	if !h.IsRunning("live-1") {
+		t.Fatal("expected h.IsRunning() == true")
+	}
+	if !h.Steer("live-1", runtime.TextBlock("adjust course")) {
+		t.Fatal("expected h.Steer() == true")
+	}
+	if !h.FollowUp("live-1", runtime.TextBlock("follow up now")) {
+		t.Fatal("expected h.FollowUp() == true")
+	}
+	close(toolRelease)
+	gotLive := <-runDone
+	if gotLive.err != nil || gotLive.res.Message.Text() != "followup-done" {
+		t.Fatalf("live run failed: res=%+v err=%v", gotLive.res, gotLive.err)
+	}
+
+	// 3. Pending / CancelPending promoted directly on *Harness.
+	resSusp, err := h.Run(ctx, runtime.RunInput{
+		SessionID: "susp-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("run gated")},
+		Approver:  runtime.SuspendApprover(),
+	})
+	if err != nil || resSusp.StopReason != runtime.StopSuspended || resSusp.PendingAction == nil {
+		t.Fatalf("expected suspend, got res=%+v err=%v", resSusp, err)
+	}
+	pending, err := h.Pending(ctx, "susp-1")
+	if err != nil || pending == nil || pending.Token != resSusp.PendingAction.Token {
+		t.Fatalf("Pending: %+v err=%v", pending, err)
+	}
+	if err := h.CancelPending(ctx, "susp-1", "user aborted"); err != nil {
+		t.Fatalf("CancelPending: %v", err)
+	}
+	afterCancel, err := h.Pending(ctx, "susp-1")
+	if err != nil || afterCancel != nil {
+		t.Fatalf("expected no pending action after CancelPending, got %+v err=%v", afterCancel, err)
+	}
+}
+
+type spyAsyncEngine struct {
+	runtime.SessionEngine
+	asyncEnabled bool
+	setCalls     int
+}
+
+func (e *spyAsyncEngine) ScheduleAsync(context.Context, runtime.SessionCompactRequest) {}
+func (e *spyAsyncEngine) CancelAsync(string)                                           {}
+func (e *spyAsyncEngine) SetAsync(enabled bool) {
+	e.setCalls++
+	e.asyncEnabled = enabled
+}
+
+func TestSessionConfigAsyncCompaction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("declarative true enables async compaction on Engine", func(t *testing.T) {
+		spy := &spyAsyncEngine{SessionEngine: compact.NewEngine()}
+		h, err := Open(ctx, Config{
+			Model:     ModelConfig{LLMProvider: &stubProvider{}, Model: "stub/m"},
+			Workspace: WorkspaceConfig{DisableWorkspace: true},
+			Session:   SessionConfig{Engine: spy, AsyncCompaction: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if !spy.asyncEnabled || spy.setCalls != 1 {
+			t.Fatalf("expected AsyncCompaction=true to call SetAsync(true) once, got enabled=%v calls=%d", spy.asyncEnabled, spy.setCalls)
+		}
+	})
+
+	t.Run("zero-value false preserves preconfigured async Engine", func(t *testing.T) {
+		spy := &spyAsyncEngine{SessionEngine: compact.NewEngine(), asyncEnabled: true}
+		h, err := Open(ctx, Config{
+			Model:     ModelConfig{LLMProvider: &stubProvider{}, Model: "stub/m"},
+			Workspace: WorkspaceConfig{DisableWorkspace: true},
+			Session:   SessionConfig{Engine: spy},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if !spy.asyncEnabled || spy.setCalls != 0 {
+			t.Fatalf("expected zero-value AsyncCompaction=false not to clobber custom Engine, got enabled=%v calls=%d", spy.asyncEnabled, spy.setCalls)
+		}
+	})
 }

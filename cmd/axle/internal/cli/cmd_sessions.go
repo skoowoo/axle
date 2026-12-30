@@ -11,6 +11,7 @@ import (
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/spf13/cobra"
 )
 
@@ -58,7 +59,7 @@ func newSessionsListCmd() *cobra.Command {
 			}
 			if store == nil {
 				if outFormat == FormatJSON {
-					return writeJSONDoc(stdout, []session.SessionInfo{})
+					return writeJSONDoc(stdout, []sessionstore.SessionInfo{})
 				}
 				return nil
 			}
@@ -71,7 +72,7 @@ func newSessionsListCmd() *cobra.Command {
 				if nerr != nil {
 					wantCwd = filepath.Clean(cwdFilter)
 				}
-				var filtered []session.SessionInfo
+				var filtered []sessionstore.SessionInfo
 				for _, s := range list {
 					if s.Cwd != "" && filepath.Clean(s.Cwd) == wantCwd {
 						filtered = append(filtered, s)
@@ -84,7 +85,7 @@ func newSessionsListCmd() *cobra.Command {
 			}
 			if outFormat == FormatJSON {
 				if list == nil {
-					list = []session.SessionInfo{}
+					list = []sessionstore.SessionInfo{}
 				}
 				return writeJSONDoc(stdout, list)
 			}
@@ -130,12 +131,12 @@ func newSessionsShowCmd() *cobra.Command {
 			if err != nil {
 				return sessionError(err.Error(), err)
 			}
-			recs, err := store.LoadHistory(cmd.Context(), id)
+			recs, err := session.History(cmd.Context(), store, id)
 			if err != nil {
 				return err
 			}
 			if len(recs) == 0 {
-				return sessionError(fmt.Sprintf("session %q not found", args[0]), session.ErrSessionNotFound)
+				return sessionError(fmt.Sprintf("session %q not found", args[0]), sessionstore.ErrSessionNotFound)
 			}
 			if outFormat == FormatJSON {
 				return writeJSONDoc(stdout, recs)
@@ -177,7 +178,11 @@ func newSessionsForkCmd() *cobra.Command {
 			if err != nil {
 				return sessionError(err.Error(), err)
 			}
-			newID, err := store.Fork(cmd.Context(), srcID, atRecord, "")
+			newID, err := session.Fork(cmd.Context(), session.ForkOptions{
+				Store:           store,
+				SourceSessionID: srcID,
+				AtRecordID:      atRecord,
+			})
 			if err != nil {
 				return err
 			}
@@ -388,7 +393,7 @@ func renderSessionShow(w io.Writer, id string, recs []runtime.Record, verbose, s
 	}
 }
 
-func renderSessionsList(w io.Writer, list []session.SessionInfo, styled bool, width int) {
+func renderSessionsList(w io.Writer, list []sessionstore.SessionInfo, styled bool, width int) {
 	var th tui.Theme
 	if styled {
 		th = tui.DefaultTheme()
@@ -405,7 +410,7 @@ func renderSessionsList(w io.Writer, list []session.SessionInfo, styled bool, wi
 	titleWidth := max(width-6, 36)
 
 	// Display oldest-to-newest so the most recent sessions stay right above the shell prompt.
-	ordered := make([]session.SessionInfo, len(list))
+	ordered := make([]sessionstore.SessionInfo, len(list))
 	for i := range list {
 		ordered[i] = list[len(list)-1-i]
 	}
@@ -457,7 +462,7 @@ func shortID(id string) string {
 
 // displaySessionIDs returns compact 12-char IDs for list rendering, expanding
 // any colliding entries to their full ID so two distinct sessions never render identically.
-func displaySessionIDs(list []session.SessionInfo) []string {
+func displaySessionIDs(list []sessionstore.SessionInfo) []string {
 	counts := make(map[string]int, len(list))
 	for _, s := range list {
 		counts[shortID(s.ID)]++

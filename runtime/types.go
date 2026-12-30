@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+// --- Errors & Stop Reasons ---
+
 // ErrorKind classifies provider and runtime failures into stable, product-usable categories.
 type ErrorKind string
 
@@ -61,23 +63,7 @@ const (
 	StopError       StopReason = "error"
 )
 
-type Role string
-
-const (
-	RoleUser      Role = "user"
-	RoleAssistant Role = "assistant"
-	RoleTool      Role = "tool"
-)
-
-type BlockType string
-
-const (
-	BlockText       BlockType = "text"
-	BlockThought    BlockType = "thought"
-	BlockImage      BlockType = "image"
-	BlockToolCall   BlockType = "tool_call"
-	BlockToolResult BlockType = "tool_result"
-)
+// --- Model Parameters & Usage ---
 
 type ReasoningEffort string
 
@@ -131,26 +117,118 @@ func NormalizeReasoningEffort(r ReasoningEffort) ReasoningEffort {
 	return DefaultReasoning
 }
 
-type Location struct {
-	Path   string `json:"path"`
-	Action string `json:"action,omitempty"` // "read" | "write"
-	Line   int    `json:"line,omitempty"`
+// ResponseFormat constrains the model's output to a JSON Schema.
+type ResponseFormat struct {
+	Name   string          `json:"name,omitempty"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+	Strict bool            `json:"strict,omitempty"`
 }
 
-// ApprovalScope describes a reusable session or persistent approval scope.
-type ApprovalScope struct {
-	Key   string `json:"key"`
-	Label string `json:"label,omitempty"`
+type Usage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
 }
 
-// ApprovalInfo carries structured approval metadata (danger flag, reusable
-// scopes, and batch sub-operations) attached to a ToolCall when prompting
-// an Approver.
-type ApprovalInfo struct {
-	Dangerous  bool            `json:"dangerous,omitempty"`
-	Scopes     []ApprovalScope `json:"scopes,omitempty"`
-	BatchItems []string        `json:"batchItems,omitempty"`
+// PromptTokens returns total input tokens for a step without double-counting cached tokens.
+// All built-in providers normalize InputTokens to total prompt tokens (including cache hits/writes).
+func (u Usage) PromptTokens() int {
+	cached := u.CacheReadTokens + u.CacheWriteTokens
+	if u.InputTokens >= cached {
+		return u.InputTokens
+	}
+	return cached
 }
+
+func (u Usage) Total() int {
+	return u.PromptTokens() + u.OutputTokens
+}
+
+func (u *Usage) Add(o Usage) {
+	u.InputTokens += o.InputTokens
+	u.OutputTokens += o.OutputTokens
+	u.CacheReadTokens += o.CacheReadTokens
+	u.CacheWriteTokens += o.CacheWriteTokens
+}
+
+// --- Messages & Content Blocks ---
+
+type Role string
+
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+type BlockType string
+
+const (
+	BlockText       BlockType = "text"
+	BlockThought    BlockType = "thought"
+	BlockImage      BlockType = "image"
+	BlockToolCall   BlockType = "tool_call"
+	BlockToolResult BlockType = "tool_result"
+)
+
+type Message struct {
+	ID        string         `json:"id,omitempty"`
+	Role      Role           `json:"role"`
+	Blocks    []ContentBlock `json:"blocks"`
+	Model     string         `json:"model,omitempty"`
+	Usage     *Usage         `json:"usage,omitempty"`
+	Ephemeral bool           `json:"ephemeral,omitempty"`
+	CreatedAt time.Time      `json:"createdAt"`
+	Meta      map[string]any `json:"meta,omitempty"`
+}
+
+func (m Message) Text() string {
+	var out string
+	for _, b := range m.Blocks {
+		if b.Type == BlockText {
+			out += b.Text
+		}
+	}
+	return out
+}
+
+func (m Message) ToolCalls() []ToolCall {
+	var out []ToolCall
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolCall && b.ToolCall != nil {
+			out = append(out, *b.ToolCall)
+		}
+	}
+	return out
+}
+
+type ContentBlock struct {
+	Type              BlockType   `json:"type"`
+	Text              string      `json:"text,omitempty"`
+	Thought           string      `json:"thought,omitempty"`
+	Signature         string      `json:"signature,omitempty"`         // provider thinking signature
+	SignatureProvider string      `json:"signatureProvider,omitempty"` // provider ID that issued Signature
+	MimeType          string      `json:"mimeType,omitempty"`
+	ImageData         string      `json:"imageData,omitempty"` // base64
+	BlobRef           string      `json:"blobRef,omitempty"`   // external content-addressed blob reference
+	ToolCall          *ToolCall   `json:"toolCall,omitempty"`
+	ToolResult        *ToolResult `json:"toolResult,omitempty"`
+}
+
+func TextBlock(text string) ContentBlock {
+	return ContentBlock{Type: BlockText, Text: text}
+}
+
+func ThoughtBlock(thought string) ContentBlock {
+	return ContentBlock{Type: BlockThought, Thought: thought}
+}
+
+func ImageBase64Block(mimeType, b64 string) ContentBlock {
+	return ContentBlock{Type: BlockImage, MimeType: mimeType, ImageData: b64}
+}
+
+// --- Tool Calls & Results ---
 
 type ToolCall struct {
 	ID                string           `json:"id"`
@@ -218,96 +296,28 @@ func (r ToolResult) HasImages() bool {
 	return false
 }
 
-// ResponseFormat constrains the model's output to a JSON Schema.
-type ResponseFormat struct {
-	Name   string          `json:"name,omitempty"`
-	Schema json.RawMessage `json:"schema,omitempty"`
-	Strict bool            `json:"strict,omitempty"`
+type Location struct {
+	Path   string `json:"path"`
+	Action string `json:"action,omitempty"` // "read" | "write"
+	Line   int    `json:"line,omitempty"`
 }
 
-type ContentBlock struct {
-	Type              BlockType   `json:"type"`
-	Text              string      `json:"text,omitempty"`
-	Thought           string      `json:"thought,omitempty"`
-	Signature         string      `json:"signature,omitempty"`         // provider thinking signature
-	SignatureProvider string      `json:"signatureProvider,omitempty"` // provider ID that issued Signature
-	MimeType          string      `json:"mimeType,omitempty"`
-	ImageData         string      `json:"imageData,omitempty"` // base64
-	BlobRef           string      `json:"blobRef,omitempty"`   // external content-addressed blob reference
-	ToolCall          *ToolCall   `json:"toolCall,omitempty"`
-	ToolResult        *ToolResult `json:"toolResult,omitempty"`
+// ApprovalScope describes a reusable session or persistent approval scope.
+type ApprovalScope struct {
+	Key   string `json:"key"`
+	Label string `json:"label,omitempty"`
 }
 
-func TextBlock(text string) ContentBlock {
-	return ContentBlock{Type: BlockText, Text: text}
+// ApprovalInfo carries structured approval metadata (danger flag, reusable
+// scopes, and batch sub-operations) attached to a ToolCall when prompting
+// an Approver.
+type ApprovalInfo struct {
+	Dangerous  bool            `json:"dangerous,omitempty"`
+	Scopes     []ApprovalScope `json:"scopes,omitempty"`
+	BatchItems []string        `json:"batchItems,omitempty"`
 }
 
-func ThoughtBlock(thought string) ContentBlock {
-	return ContentBlock{Type: BlockThought, Thought: thought}
-}
-
-func ImageBase64Block(mimeType, b64 string) ContentBlock {
-	return ContentBlock{Type: BlockImage, MimeType: mimeType, ImageData: b64}
-}
-
-type Usage struct {
-	InputTokens      int `json:"inputTokens,omitempty"`
-	OutputTokens     int `json:"outputTokens,omitempty"`
-	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
-	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
-}
-
-// PromptTokens returns total input tokens for a step without double-counting cached tokens.
-// All built-in providers normalize InputTokens to total prompt tokens (including cache hits/writes).
-func (u Usage) PromptTokens() int {
-	cached := u.CacheReadTokens + u.CacheWriteTokens
-	if u.InputTokens >= cached {
-		return u.InputTokens
-	}
-	return cached
-}
-
-func (u Usage) Total() int {
-	return u.PromptTokens() + u.OutputTokens
-}
-
-func (u *Usage) Add(o Usage) {
-	u.InputTokens += o.InputTokens
-	u.OutputTokens += o.OutputTokens
-	u.CacheReadTokens += o.CacheReadTokens
-	u.CacheWriteTokens += o.CacheWriteTokens
-}
-
-type Message struct {
-	ID        string         `json:"id,omitempty"`
-	Role      Role           `json:"role"`
-	Blocks    []ContentBlock `json:"blocks"`
-	Model     string         `json:"model,omitempty"`
-	Usage     *Usage         `json:"usage,omitempty"`
-	Ephemeral bool           `json:"ephemeral,omitempty"`
-	CreatedAt time.Time      `json:"createdAt"`
-	Meta      map[string]any `json:"meta,omitempty"`
-}
-
-func (m Message) Text() string {
-	var out string
-	for _, b := range m.Blocks {
-		if b.Type == BlockText {
-			out += b.Text
-		}
-	}
-	return out
-}
-
-func (m Message) ToolCalls() []ToolCall {
-	var out []ToolCall
-	for _, b := range m.Blocks {
-		if b.Type == BlockToolCall && b.ToolCall != nil {
-			out = append(out, *b.ToolCall)
-		}
-	}
-	return out
-}
+// --- Session Records ---
 
 type RecordKind string
 
@@ -339,62 +349,4 @@ type Record struct {
 	SteerMode   SteerMode          `json:"steerMode,omitempty"`
 	CreatedAt   time.Time          `json:"createdAt"`
 	Meta        map[string]any     `json:"meta,omitempty"`
-}
-
-type EventType string
-
-const (
-	EventRunStart     EventType = "run_start"
-	EventStepStart    EventType = "step_start"
-	EventStepEnd      EventType = "step_end"
-	EventTextDelta    EventType = "text_delta"
-	EventThoughtDelta EventType = "thought_delta"
-	EventToolStart    EventType = "tool_start"
-	EventToolEnd      EventType = "tool_end"
-	EventCompactStart EventType = "compact_start"
-	EventCompactEnd   EventType = "compact_end"
-	EventUsage        EventType = "usage"
-	EventStatus       EventType = "status"
-	EventSteer        EventType = "steer"
-	EventSuspended    EventType = "suspended"
-	EventSubAgent     EventType = "subagent"
-	EventError        EventType = "error"
-	EventRunEnd       EventType = "run_end"
-)
-
-// CompactInfo carries structured context compaction telemetry on EventCompactEnd.
-type CompactInfo struct {
-	BeforeTokens int    `json:"beforeTokens,omitempty"`
-	AfterTokens  int    `json:"afterTokens,omitempty"`
-	KeepFrom     string `json:"keepFrom,omitempty"`
-}
-
-// SubAgentEvent wraps a child sub-agent event forwarded to the parent's EventSink.
-type SubAgentEvent struct {
-	Name       string `json:"name"`
-	ToolCallID string `json:"toolCallId,omitempty"`
-	Event      Event  `json:"event"`
-}
-
-type Event struct {
-	Type          EventType      `json:"type"`
-	RunID         string         `json:"runId,omitempty"`
-	SessionID     string         `json:"sessionId,omitempty"`
-	Step          int            `json:"step,omitempty"`
-	Delta         string         `json:"delta,omitempty"`
-	Status        string         `json:"status,omitempty"`
-	Message       *Message       `json:"message,omitempty"`
-	ToolCall      *ToolCall      `json:"toolCall,omitempty"`
-	ToolResult    *ToolResult    `json:"toolResult,omitempty"`
-	PendingAction *PendingAction `json:"pending,omitempty"`
-	SubAgent      *SubAgentEvent `json:"subagent,omitempty"`
-	Compact       *CompactInfo   `json:"compact,omitempty"`
-	Usage         *Usage         `json:"usage,omitempty"`
-	DurationMs    int64          `json:"durationMs,omitempty"`
-	TTFTMs        int64          `json:"ttftMs,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	ErrorKind     ErrorKind      `json:"errorKind,omitempty"`
-	Retryable     bool           `json:"retryable,omitempty"`
-	StopReason    StopReason     `json:"stopReason,omitempty"`
-	Meta          map[string]any `json:"meta,omitempty"`
 }

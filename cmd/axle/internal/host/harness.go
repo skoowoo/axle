@@ -10,10 +10,11 @@ import (
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/mcpclient"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
-	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/builtin"
 )
 
 // BuildRouter builds a configured llmprovider.Router with the host User-Agent.
@@ -40,7 +41,7 @@ type Config struct {
 	Instructions      string
 	MCPServers        []mcpclient.ServerConfig
 	Approver          runtime.Approver
-	QuestionPrompter  tool.QuestionPrompter
+	QuestionPrompter  builtin.QuestionPrompter
 	Sink              runtime.EventSink
 	ModelInterceptors []runtime.ModelInterceptor
 	MaxSteps          int
@@ -54,7 +55,7 @@ type Harness struct {
 	*axle.Harness
 	MCP      *mcpclient.Manager
 	Sessions *SessionService
-	skills   []runtime.SkillSource
+	skills   []skill.Source
 }
 
 // ModelCatalog returns the harness's ModelCatalog port, or a true nil interface when unset.
@@ -82,7 +83,7 @@ func (b *Harness) MCPInspector() MCPInspector {
 }
 
 // SkillSources returns the host skill catalog used by TUI skill cards.
-func (b *Harness) SkillSources() []runtime.SkillSource {
+func (b *Harness) SkillSources() []skill.Source {
 	if b == nil {
 		return nil
 	}
@@ -105,17 +106,17 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	router := llmprovider.BuildRouter(routerCfg)
 	maxSteps := p.MaxSteps
 	if maxSteps <= 0 {
-		maxSteps = runtime.DefaultMaxSteps
+		maxSteps = policy.DefaultMaxSteps
 	}
-	stopConds := []runtime.StopCondition{
-		runtime.MaxSteps(maxSteps),
-		runtime.RepeatFailLimit(runtime.DefaultRepeatFailLimit),
+	guards := []runtime.LoopPolicy{
+		policy.MaxSteps(maxSteps),
+		policy.RepeatFail(policy.DefaultRepeatFailLimit),
 	}
 	if p.MaxTotalTokens > 0 {
-		stopConds = append(stopConds, runtime.MaxTotalTokens(p.MaxTotalTokens))
+		guards = append(guards, policy.MaxTotalTokens(p.MaxTotalTokens))
 	}
 	if p.Timeout > 0 {
-		stopConds = append(stopConds, runtime.MaxDuration(p.Timeout))
+		guards = append(guards, policy.MaxDuration(p.Timeout))
 	}
 	wsCfg := axle.WorkspaceConfig{
 		Cwd:              p.Cwd,
@@ -144,6 +145,9 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 		}
 		staticTools = append(staticTools, subTool)
 	}
+	if p.QuestionPrompter != nil {
+		staticTools = append(staticTools, builtin.NewAskUserTool(p.QuestionPrompter))
+	}
 	var mcpMgr *mcpclient.Manager
 	var exts []runtime.Extension
 	if mergedMCP := axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers); len(mergedMCP) > 0 {
@@ -153,9 +157,9 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 			func(m *mcpclient.Manager) { mcpMgr = m },
 		))
 	}
-	var sinks []axle.EventSink
+	var sinks []runtime.EventSink
 	if p.Sink != nil {
-		sinks = []axle.EventSink{p.Sink}
+		sinks = []runtime.EventSink{p.Sink}
 	}
 	h, err := axle.Open(ctx, axle.Config{
 		Model: axle.ModelConfig{
@@ -168,34 +172,32 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 			Instructions: p.Instructions,
 		},
 		Tools: axle.ToolsConfig{
-			Static:           staticTools,
-			Skills:           []runtime.SkillSource{skillSrc},
-			QuestionPrompter: p.QuestionPrompter,
+			Static: staticTools,
 		},
+		Skills:    axle.SkillsConfig{Sources: []skill.Source{skillSrc}},
 		Workspace: wsCfg,
 		Permission: axle.PermissionConfig{
 			Rules:    p.Rules.Rules,
 			Approver: p.Approver,
 		},
-		Stop: axle.StopConfig{
-			StopConditions: stopConds,
-		},
+		Policies: axle.PolicyConfig{Chain: policy.WithGuards(guards...)},
 		Session: axle.SessionConfig{
-			Dir: sessionDir,
+			Dir:             sessionDir,
+			AsyncCompaction: p.AsyncCompaction,
 		},
 		Sinks: sinks,
 	}, exts...)
 	if err != nil {
 		return nil, err
 	}
-	if p.AsyncCompaction {
-		h.SetAsyncCompaction(true)
+	var catalog sessionstore.Catalog
+	if c, ok := h.Store.(sessionstore.Catalog); ok {
+		catalog = c
 	}
-	jsonl, _ := h.Store.(*session.JSONLStore)
 	return &Harness{
 		Harness:  h,
 		MCP:      mcpMgr,
-		Sessions: NewSessionService(jsonl),
-		skills:   []runtime.SkillSource{skillSrc},
+		Sessions: NewSessionService(catalog),
+		skills:   []skill.Source{skillSrc},
 	}, nil
 }

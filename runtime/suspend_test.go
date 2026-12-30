@@ -9,9 +9,21 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/tool/dispatch"
 )
+
+func newTestAgent(opts ...runtime.Option) (*runtime.Agent, error) {
+	return runtime.New(append([]runtime.Option{
+		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithToolDispatcher(dispatch.New()),
+		runtime.WithLoopPolicies(policy.DefaultPolicies()...),
+	}, opts...)...)
+}
 
 type funcTool struct {
 	name     string
@@ -86,13 +98,12 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 		},
 	}
 
-	store1, err := session.NewJSONLStore(storeDir)
+	store1, err := store.NewJSONLStore(storeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ag1, err := runtime.New(
+	ag1, err := newTestAgent(
 		runtime.WithLLMProvider(prov1),
-		runtime.WithProjectContext(nil),
 		runtime.WithSessionStore(store1),
 		runtime.WithTools(makeTools()...),
 		runtime.WithPermissionChecker(pol),
@@ -137,13 +148,12 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 			},
 		},
 	}
-	store2, err := session.NewJSONLStore(storeDir)
+	store2, err := store.NewJSONLStore(storeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ag2, err := runtime.New(
+	ag2, err := newTestAgent(
 		runtime.WithLLMProvider(prov2),
-		runtime.WithProjectContext(nil),
 		runtime.WithSessionStore(store2),
 		runtime.WithTools(makeTools()...),
 		runtime.WithPermissionChecker(pol),
@@ -160,7 +170,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 
 	// Wrong token must fail.
 	approved := true
-	if _, err := ag2.Resume(ctx, runtime.ResumeInput{
+	if _, err := ag2.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: sid,
 		Token:     "wrong-token",
 		Approved:  &approved,
@@ -169,7 +179,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 	}
 
 	// Valid resume completes deploy + remaining notify without re-running read_info.
-	res2, err := ag2.Resume(ctx, runtime.ResumeInput{
+	res2, err := ag2.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: sid,
 		Token:     pending.Token,
 		Approved:  &approved,
@@ -201,7 +211,7 @@ func TestSuspendAndResumeApprovalAcrossProcesses(t *testing.T) {
 	}
 
 	// Replay with the same token must fail idempotently.
-	if _, err := ag2.Resume(ctx, runtime.ResumeInput{
+	if _, err := ag2.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: sid,
 		Token:     pending.Token,
 		Approved:  &approved,
@@ -234,9 +244,8 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 		},
 	}
 
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(delTool),
 		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
@@ -254,7 +263,7 @@ func TestSuspendApprovalRejectedContinuesConversation(t *testing.T) {
 	}
 
 	denied := false
-	res2, err := ag.Resume(ctx, runtime.ResumeInput{
+	res2, err := ag.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID:    "reject-sess",
 		Token:        res1.PendingAction.Token,
 		Approved:     &denied,
@@ -293,9 +302,8 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 		},
 	}
 
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(ciTool),
 		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
 		runtime.WithApprover(runtime.SuspendApprover()),
@@ -315,7 +323,7 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 
 	// Stage 2: human approves -> tool runs and suspends awaiting async webhook!
 	approved := true
-	res2, err := ag.Resume(ctx, runtime.ResumeInput{
+	res2, err := ag.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: "two-stage",
 		Token:     res1.PendingAction.Token,
 		Approved:  &approved,
@@ -331,7 +339,7 @@ func TestTwoStageApprovalThenAsyncToolSuspend(t *testing.T) {
 	}
 
 	// Stage 3: webhook supplies tool output (omitting ToolCallID/Name to test auto-fill).
-	res3, err := ag.Resume(ctx, runtime.ResumeInput{
+	res3, err := ag.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID:  "two-stage",
 		Token:      res2.PendingAction.Token,
 		ToolResult: &runtime.ToolResult{Content: "CI green (38/38 tests passed)"},
@@ -367,9 +375,8 @@ func TestCancelPendingUnblocksSessionForNewRuns(t *testing.T) {
 		},
 	}
 
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(asyncTool),
 	)
 	if err != nil {
@@ -429,11 +436,10 @@ func TestResumeRestoresRepeatFailProgress(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "should not continue"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(broken),
-		runtime.WithRepeatFailLimit(3),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(3))...),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -448,7 +454,7 @@ func TestResumeRestoresRepeatFailProgress(t *testing.T) {
 		t.Fatalf("expected suspend after two failures, res=%+v err=%v", res1, err)
 	}
 
-	recs, err := ag.History(context.Background(), sid)
+	recs, err := ag.SessionStore().Load(context.Background(), sid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +468,7 @@ func TestResumeRestoresRepeatFailProgress(t *testing.T) {
 		t.Fatalf("checkpoint missing fail progress: %+v", cp)
 	}
 
-	res2, err := ag.Resume(context.Background(), runtime.ResumeInput{
+	res2, err := ag.ResumeSuspended(context.Background(), runtime.ResumeInput{
 		SessionID: sid,
 		Token:     res1.PendingAction.Token,
 		ToolResult: &runtime.ToolResult{
@@ -511,11 +517,10 @@ func TestResumeRecordsLastStepReminder(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(peek, hold),
-		runtime.WithMaxSteps(8),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -529,7 +534,7 @@ func TestResumeRecordsLastStepReminder(t *testing.T) {
 	if err != nil || res1.PendingAction == nil {
 		t.Fatalf("expected suspend, res=%+v err=%v", res1, err)
 	}
-	if _, err := ag.Resume(context.Background(), runtime.ResumeInput{
+	if _, err := ag.ResumeSuspended(context.Background(), runtime.ResumeInput{
 		SessionID:  sid,
 		Token:      res1.PendingAction.Token,
 		ToolResult: &runtime.ToolResult{ToolCallID: "h1", Name: "hold", Content: "released"},
@@ -571,13 +576,12 @@ func TestResumeReportsFactualParallelismAcrossSuspend(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(
+	ag, err := newTestAgent(
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithTools(peek),
 		runtime.WithPermissionChecker(askFirst),
 		runtime.WithApprover(runtime.SuspendApprover()),
-		runtime.WithMaxSteps(8),
+		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -592,7 +596,7 @@ func TestResumeReportsFactualParallelismAcrossSuspend(t *testing.T) {
 		t.Fatalf("expected suspend, res=%+v err=%v", res1, err)
 	}
 	approved := true
-	if _, err := ag.Resume(context.Background(), runtime.ResumeInput{
+	if _, err := ag.ResumeSuspended(context.Background(), runtime.ResumeInput{
 		SessionID: sid,
 		Token:     res1.PendingAction.Token,
 		Approved:  &approved,
@@ -602,5 +606,65 @@ func TestResumeReportsFactualParallelismAcrossSuspend(t *testing.T) {
 	got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
 	if !strings.Contains(got, "Last step: 2 tool calls, 0 errors, parallel used 1 of 8 budget.") {
 		t.Fatalf("expected factual sequential parallelism 1 of 8 across suspend, got %q", got)
+	}
+}
+
+func TestResumeRestoresStepStateInput(t *testing.T) {
+	writeTool := &funcTool{
+		name: "deploy",
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: "deploy", Content: "deployed"}, nil
+		},
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "d1", Name: "deploy", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "all set"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+
+	var resumedInput string
+	ag, err := newTestAgent(
+		runtime.WithLLMProvider(prov),
+		runtime.WithModel("mock/test"),
+		runtime.WithTools(writeTool),
+		runtime.WithApprover(runtime.SuspendApprover()),
+		runtime.WithStepReminders(runtime.ReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
+			if len(st.Input) > 0 {
+				resumedInput = st.Input[0].Text
+			}
+			return "", nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "resume-input-sess",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("deploy v2")},
+	})
+	if err != nil || res1.StopReason != runtime.StopSuspended || res1.PendingAction == nil {
+		t.Fatalf("expected suspend, got res=%+v err=%v", res1, err)
+	}
+
+	resumedInput = ""
+	approved := true
+	res2, err := ag.ResumeSuspended(context.Background(), runtime.ResumeInput{
+		SessionID: "resume-input-sess",
+		Token:     res1.PendingAction.Token,
+		Approved:  &approved,
+	})
+	if err != nil || res2.StopReason != runtime.StopEndTurn {
+		t.Fatalf("expected clean resume, got res=%+v err=%v", res2, err)
+	}
+	if resumedInput != "deploy v2" {
+		t.Fatalf("expected ResumeSuspended StepReminder to receive original user input %q, got %q", "deploy v2", resumedInput)
 	}
 }

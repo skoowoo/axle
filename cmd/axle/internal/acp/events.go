@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/skill"
 )
 
 func (s *Server) replayRecords(sessionID string, records []runtime.Record) {
@@ -307,7 +308,7 @@ func (s *Server) emitNotice(sessionID, severity, title, description string) {
 	})
 }
 
-func (s *Server) emitAvailableSkillCommands(sessionID string, skills []runtime.SkillMeta) {
+func (s *Server) emitAvailableSkillCommands(sessionID string, skills []skill.Meta) {
 	cmds := make([]map[string]any, 0, len(skills))
 	for _, sk := range skills {
 		if strings.TrimSpace(sk.Name) == "" {

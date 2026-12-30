@@ -13,7 +13,10 @@ import (
 
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
+	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 func TestDirSourceFrontmatterMultilineAndFields(t *testing.T) {
@@ -168,10 +171,13 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
-		runtime.WithPromptComposer(prompt.NewComposer()),
-		runtime.WithSkillSources(staticSrc),
+		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
+			Skills: []skill.Source{staticSrc},
+		})),
 		runtime.WithToolSources(skill.NewToolSource(staticSrc)),
 	)
 	if err != nil {
@@ -203,7 +209,7 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 }
 
 func TestSkillValidationAndSpecCompliance(t *testing.T) {
-	valid := runtime.SkillMeta{
+	valid := skill.Meta{
 		Name:          "deploy-app",
 		Description:   "Deploy services safely.",
 		Compatibility: "Requires kubectl",
@@ -213,7 +219,7 @@ func TestSkillValidationAndSpecCompliance(t *testing.T) {
 		t.Fatalf("expected valid skill, got issues: %+v", issues)
 	}
 
-	invalid := runtime.SkillMeta{
+	invalid := skill.Meta{
 		Name:          "Deploy--App",
 		Description:   "",
 		Compatibility: strings.Repeat("x", skill.MaxCompatibilityLength+1),
@@ -301,9 +307,13 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag1, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov1),
-		runtime.WithProjectContext(nil),
-		runtime.WithSkillSources(emptySrc),
+		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
+			Skills: []skill.Source{emptySrc},
+		})),
 		runtime.WithToolSources(skill.NewToolSource(emptySrc)),
 	)
 	if err != nil {
@@ -351,9 +361,13 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag2, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov2),
-		runtime.WithProjectContext(nil),
-		runtime.WithSkillSources(srcA, srcB),
+		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
+			Skills: []skill.Source{srcA, srcB},
+		})),
 		runtime.WithToolSources(skill.NewToolSource(srcA, srcB)),
 	)
 	if err != nil {

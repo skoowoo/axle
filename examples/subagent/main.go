@@ -17,7 +17,9 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -25,7 +27,7 @@ func main() {
 	// Required on Linux so agsh's Landlock sandbox trampoline works cleanly.
 	axle.MaybeRunTrampoline()
 
-	routerCfg := axle.RouterConfig{}.WithEnv()
+	routerCfg := llmprovider.RouterConfig{}.WithEnv()
 	if !routerCfg.HasLLMProvider() {
 		fmt.Fprintln(os.Stderr, "Set DEEPSEEK_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENCODE_API_KEY / AXLE_COMPAT_BASE_URL) and re-run.")
 		os.Exit(1)
@@ -38,7 +40,7 @@ func main() {
 
 	// Share one Router across the parent Harness and sub-agents so HTTP pools
 	// and model presets are reused.
-	router := axle.BuildRouter(routerCfg)
+	router := llmprovider.BuildRouter(routerCfg)
 
 	// Build a reusable sub-agent tool. Each invocation gets its own fresh
 	// temporary writable workspace (deleted on return) and automatically inherits
@@ -73,14 +75,12 @@ func main() {
 		Permission: axle.PermissionConfig{
 			Rules: &permission.Rules{Mode: permission.ModeStandard},
 		},
-		Stop: axle.StopConfig{
-			StopConditions: []runtime.StopCondition{
-				runtime.MaxSteps(64),
-				runtime.RepeatFailLimit(3),
-				runtime.MaxTotalTokens(120_000), // enforced live across parent + all concurrent sub-agents
-			},
-		},
-		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
+		Policies: axle.PolicyConfig{Chain: policy.WithGuards(
+			policy.MaxSteps(64),
+			policy.RepeatFail(3),
+			policy.MaxTotalTokens(120_000), // enforced live across parent + all concurrent sub-agents
+		)},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			switch ev.Type {
 			case runtime.EventSubAgent:
 				if ev.SubAgent != nil && ev.SubAgent.Event.Type == runtime.EventToolStart && ev.SubAgent.Event.ToolCall != nil {

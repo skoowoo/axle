@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/skoowoo/axle/runtime"
 )
 
 func TestMetaSourceReadsSkillAndRejectsEscape(t *testing.T) {
@@ -23,7 +21,7 @@ func TestMetaSourceReadsSkillAndRejectsEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := NewMetaSource(runtime.SkillMeta{Name: "briefing", Description: "Daily brief", Path: skillPath})
+	src := NewMetaSource(Meta{Name: "briefing", Description: "Daily brief", Path: skillPath})
 	list, err := src.List(context.Background())
 	if err != nil || len(list) != 1 || list[0].Name != "briefing" {
 		t.Fatalf("list = %+v err=%v", list, err)

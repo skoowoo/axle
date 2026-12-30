@@ -67,47 +67,6 @@ func (e *Engine) Evaluate(ctx context.Context, call runtime.ToolCall, spec runti
 	}
 }
 
-func (e *Engine) evaluateResources(toolName string, resources []runtime.ResourceAccess) runtime.PermissionDecision {
-	worst := runtime.PermissionDecision{Action: runtime.PermissionAllow}
-	for _, r := range resources {
-		var dec runtime.PermissionDecision
-		switch r.Op {
-		case runtime.ResourceRead:
-			target := r.Path
-			if target == "" {
-				target = "."
-			}
-			abs := resolvePolicyPath(e.cwd, target)
-			fd := e.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileRead, Cwd: e.cwd})
-			dec = runtime.PermissionDecision{Action: fd.Action, Reason: fd.Reason}
-		case runtime.ResourceWrite:
-			if r.Path == "" {
-				switch e.DefaultWrite() {
-				case runtime.PermissionDeny:
-					dec = runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only policy forbids " + toolName}
-				case runtime.PermissionAllow:
-					dec = runtime.PermissionDecision{Action: runtime.PermissionAllow}
-				default:
-					dec = runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for " + toolName}
-				}
-			} else {
-				abs := resolvePolicyPath(e.cwd, r.Path)
-				fd := e.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: e.cwd})
-				dec = runtime.PermissionDecision{Action: fd.Action, Reason: fd.Reason}
-			}
-		default:
-			continue
-		}
-		if dec.Action == runtime.PermissionDeny {
-			return dec
-		}
-		if dec.Action == runtime.PermissionAsk && worst.Action != runtime.PermissionAsk {
-			worst = dec
-		}
-	}
-	return worst
-}
-
 // ScriptPlan is the evaluated static AST plan for a bash script.
 type ScriptPlan struct {
 	Script         string
@@ -201,6 +160,49 @@ func (e *Engine) EvalScript(script, cwd string) ScriptPlan {
 		plan.Redirects = append(plan.Redirects, pr)
 	}
 	return plan
+}
+
+// --- Internal Helpers ---
+
+func (e *Engine) evaluateResources(toolName string, resources []runtime.ResourceAccess) runtime.PermissionDecision {
+	worst := runtime.PermissionDecision{Action: runtime.PermissionAllow}
+	for _, r := range resources {
+		var dec runtime.PermissionDecision
+		switch r.Op {
+		case runtime.ResourceRead:
+			target := r.Path
+			if target == "" {
+				target = "."
+			}
+			abs := resolvePolicyPath(e.cwd, target)
+			fd := e.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileRead, Cwd: e.cwd})
+			dec = runtime.PermissionDecision{Action: fd.Action, Reason: fd.Reason}
+		case runtime.ResourceWrite:
+			if r.Path == "" {
+				switch e.DefaultWrite() {
+				case runtime.PermissionDeny:
+					dec = runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "read-only policy forbids " + toolName}
+				case runtime.PermissionAllow:
+					dec = runtime.PermissionDecision{Action: runtime.PermissionAllow}
+				default:
+					dec = runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "requires approval for " + toolName}
+				}
+			} else {
+				abs := resolvePolicyPath(e.cwd, r.Path)
+				fd := e.EvalFile(agsh.FileRequest{Path: abs, Op: agsh.FileWrite, Cwd: e.cwd})
+				dec = runtime.PermissionDecision{Action: fd.Action, Reason: fd.Reason}
+			}
+		default:
+			continue
+		}
+		if dec.Action == runtime.PermissionDeny {
+			return dec
+		}
+		if dec.Action == runtime.PermissionAsk && worst.Action != runtime.PermissionAsk {
+			worst = dec
+		}
+	}
+	return worst
 }
 
 func (e *Engine) evaluateBashPreFlight(raw json.RawMessage) runtime.PermissionDecision {

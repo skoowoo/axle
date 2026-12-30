@@ -17,7 +17,8 @@ import (
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/session/store"
+	"github.com/skoowoo/axle/tool/builtin"
 	"github.com/skoowoo/axle/workspace"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -246,7 +247,7 @@ func NewRootCmd() *cobra.Command {
 			var sink runtime.EventSink
 			var flush func()
 			var approver runtime.Approver
-			var prompter tool.QuestionPrompter
+			var prompter builtin.QuestionPrompter
 			var bridge *tui.Bridge
 			var textSink *headlessTextSink
 			var streamSink *headlessStreamJSONSink
@@ -427,7 +428,7 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			blocks, err := buildInputBlocks(promptText, imagePaths)
+			blocks, err := buildInputBlocks(promptText, imagePaths, resolvedCwd)
 			if err != nil {
 				return usageError(err.Error(), "")
 			}
@@ -447,9 +448,11 @@ func NewRootCmd() *cobra.Command {
 				Reasoning: parsedReasoning,
 				NoPersist: noSession,
 			}
+			if noSession {
+				runIn.SessionStore = store.NewEphemeralStore()
+			}
 
 			if len(schemaBytes) > 0 {
-				runIn.SessionID = h.Session(sessionID).ID()
 				typedRes, runErr := runHeadlessWithSchema(runCtx, h.Agent, runIn, schemaBytes, resolvedSchema)
 				if flush != nil {
 					flush()
@@ -481,7 +484,7 @@ func NewRootCmd() *cobra.Command {
 				}
 			}
 
-			res, runErr := h.Session(sessionID).Run(runCtx, runIn)
+			res, runErr := h.Run(runCtx, runIn)
 			if flush != nil {
 				flush()
 			}
@@ -576,12 +579,12 @@ func buildDumpContextInterceptorTo(target string, allowStderr bool, stderr io.Wr
 	return observe.DumpToDir(abs, observe.FormatOptions{}), nil
 }
 
-func buildInputBlocks(text string, imagePaths []string) ([]runtime.ContentBlock, error) {
+func buildInputBlocks(text string, imagePaths []string, cwd string) ([]runtime.ContentBlock, error) {
 	var blocks []runtime.ContentBlock
 	if strings.TrimSpace(text) != "" {
 		blocks = append(blocks, runtime.TextBlock(text))
 	}
-	images, err := workspace.ImageFileBlocks(imagePaths, workspace.ImageFileOptions{})
+	images, err := workspace.ImageFileBlocks(imagePaths, workspace.ImageFileOptions{Root: cwd})
 	if err != nil {
 		return nil, err
 	}

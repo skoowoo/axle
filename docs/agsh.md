@@ -179,4 +179,4 @@ Standalone `agsh` JSON schema (full template in [config.example.json](../agsh/co
 | `agsh.Sandbox` (`agsh.SandboxProfile`) | `Sandbox.Backend` | Custom OS/process isolation backend (`Capabilities`, `WrapCommand`) |
 | `agsh.AuditSink` (`AuditFunc`, `MultiAuditSink`) | `Audit` | Structured execution & file audit consumer (fan out multiple sinks with `agsh.MultiAuditSink`) |
 
-> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`) via `axle.Config.Workspace.Shell` (`*axle.ShellConfig`). Bash inherits `Tools.Timeout`. Pass permission rules (`Rules` including `Mode` and `Sandbox.Backend`, `Checkers`, `Approver`) via `axle.Config.Permission`.
+> When embedding `agsh` inside `axle.Open`, pass shell runtime knobs (`Builtins`, `BaseEnv`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`) via `axle.Config.Workspace.Shell` (`*workspace.ShellOptions`). Bash inherits `Tools.Timeout`. Pass permission rules (`Rules` including `Mode` and `Sandbox.Backend`, `Checkers`, `Approver`) via `axle.Config.Permission`.

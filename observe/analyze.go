@@ -34,13 +34,13 @@ func AnalyzeRequest(req runtime.ModelRequest) RequestStats {
 	st := RequestStats{
 		PrefixHash:   prefixHash(req),
 		SystemChars:  len(req.System.StaticPrefix),
-		SystemTokens: estimateTextTokens(req.System.StaticPrefix),
+		SystemTokens: runtime.EstimateTextTokens(req.System.StaticPrefix),
 		ToolCount:    len(req.Tools),
 		MessageCount: len(req.Messages),
 	}
 	for _, t := range req.Tools {
 		st.ToolChars += len(t.Name) + len(t.Description) + len(t.InputSchema)
-		st.ToolTokens += estimateTextTokens(t.Name) + estimateTextTokens(t.Description) + len(t.InputSchema)/4
+		st.ToolTokens += runtime.EstimateTextTokens(t.Name) + runtime.EstimateTextTokens(t.Description) + len(t.InputSchema)/4
 	}
 	for i, m := range req.Messages {
 		chars, toks, thoughtChars, thoughtToks := analyzeMessage(m)
@@ -89,24 +89,24 @@ func analyzeMessage(m runtime.Message) (chars, tokens, thoughtChars, thoughtToke
 	for _, b := range m.Blocks {
 		if b.Text != "" {
 			chars += len(b.Text)
-			tokens += estimateTextTokens(b.Text)
+			tokens += runtime.EstimateTextTokens(b.Text)
 		}
 		if b.Thought != "" {
 			thoughtChars += len(b.Thought)
-			thoughtTokens += estimateTextTokens(b.Thought)
+			thoughtTokens += runtime.EstimateTextTokens(b.Thought)
 		}
 		if b.ToolCall != nil {
 			chars += len(b.ToolCall.Name) + len(b.ToolCall.Input)
-			tokens += estimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4
+			tokens += runtime.EstimateTextTokens(b.ToolCall.Name) + len(b.ToolCall.Input)/4
 		}
 		if b.ToolResult != nil {
 			chars += len(b.ToolResult.Name)
-			tokens += estimateTextTokens(b.ToolResult.Name)
+			tokens += runtime.EstimateTextTokens(b.ToolResult.Name)
 			if len(b.ToolResult.Blocks) > 0 {
 				for _, tb := range b.ToolResult.Blocks {
 					if tb.Text != "" {
 						chars += len(tb.Text)
-						tokens += estimateTextTokens(tb.Text)
+						tokens += runtime.EstimateTextTokens(tb.Text)
 					}
 					if tb.Type == runtime.BlockImage {
 						chars += 1024
@@ -115,7 +115,7 @@ func analyzeMessage(m runtime.Message) (chars, tokens, thoughtChars, thoughtToke
 				}
 			} else if b.ToolResult.Content != "" {
 				chars += len(b.ToolResult.Content)
-				tokens += estimateTextTokens(b.ToolResult.Content)
+				tokens += runtime.EstimateTextTokens(b.ToolResult.Content)
 			}
 		}
 		if b.Type == runtime.BlockImage {
@@ -124,8 +124,4 @@ func analyzeMessage(m runtime.Message) (chars, tokens, thoughtChars, thoughtToke
 		}
 	}
 	return chars, tokens, thoughtChars, thoughtTokens
-}
-
-func estimateTextTokens(s string) int {
-	return runtime.EstimateTextTokens(s)
 }

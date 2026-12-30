@@ -1,3 +1,4 @@
+// Package mcpclient connects MCP servers and exposes their tools as runtime.Tool values.
 package mcpclient
 
 import (
@@ -25,44 +26,25 @@ const (
 	stderrTailCap         = 4096
 )
 
+// --- Config & Status ---
+
 type ServerConfig struct {
-	Name                string            `json:"name" toml:"name"`
-	Type                string            `json:"type,omitempty" toml:"type,omitempty"` // "auto" | "http" | "sse" | "stdio"
-	URL                 string            `json:"url,omitempty" toml:"url,omitempty"`
-	Headers             map[string]string `json:"headers,omitempty" toml:"headers,omitempty"`
-	Command             string            `json:"command,omitempty" toml:"command,omitempty"`
-	Args                []string          `json:"args,omitempty" toml:"args,omitempty"`
-	Env                 map[string]string `json:"env,omitempty" toml:"env,omitempty"`
-	AllowTools          []string          `json:"allowTools,omitempty" toml:"allow_tools,omitempty"`
-	EnableNotifications bool              `json:"enableNotifications,omitempty" toml:"enable_notifications,omitempty"`
-	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty" toml:"timeout_seconds,omitempty"`
+	Name                string
+	Type                string // "auto" | "http" | "sse" | "stdio"
+	URL                 string
+	Headers             map[string]string
+	Command             string
+	Args                []string
+	Env                 map[string]string
+	AllowTools          []string
+	EnableNotifications bool
+	Timeout             time.Duration
 
-	// Code-first Go SDK hooks (not serialized to config files).
-	OAuthHandler auth.OAuthHandler          `json:"-" toml:"-"`
-	HTTPClient   *http.Client               `json:"-" toml:"-"`
-	ToolFilter   func(toolName string) bool `json:"-" toml:"-"`
-	Stderr       io.Writer                  `json:"-" toml:"-"`
-	Timeout      time.Duration              `json:"-" toml:"-"`
-}
-
-func (c ServerConfig) effectiveTimeout(fallback time.Duration) time.Duration {
-	if c.Timeout > 0 {
-		return c.Timeout
-	}
-	if c.TimeoutSeconds > 0 {
-		return time.Duration(c.TimeoutSeconds) * time.Second
-	}
-	return fallback
-}
-
-// ServerStatus reports the connection state and tool count of one configured MCP server.
-type ServerStatus struct {
-	Name      string `json:"name"`
-	Transport string `json:"transport,omitempty"`
-	Connected bool   `json:"connected"`
-	ToolCount int    `json:"toolCount"`
-	LatencyMs int64  `json:"latencyMs,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// Code-first Go SDK hooks.
+	OAuthHandler auth.OAuthHandler
+	HTTPClient   *http.Client
+	ToolFilter   func(toolName string) bool
+	Stderr       io.Writer
 }
 
 // ConnectOptions configures MCP Manager fault isolation and progress reporting.
@@ -77,13 +59,17 @@ type ConnectOptions struct {
 	OnProgress func(serverName string, progress, total float64, message string)
 }
 
-type serverEntry struct {
-	name    string
-	cfg     ServerConfig
-	session *mcp.ClientSession
-	tools   []runtime.Tool
-	status  ServerStatus
+// ServerStatus reports the connection state and tool count of one configured MCP server.
+type ServerStatus struct {
+	Name      string `json:"name"`
+	Transport string `json:"transport,omitempty"`
+	Connected bool   `json:"connected"`
+	ToolCount int    `json:"toolCount"`
+	LatencyMs int64  `json:"latencyMs,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
+
+// --- Manager ---
 
 // Manager connects to configured MCP servers in-memory (no project disk files)
 // and exposes their tools via runtime.ToolSource.
@@ -97,6 +83,8 @@ type Manager struct {
 	order   []string
 	servers map[string]*serverEntry
 }
+
+var _ runtime.ToolSource = (*Manager)(nil)
 
 func NewManager(opts ...ConnectOptions) *Manager {
 	var o ConnectOptions
@@ -341,6 +329,23 @@ func (m *Manager) Close() {
 	for _, cs := range sessions {
 		_ = cs.Close()
 	}
+}
+
+// --- Internal Connection & Transport Helpers ---
+
+type serverEntry struct {
+	name    string
+	cfg     ServerConfig
+	session *mcp.ClientSession
+	tools   []runtime.Tool
+	status  ServerStatus
+}
+
+func (c ServerConfig) effectiveTimeout(fallback time.Duration) time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return fallback
 }
 
 func (m *Manager) newClient(version, serverName string) *mcp.Client {

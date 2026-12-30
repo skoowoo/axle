@@ -17,11 +17,15 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 const (
@@ -32,6 +36,8 @@ const (
 	// canonical system identity and behavioral contract for isolated sub-agents.
 	DefaultSubAgentInstructions = prompt.DefaultSubAgentInstructions
 )
+
+// --- SubAgent Config & Tool ---
 
 // SubAgentConfig configures an autonomous, isolated sub-agent exposed as a runtime.Tool.
 //
@@ -55,9 +61,9 @@ type SubAgentConfig struct {
 	Reasoning   runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
 
 	// Instructions & Capabilities
-	Instructions string                // optional role/domain specialization appended after DefaultSubAgentInstructions
-	Tools        []runtime.Tool        // extra tools (sub-agent and interactive tools are stripped structurally)
-	Skills       []runtime.SkillSource // lazy-loaded Agent Skills
+	Instructions string         // optional role/domain specialization appended after DefaultSubAgentInstructions
+	Tools        []runtime.Tool // extra tools (sub-agent and interactive tools are stripped structurally)
+	Skills       []skill.Source // lazy-loaded Agent Skills
 
 	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
 	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
@@ -85,7 +91,7 @@ type SubAgentTool struct {
 	prov          runtime.LLMProvider
 	model         string
 	contextWindow int
-	skills        []runtime.SkillSource
+	skills        []skill.Source
 	extraTools    []runtime.Tool
 
 	mu        sync.RWMutex
@@ -126,7 +132,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		desc = "Delegate a focused, low-harm subtask to an isolated autonomous sub-agent and return only its concise final result."
 	}
 
-	var skills []runtime.SkillSource
+	var skills []skill.Source
 	for _, s := range cfg.Skills {
 		if s != nil {
 			skills = append(skills, s)
@@ -205,58 +211,6 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 
 func (t *SubAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
-// AddReadOnlyDirs mounts additional host directories or files read-only into
-// future invocations of this sub-agent (zero copy; writes are denied).
-func (t *SubAgentTool) AddReadOnlyDirs(paths ...string) error {
-	return t.addNormalizedPaths(&t.roPaths, "read-only", paths...)
-}
-
-// AddCopyPaths schedules additional host directories or files to be copied into
-// each invocation's ephemeral temporary workspace.
-func (t *SubAgentTool) AddCopyPaths(paths ...string) error {
-	return t.addNormalizedPaths(&t.copyPaths, "copy", paths...)
-}
-
-func (t *SubAgentTool) addNormalizedPaths(dst *[]string, kind string, paths ...string) error {
-	var normalized []string
-	for _, p := range paths {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		abs, err := normalizeHostPath(p)
-		if err != nil {
-			return fmt.Errorf("axle: subagent %s path %q: %w", kind, p, err)
-		}
-		normalized = append(normalized, abs)
-	}
-	if len(normalized) == 0 {
-		return nil
-	}
-	t.mu.Lock()
-	for _, abs := range normalized {
-		if !slices.Contains(*dst, abs) {
-			*dst = append(*dst, abs)
-		}
-	}
-	t.mu.Unlock()
-	return nil
-}
-
-// AddFile seeds an in-memory file at relPath inside each invocation's ephemeral
-// temporary workspace. relPath must be a clean relative path that does not escape the workspace.
-func (t *SubAgentTool) AddFile(relPath string, data []byte) error {
-	clean, err := validateSubAgentRelPath(relPath)
-	if err != nil {
-		return fmt.Errorf("axle: subagent file %q: %w", relPath, err)
-	}
-	cp := append([]byte(nil), data...)
-	t.mu.Lock()
-	t.files[clean] = cp
-	t.mu.Unlock()
-	return nil
-}
-
 func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
 	if runtime.InSubAgent(ctx) {
 		return runtime.ToolResult{
@@ -291,8 +245,8 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	// read-only reference paths so sub-agents know where the project lives and can
 	// read it even when Path.DefaultRead is "deny" (writes remain strictly confined to tmpDir).
 	var parentCwd string
-	if pw, ok := runtime.ParentWorkspaceFromContext(ctx); ok {
-		if c := strings.TrimSpace(pw.Cwd); c != "" {
+	if pw, ok := parentWorkspaceFromContext(ctx); ok {
+		if c := strings.TrimSpace(pw.cwd); c != "" {
 			if abs, err := normalizeHostPath(c); err == nil {
 				parentCwd = abs
 				if !slices.Contains(roPaths, abs) {
@@ -300,7 +254,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 				}
 			}
 		}
-		for _, extra := range append(append([]string(nil), pw.ExtraWritableDirs...), pw.ReadOnlyDirs...) {
+		for _, extra := range append(append([]string(nil), pw.extraWritableDirs...), pw.readOnlyDirs...) {
 			extra = strings.TrimSpace(extra)
 			if extra == "" {
 				continue
@@ -404,38 +358,47 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		maxSteps = DefaultSubAgentMaxSteps
 	}
 
+	guards := []runtime.LoopPolicy{
+		policy.MaxSteps(maxSteps),
+		policy.RepeatFail(policy.DefaultRepeatFailLimit),
+	}
+	if t.cfg.MaxTotalTokens > 0 {
+		guards = append(guards, policy.MaxTotalTokens(t.cfg.MaxTotalTokens))
+	}
+	if t.cfg.MaxDuration > 0 {
+		guards = append(guards, policy.MaxDuration(t.cfg.MaxDuration))
+	}
+
+	sessionStore := store.NewEphemeralStore()
 	opts := []runtime.Option{
 		runtime.WithLLMProvider(t.prov),
 		runtime.WithModel(t.model),
 		runtime.WithContextWindow(t.contextWindow),
 		runtime.WithReasoning(t.cfg.Reasoning),
-		runtime.WithCwd(tmpDir),
-		runtime.WithPromptComposer(prompt.SubAgentComposer()),
-		runtime.WithInstructions(instructions),
-		runtime.WithProjectContext(nil),
-		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
-		runtime.WithCompactor(&session.SummaryCompactor{}),
+		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: tmpDir, Model: t.model}),
+		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
+			Instructions:       instructions,
+			Cwd:                tmpDir,
+			Skills:             t.skills,
+			MaxToolConcurrency: runtime.DefaultMaxToolConcurrency,
+			SubAgent:           true,
+		})),
+		runtime.WithSessionEngine(compact.DefaultEngine()),
+		runtime.WithToolDispatcher(dispatch.New()),
+		runtime.WithLoopPolicies(policy.WithGuards(guards...)...),
 		runtime.WithTools(tools...),
 		runtime.WithPermissionChecker(checker),
-		runtime.WithMaxSteps(maxSteps),
-		runtime.WithSessionStore(runtime.NewEphemeralSessionStore()),
+		runtime.WithSessionStore(sessionStore),
+		runtime.WithToolSources(session.NewRecallToolSource(sessionStore)),
+		runtime.WithRunReminders(session.NewRecallCueReminder()),
 	}
 	if wsNote != "" {
-		opts = append(opts, runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
+		opts = append(opts, runtime.WithRunReminders(runtime.ReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
 			return wsNote, nil
 		})))
 	}
-	if t.cfg.MaxTotalTokens > 0 {
-		opts = append(opts, runtime.WithMaxTotalTokens(t.cfg.MaxTotalTokens))
-	}
-	if t.cfg.MaxDuration > 0 {
-		opts = append(opts, runtime.WithStopConditions(runtime.MaxDuration(t.cfg.MaxDuration)))
-	}
 	if len(t.skills) > 0 {
-		opts = append(opts,
-			runtime.WithSkillSources(t.skills...),
-			runtime.WithToolSources(skill.NewToolSource(t.skills...)),
-		)
+		opts = append(opts, runtime.WithToolSources(skill.NewToolSource(t.skills...)))
 	}
 
 	ag, err := runtime.New(opts...)
@@ -448,6 +411,60 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
 	}
 	return delegate.Execute(ctx, call)
+}
+
+// AddReadOnlyDirs mounts additional host directories or files read-only into
+// future invocations of this sub-agent (zero copy; writes are denied).
+func (t *SubAgentTool) AddReadOnlyDirs(paths ...string) error {
+	return t.addNormalizedPaths(&t.roPaths, "read-only", paths...)
+}
+
+// AddCopyPaths schedules additional host directories or files to be copied into
+// each invocation's ephemeral temporary workspace.
+func (t *SubAgentTool) AddCopyPaths(paths ...string) error {
+	return t.addNormalizedPaths(&t.copyPaths, "copy", paths...)
+}
+
+// AddFile seeds an in-memory file at relPath inside each invocation's ephemeral
+// temporary workspace. relPath must be a clean relative path that does not escape the workspace.
+func (t *SubAgentTool) AddFile(relPath string, data []byte) error {
+	clean, err := validateSubAgentRelPath(relPath)
+	if err != nil {
+		return fmt.Errorf("axle: subagent file %q: %w", relPath, err)
+	}
+	cp := append([]byte(nil), data...)
+	t.mu.Lock()
+	t.files[clean] = cp
+	t.mu.Unlock()
+	return nil
+}
+
+// --- Internal Workspace & Isolation Helpers ---
+
+func (t *SubAgentTool) addNormalizedPaths(dst *[]string, kind string, paths ...string) error {
+	var normalized []string
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		abs, err := normalizeHostPath(p)
+		if err != nil {
+			return fmt.Errorf("axle: subagent %s path %q: %w", kind, p, err)
+		}
+		normalized = append(normalized, abs)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	t.mu.Lock()
+	for _, abs := range normalized {
+		if !slices.Contains(*dst, abs) {
+			*dst = append(*dst, abs)
+		}
+	}
+	t.mu.Unlock()
+	return nil
 }
 
 func subAgentChecker(base runtime.PermissionChecker) runtime.PermissionChecker {
@@ -524,6 +541,41 @@ func formatSubAgentWorkspaceNote(tmpDir, parentCwd string, copiedNames, seededNa
 	}
 	sb.WriteString("</subagent-workspace>")
 	return sb.String()
+}
+
+type parentWorkspaceCtxKey struct{}
+
+type parentWorkspace struct {
+	cwd               string
+	extraWritableDirs []string
+	readOnlyDirs      []string
+}
+
+func parentWorkspaceInterceptor(pw parentWorkspace) runtime.ToolInterceptor {
+	cp := parentWorkspace{
+		cwd:               pw.cwd,
+		extraWritableDirs: append([]string(nil), pw.extraWritableDirs...),
+		readOnlyDirs:      append([]string(nil), pw.readOnlyDirs...),
+	}
+	return func(next runtime.ToolExecFunc) runtime.ToolExecFunc {
+		return func(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return next(context.WithValue(ctx, parentWorkspaceCtxKey{}, cp), call)
+		}
+	}
+}
+
+func parentWorkspaceFromContext(ctx context.Context) (parentWorkspace, bool) {
+	if ctx == nil {
+		return parentWorkspace{}, false
+	}
+	pw, ok := ctx.Value(parentWorkspaceCtxKey{}).(parentWorkspace)
+	if !ok {
+		return parentWorkspace{}, false
+	}
+	if strings.TrimSpace(pw.cwd) == "" && len(pw.extraWritableDirs) == 0 && len(pw.readOnlyDirs) == 0 {
+		return parentWorkspace{}, false
+	}
+	return pw, true
 }
 
 func normalizeHostPath(p string) (string, error) {

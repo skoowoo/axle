@@ -9,6 +9,15 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
+// ContextSnapshot is an atomic point-in-time capture of the latest outgoing
+// ModelRequest paired with its assembled assistant response (when completed).
+type ContextSnapshot struct {
+	Request        runtime.ModelRequest
+	Response       *runtime.Message
+	Step           int
+	PrevPrefixHash string
+}
+
 // ContextRecorder captures the most recent ModelRequest (and its assembled assistant
 // response once streamed) so hosts (such as TUI /context-inspect and /context-dump)
 // can inspect or export assembled context on demand.
@@ -50,45 +59,6 @@ func (r *ContextRecorder) Interceptor() runtime.ModelInterceptor {
 			}), nil
 		}
 	}
-}
-
-func (r *ContextRecorder) record(req runtime.ModelRequest) uint64 {
-	hash := prefixHash(req)
-	key := req.SessionID
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.gen++
-	step := r.sessionSteps[key] + 1
-	r.sessionSteps[key] = step
-	r.prevHash = r.sessionHash[key]
-	r.sessionHash[key] = hash
-	r.lastReq = cloneModelRequest(req)
-	r.lastResp = nil
-	r.lastStep = step
-	r.hasLast = true
-	return r.gen
-}
-
-func (r *ContextRecorder) setResponse(gen uint64, msg *runtime.Message) {
-	if r == nil || msg == nil || len(msg.Blocks) == 0 {
-		return
-	}
-	cloned := cloneMessage(msg)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.gen != gen {
-		return
-	}
-	r.lastResp = cloned
-}
-
-// ContextSnapshot is an atomic point-in-time capture of the latest outgoing
-// ModelRequest paired with its assembled assistant response (when completed).
-type ContextSnapshot struct {
-	Request        runtime.ModelRequest
-	Response       *runtime.Message
-	Step           int
-	PrevPrefixHash string
 }
 
 // Last returns the most recently recorded ModelRequest along with its step number
@@ -150,6 +120,38 @@ func (r *ContextRecorder) Reset() {
 	r.prevHash = ""
 	r.sessionSteps = map[string]int{}
 	r.sessionHash = map[string]string{}
+}
+
+// --- Internal Recording & Stream Capture ---
+
+func (r *ContextRecorder) record(req runtime.ModelRequest) uint64 {
+	hash := prefixHash(req)
+	key := req.SessionID
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gen++
+	step := r.sessionSteps[key] + 1
+	r.sessionSteps[key] = step
+	r.prevHash = r.sessionHash[key]
+	r.sessionHash[key] = hash
+	r.lastReq = cloneModelRequest(req)
+	r.lastResp = nil
+	r.lastStep = step
+	r.hasLast = true
+	return r.gen
+}
+
+func (r *ContextRecorder) setResponse(gen uint64, msg *runtime.Message) {
+	if r == nil || msg == nil || len(msg.Blocks) == 0 {
+		return
+	}
+	cloned := cloneMessage(msg)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gen != gen {
+		return
+	}
+	r.lastResp = cloned
 }
 
 func cloneModelRequest(req runtime.ModelRequest) runtime.ModelRequest {

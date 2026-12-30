@@ -13,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
@@ -72,7 +73,7 @@ func headlessRunError(res *runtime.RunResult) error {
 	}
 }
 
-func classifySchemaRunError(typed *runtime.TypedResult[json.RawMessage], err error) *Error {
+func classifySchemaRunError(typed *axle.TypedResult[json.RawMessage], err error) *Error {
 	if err == nil {
 		if typed != nil {
 			if rerr := headlessRunError(typed.Result); rerr != nil {
@@ -162,15 +163,15 @@ func runHeadlessWithSchema(
 	in runtime.RunInput,
 	schemaBytes json.RawMessage,
 	resolved *jsonschema.Resolved,
-) (*runtime.TypedResult[json.RawMessage], error) {
+) (*axle.TypedResult[json.RawMessage], error) {
 	in.ResponseFormat = &runtime.ResponseFormat{
 		Name:   "output",
 		Schema: schemaBytes,
 		Strict: true,
 	}
-	var opts []runtime.TypedOption[json.RawMessage]
+	var opts []axle.TypedOption[json.RawMessage]
 	if resolved != nil {
-		opts = append(opts, runtime.WithTypedValidator(func(raw json.RawMessage) error {
+		opts = append(opts, axle.WithTypedValidator(func(raw json.RawMessage) error {
 			var v any
 			if err := json.Unmarshal(raw, &v); err != nil {
 				return err
@@ -178,7 +179,7 @@ func runHeadlessWithSchema(
 			return resolved.Validate(v)
 		}))
 	}
-	return runtime.RunTyped[json.RawMessage](ctx, ag, in, opts...)
+	return axle.RunTyped[json.RawMessage](ctx, ag, in, opts...)
 }
 
 type headlessActiveTool struct {
@@ -759,7 +760,7 @@ type headlessJSONResult struct {
 func writeHeadlessJSONResult(
 	w io.Writer,
 	res *runtime.RunResult,
-	typed *runtime.TypedResult[json.RawMessage],
+	typed *axle.TypedResult[json.RawMessage],
 	ce *Error,
 	fallbackModel string,
 	noSession bool,

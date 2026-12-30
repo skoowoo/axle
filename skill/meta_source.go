@@ -4,19 +4,24 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/skoowoo/axle/runtime"
 )
 
 // MetaSource serves a host-selected set of on-disk skills by SKILL.md path.
 type MetaSource struct {
-	skills []runtime.SkillMeta
+	skills []Meta
 }
 
-// NewMetaSource creates a SkillSource + Reader + ResourceLister for already discovered skills.
-// Each SkillMeta.Path should point at that skill's SKILL.md file.
-func NewMetaSource(metas ...runtime.SkillMeta) *MetaSource {
-	out := make([]runtime.SkillMeta, 0, len(metas))
+var (
+	_ Source         = (*MetaSource)(nil)
+	_ Reader         = (*MetaSource)(nil)
+	_ ResourceLister = (*MetaSource)(nil)
+	_ MetaLookup     = (*MetaSource)(nil)
+)
+
+// NewMetaSource creates a Source + Reader + ResourceLister for already discovered skills.
+// Each Meta.Path should point at that skill's SKILL.md file.
+func NewMetaSource(metas ...Meta) *MetaSource {
+	out := make([]Meta, 0, len(metas))
 	seen := map[string]struct{}{}
 	for _, meta := range metas {
 		meta.Name = strings.TrimSpace(meta.Name)
@@ -33,22 +38,13 @@ func NewMetaSource(metas ...runtime.SkillMeta) *MetaSource {
 	return &MetaSource{skills: out}
 }
 
-func (s *MetaSource) List(_ context.Context) ([]runtime.SkillMeta, error) {
-	out := make([]runtime.SkillMeta, len(s.skills))
+func (s *MetaSource) List(_ context.Context) ([]Meta, error) {
+	out := make([]Meta, len(s.skills))
 	copy(out, s.skills)
 	return out, nil
 }
 
-func (s *MetaSource) find(name string) (runtime.SkillMeta, bool) {
-	for _, sk := range s.skills {
-		if sk.Name == name {
-			return sk, true
-		}
-	}
-	return runtime.SkillMeta{}, false
-}
-
-func (s *MetaSource) LookupSkill(name string) (runtime.SkillMeta, bool) {
+func (s *MetaSource) LookupSkill(name string) (Meta, bool) {
 	return s.find(name)
 }
 
@@ -68,8 +64,11 @@ func (s *MetaSource) ListSkillResources(_ context.Context, name string) ([]strin
 	return listLocalSkillResources(target.Path)
 }
 
-var (
-	_ runtime.SkillSource = (*MetaSource)(nil)
-	_ Reader              = (*MetaSource)(nil)
-	_ ResourceLister      = (*MetaSource)(nil)
-)
+func (s *MetaSource) find(name string) (Meta, bool) {
+	for _, sk := range s.skills {
+		if sk.Name == name {
+			return sk, true
+		}
+	}
+	return Meta{}, false
+}

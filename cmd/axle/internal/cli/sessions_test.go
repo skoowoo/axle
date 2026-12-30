@@ -12,11 +12,11 @@ import (
 
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 )
 
 func TestResolveCLISessionIDPrefixReuseAndCreate(t *testing.T) {
-	store, err := session.NewJSONLStore(t.TempDir())
+	store, err := sessionstore.NewJSONLStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,14 +46,14 @@ func TestResolveCLISessionIDPrefixReuseAndCreate(t *testing.T) {
 	}
 
 	// Passing an ambiguous prefix returns an error instead of creating a duplicate session.
-	if _, err := svc.ResolveSessionID(ctx, "fef5d24f", "", false); !errors.Is(err, session.ErrAmbiguousSessionID) {
+	if _, err := svc.ResolveSessionID(ctx, "fef5d24f", "", false); !errors.Is(err, sessionstore.ErrAmbiguousSessionID) {
 		t.Fatalf("expected ErrAmbiguousSessionID, got %v", err)
 	}
 }
 
 func TestRenderSessionsListDisambiguatesCollidingShortIDs(t *testing.T) {
 	now := time.Now()
-	list := []session.SessionInfo{
+	list := []sessionstore.SessionInfo{
 		{ID: "fef5d24f-9e7", Preview: "short accidental", UpdatedAt: now},
 		{ID: "fef5d24f-9e7a-4111-aaaa-111111111111", Preview: "full uuid", UpdatedAt: now.Add(-time.Minute)},
 		{ID: "2989096e-6f91-4222-bbbb-222222222222", Preview: "unique uuid", UpdatedAt: now.Add(-2 * time.Minute)},
@@ -82,7 +82,7 @@ func TestSessionsMultiDeleteAndVerboseShow(t *testing.T) {
 	t.Setenv("AXLE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	t.Setenv("AXLE_DATA_DIR", dataDir)
 
-	store, err := session.NewJSONLStore(filepath.Join(dataDir, "sessions"))
+	store, err := sessionstore.NewJSONLStore(filepath.Join(dataDir, "sessions"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestSessionsShowIncludesRotatedArchives(t *testing.T) {
 	t.Setenv("AXLE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
 	t.Setenv("AXLE_DATA_DIR", dataDir)
 
-	store, err := session.NewJSONLStore(filepath.Join(dataDir, "sessions"), session.WithRotation(session.RotationConfig{
+	store, err := sessionstore.NewJSONLStore(filepath.Join(dataDir, "sessions"), sessionstore.WithRotation(sessionstore.RotationConfig{
 		KeepCheckpoints: 1,
 		RotateIdleGap:   -1,
 		MaxActiveBytes:  -1,

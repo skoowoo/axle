@@ -5,12 +5,31 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/skoowoo/axle/runtime"
 )
 
-// DefaultProjectContext reads AGENTS.md from cwd when present.
-func DefaultProjectContext(_ context.Context, cwd string) string {
+// ProjectContextSource loads static project-level guidance (such as AGENTS.md)
+// for inclusion in StaticPrefix.
+type ProjectContextSource interface {
+	Load(ctx context.Context, cwd string) string
+}
+
+// ProjectContextFunc adapts a function to ProjectContextSource.
+type ProjectContextFunc func(ctx context.Context, cwd string) string
+
+func (f ProjectContextFunc) Load(ctx context.Context, cwd string) string { return f(ctx, cwd) }
+
+// DefaultProjectContextSource returns a ProjectContextSource that reads AGENTS.md
+// from cwd when present.
+func DefaultProjectContextSource() ProjectContextSource {
+	return ProjectContextFunc(defaultProjectContext)
+}
+
+// NoProjectContext returns a ProjectContextSource that loads nothing.
+func NoProjectContext() ProjectContextSource {
+	return ProjectContextFunc(func(context.Context, string) string { return "" })
+}
+
+func defaultProjectContext(_ context.Context, cwd string) string {
 	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
@@ -23,14 +42,4 @@ func DefaultProjectContext(_ context.Context, cwd string) string {
 		return ""
 	}
 	return "<project_context file=\"AGENTS.md\">\n" + text + "\n</project_context>"
-}
-
-// ProjectContextSource returns a runtime.ProjectContextSource backed by DefaultProjectContext.
-func ProjectContextSource() runtime.ProjectContextSource {
-	return runtime.ProjectContextFunc(DefaultProjectContext)
-}
-
-// NoProjectContext returns a ProjectContextSource that loads nothing.
-func NoProjectContext() runtime.ProjectContextSource {
-	return runtime.ProjectContextFunc(func(context.Context, string) string { return "" })
 }

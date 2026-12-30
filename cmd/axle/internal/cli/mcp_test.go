@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
@@ -22,7 +23,7 @@ func TestSaveMCPServerPersistsAllFields(t *testing.T) {
 		Headers:             map[string]string{"Authorization": "Bearer tok"},
 		AllowTools:          []string{"search*"},
 		EnableNotifications: true,
-		TimeoutSeconds:      45,
+		Timeout:             45 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("saveMCPServerAt: %v", err)

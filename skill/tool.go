@@ -11,23 +11,15 @@ import (
 	"github.com/skoowoo/axle/tool"
 )
 
-type readerEntry struct {
-	source runtime.SkillSource
-	reader Reader
-}
-
 // NewLoadSkillTool builds the read-only load_skill tool backed by one or more
-// SkillSource implementations that support Reader.
-// Returns nil if none of the provided sources implement Reader.
-func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
-	var entries []readerEntry
+// Source implementations. Returns nil if no sources are provided.
+func NewLoadSkillTool(sources ...Source) runtime.Tool {
+	var entries []Source
 	for _, src := range sources {
 		if src == nil {
 			continue
 		}
-		if r, ok := src.(Reader); ok {
-			entries = append(entries, readerEntry{source: src, reader: r})
-		}
+		entries = append(entries, src)
 	}
 	if len(entries) == 0 {
 		return nil
@@ -42,8 +34,8 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 		func(ctx context.Context, in loadSkillIn) (string, error) {
 			name := strings.TrimSpace(in.Name)
 			relPath := strings.TrimSpace(in.Path)
-			for _, ent := range entries {
-				content, err := ent.reader.ReadSkill(ctx, name, relPath)
+			for _, src := range entries {
+				content, err := src.ReadSkill(ctx, name, relPath)
 				if err != nil {
 					if errors.Is(err, ErrSkillNotFound) {
 						continue
@@ -52,7 +44,7 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 				}
 				cleanRel, _ := normalizeSkillRelPath(relPath)
 				if cleanRel == "SKILL.md" {
-					return formatLoadedSkill(ctx, ent.source, name, content), nil
+					return formatLoadedSkill(ctx, src, name, content), nil
 				}
 				return content, nil
 			}
@@ -64,9 +56,9 @@ func NewLoadSkillTool(sources ...runtime.SkillSource) runtime.Tool {
 
 // NewToolSource returns a runtime.ToolSource that exposes load_skill on demand
 // whenever at least one skill is available from sources.
-func NewToolSource(sources ...runtime.SkillSource) runtime.ToolSource {
+func NewToolSource(sources ...Source) runtime.ToolSource {
 	tool := NewLoadSkillTool(sources...)
-	srcs := make([]runtime.SkillSource, 0, len(sources))
+	srcs := make([]Source, 0, len(sources))
 	for _, s := range sources {
 		if s != nil {
 			srcs = append(srcs, s)
@@ -79,7 +71,7 @@ func NewToolSource(sources ...runtime.SkillSource) runtime.ToolSource {
 }
 
 type skillToolSource struct {
-	sources []runtime.SkillSource
+	sources []Source
 	tool    runtime.Tool
 }
 
@@ -101,16 +93,19 @@ func (s *skillToolSource) Tools(ctx context.Context, _ runtime.ToolSourceState) 
 			}
 		}
 		list, err := src.List(ctx)
-		if err == nil && len(list) > 0 {
+		if err != nil {
+			return nil, err
+		}
+		if len(list) > 0 {
 			return []runtime.Tool{s.tool}, nil
 		}
 	}
 	return nil, nil
 }
 
-func formatLoadedSkill(ctx context.Context, src runtime.SkillSource, name, raw string) string {
+func formatLoadedSkill(ctx context.Context, src Source, name, raw string) string {
 	body := StripFrontmatter(raw)
-	var meta runtime.SkillMeta
+	var meta Meta
 	if lk, ok := src.(MetaLookup); ok {
 		meta, _ = lk.LookupSkill(name)
 	} else if list, err := src.List(ctx); err == nil {

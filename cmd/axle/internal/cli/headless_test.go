@@ -13,10 +13,13 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 )
 
 func TestResolveRulesFilePrecedence(t *testing.T) {
@@ -443,7 +446,7 @@ func TestWriteHeadlessJSONResultSuccessAndFailure(t *testing.T) {
 		StopReason: runtime.StopEndTurn,
 		Duration:   350 * time.Millisecond,
 	}
-	typed := &runtime.TypedResult[json.RawMessage]{Raw: `{"status":"ok"}`, Result: res}
+	typed := &axle.TypedResult[json.RawMessage]{Raw: `{"status":"ok"}`, Result: res}
 	if err := writeHeadlessJSONResult(&okBuf, res, typed, nil, "mock/m1", false, []string{"MCP docs offline"}); err != nil {
 		t.Fatalf("writeHeadlessJSONResult ok: %v", err)
 	}
@@ -776,8 +779,9 @@ func TestLoadAndRunOutputSchemaValidation(t *testing.T) {
 	sink.SetSuppressStdout(true)
 
 	ag, err := runtime.New(
+		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(prov),
-		runtime.WithProjectContext(nil),
 		runtime.WithEventSinks(sink),
 	)
 	if err != nil {

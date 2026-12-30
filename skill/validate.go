@@ -8,7 +8,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/skoowoo/axle/runtime"
 	"gopkg.in/yaml.v3"
 )
 
@@ -65,7 +64,7 @@ func ValidateFile(filePath string) ValidationResult {
 	if name != "" {
 		res.Name = name
 	}
-	meta := runtime.SkillMeta{
+	meta := Meta{
 		Name:          name,
 		Description:   strings.TrimSpace(doc.Description),
 		Path:          filePath,
@@ -108,7 +107,7 @@ func (s *DirSource) Validate(_ context.Context) []ValidationResult {
 }
 
 // Validate checks a SkillMeta against the Agent Skills open specification (agentskills.io).
-func Validate(meta runtime.SkillMeta) []ValidationIssue {
+func Validate(meta Meta) []ValidationIssue {
 	var issues []ValidationIssue
 
 	name := strings.TrimSpace(meta.Name)

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/skoowoo/axle/agsh"
@@ -16,7 +17,7 @@ import (
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 )
 
 type ProviderKeyConfig struct {
@@ -52,8 +53,8 @@ type Config struct {
 		Model   string `toml:"model"`
 	} `toml:"compat"`
 
-	SubAgent   SubAgentConfig                    `toml:"subagent"`
-	MCPServers map[string]mcpclient.ServerConfig `toml:"mcp_servers"`
+	SubAgent   SubAgentConfig             `toml:"subagent"`
+	MCPServers map[string]MCPServerConfig `toml:"mcp_servers"`
 }
 
 func ConfigPath() (string, error) {
@@ -196,8 +197,8 @@ func SaveMCPServerAt(path string, sc mcpclient.ServerConfig) error {
 		if sc.EnableNotifications {
 			entry["enable_notifications"] = true
 		}
-		if sc.TimeoutSeconds > 0 {
-			entry["timeout_seconds"] = sc.TimeoutSeconds
+		if sc.Timeout > 0 {
+			entry["timeout_seconds"] = int(sc.Timeout / time.Second)
 		}
 		servers[sc.Name] = entry
 		doc["mcp_servers"] = servers
@@ -346,13 +347,14 @@ func DefaultSkillDirs(cwd string, extra ...string) []string {
 }
 
 // MergeMCPServers combines persisted config servers with per-run overrides (overrides win by name).
-func MergeMCPServers(base map[string]mcpclient.ServerConfig, overrides []mcpclient.ServerConfig) []mcpclient.ServerConfig {
+func MergeMCPServers(base map[string]MCPServerConfig, overrides []mcpclient.ServerConfig) []mcpclient.ServerConfig {
 	merged := make(map[string]mcpclient.ServerConfig, len(base)+len(overrides))
 	for name, sc := range base {
-		if sc.Name == "" {
-			sc.Name = name
+		client := sc.ClientConfig()
+		if client.Name == "" {
+			client.Name = name
 		}
-		merged[sc.Name] = sc
+		merged[client.Name] = client
 	}
 	for _, sc := range overrides {
 		merged[sc.Name] = sc
@@ -369,11 +371,11 @@ func MergeMCPServers(base map[string]mcpclient.ServerConfig, overrides []mcpclie
 	return out
 }
 
-func OpenSessionStore(cfg Config) (*session.JSONLStore, error) {
+func OpenSessionStore(cfg Config) (sessionstore.Directory, error) {
 	if cfg.DataDir == "" {
 		return nil, nil
 	}
-	return session.NewJSONLStore(filepath.Join(cfg.DataDir, "sessions"))
+	return sessionstore.NewJSONLStore(filepath.Join(cfg.DataDir, "sessions"))
 }
 
 func Load() Config {
@@ -474,7 +476,7 @@ func mergeConfig(dst *Config, src Config) {
 	}
 	if len(src.MCPServers) > 0 {
 		if dst.MCPServers == nil {
-			dst.MCPServers = map[string]mcpclient.ServerConfig{}
+			dst.MCPServers = map[string]MCPServerConfig{}
 		}
 		for k, v := range src.MCPServers {
 			dst.MCPServers[k] = v
@@ -517,21 +519,26 @@ func ParseMCPConfigJSON(raw string) ([]mcpclient.ServerConfig, error) {
 		return nil, nil
 	}
 	var doc struct {
-		MCPServers map[string]mcpclient.ServerConfig `json:"mcpServers"`
+		MCPServers map[string]MCPServerConfig `json:"mcpServers"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err == nil && len(doc.MCPServers) > 0 {
 		out := make([]mcpclient.ServerConfig, 0, len(doc.MCPServers))
 		for name, sc := range doc.MCPServers {
-			if sc.Name == "" {
-				sc.Name = name
+			client := sc.ClientConfig()
+			if client.Name == "" {
+				client.Name = name
 			}
-			out = append(out, sc)
+			out = append(out, client)
 		}
 		return out, nil
 	}
-	var list []mcpclient.ServerConfig
+	var list []MCPServerConfig
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
 		return nil, err
 	}
-	return list, nil
+	out := make([]mcpclient.ServerConfig, 0, len(list))
+	for _, sc := range list {
+		out = append(out, sc.ClientConfig())
+	}
+	return out, nil
 }

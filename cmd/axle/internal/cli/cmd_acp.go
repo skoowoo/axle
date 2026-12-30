@@ -12,6 +12,7 @@ import (
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/skill"
 	"github.com/spf13/cobra"
 )
 
@@ -54,7 +55,7 @@ func newACPCmd() *cobra.Command {
 						Env:                 envMap,
 						AllowTools:          ms.AllowTools,
 						EnableNotifications: ms.EnableNotifications,
-						TimeoutSeconds:      ms.TimeoutSeconds,
+						Timeout:             time.Duration(ms.TimeoutSeconds) * time.Second,
 					})
 				}
 				approver := sc.Approver
@@ -96,6 +97,15 @@ func newACPCmd() *cobra.Command {
 				}
 				if sc.RegisterModeSetter != nil {
 					sc.RegisterModeSetter(h.SetPermissionMode)
+				}
+				if sc.RegisterSkillLister != nil {
+					sc.RegisterSkillLister(func(ctx context.Context) []skill.Meta {
+						list, err := h.Skills(ctx)
+						if err != nil {
+							return nil
+						}
+						return list
+					})
 				}
 				return h.Agent, func() { _ = h.Close() }, nil
 			}

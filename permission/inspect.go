@@ -73,9 +73,6 @@ func IsDangerousToolCall(call runtime.ToolCall) bool {
 	if call.Destructive || (call.Approval != nil && call.Approval.Dangerous) {
 		return true
 	}
-	if call.Name != "bash" {
-		return false
-	}
 	cmd := strings.TrimSpace(ExtractBashCommand(call.Input))
 	if cmd == "" {
 		return false

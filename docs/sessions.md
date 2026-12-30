@@ -13,7 +13,7 @@ Axle's session system supports **long-running, continuous single-session convers
 
 ## 1. Storage Layout (`JSONL + archive/ + blobs/ + index.json`)
 
-The default local store, `session.JSONLStore` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `axle.Config.Session.Dir`), needs no database or CGO:
+The default local store, `store.JSONLStore` in `github.com/skoowoo/axle/session/store` (CLI default `~/.local/share/axle/sessions`; configurable via `AXLE_DATA_DIR` or `axle.Config.Session.Dir`, or assembled together with compaction via `session.Open`), needs no database or CGO:
 
 ```text
 <sessions-dir>/
@@ -41,20 +41,20 @@ Every record carries a unique `id`, monotonic `seq`, `kind`, and `createdAt` tim
 
 - **Write-time externalization (`JSONLStore.Append`)**: Offloads all inline base64 images (`BlockImage`) and any `ToolResult.Content` over **16 KiB** to `blobs/<sha256>`. The JSONL record keeps only a UTF-8-aligned preview (first **2 KiB** + last **1 KiB**), `BlobRef`, and `ByteCount`.
 - **KeepFrom hydration (`JSONLStore.Load`)**: Hydrates blobs only from the latest `RecordCompact` and its `KeepFrom` boundary onward; compacted screenshots and logs remain on disk.
-- **On-demand reads**: `recall_history` fetches full historical payloads transparently via the optional `runtime.BlobReader` interface.
+- **On-demand reads**: `recall_history` fetches full historical payloads transparently via the optional `session.BlobReader` interface.
 - **Zero-copy deduplication**: Forked sessions share identical SHA-256 blobs with their parent session without duplicating files.
 
 ### 1.3 Automatic Rotation on Compaction & Archive Retention
 
 Long-running single sessions (personal bots, autonomous ops agents) stay bounded without changing `sessionID`:
 
-- **Transparent rotation on `Compact`**: Rotation runs only when a `RecordCompact` carrying a valid `KeepFrom` boundary is appended (never on ordinary turns and never while an unresolved `RecordSuspend` checkpoint is active), governed by `session.RotationConfig` (`session.WithRotation`, or `session.WithoutRotation` to opt out):
+- **Transparent rotation on `Compact`**: Rotation runs only when a `RecordCompact` carrying a valid `KeepFrom` boundary is appended (never on ordinary turns and never while an unresolved `RecordSuspend` checkpoint is active), governed by `store.RotationConfig` (`store.WithRotation`, or `store.WithoutRotation` to opt out):
   1. **New-day idle boundary (strict AND)**: When activity both crossed a calendar day **and** was idle for at least `RotateIdleGap` (default **12h**), records before the latest `KeepFrom` rotate into `archive/<session-id>/<NNNNNN>.jsonl` so a new day starts clean without splitting midnight conversations.
   2. **Continuous-work lag**: During continuous work, the active `<session-id>.jsonl` keeps up to `KeepCheckpoints` (default **1**) checkpoint so recently compacted turns remain in memory for fast lexical cues; once exceeded, older completed history through the evicted checkpoint rotates into `archive/<session-id>/<NNNNNN>.jsonl` in strictly monotonic `seq` order.
   3. **Size backstop**: When the active file reaches `MaxActiveBytes` (default **4 MiB**), records before the latest `KeepFrom` rotate out to bound active file size.
-- **Active load (`Load`) vs. complete timeline (`LoadHistory`)**: `SessionStore.Load` returns the active log needed to continue execution (`Run`, `Compact`, `Pending`, and in-memory lexical cues stay bounded to `<session-id>.jsonl`). Full-history readers (`Session.History`, `Agent.History`, `axle sessions show`, ACP `session/load` replay, `Fork`, and on-demand `recall_history`) read across all retained archive files plus the active file via `runtime.SessionHistoryReader` (`LoadHistory`).
-- **Archive retention & blob reclamation**: By default all archive files are kept (`ArchiveRetention{}` has zero limits). Configure retention separately with `session.WithArchiveRetention(session.ArchiveRetention{MaxFiles, MaxAge})`, call `store.PruneArchives()` to prune across idle sessions, and follow with `store.GCBlobs()` to reclaim blobs no longer referenced by any active file or retained archive file.
-- **`IdleTrigger` vs. `RotateIdleGap`**: These are independent knobs—`session.IdleTrigger(idleAfter, minRatio)` controls *when to compact* (e.g., 30 min after provider prompt-cache TTL expires), whereas `RotationConfig.RotateIdleGap` controls *when a compaction rotates out to archive* (default 12h + calendar day change).
+- **Active load (`Load`) vs. complete timeline (`LoadHistory`)**: `SessionStore.Load` returns the active log needed to continue execution (`Run`, `session.Compact`, `Pending`, and in-memory lexical cues stay bounded to `<session-id>.jsonl`). Full-history readers (`session.History`, `axle sessions show`, ACP `session/load` replay, `session.Fork`, and on-demand `recall_history`) read across all retained archive files plus the active file via `session.HistoryReader` (`LoadHistory`).
+- **Archive retention & blob reclamation**: By default all archive files are kept (`store.ArchiveRetention{}` has zero limits). Configure retention separately with `store.WithArchiveRetention(store.ArchiveRetention{MaxFiles, MaxAge})`, call `st.PruneArchives()` to prune across idle sessions, and follow with `st.GCBlobs()` to reclaim blobs no longer referenced by any active file or retained archive file.
+- **`IdleTrigger` vs. `RotateIdleGap`**: These are independent knobs—`compact.IdleTrigger(idleAfter, minRatio)` controls *when to compact* (e.g., 30 min after provider prompt-cache TTL expires), whereas `store.RotationConfig.RotateIdleGap` controls *when a compaction rotates out to archive* (default 12h + calendar day change).
 
 ### 1.4 Index Self-Healing, Locking & Crash Recovery
 
@@ -73,7 +73,7 @@ Long-running single sessions (personal bots, autonomous ops agents) stay bounded
 
 ## 3. Two-Tier Context Compaction & Recall
 
-Axle keeps message prefixes **strictly immutable within each active log** so provider prompt caches stay hot on every step (trading higher in-log memory and token retention of tool outputs before checkpoint rotation for 100% prompt-cache stability and uninterrupted reasoning; per-tool output caps in `agsh` and `DefaultOutputTruncator` bound single tool outputs at ingress). All ratio-based thresholds operate against the **effective input window** (`E = ContextWindow - ReservedOutput`, where `ReservedOutput` is `min(MaxTokens, ContextWindow/4)` when `MaxTokens > 0`, or `min(runtime.DefaultOutputReserveTokens, ContextWindow/5)`—16k on large windows—when `MaxTokens == 0`):
+Axle keeps message prefixes **strictly immutable within each active log** so provider prompt caches stay hot on every step (trading higher in-log memory and token retention of tool outputs before checkpoint rotation for 100% prompt-cache stability and uninterrupted reasoning; per-tool output caps in `agsh` and `dispatch.DefaultOutputTruncator` bound single tool outputs at ingress). All ratio-based thresholds operate against the **effective input window** (`E = ContextWindow - ReservedOutput`, where `ReservedOutput` is `min(MaxTokens, ContextWindow/4)` when `MaxTokens > 0`, or `min(compact.DefaultOutputReserveTokens, ContextWindow/5)`—16k on large windows—when `MaxTokens == 0`):
 
 ```text
 Estimated projected tokens
@@ -85,17 +85,17 @@ Estimated projected tokens
 
 ### 3.1 Rolling Compaction, Cache-Warm Reuse, Rule Fallback & Async Pre-Compaction
 
-Runs when estimated tokens cross the configured trigger (default `session.ThresholdTrigger(0.80)` on `EffectiveWindow()`), on manual `/session-compact` (`Agent.Compact`), optionally asynchronously after a completed turn (`WithAsyncCompaction`), or reactively via `forceCompact` after a context-overflow error:
+Runs when estimated tokens cross the configured trigger (default `compact.ThresholdTrigger(0.80)` on `EffectiveWindow()`), on manual `/session-compact` (`session.Compact`), optionally asynchronously after a completed turn (`axle.SessionConfig{AsyncCompaction: true}`, `compact.WithAsync(true)`, or `h.SetAsyncCompaction(true)`), or reactively via `forceCompact` after a context-overflow error:
 
-- **Cache-warm same-model compaction**: `session.SummaryCompactor` always tries cache-warm prefix reuse first, then falls back to standalone budgeted transcript summarization. Across automatic step compaction, post-run async pre-compaction, and manual `/session-compact` on the same model, it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate llm/model is configured or if cache-warm fails/returns empty text.
+- **Cache-warm same-model compaction**: `compact.SummaryCompactor` (in `github.com/skoowoo/axle/session/compact`) always tries cache-warm prefix reuse first, then falls back to standalone budgeted transcript summarization. Across automatic step compaction, post-run async pre-compaction, and manual `/session-compact` on the same model, it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate llm/model is configured or if cache-warm fails/returns empty text.
 - **Deterministic zero-model overflow fallback**: On context overflow (`forceCompact`), if no compactor is configured or LLM summarization fails/returns empty, Axle automatically falls back to deterministic rule-based compaction—structurally truncating the older prefix while preserving any prior checkpoint plus `recall_history` pointers for dropped user turns.
-- **Optional post-run async pre-compaction**: Enabled via `runtime.WithAsyncCompaction(true)` or `h.SetAsyncCompaction(true)` after `axle.Open` (on by default for long-lived interactive TUI and ACP hosts; off for one-shot CLI). After a normal `StopEndTurn` when the configured `CompactTrigger` fires (default `session.ThresholdTrigger(0.80)`), summarization runs lock-free in the background while the prompt cache is hot and commits via optimistic tail-record check. New turns cancel in-flight background compaction immediately without blocking; `Agent.Close()` / `Harness.Close()` is a terminal shutdown hook that cancels and drains cleanly.
+- **Optional post-run async pre-compaction**: Enabled declaratively via `axle.SessionConfig{AsyncCompaction: true}`, `compact.WithAsync(true)` (on `compact.NewEngine(...)`), or dynamically via `h.SetAsyncCompaction(true)` (on by default for long-lived interactive TUI and ACP hosts; off for one-shot CLI). After a normal `StopEndTurn` when the configured `compact.Trigger` fires (default `compact.ThresholdTrigger(0.80)`), summarization runs lock-free in the background while the prompt cache is hot and commits via optimistic tail-record check. New turns cancel in-flight background compaction immediately without blocking; `Agent.Close()` / `Harness.Close()` is a terminal shutdown hook that cancels and drains cleanly.
 - **Verbatim tail (`KeepFrom`)**: Compaction always preserves a verbatim tail whenever at least two compactable records exist. With `>= 2` user turns in the active window, `selectCompactTail` walks backward along `RoleUser` boundaries to retain roughly **1/6 of the effective window** (defaulting to **16,000 tokens** when no window size is configured), always keeping at least the latest user turn verbatim; on single-turn sessions it falls back to keeping the latest non-`RoleTool` message. Only last-resort overflow recovery on a single oversized message compacts without a `KeepFrom` tail.
-- **Incremental rolling merge (`runtime.ActiveWindowRecords`)**: Reconstructs logical order across the `KeepFrom` pointer:
+- **Incremental rolling merge (`compact.ActiveWindowRecords`)**: Reconstructs logical order across the `KeepFrom` pointer:
   ```text
   [Previous checkpoint] + [Previous KeepFrom tail] + [Aged-out turns]
   ```
-  When running in transcript mode, `session.SummaryCompactor` folds only this logical prefix—never re-summarizing ancient compacted records and never dropping the prior tail. When input exceeds `MaxInputChars`, it keeps the leading `[Previous checkpoint]` and trims older intermediate turns on UTF-8 rune boundaries.
+  When running in transcript mode, `compact.SummaryCompactor` folds only this logical prefix—never re-summarizing ancient compacted records and never dropping the prior tail. When input exceeds `MaxInputChars`, it keeps the leading `[Previous checkpoint]` and trims older intermediate turns on UTF-8 rune boundaries.
 - **6-section checkpoint structure**: Targets ~1200 tokens (default `MaxOutputTokens: 2048`), omitting empty sections:
 
 | Section | Preserved Content | Rolling Update & Eviction Rules |
@@ -109,8 +109,8 @@ Runs when estimated tokens cross the configured trigger (default `session.Thresh
 
 ### 3.2 On-Demand History Recall (`recall_history`) & Lexical Cues
 
-- **Conditional injection**: Exposed only when `runtime.HasCompactedHistory(records)` is `true`, adding zero tool-schema overhead to short sessions.
-- **Zero-cost lexical cue reminder (`tool.NewRecallCueReminder`)**: Wired automatically by `axle.Open` as an ephemeral `RunReminder`. When a compacted session receives a prompt mentioning distinctive identifiers, file paths, or rare terms from compacted in-memory records still in the active log (including inline tool-result previews, never reading archive files or blob files from disk), it injects concise tail cues with matching `record_id`s without touching `StaticPrefix` or cached history.
+- **Conditional injection**: Exposed only when `session.HasCompactedHistory(records)` is `true`, adding zero tool-schema overhead to short sessions.
+- **Zero-cost lexical cue reminder (`session.NewRecallCueReminder`)**: Wired automatically by `axle.Open` as an ephemeral `WithRunReminders` hook. When a compacted session receives a prompt mentioning distinctive identifiers, file paths, or rare terms from compacted in-memory records still in the active log (including inline tool-result previews, never reading archive files or blob files from disk), it injects concise tail cues with matching `record_id`s without touching `StaticPrefix` or cached history.
 - **Read-only permission**: Automatically allowed under `supervised` / `readonly` permission modes without prompting for approval.
 
 | Mode | Arguments | Behavior |
@@ -126,7 +126,7 @@ Runs when estimated tokens cross the configured trigger (default `session.Thresh
 ### 4.1 Persistence and Session Operations
 
 ```go
-store, err := session.NewJSONLStore("/path/to/sessions")
+st, err := store.NewJSONLStore("/path/to/sessions")
 if err != nil {
 	return err
 }
@@ -135,55 +135,63 @@ h, err := axle.Open(ctx, axle.Config{
 	Model:     axle.ModelConfig{Router: routerCfg},
 	Workspace: axle.WorkspaceConfig{Cwd: cwd},
 	Permission:    axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}},
-	Session:   axle.SessionConfig{Store: store}, // Or set Dir: "/path/to/sessions" directly
+	Session:   axle.SessionConfig{Store: st}, // Or set Dir: "/path/to/sessions" directly
 })
 if err != nil {
 	return err
 }
 defer h.Close()
 
-// Bind a reusable handle to one conversation (empty ID auto-generates a UUID)
-s := h.Session("trip-plan-01")
+// 1. Multi-turn continuous conversation on the Harness (embeds *runtime.Agent)
+res, err := h.RunText(ctx, "trip-plan-01", "Help me plan a 5-day Kyoto itinerary")
 
-// 1. Multi-turn continuous conversation
-res, err := s.RunText(ctx, "Help me plan a 5-day Kyoto itinerary")
-
-// 2. Manually trigger rolling compaction (retains a verbatim recent tail window)
-summary, err := s.Compact(ctx, "")
+// 2. Manually trigger rolling compaction via the independent session subsystem
+summary, err := session.Compact(ctx, session.CompactOptions{
+	Agent:     h.Agent,
+	SessionID: res.SessionID,
+})
 
 // 3. Fork an independent session from the latest (or a specific) record ID
-forked, err := s.Fork(ctx, "", "")
+forkID, err := session.Fork(ctx, session.ForkOptions{
+	Agent:           h.Agent,
+	SourceSessionID: res.SessionID,
+})
 
-// 4. Load session history records
-records, err := s.History(ctx)
+// 4. Load full session history records across active log + archives
+records, err := session.History(ctx, h.Store, res.SessionID)
 
 // 5. Delete a session and reclaim unreferenced content-addressed blobs
-if err := store.Delete(res.SessionID); err != nil {
+if err := st.Delete(res.SessionID); err != nil {
 	return err
 }
-gcReport, err := store.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
-_ = forked
+gcReport, err := st.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
+_ = forkID
 ```
 
-> `axle.Open` automatically enables `session.ThresholdTrigger(0.80)` and `session.SummaryCompactor` backed by the active Router/Provider. Omitting both `Session.Dir` and `Session.Store` keeps sessions in memory only.
+> `axle.Open` and `session.Open` use `compact.DefaultEngine()` (`compact.ThresholdTrigger(0.80)` + `compact.SummaryCompactor`) backed by the active Router/Provider. `compact.NewEngine(...)` keeps projection defaults and leaves trigger/compactor opt-in. Omitting both `Session.Dir` and `Session.Store` keeps sessions in memory via `store.EphemeralStore`. `axle.Open` also wires `session.NewRecallToolSource` and `session.NewRecallCueReminder`.
 
 ### 4.2 Pluggable Extension Interfaces
 
 | Interface | Default Implementation | Typical Customization Use Cases |
 | :--- | :--- | :--- |
-| `runtime.SessionStore` | `session.JSONLStore` (or in-memory store) | Backing sessions with Postgres, SQLite, Redis, or S3 (`Load` returns the active log needed to continue execution) |
-| `runtime.BlobReader` *(optional)* | `session.JSONLStore.ReadBlob` | Blob externalization and on-demand `recall_history` hydration in custom stores |
-| `runtime.SessionHistoryReader` *(optional)* | `session.JSONLStore.LoadHistory` | Complete cross-archive timeline for `History`, `Fork`, CLI `show`, ACP `session/load`, and `recall_history` while `Load` stays bounded to the active log |
-| `runtime.SessionForker` *(optional)* | `session.JSONLStore.Fork` | Native high-efficiency forking (`Agent.Fork` falls back to generic copying if unimplemented) |
-| `runtime.HistoryView` | `runtime.DefaultHistoryView` | Custom message trimming, filtering old thinking blocks, or model-specific adaptation |
-| `runtime.TokenEstimator` | `runtime.DefaultTokenEstimator` | Exact tokenizers or provider `count_tokens` endpoints |
-| `runtime.CompactTrigger` | `session.ThresholdTrigger(0.80)` | Composing `ThresholdTrigger`, `IdleTrigger(idleAfter, minRatio)` (cache-TTL-aware), and `AnyTrigger(...)` |
-| `runtime.Compactor` | `session.SummaryCompactor` | Routing summarization to a cheaper/faster model, custom checkpoint templates, or rule-based compaction |
+| `runtime.SessionStore` | `store.JSONLStore` (or `store.EphemeralStore`) | Backing sessions with Postgres, SQLite, Redis, or S3 (`Load` returns the active log needed to continue execution) |
+| `runtime.SessionEngine` | `compact.Engine` | Replacing the core projection + sync/overflow compaction contract plugged into `runtime.WithSessionEngine` |
+| `runtime.AsyncCompactor` *(optional)* | `compact.Engine` | Post-run background pre-compaction coordinated with per-session locks (implement `io.Closer` as well for `Agent.Close()` drain) |
+| `session.ManualCompactor` *(optional)* | `compact.Engine.ManualCompact` | Explicit user-initiated rolling compaction via `session.Compact` |
+| `session.BlobReader` *(optional)* | `store.JSONLStore.ReadBlob` | Bounded/full blob externalization and on-demand `recall_history` hydration in custom stores |
+| `session.HistoryReader` *(optional)* | `store.JSONLStore.LoadHistory` | Complete cross-archive timeline for `History`, `Fork`, CLI `show`, ACP `session/load`, and `recall_history` while `Load` stays bounded to the active log |
+| `session.CompactionChecker` *(optional)* | `store.JSONLStore.HasCompactedHistory` | O(1) compacted-history probe so `recall_history` can appear without loading the active log |
+| `session.Forker` *(optional)* | `store.JSONLStore.Fork` | Native high-efficiency forking (`session.Fork` falls back to generic copying if unimplemented) |
+| `store.Directory` | `store.JSONLStore` | Host-facing persistence port for CLI/TUI/ACP listing, inspection, and session admin |
+| `compact.HistoryView` | `compact.DefaultHistoryView` | Custom message trimming, filtering old thinking blocks, or model-specific adaptation |
+| `compact.TokenEstimator` | `compact.DefaultTokenEstimator` | Exact tokenizers or provider `count_tokens` endpoints |
+| `compact.Trigger` | `compact.ThresholdTrigger(0.80)` | Composing `ThresholdTrigger`, `IdleTrigger(idleAfter, minRatio)` (cache-TTL-aware), and `AnyTrigger(...)` |
+| `compact.Compactor` | `compact.SummaryCompactor` | Routing summarization to a cheaper/faster model, custom checkpoint templates, or rule-based compaction |
 
 ### 4.3 Custom Compactor, Idle Trigger & Archive Retention Example
 
 ```go
-store, err := session.NewJSONLStore(sessionDir, session.WithArchiveRetention(session.ArchiveRetention{
+st, err := store.NewJSONLStore(sessionDir, store.WithArchiveRetention(store.ArchiveRetention{
 	MaxFiles: 20,
 	MaxAge:   30 * 24 * time.Hour,
 }))
@@ -191,7 +199,7 @@ if err != nil {
 	return err
 }
 
-compactor := &session.SummaryCompactor{
+compactor := &compact.SummaryCompactor{
 	LLMProvider:     router,
 	Model:           "deepseek/deepseek-flash", // Fast, low-cost model dedicated to summarization
 	MaxInputChars:   120_000,
@@ -202,12 +210,14 @@ compactor := &session.SummaryCompactor{
 h, err := axle.Open(ctx, axle.Config{
 	Model: axle.ModelConfig{Router: routerCfg},
 	Session: axle.SessionConfig{
-		Store: store,
-		CompactTrigger: session.AnyTrigger(
-			session.ThresholdTrigger(0.75),
-			session.IdleTrigger(30*time.Minute, 0.35), // compact once prompt cache has gone cold
+		Store: st,
+		Engine: compact.NewEngine(
+			compact.WithTrigger(compact.AnyTrigger(
+				compact.ThresholdTrigger(0.75),
+				compact.IdleTrigger(30*time.Minute, 0.35), // compact once prompt cache has gone cold
+			)),
+			compact.WithCompactor(compactor),
 		),
-		Compactor: compactor,
 	},
 })
 if err != nil {
@@ -216,7 +226,7 @@ if err != nil {
 defer h.Close()
 ```
 
-See [`examples/custom_compactor/main.go`](../examples/custom_compactor/main.go) for a complete runnable example implementing both a custom `CompactTrigger` and `Compactor`.
+See [`examples/custom_compactor/main.go`](../examples/custom_compactor/main.go) for a complete runnable example implementing both a custom `compact.Trigger` and `compact.Compactor`.
 
 ---
 

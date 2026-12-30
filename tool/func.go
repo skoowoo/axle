@@ -1,3 +1,8 @@
+// Package tool provides Axle's tool constructors and adapters (NewFunc,
+// NewResultFunc, Option, WrapAgent) and organizes the tool subsystem into
+// focused subpackages:
+//   - tool/dispatch: pure two-phase wave scheduling, admission, truncation, and Suspend/Resume
+//   - tool/builtin:  built-in workspace and ask_user tools
 package tool
 
 import (
@@ -10,49 +15,19 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type Option func(*funcToolCfg)
+// --- Function Tools ---
 
-type funcToolCfg struct {
-	readOnly    bool
-	destructive bool
-	concurrency runtime.ToolConcurrency
-	meta        map[string]any
-}
-
-// WithReadOnly marks a function tool as safe for concurrent execution and read-only policies.
-func WithReadOnly() Option {
-	return func(c *funcToolCfg) { c.readOnly = true }
-}
-
-// WithDestructive sets ToolSpec.Annotations.Destructive=true so standard
-// permission policies require approval and sub-agents reject it structurally.
-func WithDestructive() Option {
-	return func(c *funcToolCfg) { c.destructive = true }
-}
-
-// WithConcurrency overrides how the tool dispatcher schedules this tool relative
-// to neighboring tool calls in the same turn (ToolConcurrencyParallel or
-// ToolConcurrencyExclusive).
-func WithConcurrency(mode runtime.ToolConcurrency) Option {
-	return func(c *funcToolCfg) { c.concurrency = mode }
-}
-
-// WithMeta merges custom metadata into the tool's ToolSpec.Meta.
-func WithMeta(meta map[string]any) Option {
-	return func(c *funcToolCfg) {
-		if len(meta) == 0 {
-			return
+// NewFunc is a text-output shorthand over NewResultFunc whose JSON Schema is derived
+// automatically from In. Use struct tags `json:"..."` and `jsonschema:"description"`
+// to document parameters.
+func NewFunc[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...Option) runtime.Tool {
+	return NewResultFunc(name, description, func(ctx context.Context, in In) (runtime.ToolResult, error) {
+		out, err := fn(ctx, in)
+		if err != nil {
+			return runtime.ToolResult{}, err
 		}
-		if c.meta == nil {
-			c.meta = make(map[string]any, len(meta))
-		}
-		maps.Copy(c.meta, meta)
-	}
-}
-
-type typedTool[In any] struct {
-	spec runtime.ToolSpec
-	fn   func(ctx context.Context, in In) (runtime.ToolResult, error)
+		return runtime.ToolResult{Content: out}, nil
+	}, opts...)
 }
 
 // NewResultFunc creates a strongly-typed runtime.Tool returning a full runtime.ToolResult
@@ -92,17 +67,53 @@ func NewResultFunc[In any](name, description string, fn func(ctx context.Context
 	}
 }
 
-// NewFunc is a text-output shorthand over NewResultFunc whose JSON Schema is derived
-// automatically from In. Use struct tags `json:"..."` and `jsonschema:"description"`
-// to document parameters.
-func NewFunc[In any](name, description string, fn func(ctx context.Context, in In) (string, error), opts ...Option) runtime.Tool {
-	return NewResultFunc(name, description, func(ctx context.Context, in In) (runtime.ToolResult, error) {
-		out, err := fn(ctx, in)
-		if err != nil {
-			return runtime.ToolResult{}, err
+// --- Options ---
+
+type Option func(*funcToolCfg)
+
+// WithReadOnly marks a function tool as safe for concurrent execution and read-only policies.
+func WithReadOnly() Option {
+	return func(c *funcToolCfg) { c.readOnly = true }
+}
+
+// WithDestructive sets ToolSpec.Annotations.Destructive=true so standard
+// permission policies require approval and sub-agents reject it structurally.
+func WithDestructive() Option {
+	return func(c *funcToolCfg) { c.destructive = true }
+}
+
+// WithConcurrency overrides how the tool dispatcher schedules this tool relative
+// to neighboring tool calls in the same turn (ToolConcurrencyParallel or
+// ToolConcurrencyExclusive).
+func WithConcurrency(mode runtime.ToolConcurrency) Option {
+	return func(c *funcToolCfg) { c.concurrency = mode }
+}
+
+// WithMeta merges custom metadata into the tool's ToolSpec.Meta.
+func WithMeta(meta map[string]any) Option {
+	return func(c *funcToolCfg) {
+		if len(meta) == 0 {
+			return
 		}
-		return runtime.ToolResult{Content: out}, nil
-	}, opts...)
+		if c.meta == nil {
+			c.meta = make(map[string]any, len(meta))
+		}
+		maps.Copy(c.meta, meta)
+	}
+}
+
+// --- Internal Adapter ---
+
+type funcToolCfg struct {
+	readOnly    bool
+	destructive bool
+	concurrency runtime.ToolConcurrency
+	meta        map[string]any
+}
+
+type typedTool[In any] struct {
+	spec runtime.ToolSpec
+	fn   func(ctx context.Context, in In) (runtime.ToolResult, error)
 }
 
 func (t *typedTool[In]) Spec() runtime.ToolSpec { return t.spec }

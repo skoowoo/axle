@@ -10,15 +10,12 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type subAgentTool struct {
-	spec runtime.ToolSpec
-	sub  *runtime.Agent
-}
-
-// WrapAgent wraps an assembled *runtime.Agent as a standard runtime.Tool.
-// Each invocation runs in an isolated ephemeral session (NoPersist: true) so a
-// single *runtime.Agent instance can be safely reused across concurrent calls, returning
-// only the final distilled answer to the parent agent.
+// WrapAgent wraps an assembled *runtime.Agent as an isolated, parallel-safe
+// runtime.Tool with non-nesting enforcement and usage/event rollup.
+// Each invocation opens a new session on the wrapped agent's SessionStore so a
+// single *runtime.Agent instance can be safely reused across concurrent calls,
+// returning only the final distilled answer to the parent agent. Assemble the
+// wrapped agent with an isolated ephemeral store.
 func WrapAgent(name, description string, sub *runtime.Agent, readOnly bool) (runtime.Tool, error) {
 	if sub == nil {
 		return nil, errors.New("tool: subagent is required")
@@ -51,6 +48,11 @@ func WrapAgent(name, description string, sub *runtime.Agent, readOnly bool) (run
 	return &subAgentTool{spec: spec, sub: sub}, nil
 }
 
+type subAgentTool struct {
+	spec runtime.ToolSpec
+	sub  *runtime.Agent
+}
+
 func (t *subAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
 func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
@@ -81,8 +83,7 @@ func (t *subAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 
 	subCtx := runtime.WithSubAgentContext(ctx, t.spec.Name, call.ID)
 	res, err := t.sub.Run(subCtx, runtime.RunInput{
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
-		NoPersist: true,
+		Blocks: []runtime.ContentBlock{runtime.TextBlock(prompt)},
 	})
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil

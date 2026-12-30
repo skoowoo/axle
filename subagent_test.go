@@ -155,7 +155,7 @@ func TestSubAgentEphemeralWorkspaceAndAttachments(t *testing.T) {
 		Tools:      ToolsConfig{Static: []runtime.Tool{sub}},
 		Workspace:  WorkspaceConfig{DisableWorkspace: true},
 		Permission: PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}}, // parent must auto-allow isolated read-only subagent without prompting
-		Sinks: []EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventSubAgent {
 				mu.Lock()
 				subEvents++
@@ -641,7 +641,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("expected error for invalid Open reasoning effort")
 	}
 
-	var gotDefaultReasoning ReasoningEffort
+	var gotDefaultReasoning runtime.ReasoningEffort
 	h, err := Open(context.Background(), Config{
 		Model: ModelConfig{LLMProvider: &concurrentMockProvider{fn: func(_ int, req runtime.ModelRequest) []runtime.ModelEvent {
 			gotDefaultReasoning = req.Reasoning
@@ -656,7 +656,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("Open default reasoning: %v", err)
 	}
 	defer h.Close()
-	if _, err := h.Run(context.Background(), RunInput{Blocks: []ContentBlock{TextBlock("hi")}}); err != nil {
+	if _, err := h.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if gotDefaultReasoning != runtime.ReasoningMedium {

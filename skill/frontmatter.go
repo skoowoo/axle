@@ -5,9 +5,22 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/skoowoo/axle/runtime"
 	"gopkg.in/yaml.v3"
 )
+
+// StripFrontmatter removes a leading YAML frontmatter block (--- ... ---) from SKILL.md
+// content and returns the trimmed Markdown body. If no valid frontmatter block is present,
+// the normalized original content is returned unchanged.
+func StripFrontmatter(content string) string {
+	text := normalizeNewlines(content)
+	_, body, ok := splitFrontmatter(text)
+	if !ok {
+		return strings.TrimSpace(text)
+	}
+	return strings.TrimSpace(body)
+}
+
+// --- Internal Frontmatter Parser ---
 
 type frontmatterDoc struct {
 	Name          string         `yaml:"name"`
@@ -44,30 +57,18 @@ func (f *flexStringList) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// StripFrontmatter removes a leading YAML frontmatter block (--- ... ---) from SKILL.md
-// content and returns the trimmed Markdown body. If no valid frontmatter block is present,
-// the normalized original content is returned unchanged.
-func StripFrontmatter(content string) string {
-	text := normalizeNewlines(content)
-	_, body, ok := splitFrontmatter(text)
-	if !ok {
-		return strings.TrimSpace(text)
-	}
-	return strings.TrimSpace(body)
-}
-
 // parseFrontmatter parses YAML frontmatter delimited by --- lines according to the Agent Skills spec.
 // Per the spec, both name and description are required for a discoverable skill.
-func parseFrontmatter(data []byte, fallbackPath string) (runtime.SkillMeta, bool) {
+func parseFrontmatter(data []byte, fallbackPath string) (Meta, bool) {
 	text := normalizeNewlines(string(data))
 	fm, _, ok := splitFrontmatter(text)
 	if !ok {
-		return runtime.SkillMeta{}, false
+		return Meta{}, false
 	}
 
 	var doc frontmatterDoc
 	if err := yaml.Unmarshal([]byte(fm), &doc); err != nil {
-		return runtime.SkillMeta{}, false
+		return Meta{}, false
 	}
 
 	name := strings.TrimSpace(doc.Name)
@@ -79,7 +80,7 @@ func parseFrontmatter(data []byte, fallbackPath string) (runtime.SkillMeta, bool
 	}
 	desc := strings.TrimSpace(doc.Description)
 	if name == "" || desc == "" {
-		return runtime.SkillMeta{}, false
+		return Meta{}, false
 	}
 
 	allowed := append([]string(nil), doc.AllowedTools...)
@@ -95,7 +96,7 @@ func parseFrontmatter(data []byte, fallbackPath string) (runtime.SkillMeta, bool
 		}
 	}
 
-	return runtime.SkillMeta{
+	return Meta{
 		Name:          name,
 		Description:   desc,
 		Path:          fallbackPath,

@@ -12,7 +12,7 @@ import (
 
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"golang.org/x/term"
@@ -260,9 +260,9 @@ func classifyError(err error) *Error {
 			Cause:    err,
 		}
 	}
-	if errors.Is(err, session.ErrSessionNotFound) ||
-		errors.Is(err, session.ErrAmbiguousSessionID) ||
-		errors.Is(err, session.ErrInvalidSessionID) {
+	if errors.Is(err, sessionstore.ErrSessionNotFound) ||
+		errors.Is(err, sessionstore.ErrAmbiguousSessionID) ||
+		errors.Is(err, sessionstore.ErrInvalidSessionID) {
 		return &Error{
 			Kind:     ErrKindSession,
 			Message:  err.Error(),

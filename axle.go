@@ -1,8 +1,12 @@
-// Package axle is the Go SDK assembly root for embedding the Axle AI Agent Harness.
+// Package axle is the Go SDK assembly backbone for embedding the Axle AI Agent Harness.
 //
-// Use axle.Open for turnkey assembly with safe defaults, and import focused
-// subpackages (runtime, permission, provider, prompt, session, skill, tool,
-// workspace, observe, mcpclient) directly for advanced customization.
+// Use axle.Open for turnkey assembly with safe defaults; the returned *axle.Harness
+// embeds *runtime.Agent directly alongside managed host resources (Router, Store,
+// Workspace, PermissionEngine, Shell, Extensions). Import subsystem packages directly
+// for domain configuration and extensions (llmprovider, tool, tool/dispatch,
+// tool/builtin, session, session/store, session/compact, policy, prompt,
+// permission, skill, workspace, observe, mcpclient), and runtime for kernel
+// contracts, events, and bare-metal runtime.New assembly.
 package axle
 
 import (
@@ -18,13 +22,31 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
+	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/session/compact"
 	"github.com/skoowoo/axle/skill"
-	"github.com/skoowoo/axle/tool"
+	"github.com/skoowoo/axle/tool/builtin"
+	"github.com/skoowoo/axle/tool/dispatch"
 	"github.com/skoowoo/axle/workspace"
 )
+
+// --- Config ---
+
+// Config assembles an Axle Harness by domain subsystem.
+type Config struct {
+	Model      ModelConfig
+	Prompt     PromptConfig
+	Tools      ToolsConfig
+	Skills     SkillsConfig
+	Workspace  WorkspaceConfig
+	Permission PermissionConfig
+	Policies   PolicyConfig
+	Session    SessionConfig
+	Sinks      []runtime.EventSink // lifecycle event subscribers
+}
 
 // ModelConfig configures model selection, providers/routing, and model-call middleware.
 type ModelConfig struct {
@@ -38,45 +60,39 @@ type ModelConfig struct {
 
 // PromptConfig configures static instructions, cache-friendly reminders, and prompt composition.
 type PromptConfig struct {
-	Instructions   string                       // replaces prompt.DefaultBaseInstructions when non-empty
-	RunReminders   []runtime.RunReminder        // run-wide ephemeral <system-reminder> providers
-	StepReminders  []runtime.StepReminder       // single-step transient <system-reminder> providers
-	Composer       runtime.PromptComposer       // overrides default prompt.NewComposer()
-	ProjectContext runtime.ProjectContextSource // nil auto-loads AGENTS.md; prompt.NoProjectContext() disables
+	Instructions   string                      // replaces prompt.DefaultBaseInstructions when non-empty
+	RunReminders   []runtime.Reminder          // run-wide ephemeral <system-reminder> providers
+	StepReminders  []runtime.Reminder          // single-step transient <system-reminder> providers
+	Composer       runtime.PromptComposer      // overrides default prompt.NewComposer(...)
+	ProjectContext prompt.ProjectContextSource // nil auto-loads AGENTS.md; prompt.NoProjectContext() disables
 }
 
-// ToolsConfig configures Go tools, dynamic tool sources, skills, and tool middleware.
+// ToolsConfig configures Go tools, dynamic tool sources, dispatcher, and tool middleware.
 type ToolsConfig struct {
-	Static           []runtime.Tool            // static Go tools (same name overrides built-ins)
-	Sources          []runtime.ToolSource      // step-dynamic ToolSources
-	Interceptors     []runtime.ToolInterceptor // middleware wrapping Tool.Execute
-	Skills           []runtime.SkillSource     // lazy-loaded Agent Skills
-	QuestionPrompter tool.QuestionPrompter     // when set, enables the built-in ask_user tool
-	MaxConcurrency   int                       // max concurrent read-only tool calls per step (default 8)
-	Timeout          time.Duration             // per-tool execution timeout (default 5m; negative disables). Built-in bash inherits this clock.
+	Static         []runtime.Tool            // static Go tools (same name overrides built-ins)
+	Sources        []runtime.ToolSource      // step-dynamic ToolSources
+	Dispatcher     runtime.ToolDispatcher    // overrides default dispatch.New()
+	Interceptors   []runtime.ToolInterceptor // middleware wrapping Tool.Execute
+	MaxConcurrency int                       // max concurrent read-only tool calls per step (default 8)
+	Timeout        time.Duration             // per-tool execution timeout (default 5m; negative disables). Built-in bash inherits this clock.
 }
 
-// ShellConfig configures runtime execution knobs of the built-in agsh executor.
-// Permission rules, presets, and declarative rules belong in PermissionConfig.
-type ShellConfig struct {
-	Builtins    *agsh.BuiltinRegistry // optional pure-Go in-process commands exposed inside bash scripts
-	BaseEnv     []string
-	OutputLimit int
-	ArtifactDir string
-	AuditLog    string
-	Audit       agsh.AuditSink
+// SkillsConfig attaches lazy-loaded Agent Skills across Tools (load_skill),
+// Prompt (<available_skills>), and Workspace (automatic read-only mounts).
+type SkillsConfig struct {
+	Sources []skill.Source
 }
 
 // WorkspaceConfig configures the workspace directory, filesystem, and shell execution.
 // Leaving Workspace at its zero value creates an isolated temporary workspace cleaned up on Close().
 type WorkspaceConfig struct {
-	Cwd               string         // mounted directory (empty = isolated temp workspace cleaned up on Close)
-	DisableWorkspace  bool           // disables workspace, temp dir creation, and all built-in file/shell tools
-	ExtraWritableDirs []string       // additional writable directories beyond Cwd
-	ReadOnlyDirs      []string       // additional read-only directories (skill dirs are auto-added)
-	FS                workspace.FS   // overrides default workspace.LocalFS
-	Exec              workspace.Exec // overrides default agsh shell executor
-	Shell             *ShellConfig   // optional runtime knobs for built-in agsh executor
+	Cwd               string                  // mounted directory (empty = isolated temp workspace cleaned up on Close)
+	DisableWorkspace  bool                    // disables workspace, temp dir creation, and all built-in file/shell tools
+	ExtraWritableDirs []string                // additional writable directories beyond Cwd
+	ReadOnlyDirs      []string                // additional read-only directories (skill dirs are auto-added)
+	FS                workspace.FS            // overrides default workspace.LocalFS
+	Exec              workspace.Exec          // overrides default agsh shell executor
+	Shell             *workspace.ShellOptions // optional runtime knobs for built-in agsh executor
 }
 
 // PermissionConfig configures permission rules, checkers, and approvals.
@@ -86,171 +102,40 @@ type PermissionConfig struct {
 	Approver runtime.Approver            // sync/async approval handler (nil fails closed on Ask; use runtime.SuspendApprover for async)
 }
 
-// StopConfig configures per-run execution budgets and termination guards.
-// An empty StopConditions list uses MaxSteps(64) and RepeatFailLimit(3). A non-empty
-// list is the complete guard set for the run.
-type StopConfig struct {
-	StopConditions []runtime.StopCondition
+// PolicyConfig configures loop governance. An empty Chain uses policy.DefaultPolicies();
+// a non-empty Chain is the complete policy chain—use policy.WithGuards(...) to customize
+// guards while keeping WrapUp and Notices.
+type PolicyConfig struct {
+	Chain []runtime.LoopPolicy
 }
 
-// SessionConfig configures conversation persistence and context compaction.
+// SessionConfig configures conversation persistence and context-window compaction.
 // Leaving Session at its zero value keeps sessions in memory with automatic compaction and recall.
 type SessionConfig struct {
-	Dir            string                 // local JSONL + blobs/ storage directory (ignored if Store is set)
-	Store          runtime.SessionStore   // custom SessionStore backend (optional BlobReader / SessionForker)
-	Compactor      runtime.Compactor      // overrides default session.SummaryCompactor
-	CompactTrigger runtime.CompactTrigger // overrides default session.ThresholdTrigger(0.80)
+	Dir             string                // local JSONL + blobs/ storage directory (ignored if Store is set)
+	Store           runtime.SessionStore  // custom SessionStore backend (optional session.BlobReader / session.Forker / session.HistoryReader)
+	Engine          runtime.SessionEngine // custom SessionEngine (overrides default session/compact engine)
+	AsyncCompaction bool                  // enables post-run background pre-compaction when true (recommended for long-lived hosts)
 }
 
-// Config assembles an Axle Harness by domain resource.
-type Config struct {
-	Model      ModelConfig
-	Prompt     PromptConfig
-	Tools      ToolsConfig
-	Workspace  WorkspaceConfig
-	Permission PermissionConfig
-	Stop       StopConfig
-	Session    SessionConfig
-	Sinks      []runtime.EventSink // lifecycle event subscribers
-}
+// --- Harness & Entry Points ---
 
-type extensionRegistrar struct {
-	cwd         string
-	sink        runtime.EventSink
-	toolSources []runtime.ToolSource
-	closers     []func() error
-}
-
-func (r *extensionRegistrar) Cwd() string             { return r.cwd }
-func (r *extensionRegistrar) Sink() runtime.EventSink { return r.sink }
-func (r *extensionRegistrar) AddToolSources(s ...runtime.ToolSource) {
-	for _, src := range s {
-		if src != nil {
-			r.toolSources = append(r.toolSources, src)
-		}
-	}
-}
-func (r *extensionRegistrar) OnClose(fn func() error) {
-	if fn != nil {
-		r.closers = append(r.closers, fn)
-	}
-}
-
-// Harness is an assembled Agent plus the resources Open created.
+// Harness is an assembled *runtime.Agent paired with the host resources Open created.
+// All execution and live-run control methods (Run, RunText, ResumeSuspended, Steer,
+// FollowUp, IsRunning, Pending, CancelPending, SetAsyncCompaction) are promoted
+// directly from the embedded *runtime.Agent; Close releases the Agent along with
+// registered Extensions, shell resources, and any temporary workspace.
 type Harness struct {
-	Agent           *runtime.Agent
+	*runtime.Agent
 	Router          *llmprovider.Router
 	Store           runtime.SessionStore
 	modeMu          sync.Mutex
 	engine          *permission.Engine
-	agshExec        *workspace.AgshExec
+	shell           workspace.ShellController
 	explicitNetwork *agsh.NetworkMode
+	skills          []skill.Source
 	cwd             string
 	close           func() error
-}
-
-// Cwd returns the active workspace directory (empty when Workspace.DisableWorkspace is true).
-func (h *Harness) Cwd() string {
-	if h == nil {
-		return ""
-	}
-	return h.cwd
-}
-
-// Run executes one agent turn on the session named by in.SessionID.
-func (h *Harness) Run(ctx context.Context, in runtime.RunInput) (*runtime.RunResult, error) {
-	if h == nil || h.Agent == nil {
-		return nil, errors.New("axle: harness is not initialized")
-	}
-	return h.Session(in.SessionID).Run(ctx, in)
-}
-
-// RunText is a convenience wrapper for running a single text prompt on sessionID.
-func (h *Harness) RunText(ctx context.Context, sessionID, text string) (*runtime.RunResult, error) {
-	return h.Session(sessionID).RunText(ctx, text)
-}
-
-// ResumeSuspended continues a suspended session from its persisted checkpoint.
-func (h *Harness) ResumeSuspended(ctx context.Context, in runtime.ResumeInput) (*runtime.RunResult, error) {
-	if h == nil || h.Agent == nil {
-		return nil, errors.New("axle: harness is not initialized")
-	}
-	return h.Session(in.SessionID).ResumeSuspended(ctx, in)
-}
-
-// Resume is a compatibility alias for ResumeSuspended.
-func (h *Harness) Resume(ctx context.Context, in runtime.ResumeInput) (*runtime.RunResult, error) {
-	return h.ResumeSuspended(ctx, in)
-}
-
-// SetPermissionMode updates the active restriction level across the Agent,
-// backing permission.Engine, PathGuard, and agsh OS sandbox atomically.
-func (h *Harness) SetPermissionMode(mode permission.Mode) error {
-	if h == nil {
-		return nil
-	}
-	parsed, ok := permission.ParseMode(string(mode))
-	if !ok {
-		return fmt.Errorf("unknown permission mode: %q (want readonly|supervised|standard|permissive)", mode)
-	}
-
-	h.modeMu.Lock()
-	defer h.modeMu.Unlock()
-
-	if h.engine != nil {
-		if err := h.engine.ApplyMode(parsed); err != nil {
-			return err
-		}
-	}
-
-	if h.agshExec != nil {
-		allowWrite := parsed != permission.ModeReadOnly
-		nextNet := agsh.NetworkAll
-		if !allowWrite {
-			nextNet = agsh.NetworkNone
-		} else if h.explicitNetwork != nil {
-			nextNet = *h.explicitNetwork
-		}
-		h.agshExec.SetAllowWrite(allowWrite)
-		h.agshExec.SetNetworkMode(nextNet)
-	}
-	return nil
-}
-
-// SetAsyncCompaction enables or disables post-run background pre-compaction.
-func (h *Harness) SetAsyncCompaction(enabled bool) {
-	if h == nil || h.Agent == nil {
-		return
-	}
-	h.Agent.SetAsyncCompaction(enabled)
-}
-
-// PermissionEngine returns the live *permission.Engine backing this Harness.
-func (h *Harness) PermissionEngine() *permission.Engine {
-	if h == nil {
-		return nil
-	}
-	return h.engine
-}
-
-// ShellEnvironmentInfo returns a factual snapshot of the built-in agsh shell's
-// sandbox capabilities, active boundaries, and any degradation warning.
-func (h *Harness) ShellEnvironmentInfo() agsh.EnvironmentInfo {
-	if h == nil || h.agshExec == nil {
-		return agsh.EnvironmentInfo{}
-	}
-	return h.agshExec.EnvironmentInfo()
-}
-
-// Close releases registered Extension resources (such as MCP connections), shell
-// resources, and any temporary workspace created by Open. Safe to call multiple times.
-func (h *Harness) Close() error {
-	if h == nil || h.close == nil {
-		return nil
-	}
-	fn := h.close
-	h.close = nil
-	return fn()
 }
 
 // Open builds an Agent from resource-grouped host config and optional
@@ -304,14 +189,14 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 
 	prov, router, model, contextWindow := resolveLLMProviderAndModel(cfg.Model.LLMProvider, cfg.Model.Router, cfg.Model.Model)
 
-	store, err := resolveSessionStore(cfg.Session)
+	store, sessionEng, err := resolveSession(cfg.Session)
 	if err != nil {
 		cleanupOnErr(reg.closers, nil)
 		return nil, err
 	}
 
-	var skills []runtime.SkillSource
-	for _, s := range cfg.Tools.Skills {
+	var skills []skill.Source
+	for _, s := range cfg.Skills.Sources {
 		if s != nil {
 			skills = append(skills, s)
 		}
@@ -335,20 +220,20 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 	}
 
 	tools := wsAssembly.tools
-	if cfg.Tools.QuestionPrompter != nil {
-		tools = append(tools, tool.NewAskUserTool(cfg.Tools.QuestionPrompter))
-	}
 	if len(cfg.Tools.Static) > 0 {
 		tools = append(tools, cfg.Tools.Static...)
 	}
 
-	composer := buildPromptComposer(cfg.Prompt)
-	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, ephemeralCwd, composer, store, tools, skills, reg.toolSources, sinks, wsAssembly.checker)
+	composer := buildPromptComposer(cfg, cwd, ephemeralCwd, skills)
+	opts := buildRuntimeOptions(cfg, prov, model, contextWindow, effectiveReasoning, cwd, composer, store, sessionEng, tools, skills, reg.toolSources, sinks, wsAssembly.checker)
 
 	ag, err := runtime.New(opts...)
 	if err != nil {
 		cleanupOnErr(reg.closers, wsAssembly.closeShell)
 		return nil, err
+	}
+	if cfg.Session.AsyncCompaction {
+		ag.SetAsyncCompaction(true)
 	}
 
 	closers := reg.closers
@@ -358,8 +243,9 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 		Router:          router,
 		Store:           store,
 		engine:          wsAssembly.engine,
-		agshExec:        wsAssembly.agshExec,
+		shell:           wsAssembly.shell,
 		explicitNetwork: wsAssembly.explicitNetwork,
+		skills:          skills,
 		cwd:             cwd,
 		close: func() error {
 			var errs []error
@@ -386,16 +272,124 @@ func Open(ctx context.Context, cfg Config, extensions ...runtime.Extension) (*Ha
 	}, nil
 }
 
+// Cwd returns the active workspace directory (empty when Workspace.DisableWorkspace is true).
+func (h *Harness) Cwd() string {
+	if h == nil {
+		return ""
+	}
+	return h.cwd
+}
+
+// Skills returns the deduplicated Agent Skills catalog configured on this Harness.
+func (h *Harness) Skills(ctx context.Context) ([]skill.Meta, error) {
+	if h == nil || len(h.skills) == 0 {
+		return nil, nil
+	}
+	return skill.List(ctx, h.skills...)
+}
+
+// SetPermissionMode updates the active restriction level across the Agent,
+// backing permission.Engine, PathGuard, and agsh OS sandbox atomically.
+func (h *Harness) SetPermissionMode(mode permission.Mode) error {
+	if h == nil {
+		return nil
+	}
+	parsed, ok := permission.ParseMode(string(mode))
+	if !ok {
+		return fmt.Errorf("unknown permission mode: %q (want readonly|supervised|standard|permissive)", mode)
+	}
+
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
+
+	if h.engine != nil {
+		if err := h.engine.ApplyMode(parsed); err != nil {
+			return err
+		}
+	}
+
+	if h.shell != nil {
+		allowWrite := parsed != permission.ModeReadOnly
+		nextNet := agsh.NetworkAll
+		if !allowWrite {
+			nextNet = agsh.NetworkNone
+		} else if h.explicitNetwork != nil {
+			nextNet = *h.explicitNetwork
+		}
+		h.shell.SetAllowWrite(allowWrite)
+		h.shell.SetNetworkMode(nextNet)
+	}
+	return nil
+}
+
+// PermissionEngine returns the live *permission.Engine backing this Harness.
+func (h *Harness) PermissionEngine() *permission.Engine {
+	if h == nil {
+		return nil
+	}
+	return h.engine
+}
+
+// ShellEnvironmentInfo returns a factual snapshot of the built-in agsh shell's
+// sandbox capabilities, active boundaries, and any degradation warning.
+func (h *Harness) ShellEnvironmentInfo() agsh.EnvironmentInfo {
+	if h == nil || h.shell == nil {
+		return agsh.EnvironmentInfo{}
+	}
+	return h.shell.EnvironmentInfo()
+}
+
+// Close releases registered Extension resources (such as MCP connections), shell
+// resources, and any temporary workspace created by Open. Safe to call multiple times.
+func (h *Harness) Close() error {
+	if h == nil || h.close == nil {
+		return nil
+	}
+	fn := h.close
+	h.close = nil
+	return fn()
+}
+
+// MaybeRunTrampoline handles internal OS sandbox child trampoline re-exec when
+// invoked by agsh (Linux Landlock). Call once at the very start of main().
+func MaybeRunTrampoline() {
+	agsh.MaybeRunTrampoline()
+}
+
+// --- Internal Assembly ---
+
+type extensionRegistrar struct {
+	cwd         string
+	sink        runtime.EventSink
+	toolSources []runtime.ToolSource
+	closers     []func() error
+}
+
+func (r *extensionRegistrar) Cwd() string             { return r.cwd }
+func (r *extensionRegistrar) Sink() runtime.EventSink { return r.sink }
+func (r *extensionRegistrar) AddToolSources(s ...runtime.ToolSource) {
+	for _, src := range s {
+		if src != nil {
+			r.toolSources = append(r.toolSources, src)
+		}
+	}
+}
+func (r *extensionRegistrar) OnClose(fn func() error) {
+	if fn != nil {
+		r.closers = append(r.closers, fn)
+	}
+}
+
 type workspaceAssemblyParams struct {
 	cwd               string
 	disableWorkspace  bool
 	extraWritableDirs []string
 	readOnlyDirs      []string
 	envSet            map[string]string
-	skills            []runtime.SkillSource
+	skills            []skill.Source
 	fs                workspace.FS
 	exec              workspace.Exec
-	shell             *ShellConfig
+	shell             *workspace.ShellOptions
 	permission        PermissionConfig
 	toolTimeout       time.Duration
 }
@@ -405,7 +399,7 @@ type workspaceAssembly struct {
 	engine          *permission.Engine
 	checker         runtime.PermissionChecker
 	explicitNetwork *agsh.NetworkMode
-	agshExec        *workspace.AgshExec
+	shell           workspace.ShellController
 	closeShell      func() error
 }
 
@@ -475,10 +469,10 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 	}
 
 	var closeShell func() error
-	var agExecRef *workspace.AgshExec
+	var shellCtrl workspace.ShellController
 	bashExec := p.exec
 	if bashExec == nil {
-		rtCfg, err := fc.BuildShellConfig(absCwd, eng)
+		rtCfg, err := compileShellConfig(fc, absCwd, eng)
 		if err != nil {
 			return workspaceAssembly{}, fmt.Errorf("axle permission: %w", err)
 		}
@@ -500,20 +494,22 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 			},
 		}
 		if p.shell != nil {
-			agCfg.Builtins = p.shell.Builtins
-			agCfg.BaseEnv = p.shell.BaseEnv
-			agCfg.OutputLimit = p.shell.OutputLimit
-			agCfg.ArtifactDir = p.shell.ArtifactDir
-			agCfg.AuditLog = p.shell.AuditLog
-			agCfg.Audit = p.shell.Audit
+			agCfg.ShellOptions = *p.shell
 		}
 		agExec, err := workspace.NewAgshExec(agCfg)
 		if err != nil {
 			return workspaceAssembly{}, fmt.Errorf("axle agsh: %w", err)
 		}
 		closeShell = agExec.Close
-		agExecRef = agExec
+		shellCtrl = agExec
 		bashExec = agExec
+		if art := strings.TrimSpace(agExec.ArtifactDir()); art != "" {
+			if pg := eng.PathGuard(); pg != nil {
+				pg.AllowRead(art)
+			}
+		}
+	} else if ctrl, ok := bashExec.(workspace.ShellController); ok {
+		shellCtrl = ctrl
 	}
 
 	var fs workspace.FS = p.fs
@@ -525,23 +521,65 @@ func assembleWorkspace(ctx context.Context, p workspaceAssemblyParams) (workspac
 		eng.EnableShellPreflight()
 	}
 	return workspaceAssembly{
-		tools:           tool.DefaultWorkspaceTools(fs, bashExec),
+		tools:           builtin.DefaultWorkspaceTools(fs, bashExec),
 		engine:          eng,
 		checker:         eng,
 		explicitNetwork: explicitNet,
-		agshExec:        agExecRef,
+		shell:           shellCtrl,
 		closeShell:      closeShell,
 	}, nil
 }
 
-func resolveToolTimeout(d time.Duration) time.Duration {
-	if d < 0 {
-		return -1
+// compileShellConfig turns permission.Rules sandbox/env settings into an agsh.Config
+// that reuses the permission Engine's PathGuard and Classifier. Binding lives here
+// so permission adjudicates, workspace executes, and agsh sandboxes.
+func compileShellConfig(fc permission.Rules, dir string, eng *permission.Engine) (agsh.Config, error) {
+	readOnly := eng != nil && eng.IsReadOnly()
+
+	backendName := strings.TrimSpace(fc.Sandbox.Backend)
+	if backendName == "" {
+		backendName = "auto"
 	}
-	if d > 0 {
-		return d
+	sb, err := agsh.ResolveSandbox(backendName)
+	if err != nil {
+		return agsh.Config{}, err
 	}
-	return runtime.DefaultToolTimeout
+
+	netMode := agsh.NetworkAll
+	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
+		nm, ok := agsh.ParseNetworkMode(rawNet)
+		if !ok {
+			return agsh.Config{}, fmt.Errorf("invalid sandbox.network %q (want all or none)", rawNet)
+		}
+		netMode = nm
+	}
+	if readOnly {
+		netMode = agsh.NetworkNone
+	}
+	if strings.EqualFold(backendName, "strict") && netMode == agsh.NetworkNone && !sb.Capabilities().NetworkLimit {
+		return agsh.Config{}, fmt.Errorf("strict sandbox with network=none requires kernel network isolation (%s)", sb.Capabilities().Detail)
+	}
+
+	cfg := agsh.Config{
+		Dir:      dir,
+		ReadOnly: readOnly,
+		Env: agsh.EnvConfig{
+			NonInteractive: true,
+			DenySensitive:  true,
+			Allow:          fc.Env.Allow,
+			Deny:           fc.Env.Deny,
+		},
+		Sandbox: agsh.SandboxConfig{
+			Backend:       sb,
+			Network:       netMode,
+			IsolateWrites: fc.Sandbox.IsolateWrites,
+		},
+	}
+	if eng != nil {
+		cfg.PathGuard = eng.PathGuard()
+		cfg.Classifier = eng.Classifier()
+	}
+	return cfg, nil
 }
 
 func resolveWorkspaceDir(ws WorkspaceConfig) (cwd, ephemeral string, err error) {
@@ -557,6 +595,62 @@ func resolveWorkspaceDir(ws WorkspaceConfig) (cwd, ephemeral string, err error) 
 		return tmp, tmp, nil
 	}
 	return cwd, "", nil
+}
+
+func resolveLLMProviderAndModel(prov runtime.LLMProvider, routerCfg llmprovider.RouterConfig, modelName string) (runtime.LLMProvider, *llmprovider.Router, string, int) {
+	var router *llmprovider.Router
+	if prov == nil {
+		router = llmprovider.BuildRouter(routerCfg)
+		prov = router
+	} else if r, ok := prov.(*llmprovider.Router); ok {
+		router = r
+	}
+	model := strings.TrimSpace(modelName)
+	if model == "" || model == "default" {
+		model = strings.TrimSpace(routerCfg.DefaultModel)
+	}
+	if model == "" || model == "default" {
+		model = routerCfg.InferDefaultModel()
+	}
+	if (model == "" || model == "default") && router != nil {
+		model = router.DefaultModel()
+	}
+	contextWindow := 0
+	if router != nil && model != "" {
+		if info, ok := router.LookupPresetModel(model); ok && info.ContextWindow > 0 {
+			contextWindow = info.ContextWindow
+		}
+	}
+	return prov, router, model, contextWindow
+}
+
+func resolveSession(cfg SessionConfig) (runtime.SessionStore, runtime.SessionEngine, error) {
+	if cfg.Store != nil {
+		eng := cfg.Engine
+		if eng == nil {
+			eng = compact.DefaultEngine()
+		}
+		return cfg.Store, eng, nil
+	}
+	bundle, err := session.Open(strings.TrimSpace(cfg.Dir), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("axle session store: %w", err)
+	}
+	eng := cfg.Engine
+	if eng == nil {
+		eng = bundle.Engine
+	}
+	return bundle.Store, eng, nil
+}
+
+func resolveToolTimeout(d time.Duration) time.Duration {
+	if d < 0 {
+		return -1
+	}
+	if d > 0 {
+		return d
+	}
+	return runtime.DefaultToolTimeout
 }
 
 func collectSinks(raw []runtime.EventSink) ([]runtime.EventSink, runtime.EventSink) {
@@ -581,25 +675,30 @@ func collectSinks(raw []runtime.EventSink) ([]runtime.EventSink, runtime.EventSi
 	}
 }
 
-func resolveSessionStore(cfg SessionConfig) (runtime.SessionStore, error) {
-	if cfg.Store != nil {
-		return cfg.Store, nil
+func buildPromptComposer(cfg Config, cwd, ephemeralCwd string, skills []skill.Source) runtime.PromptComposer {
+	if cfg.Prompt.Composer != nil {
+		return cfg.Prompt.Composer
 	}
-	if dir := strings.TrimSpace(cfg.Dir); dir != "" {
-		jsonl, err := session.NewJSONLStore(dir)
-		if err != nil {
-			return nil, fmt.Errorf("axle session store: %w", err)
-		}
-		return jsonl, nil
+	instructions := strings.TrimSpace(cfg.Prompt.Instructions)
+	if instructions == "" {
+		instructions = prompt.DefaultBaseInstructions
 	}
-	return runtime.NewEphemeralSessionStore(), nil
-}
-
-func buildPromptComposer(cfg PromptConfig) runtime.PromptComposer {
-	if cfg.Composer != nil {
-		return cfg.Composer
+	projectCtx := cfg.Prompt.ProjectContext
+	if projectCtx == nil && !cfg.Workspace.DisableWorkspace && ephemeralCwd == "" && cwd != "" {
+		projectCtx = prompt.DefaultProjectContextSource()
 	}
-	return prompt.NewComposer()
+	maxConc := cfg.Tools.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = runtime.DefaultMaxToolConcurrency
+	}
+	return prompt.NewComposer(prompt.Config{
+		Instructions:       instructions,
+		Cwd:                cwd,
+		ExtraWritableDirs:  cfg.Workspace.ExtraWritableDirs,
+		ProjectContext:     projectCtx,
+		Skills:             skills,
+		MaxToolConcurrency: maxConc,
+	})
 }
 
 func buildRuntimeOptions(
@@ -608,47 +707,51 @@ func buildRuntimeOptions(
 	model string,
 	contextWindow int,
 	reasoning runtime.ReasoningEffort,
-	cwd, ephemeralCwd string,
+	cwd string,
 	composer runtime.PromptComposer,
 	store runtime.SessionStore,
+	sessionEng runtime.SessionEngine,
 	tools []runtime.Tool,
-	skills []runtime.SkillSource,
+	skills []skill.Source,
 	extToolSources []runtime.ToolSource,
 	sinks []runtime.EventSink,
 	checker runtime.PermissionChecker,
 ) []runtime.Option {
+	dispatcher := cfg.Tools.Dispatcher
+	if dispatcher == nil {
+		dispatcher = dispatch.New()
+	}
+
+	policies := cfg.Policies.Chain
+	if len(policies) == 0 {
+		policies = policy.DefaultPolicies()
+	}
+
 	opts := []runtime.Option{
 		runtime.WithLLMProvider(prov),
 		runtime.WithModel(model),
 		runtime.WithContextWindow(contextWindow),
 		runtime.WithReasoning(reasoning),
-		runtime.WithCwd(cwd),
-		runtime.WithExtraWritableDirs(cfg.Workspace.ExtraWritableDirs...),
-		runtime.WithReadOnlyDirs(cfg.Workspace.ReadOnlyDirs...),
+		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: cwd, Model: model}),
 		runtime.WithPromptComposer(composer),
+		runtime.WithToolDispatcher(dispatcher),
+		runtime.WithLoopPolicies(policies...),
 		runtime.WithTools(tools...),
-		runtime.WithCompactTrigger(session.ThresholdTrigger(0.80)),
-		runtime.WithCompactor(&session.SummaryCompactor{}),
+		runtime.WithSessionEngine(sessionEng),
 		runtime.WithSessionStore(store),
-		runtime.WithToolSources(tool.NewRecallToolSource(store)),
-		runtime.WithRunReminders(tool.NewRecallCueReminder()),
+		runtime.WithToolSources(session.NewRecallToolSource(store)),
+		runtime.WithRunReminders(session.NewRecallCueReminder()),
 		runtime.WithPermissionChecker(checker),
 	}
-	if strings.TrimSpace(cfg.Prompt.Instructions) != "" {
-		opts = append(opts, runtime.WithInstructions(cfg.Prompt.Instructions))
-	} else {
-		opts = append(opts, runtime.WithInstructions(prompt.DefaultBaseInstructions))
-	}
-	if cfg.Prompt.ProjectContext != nil {
-		opts = append(opts, runtime.WithProjectContext(cfg.Prompt.ProjectContext))
-	} else if !cfg.Workspace.DisableWorkspace && ephemeralCwd == "" && cwd != "" {
-		opts = append(opts, runtime.WithProjectContext(prompt.ProjectContextSource()))
+	if !cfg.Workspace.DisableWorkspace && (cwd != "" || len(cfg.Workspace.ExtraWritableDirs) > 0 || len(cfg.Workspace.ReadOnlyDirs) > 0) {
+		opts = append(opts, runtime.WithToolInterceptors(parentWorkspaceInterceptor(parentWorkspace{
+			cwd:               cwd,
+			extraWritableDirs: cfg.Workspace.ExtraWritableDirs,
+			readOnlyDirs:      cfg.Workspace.ReadOnlyDirs,
+		})))
 	}
 	if len(skills) > 0 {
-		opts = append(opts,
-			runtime.WithSkillSources(skills...),
-			runtime.WithToolSources(skill.NewToolSource(skills...)),
-		)
+		opts = append(opts, runtime.WithToolSources(skill.NewToolSource(skills...)))
 	}
 	if len(cfg.Tools.Sources) > 0 {
 		opts = append(opts, runtime.WithToolSources(cfg.Tools.Sources...))
@@ -680,49 +783,13 @@ func buildRuntimeOptions(
 	if cfg.Permission.Approver != nil {
 		opts = append(opts, runtime.WithApprover(cfg.Permission.Approver))
 	}
-	if len(cfg.Stop.StopConditions) > 0 {
-		opts = append(opts, runtime.WithExclusiveStopConditions(cfg.Stop.StopConditions...))
-	}
-	if cfg.Session.Compactor != nil {
-		opts = append(opts, runtime.WithCompactor(cfg.Session.Compactor))
-	}
-	if cfg.Session.CompactTrigger != nil {
-		opts = append(opts, runtime.WithCompactTrigger(cfg.Session.CompactTrigger))
-	}
 	if len(sinks) > 0 {
 		opts = append(opts, runtime.WithEventSinks(sinks...))
 	}
 	return opts
 }
 
-func resolveLLMProviderAndModel(prov runtime.LLMProvider, routerCfg llmprovider.RouterConfig, modelName string) (runtime.LLMProvider, *llmprovider.Router, string, int) {
-	var router *llmprovider.Router
-	if prov == nil {
-		router = llmprovider.BuildRouter(routerCfg)
-		prov = router
-	} else if r, ok := prov.(*llmprovider.Router); ok {
-		router = r
-	}
-	model := strings.TrimSpace(modelName)
-	if model == "" || model == "default" {
-		model = strings.TrimSpace(routerCfg.DefaultModel)
-	}
-	if model == "" || model == "default" {
-		model = routerCfg.InferDefaultModel()
-	}
-	if (model == "" || model == "default") && router != nil {
-		model = router.DefaultModel()
-	}
-	contextWindow := 0
-	if router != nil && model != "" {
-		if info, ok := router.LookupPresetModel(model); ok && info.ContextWindow > 0 {
-			contextWindow = info.ContextWindow
-		}
-	}
-	return prov, router, model, contextWindow
-}
-
-func skillDirsFromSource(ctx context.Context, src runtime.SkillSource) []string {
+func skillDirsFromSource(ctx context.Context, src skill.Source) []string {
 	list, err := src.List(ctx)
 	if err != nil {
 		return nil

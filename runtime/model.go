@@ -18,47 +18,6 @@ type modelCallOutcome struct {
 	TTFTMs     int64
 }
 
-type providerIDResolver interface {
-	ResolveLLMProviderID(modelSpec string) string
-}
-
-func resolveLLMProviderID(prov LLMProvider, modelSpec string) string {
-	if r, ok := prov.(providerIDResolver); ok {
-		if id := r.ResolveLLMProviderID(modelSpec); id != "" {
-			return id
-		}
-	}
-	if prefix, _, ok := strings.Cut(modelSpec, "/"); ok && prefix != "" {
-		return prefix
-	}
-	if prov != nil {
-		if id := prov.ID(); id != "" && id != "router" {
-			return id
-		}
-	}
-	return ""
-}
-
-func (a *Agent) wrapModelStream(base StreamFunc) StreamFunc {
-	fn := base
-	for i := len(a.modelInterceptors) - 1; i >= 0; i-- {
-		fn = a.modelInterceptors[i](fn)
-	}
-	return fn
-}
-
-func (a *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
-	for attempt := 0; ; attempt++ {
-		stream, err := streamFn(ctx, req)
-		if err == nil {
-			return stream, nil
-		}
-		if !a.waitRetry(ctx, sessionID, step, attempt, err) {
-			return nil, err
-		}
-	}
-}
-
 func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
 	prov := a.live.getLLMProvider()
 
@@ -90,6 +49,26 @@ func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 		}
 		return out, serr
 	}
+}
+
+func (a *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
+	for attempt := 0; ; attempt++ {
+		stream, err := streamFn(ctx, req)
+		if err == nil {
+			return stream, nil
+		}
+		if !a.waitRetry(ctx, sessionID, step, attempt, err) {
+			return nil, err
+		}
+	}
+}
+
+func (a *Agent) wrapModelStream(base StreamFunc) StreamFunc {
+	fn := base
+	for i := len(a.modelInterceptors) - 1; i >= 0; i-- {
+		fn = a.modelInterceptors[i](fn)
+	}
+	return fn
 }
 
 func (a *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
@@ -253,6 +232,35 @@ func (a *Agent) consumeStream(
 		StopReason: stopReason,
 		TTFTMs:     ttftMs,
 	}, emittedAny, nil
+}
+
+type providerIDResolver interface {
+	ResolveLLMProviderID(modelSpec string) string
+}
+
+func resolveLLMProviderID(prov LLMProvider, modelSpec string) string {
+	if r, ok := prov.(providerIDResolver); ok {
+		if id := r.ResolveLLMProviderID(modelSpec); id != "" {
+			return id
+		}
+	}
+	if prefix, _, ok := strings.Cut(modelSpec, "/"); ok && prefix != "" {
+		return prefix
+	}
+	if prov != nil {
+		if id := prov.ID(); id != "" && id != "router" {
+			return id
+		}
+	}
+	return ""
+}
+
+func isContextOverflow(err error) bool {
+	if kind, _ := ClassifyError(err); kind == ErrKindContextOverflow {
+		return true
+	}
+	var ov interface{ IsContextOverflow() bool }
+	return errors.As(err, &ov) && ov.IsContextOverflow()
 }
 
 // normalizeModelStopReason maps provider-native finish reasons (OpenAI "stop"/"length",

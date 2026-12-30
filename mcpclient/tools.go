@@ -18,22 +18,15 @@ import (
 
 var emptyObjectSchema = json.RawMessage(`{"type":"object","properties":{}}`)
 
-func normalizeToolSchema(schema any) json.RawMessage {
-	b, err := json.Marshal(schema)
-	if err != nil || len(b) == 0 || string(b) == "null" {
-		return emptyObjectSchema
-	}
-	return b
-}
-
 // Tools implements runtime.ToolSource, returning every discovered MCP tool
 // across connected servers.
 func (m *Manager) Tools(_ context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
-	return m.RemoteTools(), nil
+	return m.remoteTools(), nil
 }
 
-// RemoteTools returns every discovered MCP tool across connected servers.
-func (m *Manager) RemoteTools() []runtime.Tool {
+// --- Internal Tool Discovery & Execution ---
+
+func (m *Manager) remoteTools() []runtime.Tool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var all []runtime.Tool
@@ -43,6 +36,14 @@ func (m *Manager) RemoteTools() []runtime.Tool {
 		}
 	}
 	return all
+}
+
+func normalizeToolSchema(schema any) json.RawMessage {
+	b, err := json.Marshal(schema)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return emptyObjectSchema
+	}
+	return b
 }
 
 func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig, sendProgressToken bool) ([]runtime.Tool, error) {

@@ -1,6 +1,7 @@
-// Command quickstart demonstrates embedding Axle with a single import
-// ("github.com/skoowoo/axle"): streaming output, a typed custom Go tool, and
-// schema-validated structured output via axle.RunTyped.
+// Command quickstart demonstrates embedding Axle using the assembly root
+// ("github.com/skoowoo/axle") alongside focused subsystem packages: streaming
+// output, a typed custom Go tool, and schema-validated structured output via
+// axle.RunTypedText.
 //
 // Run with any supported provider API key in your environment:
 //
@@ -15,7 +16,9 @@ import (
 	"os"
 
 	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 type weatherInput struct {
@@ -29,19 +32,19 @@ type tripAdvice struct {
 }
 
 func main() {
-	routerCfg := axle.RouterConfig{}.WithEnv()
+	routerCfg := llmprovider.RouterConfig{}.WithEnv()
 	if !routerCfg.HasLLMProvider() {
 		fmt.Fprintln(os.Stderr, "Set DEEPSEEK_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENCODE_API_KEY / AXLE_COMPAT_BASE_URL) and re-run.")
 		os.Exit(1)
 	}
 
-	weatherTool := axle.NewFuncTool(
+	weatherTool := tool.NewFunc(
 		"get_weather",
 		"Return the current weather forecast for a city",
 		func(_ context.Context, in weatherInput) (string, error) {
 			return fmt.Sprintf("%s: 19C, light rain in the evening", in.City), nil
 		},
-		axle.ToolReadOnly(),
+		tool.WithReadOnly(),
 	)
 
 	ctx := context.Background()
@@ -50,7 +53,7 @@ func main() {
 		Prompt:    axle.PromptConfig{Instructions: "You are a concise travel assistant. Use get_weather before giving weather advice."},
 		Tools:     axle.ToolsConfig{Static: []runtime.Tool{weatherTool}},
 		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
-		Sinks: []axle.EventSink{axle.EventSinkFunc(func(ev axle.Event) {
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
@@ -71,11 +74,9 @@ func main() {
 	fmt.Printf("\n[stop=%s steps=%d tokens=%d]\n\n", res.StopReason, res.Steps, res.TotalUsage.Total())
 
 	// 2. Structured JSON output decoded directly into a Go struct.
-	fmt.Println("=== Structured Output (RunTyped) ===")
-	typed, err := axle.RunTyped[tripAdvice](ctx, h, axle.RunInput{
-		SessionID: "quickstart",
-		Blocks:    []axle.ContentBlock{axle.TextBlock("Return concise packing advice for Tokyo based on that weather.")},
-	})
+	fmt.Println("=== Structured Output (RunTypedText) ===")
+	typed, err := axle.RunTypedText[tripAdvice](ctx, h, "quickstart",
+		"Return concise packing advice for Tokyo based on that weather.")
 	if err != nil {
 		log.Fatal(err)
 	}

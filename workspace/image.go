@@ -13,6 +13,7 @@ import (
 const DefaultMaxImageBytes = 10 << 20
 
 // ImageFileOptions controls how local image files are turned into content blocks.
+// ImageFileBlocks reads the host filesystem directly; it does not go through FS.
 type ImageFileOptions struct {
 	Root          string // if set, resolved files must stay inside this directory
 	MaxFileBytes  int64  // per-file size cap; 0 means DefaultMaxImageBytes
@@ -65,6 +66,25 @@ func ImageFileBlocks(paths []string, opts ImageFileOptions) ([]runtime.ContentBl
 	}
 	return out, nil
 }
+
+// SniffImageMIME detects PNG, JPEG, GIF, or WEBP from file magic bytes.
+func SniffImageMIME(data []byte) string {
+	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
+		return "image/png"
+	}
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		return "image/jpeg"
+	}
+	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
+		return "image/gif"
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	return ""
+}
+
+// --- Internal Helpers ---
 
 func readImageFile(path, root string, maxFile int64) (runtime.ContentBlock, int64, error) {
 	path = strings.TrimSpace(path)
@@ -121,23 +141,6 @@ func ensureInsideRoot(path, root string) error {
 		return fmt.Errorf("image %s is outside allowed root", path)
 	}
 	return nil
-}
-
-// SniffImageMIME detects PNG, JPEG, GIF, or WEBP from file magic bytes.
-func SniffImageMIME(data []byte) string {
-	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
-		return "image/png"
-	}
-	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-		return "image/jpeg"
-	}
-	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
-		return "image/gif"
-	}
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
-		return "image/webp"
-	}
-	return ""
 }
 
 func mimeFromExt(path string) string {

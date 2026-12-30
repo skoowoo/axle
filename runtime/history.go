@@ -1,15 +1,25 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
 
-const (
-	// DefaultOutputReserveTokens is the default output headroom subtracted from ContextWindow
-	// when computing effective compaction thresholds if MaxTokens is unset.
-	DefaultOutputReserveTokens = 16_384
-)
+// --- Record Log Helpers ---
+
+// AppendRecord assigns the next monotonic sequence number (when rec.Seq <= 0),
+// appends rec to store, and returns the updated records slice.
+func AppendRecord(ctx context.Context, store SessionStore, sessionID string, records []Record, rec Record) ([]Record, error) {
+	if rec.Seq <= 0 {
+		rec.Seq = nextRecordSeq(records)
+	}
+	if err := store.Append(ctx, sessionID, rec); err != nil {
+		return records, err
+	}
+	return append(records, rec), nil
+}
 
 // ResolveRecordID matches an exact record ID or unique ID prefix against records.
 func ResolveRecordID(records []Record, target string) (int, error) {
@@ -38,7 +48,10 @@ func ResolveRecordID(records []Record, target string) (int, error) {
 	}
 }
 
-func activeWindowBounds(records []Record) (lastCompact, keepFrom int) {
+// CompactWindowBounds returns the last compact checkpoint index and the KeepFrom
+// tail start. lastCompact is -1 when the log has not been compacted.
+// A missing KeepFrom ID falls back to lastCompact+1, matching the compaction engine.
+func CompactWindowBounds(records []Record) (lastCompact, keepFrom int) {
 	lastCompact = -1
 	for i := len(records) - 1; i >= 0; i-- {
 		if records[i].Kind == RecordCompact {
@@ -68,7 +81,7 @@ func ActiveWindowRecords(records []Record) []Record {
 	if len(records) == 0 {
 		return nil
 	}
-	lastCompact, keepFrom := activeWindowBounds(records)
+	lastCompact, keepFrom := CompactWindowBounds(records)
 	if lastCompact < 0 {
 		return records
 	}
@@ -83,53 +96,76 @@ func ActiveWindowRecords(records []Record) []Record {
 	return out
 }
 
-// HasCompactedHistory reports whether the session log has undergone compaction,
-// meaning earlier turns are compacted and recall_history is useful.
-func HasCompactedHistory(records []Record) bool {
+func nextRecordSeq(records []Record) int64 {
+	var maxSeq int64
 	for _, r := range records {
-		if r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "" {
-			return true
+		if r.Seq > maxSeq {
+			maxSeq = r.Seq
 		}
 	}
-	return false
+	if n := int64(len(records)); n > maxSeq {
+		return n + 1
+	}
+	return maxSeq + 1
 }
 
-// projectRecords applies the latest compaction boundary to turn linear session
-// records into an immutable, cache-friendly Message slice for LLM requests.
-func projectRecords(records []Record) []Message {
-	if len(records) == 0 {
-		return nil
+// --- Compaction Request Assembly ---
+
+// BuildCompactRequest assembles a live SessionCompactRequest for sessionID using
+// this Agent's active prompt, tools, model, retry-wrapped stream, and event sink.
+// Callers (such as session.Compact) should invoke it inside WithSessionLock.
+func (a *Agent) BuildCompactRequest(ctx context.Context, sessionID, model string, records []Record) (SessionCompactRequest, error) {
+	if a == nil {
+		return SessionCompactRequest{}, errors.New("axle: agent is required")
 	}
-
-	lastCompact, keepFrom := activeWindowBounds(records)
-
-	var out []Message
-	emit := func(r Record) {
-		switch r.Kind {
-		case RecordCompact:
-			if strings.TrimSpace(r.Summary) != "" {
-				out = append(out, Message{
-					Role:      RoleUser,
-					Blocks:    []ContentBlock{TextBlock("[Conversation checkpoint]\n" + r.Summary)},
-					CreatedAt: r.CreatedAt,
-				})
-			}
-		case RecordMessage:
-			if r.Message == nil {
-				return
-			}
-			out = append(out, *r.Message)
+	if sessionID == "" {
+		return SessionCompactRequest{}, errors.New("axle: session id is required")
+	}
+	resolvedModel := a.resolveModel(model)
+	sameModel := resolvedModel == a.model
+	var (
+		sysPrompt SystemPrompt
+		specs     []ToolSpec
+	)
+	if sameModel {
+		tools, err := a.resolveTools(ctx, 1, sessionID, a.sessions, nil)
+		if err != nil {
+			return SessionCompactRequest{}, err
+		}
+		specs = make([]ToolSpec, 0, len(tools))
+		for _, t := range tools {
+			specs = append(specs, t.Spec())
+		}
+		sysPrompt, err = a.promptComposer.Compose(ctx, PromptState{
+			SessionID: sessionID,
+			Tools:     specs,
+		})
+		if err != nil {
+			return SessionCompactRequest{}, err
 		}
 	}
+	return SessionCompactRequest{
+		Store:         a.sessions,
+		SessionID:     sessionID,
+		Model:         resolvedModel,
+		ContextWindow: a.ContextWindow(),
+		MaxTokens:     a.maxTokens,
+		System:        sysPrompt,
+		Tools:         specs,
+		Records:       records,
+		SameModel:     sameModel,
+		Stream:        a.compactionStreamFunc(sessionID, 0),
+		Emit:          func(ev Event) { a.emit(ctx, ev) },
+		AcquireLock:   a.locks.acquire,
+	}, nil
+}
 
-	if lastCompact >= 0 {
-		emit(records[lastCompact])
-	}
-	for i := keepFrom; i < len(records); i++ {
-		if i == lastCompact {
-			continue
+func (a *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
+	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+		prov := a.live.getLLMProvider()
+		if prov == nil {
+			return nil, errors.New("axle: provider is not configured")
 		}
-		emit(records[i])
+		return a.openStreamWithRetry(ctx, sessionID, step, a.wrapModelStream(prov.Stream), req)
 	}
-	return sanitizeHistory(out)
 }

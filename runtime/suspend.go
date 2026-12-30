@@ -11,21 +11,23 @@ import (
 	"github.com/google/uuid"
 )
 
+// --- Errors & Signals ---
+
 var (
 	// ErrSessionSuspended is returned by Agent.Run when the session has an unresolved
-	// suspended checkpoint. Call Agent.Resume or Agent.CancelPending first.
+	// suspended checkpoint. Call Agent.ResumeSuspended or Agent.CancelPending first.
 	ErrSessionSuspended = errors.New("agent: session is suspended awaiting resume")
 
-	// ErrNoPendingAction is returned by Agent.Resume or Agent.CancelPending when no
+	// ErrNoPendingAction is returned by Agent.ResumeSuspended or Agent.CancelPending when no
 	// unresolved suspended checkpoint exists for the session.
 	ErrNoPendingAction = errors.New("agent: session has no pending suspended action")
 
-	// ErrInvalidResumeToken is returned by Agent.Resume when the provided Token does
+	// ErrInvalidResumeToken is returned by Agent.ResumeSuspended when the provided Token does
 	// not match the active PendingAction.Token (or was already resumed).
 	ErrInvalidResumeToken = errors.New("agent: resume token does not match pending action")
 )
 
-// SuspendKind indicates why a Run paused and what Agent.Resume expects.
+// SuspendKind indicates why a Run paused and what Agent.ResumeSuspended expects.
 type SuspendKind string
 
 const (
@@ -69,20 +71,9 @@ func AsSuspendError(err error) (*SuspendError, bool) {
 	return nil, false
 }
 
-type suspendApprover struct{}
-
-func (suspendApprover) Approve(_ context.Context, call ToolCall, reason string) (bool, error) {
-	if strings.TrimSpace(reason) == "" {
-		reason = fmt.Sprintf("approval required for tool %q", call.Name)
-	}
-	return false, Suspend(reason, map[string]any{
-		"tool": call.Name,
-	})
-}
-
 // SuspendApprover returns an Approver that always pauses the Run for external/async
 // approval instead of blocking a goroutine. Hosts inspect RunResult.PendingAction and
-// later call Agent.Resume with Approved: true/false.
+// later call Agent.ResumeSuspended with Approved: true/false.
 func SuspendApprover() Approver {
 	return suspendApprover{}
 }
@@ -93,7 +84,9 @@ func IsSuspendApprover(a Approver) bool {
 	return ok
 }
 
-// PendingAction describes the suspended action awaiting external input via Agent.Resume.
+// --- Checkpoint & Resume Contracts ---
+
+// PendingAction describes the suspended action awaiting external input via Agent.ResumeSuspended.
 type PendingAction struct {
 	Token          string         `json:"token"`
 	Kind           SuspendKind    `json:"kind"`
@@ -104,7 +97,7 @@ type PendingAction struct {
 	CreatedAt      time.Time      `json:"createdAt"`
 }
 
-// SuspendCheckpoint is persisted in a RecordSuspend log entry so Agent.Resume can
+// SuspendCheckpoint is persisted in a RecordSuspend log entry so Agent.ResumeSuspended can
 // reconstruct the exact mid-batch execution state in any process.
 type SuspendCheckpoint struct {
 	Action                PendingAction   `json:"action"`
@@ -149,46 +142,7 @@ type ResumeInput struct {
 	Meta           map[string]any
 }
 
-type internalSuspend struct {
-	Kind SuspendKind
-	Err  *SuspendError
-}
-
-func (s *internalSuspend) Error() string { return s.Err.Error() }
-
-type toolSuspendSignal struct {
-	Kind          SuspendKind
-	Call          ToolCall
-	Err           *SuspendError
-	Completed     []ToolResult
-	Remaining     []ToolCall
-	OriginalOrder []string
-	ParallelUsed  int
-}
-
-// activeCheckpoint scans the append-only session records and returns the latest
-// unresolved SuspendCheckpoint, or nil if no suspension is active.
-func activeCheckpoint(records []Record) *SuspendCheckpoint {
-	resolved := map[string]bool{}
-	for i := len(records) - 1; i >= 0; i-- {
-		r := records[i]
-		switch r.Kind {
-		case RecordResume:
-			if r.ResumeToken != "" {
-				resolved[r.ResumeToken] = true
-			}
-		case RecordSuspend:
-			if r.Suspend != nil && r.Suspend.Action.Token != "" {
-				if resolved[r.Suspend.Action.Token] {
-					return nil
-				}
-				cp := *r.Suspend
-				return &cp
-			}
-		}
-	}
-	return nil
-}
+// --- Pending Inspection & Cancellation ---
 
 // HasActiveSuspension reports whether records contain an unresolved
 // SuspendCheckpoint whose ResumeToken has not been matched by a subsequent
@@ -197,7 +151,7 @@ func HasActiveSuspension(records []Record) bool {
 	return activeCheckpoint(records) != nil
 }
 
-// PendingAction inspects sessionID and returns its active unresolved PendingAction,
+// Pending inspects sessionID and returns its active unresolved PendingAction,
 // or (nil, nil) if the session is not suspended.
 func (a *Agent) Pending(ctx context.Context, sessionID string) (*PendingAction, error) {
 	if sessionID == "" {
@@ -259,7 +213,7 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 	}
 
 	blocks := orderToolResultBlocks(completed, cp.OriginalOrder)
-	records, err = appendRecord(ctx, a.sessions, sessionID, records, Record{
+	records, err = AppendRecord(ctx, a.sessions, sessionID, records, Record{
 		ID:          uuid.NewString(),
 		Kind:        RecordResume,
 		ResumeToken: cp.Action.Token,
@@ -275,7 +229,7 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 		Blocks:    blocks,
 		CreatedAt: time.Now(),
 	}
-	_, err = appendRecord(ctx, a.sessions, sessionID, records, Record{
+	_, err = AppendRecord(ctx, a.sessions, sessionID, records, Record{
 		ID:        uuid.NewString(),
 		Kind:      RecordMessage,
 		Message:   &toolMsg,
@@ -284,7 +238,44 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 	return err
 }
 
-func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *toolSuspendSignal) (*RunResult, error) {
+// --- Internal Checkpoint Persistence ---
+
+type suspendApprover struct{}
+
+func (suspendApprover) Approve(_ context.Context, call ToolCall, reason string) (bool, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("approval required for tool %q", call.Name)
+	}
+	return false, Suspend(reason, map[string]any{
+		"tool": call.Name,
+	})
+}
+
+// activeCheckpoint scans the append-only session records and returns the latest
+// unresolved SuspendCheckpoint, or nil if no suspension is active.
+func activeCheckpoint(records []Record) *SuspendCheckpoint {
+	resolved := map[string]bool{}
+	for i := len(records) - 1; i >= 0; i-- {
+		r := records[i]
+		switch r.Kind {
+		case RecordResume:
+			if r.ResumeToken != "" {
+				resolved[r.ResumeToken] = true
+			}
+		case RecordSuspend:
+			if r.Suspend != nil && r.Suspend.Action.Token != "" {
+				if resolved[r.Suspend.Action.Token] {
+					return nil
+				}
+				cp := *r.Suspend
+				return &cp
+			}
+		}
+	}
+	return nil
+}
+
+func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *ToolSuspendSignal) (*RunResult, error) {
 	action := PendingAction{
 		Token:          uuid.NewString(),
 		Kind:           sig.Kind,
@@ -305,12 +296,12 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 		ResponseFormat:        l.responseFormat,
 		KeepFrom:              l.userRecID,
 		Meta:                  l.meta,
-		Step:                  l.progress.steps,
-		TotalUsage:            l.progress.totalUsage,
+		Step:                  l.progress.Steps,
+		TotalUsage:            l.progress.TotalUsage,
 		ElapsedMs:             time.Since(l.started).Milliseconds(),
-		ConsecutiveToolErrors: l.progress.consecutiveToolErrors,
-		RepeatFailCount:       l.progress.repeatFailCount,
-		LastFailSig:           l.progress.lastFailSig,
+		ConsecutiveToolErrors: l.progress.ConsecutiveToolErrors,
+		RepeatFailCount:       l.progress.RepeatFailCount,
+		LastFailSig:           l.progress.LastFailSig,
 		ParallelUsed:          sig.ParallelUsed,
 	}
 	if err := l.appendRecord(ctx, Record{
@@ -324,15 +315,15 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 	l.agent.emit(ctx, Event{
 		Type:          EventSuspended,
 		SessionID:     l.sessionID,
-		Step:          l.progress.steps,
+		Step:          l.progress.Steps,
 		PendingAction: &action,
 		StopReason:    StopSuspended,
 	})
 	l.agent.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  l.sessionID,
-		Step:       l.progress.steps,
-		Usage:      &l.progress.totalUsage,
+		Step:       l.progress.Steps,
+		Usage:      &l.progress.TotalUsage,
 		StopReason: StopSuspended,
 		DurationMs: time.Since(l.started).Milliseconds(),
 	})
@@ -340,8 +331,8 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 		RunID:           runIDFromContext(ctx),
 		SessionID:       l.sessionID,
 		Message:         l.lastAssistant,
-		Steps:           l.progress.steps,
-		TotalUsage:      l.progress.totalUsage,
+		Steps:           l.progress.Steps,
+		TotalUsage:      l.progress.TotalUsage,
 		LastInputTokens: l.lastUsage.PromptTokens(),
 		ContextWindow:   l.agent.ContextWindow(),
 		StopReason:      StopSuspended,
@@ -350,6 +341,8 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 	}, nil
 }
 
+// orderToolResultBlocks arranges completed tool results in OriginalOrder,
+// appending any additional entries not listed in order.
 func orderToolResultBlocks(completed map[string]ToolResult, order []string) []ContentBlock {
 	seen := make(map[string]bool, len(completed))
 	out := make([]ContentBlock, 0, len(completed))

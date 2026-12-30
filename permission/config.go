@@ -13,6 +13,8 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
+var configFileMu sync.Mutex
+
 // Rules is Axle's declarative JSON permission rules (.axle/permissions.json or
 // ~/.config/axle/permissions.json).
 //
@@ -74,6 +76,45 @@ func (fc Rules) EffectiveMode() (Mode, error) {
 	return m, nil
 }
 
+// BuildEngine compiles Rules into a live *Engine anchored at dir.
+func (fc Rules) BuildEngine(dir string) (*Engine, error) {
+	return fc.BuildEngineWithDirs(dir, nil, nil)
+}
+
+// BuildEngineWithDirs compiles Rules into a live *Engine anchored at dir
+// with additional read-only and writable workspace directories.
+func (fc Rules) BuildEngineWithDirs(dir string, extraReadable, extraWritable []string) (*Engine, error) {
+	mode, err := fc.EffectiveMode()
+	if err != nil {
+		return nil, err
+	}
+	defaultRead, ok := agsh.ParseReadAccess(fc.Path.DefaultRead)
+	if !ok {
+		return nil, fmt.Errorf("invalid path.default_read %q (want allow or deny)", fc.Path.DefaultRead)
+	}
+
+	readOnly := mode == ModeReadOnly
+	pg := fc.buildPathGuard(dir, defaultRead, readOnly, extraReadable, extraWritable)
+
+	var userRules []CommandRule
+	for _, p := range fc.Command.Deny {
+		userRules = append(userRules, CommandRule{Action: runtime.PermissionDeny, Prefix: p})
+	}
+	for _, p := range fc.Command.Ask {
+		userRules = append(userRules, CommandRule{Action: runtime.PermissionAsk, Prefix: p})
+	}
+	for _, p := range fc.Command.Allow {
+		userRules = append(userRules, CommandRule{Action: runtime.PermissionAllow, Prefix: p})
+	}
+
+	return NewEngine(EngineConfig{
+		Cwd:          dir,
+		Mode:         mode,
+		CommandRules: userRules,
+		PathGuard:    pg,
+	}), nil
+}
+
 // ParseRules strictly decodes JSON bytes into a Rules (rejecting unknown fields).
 func ParseRules(data []byte) (Rules, error) {
 	var cfg Rules
@@ -97,8 +138,6 @@ func LoadRulesFile(path string) (Rules, error) {
 	}
 	return cfg, nil
 }
-
-var configFileMu sync.Mutex
 
 // MutateRulesFile loads path (or starts from a zero Rules if missing),
 // applies fn, and atomically writes the formatted JSON back to path.
@@ -157,44 +196,7 @@ func MutateRulesFile(path string, fn func(*Rules)) error {
 	return nil
 }
 
-// BuildEngine compiles Rules into a live *Engine anchored at dir.
-func (fc Rules) BuildEngine(dir string) (*Engine, error) {
-	return fc.BuildEngineWithDirs(dir, nil, nil)
-}
-
-// BuildEngineWithDirs compiles Rules into a live *Engine anchored at dir
-// with additional read-only and writable workspace directories.
-func (fc Rules) BuildEngineWithDirs(dir string, extraReadable, extraWritable []string) (*Engine, error) {
-	mode, err := fc.EffectiveMode()
-	if err != nil {
-		return nil, err
-	}
-	defaultRead, ok := agsh.ParseReadAccess(fc.Path.DefaultRead)
-	if !ok {
-		return nil, fmt.Errorf("invalid path.default_read %q (want allow or deny)", fc.Path.DefaultRead)
-	}
-
-	readOnly := mode == ModeReadOnly
-	pg := fc.buildPathGuard(dir, defaultRead, readOnly, extraReadable, extraWritable)
-
-	var userRules []CommandRule
-	for _, p := range fc.Command.Deny {
-		userRules = append(userRules, CommandRule{Action: runtime.PermissionDeny, Prefix: p})
-	}
-	for _, p := range fc.Command.Ask {
-		userRules = append(userRules, CommandRule{Action: runtime.PermissionAsk, Prefix: p})
-	}
-	for _, p := range fc.Command.Allow {
-		userRules = append(userRules, CommandRule{Action: runtime.PermissionAllow, Prefix: p})
-	}
-
-	return NewEngine(EngineConfig{
-		Cwd:          dir,
-		Mode:         mode,
-		CommandRules: userRules,
-		PathGuard:    pg,
-	}), nil
-}
+// --- Internal PathGuard Compilation ---
 
 func (fc Rules) buildPathGuard(dir string, defaultRead agsh.ReadAccess, readOnly bool, extraReadable, extraWritable []string) *agsh.PathGuard {
 	var rules []agsh.BoundaryRule
@@ -291,55 +293,4 @@ func isWithinAnyRoot(target string, roots []string) bool {
 		}
 	}
 	return false
-}
-
-// BuildShellConfig directly compiles Rules's sandbox and env settings
-// into an agsh.Config reusing eng's already-compiled PathGuard and Classifier.
-func (fc Rules) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
-	readOnly := eng != nil && eng.IsReadOnly()
-
-	backendName := strings.TrimSpace(fc.Sandbox.Backend)
-	if backendName == "" {
-		backendName = "auto"
-	}
-	sb, err := agsh.ResolveSandbox(backendName)
-	if err != nil {
-		return agsh.Config{}, err
-	}
-
-	netMode := agsh.NetworkAll
-	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
-		nm, ok := agsh.ParseNetworkMode(rawNet)
-		if !ok {
-			return agsh.Config{}, fmt.Errorf("invalid sandbox.network %q (want all or none)", rawNet)
-		}
-		netMode = nm
-	}
-	if readOnly {
-		netMode = agsh.NetworkNone
-	}
-	if strings.EqualFold(backendName, "strict") && netMode == agsh.NetworkNone && !sb.Capabilities().NetworkLimit {
-		return agsh.Config{}, fmt.Errorf("strict sandbox with network=none requires kernel network isolation (%s)", sb.Capabilities().Detail)
-	}
-
-	cfg := agsh.Config{
-		Dir:      dir,
-		ReadOnly: readOnly,
-		Env: agsh.EnvConfig{
-			NonInteractive: true,
-			DenySensitive:  true,
-			Allow:          fc.Env.Allow,
-			Deny:           fc.Env.Deny,
-		},
-		Sandbox: agsh.SandboxConfig{
-			Backend:       sb,
-			Network:       netMode,
-			IsolateWrites: fc.Sandbox.IsolateWrites,
-		},
-	}
-	if eng != nil {
-		cfg.PathGuard = eng.PathGuard()
-		cfg.Classifier = eng.Classifier()
-	}
-	return cfg, nil
 }

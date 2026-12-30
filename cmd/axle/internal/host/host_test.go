@@ -10,11 +10,11 @@ import (
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 )
 
 func TestSessionServiceListAndDelete(t *testing.T) {
-	store, err := session.NewJSONLStore(t.TempDir())
+	store, err := sessionstore.NewJSONLStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

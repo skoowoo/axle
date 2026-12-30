@@ -11,7 +11,6 @@ package permission
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/skoowoo/axle/agsh"
@@ -57,48 +56,7 @@ var (
 	standardPresetAskRules = buildStandardPresetAskRules()
 )
 
-func buildHardDenyRules() []compiledRule {
-	raw := make([]CommandRule, 0, 1+len(hardDenyCommands))
-	raw = append(raw, CommandRule{
-		Name:   "deny:catastrophic-rm",
-		Action: runtime.PermissionDeny,
-		Match: func(req agsh.CommandRequest) bool {
-			return agsh.IsCatastrophicRM(req.Argv)
-		},
-		Reason: "catastrophic recursive rm target denied",
-	})
-	for _, p := range hardDenyCommands {
-		raw = append(raw, CommandRule{Action: runtime.PermissionDeny, Prefix: p})
-	}
-	return compileRuleList(raw)
-}
-
-func buildStandardPresetAskRules() []compiledRule {
-	raw := make([]CommandRule, 0, 1+len(standardAskCmds))
-	raw = append(raw, CommandRule{
-		Name:     "preset:ask:category:destructive",
-		Action:   runtime.PermissionAsk,
-		Category: agsh.CategoryDestructive,
-	})
-	for _, p := range standardAskCmds {
-		raw = append(raw, CommandRule{
-			Name:   "preset:ask:" + p,
-			Action: runtime.PermissionAsk,
-			Prefix: p,
-		})
-	}
-	return compileRuleList(raw)
-}
-
-func compileRuleList(raw []CommandRule) []compiledRule {
-	out := make([]compiledRule, 0, len(raw))
-	for _, r := range raw {
-		if cr, ok := compileRule(r); ok {
-			out = append(out, cr)
-		}
-	}
-	return out
-}
+// --- Mode Helpers & Presets ---
 
 // ParseMode parses one of the four built-in mode names:
 // readonly, supervised, standard, or permissive.
@@ -115,6 +73,15 @@ func ParseMode(s string) (Mode, bool) {
 	default:
 		return "", false
 	}
+}
+
+// ModeLabel returns a concise display label for a declarative Rules.
+func ModeLabel(fc Rules) string {
+	m, err := fc.EffectiveMode()
+	if err != nil {
+		return "custom"
+	}
+	return string(m)
 }
 
 // Preset returns the canonical Rules starting point for mode.
@@ -160,33 +127,7 @@ func SubAgentPreset(allowReadPaths ...string) Rules {
 	}
 }
 
-// ModeLabel returns a concise display label for a declarative Rules.
-func ModeLabel(fc Rules) string {
-	m, err := fc.EffectiveMode()
-	if err != nil {
-		return "custom"
-	}
-	return string(m)
-}
-
-// ApplyMode atomically switches the engine's active mode baseline while
-// preserving all explicit user rules and PathGuard boundaries.
-func (e *Engine) ApplyMode(mode Mode) error {
-	if e == nil {
-		return nil
-	}
-	parsed, ok := ParseMode(string(mode))
-	if !ok {
-		return fmt.Errorf("unknown permission mode: %q", mode)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	next := cloneEngineSnapshot(e.snap.Load())
-	next.mode = parsed
-	next.sessionAllowWrite = false
-	e.snap.Store(next)
-	return nil
-}
+// --- Checker Adapters ---
 
 // NewModeChecker returns a workspace-agnostic PermissionChecker for mode.
 // Bash is evaluated statically because no agsh hooks are attached.
@@ -215,4 +156,49 @@ func DenyOnAsk(base runtime.PermissionChecker) runtime.PermissionChecker {
 		}
 		return dec, nil
 	})
+}
+
+// --- Internal Built-in Rule Builders ---
+
+func buildHardDenyRules() []compiledRule {
+	raw := make([]CommandRule, 0, 1+len(hardDenyCommands))
+	raw = append(raw, CommandRule{
+		Name:   "deny:catastrophic-rm",
+		Action: runtime.PermissionDeny,
+		Match: func(req agsh.CommandRequest) bool {
+			return agsh.IsCatastrophicRM(req.Argv)
+		},
+		Reason: "catastrophic recursive rm target denied",
+	})
+	for _, p := range hardDenyCommands {
+		raw = append(raw, CommandRule{Action: runtime.PermissionDeny, Prefix: p})
+	}
+	return compileRuleList(raw)
+}
+
+func buildStandardPresetAskRules() []compiledRule {
+	raw := make([]CommandRule, 0, 1+len(standardAskCmds))
+	raw = append(raw, CommandRule{
+		Name:     "preset:ask:category:destructive",
+		Action:   runtime.PermissionAsk,
+		Category: agsh.CategoryDestructive,
+	})
+	for _, p := range standardAskCmds {
+		raw = append(raw, CommandRule{
+			Name:   "preset:ask:" + p,
+			Action: runtime.PermissionAsk,
+			Prefix: p,
+		})
+	}
+	return compileRuleList(raw)
+}
+
+func compileRuleList(raw []CommandRule) []compiledRule {
+	out := make([]compiledRule, 0, len(raw))
+	for _, r := range raw {
+		if cr, ok := compileRule(r); ok {
+			out = append(out, cr)
+		}
+	}
+	return out
 }

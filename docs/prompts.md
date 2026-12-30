@@ -26,15 +26,15 @@ Axle separates session-stable instructions from per-run dynamic context to **max
 
 ## 1. Five Sections of `StaticPrefix`
 
-`prompt.DefaultComposer` (wired automatically by `axle.Open`) builds `StaticPrefix` via `prompt.DefaultSections(state)` in descending order of stability. Sections are independent and omitted when unconfigured:
+`prompt.NewComposer(prompt.Config{...})` (wired automatically by `axle.Open`) builds `StaticPrefix` via `prompt.DefaultSections(in)` in descending order of stability. Sections are independent and omitted when unconfigured:
 
-| Order | `prompt.Sections` Field | Driven By | Content |
+| Order | `prompt.Sections` Field | Driven By (`prompt.Config`) | Content |
 | :--- | :--- | :--- | :--- |
-| 1 | `Instructions` | `WithInstructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents always start with `prompt.DefaultSubAgentInstructions` and append custom `SubAgentConfig.Instructions` after it) |
-| 2 | `Environment` | `WithCwd`, `WithExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories (`prompt.SubAgentComposer` keeps static `Host` while moving the random temp path into an ephemeral `RunReminder`) |
-| 3 | `Tools` | Registered tools & `WithMaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
-| 4 | `Project` | `WithProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd`; pass `prompt.NoProjectContext()` or `WithProjectContext(nil)` to disable) |
-| 5 | `Skills` | `WithSkillSources` | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill` or `read` |
+| 1 | `Instructions` | `Instructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents always start with `prompt.DefaultSubAgentInstructions` and append custom `SubAgentConfig.Instructions` after it) |
+| 2 | `Environment` | `Cwd`, `ExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories (`SubAgent: true` keeps static `Host` while moving the random temp path into an ephemeral run-wide `Reminder`) |
+| 3 | `Tools` | Active step tools & `MaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
+| 4 | `Project` | `ProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd` via `prompt.DefaultProjectContextSource()`; pass `prompt.NoProjectContext()` or `nil` to disable) |
+| 5 | `Skills` | `Skills` (`[]skill.Source`) | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill`. `AllowedTools` in skill metadata is display-only. |
 
 ---
 
@@ -47,7 +47,9 @@ Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping a
 ```go
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithInstructions("You are a Go code review assistant. Focus strictly on real bugs and concurrency risks."),
+    runtime.WithSessionEngine(compact.NewEngine()),
+    runtime.WithSessionStore(store.NewEphemeralStore()),
+    runtime.WithPromptComposer(prompt.Static("You are a Go code review assistant. Focus strictly on real bugs and concurrency risks.")),
 )
 ```
 
@@ -58,12 +60,14 @@ Inject changing state at the request tail as `<system-reminder>` without mutatin
 ```go
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
+    runtime.WithSessionEngine(compact.NewEngine()),
+    runtime.WithSessionStore(store.NewEphemeralStore()),
     // Evaluated once per Run; automatically active across every step of the run:
-    runtime.WithRunReminders(runtime.RunReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
+    runtime.WithRunReminders(runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
         return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil
     })),
     // Evaluated before each model step; applies only to that single step:
-    runtime.WithStepReminders(runtime.StepReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
+    runtime.WithStepReminders(runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
         return "", nil
     })),
 )
@@ -79,20 +83,26 @@ _, err := ag.Run(ctx, runtime.RunInput{
 ### Pattern C: Disable or Override Project Context
 
 ```go
-// Disable automatic AGENTS.md loading
-runtime.WithProjectContext(nil)
+// Disable automatic AGENTS.md loading in axle.Config.Prompt
+Prompt: axle.PromptConfig{ProjectContext: prompt.NoProjectContext()}
 
 // Supply project rules from a database or memory
-runtime.WithProjectContext(runtime.ProjectContextFunc(func(ctx context.Context, cwd string) string {
-    return "<project_context>\nRepo rules from DB...\n</project_context>"
-}))
+Prompt: axle.PromptConfig{
+    ProjectContext: prompt.ProjectContextFunc(func(ctx context.Context, cwd string) string {
+        return "<project_context>\nRepo rules from DB...\n</project_context>"
+    }),
+}
 ```
 
 ### Pattern D: Edit or Clear One Section (`prompt.DefaultSections`)
 
 ```go
 runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-    sec := prompt.DefaultSections(s)
+    sec := prompt.DefaultSections(prompt.SectionInput{
+        Instructions: prompt.DefaultBaseInstructions,
+        Cwd:          cwd,
+        Tools:        s.Tools,
+    })
     sec.Tools = "" // Drop <tools> concurrency note; keep all other sections
     return runtime.SystemPrompt{StaticPrefix: sec.Join()}, nil
 }))
@@ -111,9 +121,9 @@ Keep specialized playbooks out of the initial prompt by registering skill source
 ```go
 src := skill.NewDirSource(".agents/skills", "/path/to/shared/skills")
 
-// axle.Open wires load_skill automatically when SkillSource is set.
-// With runtime.New directly, register both the prompt source and tool source:
-runtime.WithSkillSources(src),
+// axle.Open wires load_skill and prompt skill indexing automatically when Config.Skills.Sources is set.
+// With runtime.New directly, pass skills to prompt.NewComposer and register skill.NewToolSource:
+runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{Skills: []skill.Source{src}})),
 runtime.WithToolSources(skill.NewToolSource(src)),
 ```
 

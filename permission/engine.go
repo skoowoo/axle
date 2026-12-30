@@ -1,6 +1,7 @@
 package permission
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,33 +11,7 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// CommandRule defines an explicit command permission rule (Allow / Ask / Deny).
-// Precedence: immutable hard red lines > explicit user rules (specific before
-// category; Deny > Ask > Allow) > active Mode baseline.
-type CommandRule struct {
-	Name     string
-	Action   runtime.PermissionAction
-	Prefix   string
-	Category agsh.CommandCategory
-	Match    func(agsh.CommandRequest) bool
-	Reason   string
-}
-
-// CommandDecision is the structured verdict of evaluating a resolved shell command.
-type CommandDecision struct {
-	Action   runtime.PermissionAction `json:"action"`
-	Category agsh.CommandCategory     `json:"category,omitempty"`
-	Reason   string                   `json:"reason,omitempty"`
-	Rule     string                   `json:"rule,omitempty"`
-	Scope    string                   `json:"scope,omitempty"`
-}
-
-// FileDecision is the structured verdict of evaluating a filesystem access.
-type FileDecision struct {
-	Action runtime.PermissionAction `json:"action"`
-	Reason string                   `json:"reason,omitempty"`
-	Rule   string                   `json:"rule,omitempty"`
-}
+// --- Engine ---
 
 // EngineConfig configures a unified permission Engine.
 type EngineConfig struct {
@@ -47,31 +22,6 @@ type EngineConfig struct {
 	Classifier     *agsh.Classifier
 	PreflightShell bool // statically evaluate bash before execution (custom Exec / no agsh hooks)
 	Checkers       []runtime.PermissionChecker
-}
-
-type compiledRule struct {
-	name        string
-	action      runtime.PermissionAction
-	prefix      []string
-	prefixWild  bool
-	hasCategory bool
-	category    agsh.CommandCategory
-	match       func(agsh.CommandRequest) bool
-	reason      string
-}
-
-func (r compiledRule) isCategoryOnly() bool {
-	return r.hasCategory && len(r.prefix) == 0 && r.match == nil
-}
-
-type engineSnapshot struct {
-	mode              Mode
-	sessionAllowWrite bool
-	checkers          []runtime.PermissionChecker
-	// Explicit user/session rules (preserved intact across ApplyMode transitions).
-	denyRules  []compiledRule
-	askRules   []compiledRule
-	allowRules []compiledRule
 }
 
 // Engine is Axle's single lock-free, concurrent-safe permission engine governing
@@ -85,6 +35,8 @@ type Engine struct {
 	mu   sync.Mutex
 	snap atomic.Pointer[engineSnapshot]
 }
+
+var _ runtime.PermissionChecker = (*Engine)(nil)
 
 // NewEngine constructs an Engine from cfg.
 func NewEngine(cfg EngineConfig) *Engine {
@@ -121,158 +73,22 @@ func NewEngine(cfg EngineConfig) *Engine {
 	return e
 }
 
-func copyNonNilCheckers(checkers []runtime.PermissionChecker) []runtime.PermissionChecker {
-	var out []runtime.PermissionChecker
-	for _, checker := range checkers {
-		if checker != nil {
-			out = append(out, checker)
-		}
-	}
-	return out
+// --- Evaluation ---
+
+// CommandDecision is the structured verdict of evaluating a resolved shell command.
+type CommandDecision struct {
+	Action   runtime.PermissionAction `json:"action"`
+	Category agsh.CommandCategory     `json:"category,omitempty"`
+	Reason   string                   `json:"reason,omitempty"`
+	Rule     string                   `json:"rule,omitempty"`
+	Scope    string                   `json:"scope,omitempty"`
 }
 
-// SetCheckers atomically installs Go/MCP tool checkers evaluated ahead of Mode and path rules.
-func (e *Engine) SetCheckers(checkers []runtime.PermissionChecker) {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	next := cloneEngineSnapshot(e.snap.Load())
-	next.checkers = copyNonNilCheckers(checkers)
-	e.snap.Store(next)
-}
-
-// EnableShellPreflight makes Evaluate statically inspect bash before execution.
-// Used when a custom Exec replaces agsh and no post-expansion hooks will run.
-func (e *Engine) EnableShellPreflight() {
-	if e != nil {
-		e.preflightShell = true
-	}
-}
-
-// Mode returns the Engine's active permission mode.
-func (e *Engine) Mode() Mode {
-	if e == nil {
-		return ModeStandard
-	}
-	return e.snap.Load().mode
-}
-
-// Classifier returns the Engine's command classifier.
-func (e *Engine) Classifier() *agsh.Classifier {
-	if e == nil {
-		return agsh.DefaultClassifier()
-	}
-	return e.classifier
-}
-
-// PathGuard returns the Engine's underlying agsh.PathGuard (may be nil).
-func (e *Engine) PathGuard() *agsh.PathGuard {
-	if e == nil {
-		return nil
-	}
-	return e.pathGuard
-}
-
-// DefaultCommand returns the active Mode's fallback verdict for unmatched commands.
-func (e *Engine) DefaultCommand() runtime.PermissionAction {
-	if e == nil {
-		return runtime.PermissionAsk
-	}
-	return defaultCommandForMode(e.snap.Load().mode)
-}
-
-func defaultCommandForMode(mode Mode) runtime.PermissionAction {
-	switch mode {
-	case ModeReadOnly:
-		return runtime.PermissionDeny
-	case ModeSupervised:
-		return runtime.PermissionAsk
-	default:
-		return runtime.PermissionAllow
-	}
-}
-
-// DefaultWrite returns the active verdict for writes inside allowed workspace bounds.
-func (e *Engine) DefaultWrite() runtime.PermissionAction {
-	if e == nil {
-		return runtime.PermissionAsk
-	}
-	s := e.snap.Load()
-	switch s.mode {
-	case ModeReadOnly:
-		return runtime.PermissionDeny
-	case ModeSupervised:
-		if s.sessionAllowWrite {
-			return runtime.PermissionAllow
-		}
-		return runtime.PermissionAsk
-	default:
-		return runtime.PermissionAllow
-	}
-}
-
-// IsReadOnly reports whether this Engine denies writes.
-func (e *Engine) IsReadOnly() bool {
-	return e.Mode() == ModeReadOnly
-}
-
-// AllowWorkspaceWrites enables autonomous workspace writes for the active
-// session (used when a user approves writes for the session in ModeSupervised;
-// no-op in ModeReadOnly).
-func (e *Engine) AllowWorkspaceWrites() {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	cur := e.snap.Load()
-	if cur.mode == ModeReadOnly || cur.sessionAllowWrite {
-		return
-	}
-	next := cloneEngineSnapshot(cur)
-	next.sessionAllowWrite = true
-	e.snap.Store(next)
-}
-
-// AddCommandRule appends explicit command permission rules (concurrent-safe).
-func (e *Engine) AddCommandRule(rules ...CommandRule) *Engine {
-	if e == nil || len(rules) == 0 {
-		return e
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	next := cloneEngineSnapshot(e.snap.Load())
-	appendCompiledRules(next, rules)
-	e.snap.Store(next)
-	return e
-}
-
-// AllowCommand adds explicit Allow command prefix rules (e.g. "go test").
-func (e *Engine) AllowCommand(prefixes ...string) *Engine {
-	return e.addPrefixRules(runtime.PermissionAllow, prefixes)
-}
-
-// AskCommand adds explicit Ask command prefix rules.
-func (e *Engine) AskCommand(prefixes ...string) *Engine {
-	return e.addPrefixRules(runtime.PermissionAsk, prefixes)
-}
-
-// DenyCommand adds explicit Deny command prefix rules.
-func (e *Engine) DenyCommand(prefixes ...string) *Engine {
-	return e.addPrefixRules(runtime.PermissionDeny, prefixes)
-}
-
-func (e *Engine) addPrefixRules(action runtime.PermissionAction, prefixes []string) *Engine {
-	if e == nil || len(prefixes) == 0 {
-		return e
-	}
-	rules := make([]CommandRule, 0, len(prefixes))
-	for _, p := range prefixes {
-		rules = append(rules, CommandRule{Action: action, Prefix: p})
-	}
-	return e.AddCommandRule(rules...)
+// FileDecision is the structured verdict of evaluating a filesystem access.
+type FileDecision struct {
+	Action runtime.PermissionAction `json:"action"`
+	Reason string                   `json:"reason,omitempty"`
+	Rule   string                   `json:"rule,omitempty"`
 }
 
 // EvalCommand evaluates a resolved command argv in deterministic precedence order:
@@ -374,4 +190,220 @@ func (e *Engine) EvalFile(req agsh.FileRequest) FileDecision {
 	default:
 		return FileDecision{Action: runtime.PermissionAsk, Reason: "file write requires approval: " + req.Path}
 	}
+}
+
+// --- Rules & Live Mutation ---
+
+// CommandRule defines an explicit command permission rule (Allow / Ask / Deny).
+// Precedence: immutable hard red lines > explicit user rules (specific before
+// category; Deny > Ask > Allow) > active Mode baseline.
+type CommandRule struct {
+	Name     string
+	Action   runtime.PermissionAction
+	Prefix   string
+	Category agsh.CommandCategory
+	Match    func(agsh.CommandRequest) bool
+	Reason   string
+}
+
+// ApplyMode atomically switches the engine's active mode baseline while
+// preserving all explicit user rules and PathGuard boundaries.
+func (e *Engine) ApplyMode(mode Mode) error {
+	if e == nil {
+		return nil
+	}
+	parsed, ok := ParseMode(string(mode))
+	if !ok {
+		return fmt.Errorf("unknown permission mode: %q", mode)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := cloneEngineSnapshot(e.snap.Load())
+	next.mode = parsed
+	next.sessionAllowWrite = false
+	e.snap.Store(next)
+	return nil
+}
+
+// SetCheckers atomically installs Go/MCP tool checkers evaluated ahead of Mode and path rules.
+func (e *Engine) SetCheckers(checkers []runtime.PermissionChecker) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := cloneEngineSnapshot(e.snap.Load())
+	next.checkers = copyNonNilCheckers(checkers)
+	e.snap.Store(next)
+}
+
+// EnableShellPreflight makes Evaluate statically inspect bash before execution.
+// Used when a custom Exec replaces agsh and no post-expansion hooks will run.
+func (e *Engine) EnableShellPreflight() {
+	if e != nil {
+		e.preflightShell = true
+	}
+}
+
+// AllowWorkspaceWrites enables autonomous workspace writes for the active
+// session (used when a user approves writes for the session in ModeSupervised;
+// no-op in ModeReadOnly).
+func (e *Engine) AllowWorkspaceWrites() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cur := e.snap.Load()
+	if cur.mode == ModeReadOnly || cur.sessionAllowWrite {
+		return
+	}
+	next := cloneEngineSnapshot(cur)
+	next.sessionAllowWrite = true
+	e.snap.Store(next)
+}
+
+// AddCommandRule appends explicit command permission rules (concurrent-safe).
+func (e *Engine) AddCommandRule(rules ...CommandRule) *Engine {
+	if e == nil || len(rules) == 0 {
+		return e
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := cloneEngineSnapshot(e.snap.Load())
+	appendCompiledRules(next, rules)
+	e.snap.Store(next)
+	return e
+}
+
+// AllowCommand adds explicit Allow command prefix rules (e.g. "go test").
+func (e *Engine) AllowCommand(prefixes ...string) *Engine {
+	return e.addPrefixRules(runtime.PermissionAllow, prefixes)
+}
+
+// AskCommand adds explicit Ask command prefix rules.
+func (e *Engine) AskCommand(prefixes ...string) *Engine {
+	return e.addPrefixRules(runtime.PermissionAsk, prefixes)
+}
+
+// DenyCommand adds explicit Deny command prefix rules.
+func (e *Engine) DenyCommand(prefixes ...string) *Engine {
+	return e.addPrefixRules(runtime.PermissionDeny, prefixes)
+}
+
+// --- Accessors ---
+
+// Mode returns the Engine's active permission mode.
+func (e *Engine) Mode() Mode {
+	if e == nil {
+		return ModeStandard
+	}
+	return e.snap.Load().mode
+}
+
+// IsReadOnly reports whether this Engine denies writes.
+func (e *Engine) IsReadOnly() bool {
+	return e.Mode() == ModeReadOnly
+}
+
+// DefaultCommand returns the active Mode's fallback verdict for unmatched commands.
+func (e *Engine) DefaultCommand() runtime.PermissionAction {
+	if e == nil {
+		return runtime.PermissionAsk
+	}
+	return defaultCommandForMode(e.snap.Load().mode)
+}
+
+// DefaultWrite returns the active verdict for writes inside allowed workspace bounds.
+func (e *Engine) DefaultWrite() runtime.PermissionAction {
+	if e == nil {
+		return runtime.PermissionAsk
+	}
+	s := e.snap.Load()
+	switch s.mode {
+	case ModeReadOnly:
+		return runtime.PermissionDeny
+	case ModeSupervised:
+		if s.sessionAllowWrite {
+			return runtime.PermissionAllow
+		}
+		return runtime.PermissionAsk
+	default:
+		return runtime.PermissionAllow
+	}
+}
+
+// Classifier returns the Engine's command classifier.
+func (e *Engine) Classifier() *agsh.Classifier {
+	if e == nil {
+		return agsh.DefaultClassifier()
+	}
+	return e.classifier
+}
+
+// PathGuard returns the Engine's underlying agsh.PathGuard (may be nil).
+func (e *Engine) PathGuard() *agsh.PathGuard {
+	if e == nil {
+		return nil
+	}
+	return e.pathGuard
+}
+
+// --- Internal Snapshot Types & Helpers ---
+
+type compiledRule struct {
+	name        string
+	action      runtime.PermissionAction
+	prefix      []string
+	prefixWild  bool
+	hasCategory bool
+	category    agsh.CommandCategory
+	match       func(agsh.CommandRequest) bool
+	reason      string
+}
+
+func (r compiledRule) isCategoryOnly() bool {
+	return r.hasCategory && len(r.prefix) == 0 && r.match == nil
+}
+
+type engineSnapshot struct {
+	mode              Mode
+	sessionAllowWrite bool
+	checkers          []runtime.PermissionChecker
+	// Explicit user/session rules (preserved intact across ApplyMode transitions).
+	denyRules  []compiledRule
+	askRules   []compiledRule
+	allowRules []compiledRule
+}
+
+func copyNonNilCheckers(checkers []runtime.PermissionChecker) []runtime.PermissionChecker {
+	var out []runtime.PermissionChecker
+	for _, checker := range checkers {
+		if checker != nil {
+			out = append(out, checker)
+		}
+	}
+	return out
+}
+
+func defaultCommandForMode(mode Mode) runtime.PermissionAction {
+	switch mode {
+	case ModeReadOnly:
+		return runtime.PermissionDeny
+	case ModeSupervised:
+		return runtime.PermissionAsk
+	default:
+		return runtime.PermissionAllow
+	}
+}
+
+func (e *Engine) addPrefixRules(action runtime.PermissionAction, prefixes []string) *Engine {
+	if e == nil || len(prefixes) == 0 {
+		return e
+	}
+	rules := make([]CommandRule, 0, len(prefixes))
+	for _, p := range prefixes {
+		rules = append(rules, CommandRule{Action: action, Prefix: p})
+	}
+	return e.AddCommandRule(rules...)
 }

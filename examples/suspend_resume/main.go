@@ -22,6 +22,7 @@ import (
 	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func main() {
@@ -50,7 +51,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	type publishInput struct {
 		Version string `json:"version" jsonschema:"Release tag to publish"`
 	}
-	publishTool := axle.NewFuncTool(
+	publishTool := tool.NewFunc(
 		"publish_release",
 		"Publish a release tag to production",
 		func(_ context.Context, in publishInput) (string, error) {
@@ -125,7 +126,7 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 
 	// Tip: if approval timed out instead, call hB.Agent.CancelPending(ctx, sessionID, "approval timed out").
 	approved := true
-	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		Approved:  &approved,
@@ -209,7 +210,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 	defer hB.Close()
 
-	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, runtime.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		ToolResult: &runtime.ToolResult{
@@ -249,9 +250,6 @@ type demoProvider struct {
 }
 
 func (p *demoProvider) ID() string { return "demo" }
-func (p *demoProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) {
-	return nil, nil
-}
 func (p *demoProvider) Stream(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
 	var evs []runtime.ModelEvent
 	if p.idx < len(p.turns) {

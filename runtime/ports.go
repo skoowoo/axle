@@ -8,22 +8,38 @@ import (
 	"time"
 )
 
-// --- Model & LLM Provider ---
+// Kernel ports consumed by the agent loop, Agent lifecycle, and tool dispatcher.
+// Each section leads with its port interfaces and Func adapters, followed by
+// their supporting request, state, and result types.
+//
+// Related contract files:
+//   - ports_optional.go: optional capability probes (ReadOnlyClassifier, ResourceInspector, BudgetReporter, AsyncCompactor)
+//   - ports_host.go:     host assembly hooks (Extension, ExtensionRegistrar)
+//   - event.go:          Event and EventSink
 
-type ModelInfo struct {
-	ID            string `json:"id"`
-	Provider      string `json:"provider"`
-	Label         string `json:"label"`
-	ContextWindow int    `json:"contextWindow,omitempty"`
-	Vision        bool   `json:"vision,omitempty"`
-	Reasoning     bool   `json:"reasoning,omitempty"`
+// --- Model ---
+
+type LLMProvider interface {
+	ID() string
+	Stream(ctx context.Context, req ModelRequest) (ModelStream, error)
 }
 
-// SystemPrompt is the cache-stable system prefix. Per-run and per-step dynamic
-// context is attached separately as an ephemeral tail reminder, never here.
-type SystemPrompt struct {
-	StaticPrefix string
+type ModelStream interface {
+	Next() (ModelEvent, error) // io.EOF when finished
+	Close() error
 }
+
+type StreamFunc func(ctx context.Context, req ModelRequest) (ModelStream, error)
+
+type ModelInterceptor func(next StreamFunc) StreamFunc
+
+type RetryPolicy interface {
+	Decide(attempt int, err error) RetryDecision
+}
+
+type RetryPolicyFunc func(attempt int, err error) RetryDecision
+
+func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f(attempt, err) }
 
 type ModelRequest struct {
 	SessionID      string
@@ -56,59 +72,74 @@ type ModelEvent struct {
 	StopReason string
 }
 
-type ModelStream interface {
-	Next() (ModelEvent, error) // io.EOF when finished
-	Close() error
-}
-
-type LLMProvider interface {
-	ID() string
-	Stream(ctx context.Context, req ModelRequest) (ModelStream, error)
-}
-
-// ModelLister is an optional catalog port implemented by providers and routers
-// that can enumerate models. The agent loop never calls it.
-type ModelLister interface {
-	ListModels(ctx context.Context) ([]ModelInfo, error)
-}
-
-type StreamFunc func(ctx context.Context, req ModelRequest) (ModelStream, error)
-
-type ModelInterceptor func(next StreamFunc) StreamFunc
-
 type RetryDecision struct {
 	Retry bool
 	Delay time.Duration
 }
 
-type RetryPolicy interface {
-	Decide(attempt int, err error) RetryDecision
+type ModelInfo struct {
+	ID            string `json:"id"`
+	Provider      string `json:"provider"`
+	Label         string `json:"label"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+	Vision        bool   `json:"vision,omitempty"`
+	Reasoning     bool   `json:"reasoning,omitempty"`
 }
 
-type RetryPolicyFunc func(attempt int, err error) RetryDecision
+// --- Session ---
 
-func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f(attempt, err) }
-
-// --- Prompt & Reminders ---
-
-type PromptState struct {
-	Cwd                string
-	ExtraWritableDirs  []string
-	Instructions       string // static identity/business instructions
-	ProjectContext     string
-	Skills             []SkillMeta
-	Tools              []ToolSpec
-	MaxToolConcurrency int // max concurrent read-only tool calls per step (0 = omitted)
-	Meta               map[string]any
+// SessionStore persists and loads session records.
+//
+// Load returns the active log needed to continue execution: records still stored
+// in the live session file, including the latest compaction checkpoint, its
+// KeepFrom tail, and any earlier checkpoints retained by the store. Stores that
+// rotate older history into archives should also implement session.HistoryReader
+// (LoadHistory) so History, Fork, recall_history, and replay surfaces can read
+// the complete linear timeline.
+type SessionStore interface {
+	OpenOrCreate(ctx context.Context, sessionID string, meta SessionMeta) (string, error)
+	Append(ctx context.Context, sessionID string, rec Record) error
+	Load(ctx context.Context, sessionID string) ([]Record, error)
 }
 
-type ProjectContextSource interface {
-	Load(ctx context.Context, cwd string) string
+// SessionEngine is the session & context-window subsystem port consumed by the
+// runtime microkernel for history projection and synchronous/overflow compaction.
+// Engines that also support post-run background pre-compaction may implement
+// AsyncCompactor (and io.Closer for shutdown cleanup).
+type SessionEngine interface {
+	Project(ctx context.Context, records []Record) ([]Message, error)
+	MaybeCompact(ctx context.Context, req SessionCompactRequest) ([]Record, *Usage, error)
+	ForceCompact(ctx context.Context, req SessionCompactRequest, reason string) ([]Record, *Usage, error)
 }
 
-type ProjectContextFunc func(ctx context.Context, cwd string) string
+type SessionMeta struct {
+	Cwd   string         `json:"cwd,omitempty"`
+	Model string         `json:"model,omitempty"`
+	Meta  map[string]any `json:"meta,omitempty"`
+}
 
-func (f ProjectContextFunc) Load(ctx context.Context, cwd string) string { return f(ctx, cwd) }
+// SessionCompactRequest carries per-step or manual compaction context passed
+// from the runtime microkernel to its SessionEngine subsystem.
+type SessionCompactRequest struct {
+	Store         SessionStore
+	SessionID     string
+	Step          int
+	Model         string
+	ContextWindow int
+	MaxTokens     int
+	System        SystemPrompt
+	Tools         []ToolSpec
+	Records       []Record
+	LastUsage     Usage
+	Meta          map[string]any
+	KeepFrom      string
+	SameModel     bool
+	Stream        StreamFunc
+	Emit          func(Event)
+	AcquireLock   func(ctx context.Context, sessionID string) (func(), error)
+}
+
+// --- Prompt & Reminder ---
 
 type PromptComposer interface {
 	Compose(ctx context.Context, state PromptState) (SystemPrompt, error)
@@ -120,60 +151,83 @@ func (f PromptComposerFunc) Compose(ctx context.Context, state PromptState) (Sys
 	return f(ctx, state)
 }
 
-// ReminderState carries read-only context passed to RunReminder and StepReminder.
-// Step is 0 for run-wide reminders and the current 1-based step for step reminders.
+// Reminder produces an ephemeral <system-reminder> without modifying
+// StaticPrefix or persisted history. Register via WithRunReminders (evaluated
+// once at the start of Agent.Run and reused across all steps of that run) or
+// WithStepReminders (evaluated immediately before each model call for that
+// single step only). Return "" when silent.
+type Reminder interface {
+	Remind(ctx context.Context, state ReminderState) (string, error)
+}
+
+type ReminderFunc func(ctx context.Context, state ReminderState) (string, error)
+
+func (f ReminderFunc) Remind(ctx context.Context, state ReminderState) (string, error) {
+	return f(ctx, state)
+}
+
+// SystemPrompt is the cache-stable system prefix. Per-run and per-step dynamic
+// context is attached separately as an ephemeral tail reminder, never here.
+type SystemPrompt struct {
+	StaticPrefix string
+}
+
+// PromptState carries per-step runtime context to the PromptComposer subsystem.
+// Static configuration (instructions, workspace directories, project context,
+// skills, tool concurrency) is owned directly by the PromptComposer implementation.
+type PromptState struct {
+	SessionID string
+	Tools     []ToolSpec
+	Meta      map[string]any
+}
+
+// ReminderState carries read-only context passed to Reminder hooks.
+// Step is 0 for run-wide reminders (WithRunReminders) and the current 1-based
+// step for single-step reminders (WithStepReminders).
 type ReminderState struct {
 	SessionID string
 	Step      int
-	Cwd       string
 	Input     []ContentBlock
 	Records   []Record
 	Meta      map[string]any
 }
 
-// RunReminder produces an ephemeral run-wide <system-reminder> once at the start
-// of Agent.Run. Its output is reused across every step of that run without
-// invalidating StaticPrefix or persisted history prompt caches.
-type RunReminder interface {
-	Remind(ctx context.Context, state ReminderState) (string, error)
+// --- Tool & Dispatch ---
+
+type Tool interface {
+	Spec() ToolSpec
+	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
 }
 
-type RunReminderFunc func(ctx context.Context, state ReminderState) (string, error)
+type ToolSource interface {
+	Tools(ctx context.Context, state ToolSourceState) ([]Tool, error)
+}
 
-func (f RunReminderFunc) Remind(ctx context.Context, state ReminderState) (string, error) {
+type ToolSourceFunc func(ctx context.Context, state ToolSourceState) ([]Tool, error)
+
+func (f ToolSourceFunc) Tools(ctx context.Context, state ToolSourceState) ([]Tool, error) {
 	return f(ctx, state)
 }
 
-// StepReminder produces a transient single-step <system-reminder> immediately
-// before one model call. Return "" when silent.
-type StepReminder interface {
-	Remind(ctx context.Context, state ReminderState) (string, error)
+// ToolDispatcher is the tool execution subsystem port consumed by the runtime
+// microkernel for parallel/barrier scheduling, admission, suspension, and batch resume.
+type ToolDispatcher interface {
+	ExecuteBatch(ctx context.Context, req ToolDispatchRequest) (ToolBatchOutcome, *ToolSuspendSignal, error)
+	ResumeBatch(ctx context.Context, req ToolResumeRequest) (ToolBatchOutcome, *ToolSuspendSignal, error)
 }
 
-type StepReminderFunc func(ctx context.Context, state ReminderState) (string, error)
+type ToolExecFunc func(ctx context.Context, call ToolCall) (ToolResult, error)
 
-func (f StepReminderFunc) Remind(ctx context.Context, state ReminderState) (string, error) {
-	return f(ctx, state)
+type ToolInterceptor func(next ToolExecFunc) ToolExecFunc
+
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"inputSchema"`
+	ReadOnly    bool            `json:"readOnly,omitempty"`
+	Annotations ToolAnnotations `json:"annotations,omitempty"`
+	Meta        map[string]any  `json:"meta,omitempty"`
 }
-
-// --- Tools ---
-
-// ToolConcurrency declares how the tool dispatcher schedules a tool call
-// relative to neighboring calls in the same model turn.
-type ToolConcurrency string
-
-const (
-	// ToolConcurrencyDefault derives scheduling from existing tool traits:
-	// Interactive tools run Exclusive, ReadOnly tools (static or via
-	// ReadOnlyClassifier) run Parallel, and other mutating tools run Exclusive.
-	ToolConcurrencyDefault ToolConcurrency = ""
-	// ToolConcurrencyParallel allows the call to execute concurrently in a wave
-	// alongside other parallel-safe calls (bounded by MaxToolConcurrency).
-	ToolConcurrencyParallel ToolConcurrency = "parallel"
-	// ToolConcurrencyExclusive forces the call to run alone as a serial barrier,
-	// waiting for any preceding wave to finish and blocking following calls.
-	ToolConcurrencyExclusive ToolConcurrency = "exclusive"
-)
 
 // ToolAnnotations declares first-class behavioral traits of a Tool so the
 // runtime, permission engine, and UI do not rely on tool name heuristics or
@@ -192,14 +246,22 @@ type ToolAnnotations struct {
 	Server string `json:"server,omitempty"`
 }
 
-type ToolSpec struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-	ReadOnly    bool            `json:"readOnly,omitempty"`
-	Annotations ToolAnnotations `json:"annotations,omitempty"`
-	Meta        map[string]any  `json:"meta,omitempty"`
-}
+// ToolConcurrency declares how the tool dispatcher schedules a tool call
+// relative to neighboring calls in the same model turn.
+type ToolConcurrency string
+
+const (
+	// ToolConcurrencyDefault derives scheduling from existing tool traits:
+	// Interactive tools run Exclusive, ReadOnly tools (static or via
+	// ReadOnlyClassifier) run Parallel, and other mutating tools run Exclusive.
+	ToolConcurrencyDefault ToolConcurrency = ""
+	// ToolConcurrencyParallel allows the call to execute concurrently in a wave
+	// alongside other parallel-safe calls (bounded by MaxToolConcurrency).
+	ToolConcurrencyParallel ToolConcurrency = "parallel"
+	// ToolConcurrencyExclusive forces the call to run alone as a serial barrier,
+	// waiting for any preceding wave to finish and blocking following calls.
+	ToolConcurrencyExclusive ToolConcurrency = "exclusive"
+)
 
 // ResourceOp identifies the kind of filesystem/resource access declared by a tool call.
 type ResourceOp string
@@ -215,25 +277,6 @@ type ResourceAccess struct {
 	Op   ResourceOp `json:"op"`
 }
 
-type Tool interface {
-	Spec() ToolSpec
-	Execute(ctx context.Context, call ToolCall) (ToolResult, error)
-}
-
-// ReadOnlyClassifier is an optional Tool extension that classifies whether a
-// specific ToolCall is side-effect-free and safe to run concurrently with other
-// read-only calls (for example, a pure read-only bash command).
-type ReadOnlyClassifier interface {
-	IsReadOnlyCall(ctx context.Context, call ToolCall) bool
-}
-
-// ResourceInspector is an optional Tool extension that declares target paths
-// touched by a specific ToolCall so permission policies enforce path rules
-// without hardcoding tool names or guessing JSON schemas.
-type ResourceInspector interface {
-	InspectResources(input json.RawMessage) []ResourceAccess
-}
-
 // ToolSourceState carries typed per-step runtime context to dynamic ToolSources.
 type ToolSourceState struct {
 	Step      int
@@ -242,29 +285,92 @@ type ToolSourceState struct {
 	Meta      map[string]any // caller-supplied RunInput.Meta (read-only view)
 }
 
-type ToolSource interface {
-	Tools(ctx context.Context, state ToolSourceState) ([]Tool, error)
+// ToolDispatchRequest carries step context for executing a tool call batch.
+type ToolDispatchRequest struct {
+	SessionID      string
+	Step           int
+	Calls          []ToolCall
+	Tools          map[string]Tool
+	MaxConcurrency int
+	Timeout        time.Duration
+	Permission     PermissionChecker
+	Approver       Approver
+	Interceptors   []ToolInterceptor
+	HasInterrupt   func() bool
+	Emit           func(Event)
+	AddSubUsage    func(Usage)
+	BudgetExceeded func() bool
 }
 
-type ToolSourceFunc func(ctx context.Context, state ToolSourceState) ([]Tool, error)
-
-func (f ToolSourceFunc) Tools(ctx context.Context, state ToolSourceState) ([]Tool, error) {
-	return f(ctx, state)
+// ToolResumeRequest carries checkpoint state for resuming a suspended tool batch.
+type ToolResumeRequest struct {
+	Dispatch       ToolDispatchRequest
+	Checkpoint     *SuspendCheckpoint
+	Input          ResumeInput
+	AssistantCalls []ToolCall
 }
 
-type ToolExecFunc func(ctx context.Context, call ToolCall) (ToolResult, error)
-
-type ToolInterceptor func(next ToolExecFunc) ToolExecFunc
-
-type OutputTruncator interface {
-	Truncate(toolName, output string) string
+// ToolBatchOutcome is the factual handoff from ToolDispatcher back into the
+// runtime state machine's phaseSettleTools.
+type ToolBatchOutcome struct {
+	Calls  []ToolCall
+	Blocks []ContentBlock
+	Stats  ToolBatchStats
 }
 
-type OutputTruncatorFunc func(toolName, output string) string
+// ToolBatchStats captures factual execution metrics for one completed tool batch.
+type ToolBatchStats struct {
+	Calls        int
+	Errors       int
+	ParallelUsed int
+}
 
-func (f OutputTruncatorFunc) Truncate(toolName, output string) string { return f(toolName, output) }
+// ToolSuspendSignal captures the exact mid-batch boundary when a tool or
+// approver triggers Suspend so the runtime can persist a SuspendCheckpoint.
+type ToolSuspendSignal struct {
+	Kind          SuspendKind
+	Call          ToolCall
+	Err           *SuspendError
+	Completed     []ToolResult
+	Remaining     []ToolCall
+	OriginalOrder []string
+	ParallelUsed  int
+}
 
-// --- Permissions & Approvals ---
+// ToolExecutionHooks attaches per-invocation parent hooks to a tool's context
+// so delegated tools (such as sub-agents) inherit event forwarding and live
+// token budget accounting.
+type ToolExecutionHooks struct {
+	SessionID      string
+	Step           int
+	ToolCallID     string
+	ToolName       string
+	Emit           func(Event)
+	AddSubUsage    func(Usage)
+	BudgetExceeded func() bool
+}
+
+// --- Permission & Approval ---
+
+type PermissionChecker interface {
+	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
+}
+
+type PermissionCheckerFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
+
+func (f PermissionCheckerFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
+	return f(ctx, call, spec)
+}
+
+type Approver interface {
+	Approve(ctx context.Context, call ToolCall, reason string) (bool, error)
+}
+
+type ApproverFunc func(ctx context.Context, call ToolCall, reason string) (bool, error)
+
+func (f ApproverFunc) Approve(ctx context.Context, call ToolCall, reason string) (bool, error) {
+	return f(ctx, call, reason)
+}
 
 type PermissionAction string
 
@@ -280,51 +386,6 @@ const (
 type PermissionDecision struct {
 	Action PermissionAction
 	Reason string
-}
-
-type PermissionChecker interface {
-	Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
-}
-
-type PermissionCheckerFunc func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error)
-
-func (f PermissionCheckerFunc) Evaluate(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
-	return f(ctx, call, spec)
-}
-
-// ComposePermissionCheckers layers checkers in order. Each checker returning
-// PermissionPass (empty Action) falls through to the next; the first concrete
-// Allow, Ask, or Deny decision wins. If every checker passes, PermissionAsk is
-// returned (failing closed when no Approver is configured).
-func ComposePermissionCheckers(checkers ...PermissionChecker) PermissionChecker {
-	var chain []PermissionChecker
-	for _, p := range checkers {
-		if p != nil {
-			chain = append(chain, p)
-		}
-	}
-	return PermissionCheckerFunc(func(ctx context.Context, call ToolCall, spec ToolSpec) (PermissionDecision, error) {
-		for _, p := range chain {
-			dec, err := p.Evaluate(ctx, call, spec)
-			if err != nil {
-				return PermissionDecision{}, err
-			}
-			if dec.Action != PermissionPass {
-				return dec, nil
-			}
-		}
-		return PermissionDecision{Action: PermissionAsk, Reason: "no permission policy matched"}, nil
-	})
-}
-
-type Approver interface {
-	Approve(ctx context.Context, call ToolCall, reason string) (bool, error)
-}
-
-type ApproverFunc func(ctx context.Context, call ToolCall, reason string) (bool, error)
-
-func (f ApproverFunc) Approve(ctx context.Context, call ToolCall, reason string) (bool, error) {
-	return f(ctx, call, reason)
 }
 
 // UserRejectionError may be returned by an Approver when the user explicitly denies
@@ -351,208 +412,116 @@ func AsUserRejectionError(err error) (*UserRejectionError, bool) {
 	return nil, false
 }
 
-// --- Stop Conditions ---
+// --- Loop Governance ---
 
-type StopState struct {
-	Step                  int
-	TotalUsage            Usage
-	Elapsed               time.Duration
-	ConsecutiveToolErrors int
-	RepeatFailCount       int
-	Meta                  map[string]any
+// LoopPolicy is the unified loop governance subsystem port plugged into the three
+// explicit policy injection points of loop.run:
+//   - BeforeStep        (phasePlan):        stop guards, wrap-up conversion, notices, adaptive compute
+//   - AfterToolBatch    (phaseSettleTools): observe batch outcomes, repeat-fail detection, soft-intervention
+//   - OnFinishCandidate (phaseCheckFinish): allow exit or continue loop (e.g. verification gate)
+type LoopPolicy interface {
+	BeforeStep(ctx context.Context, snap LoopSnapshot, ctrl LoopControl, plan *StepPlan) (StopReason, bool)
+	AfterToolBatch(ctx context.Context, snap LoopSnapshot, ctrl LoopControl, out ToolBatchOutcome) (StopReason, bool)
+	OnFinishCandidate(ctx context.Context, snap LoopSnapshot, ctrl LoopControl) (continueLoop bool, err error)
 }
 
-type StopCondition interface {
-	ShouldStop(ctx context.Context, state StopState) (bool, StopReason)
-}
+// StepMode distinguishes normal reasoning steps from terminal tool-less wrap-up steps.
+type StepMode int
 
-type StopConditionFunc func(ctx context.Context, state StopState) (bool, StopReason)
+const (
+	StepModeNormal StepMode = iota
+	StepModeWrapUp
+)
 
-func (f StopConditionFunc) ShouldStop(ctx context.Context, state StopState) (bool, StopReason) {
-	return f(ctx, state)
-}
-
-// --- Session & Compaction ---
-
-type HistoryView interface {
-	Messages(ctx context.Context, records []Record) ([]Message, error)
-}
-
-type HistoryViewFunc func(ctx context.Context, records []Record) ([]Message, error)
-
-func (f HistoryViewFunc) Messages(ctx context.Context, records []Record) ([]Message, error) {
-	return f(ctx, records)
-}
-
-type TokenEstimator interface {
-	Estimate(system SystemPrompt, messages []Message, last Usage) int
-}
-
-type TokenEstimatorFunc func(system SystemPrompt, messages []Message, last Usage) int
-
-func (f TokenEstimatorFunc) Estimate(system SystemPrompt, messages []Message, last Usage) int {
-	return f(system, messages, last)
-}
-
-type CompactState struct {
-	SessionID             string
+// StepPlan declares how one phaseCallModel execution should run.
+// LoopPolicy.BeforeStep hooks may inspect or adjust the plan (reminders, tools,
+// wrap-up mode, or per-step model/reasoning selection).
+type StepPlan struct {
+	Mode                  StepMode
 	Model                 string
-	ContextWindow         int
-	ReservedOutput        int
-	EstimatedTokens       int
-	LastUsage             Usage
-	Records               []Record
-	StepsSinceLastCompact int
-	// IdleDuration is the elapsed time since the latest message or checkpoint
-	// recorded in this session (zero when no prior timestamp exists). Useful
-	// for cache-TTL-aware compaction triggers on long-running sessions.
-	IdleDuration time.Duration
-	Meta         map[string]any
-	// System, Tools, and ProjectedMessages capture the live request prefix when
-	// compacting within-window so same-model compactors can reuse warm prompt caches.
-	// ProjectedMessages is intentionally left nil during context-overflow compaction.
-	System            SystemPrompt
-	Tools             []ToolSpec
-	ProjectedMessages []Message
-	// Stream routes compaction model calls through the Agent's active LLMProvider,
-	// ModelInterceptors, and RetryPolicy (populated automatically by Agent).
-	Stream StreamFunc
+	Reasoning             ReasoningEffort
+	DisableTools          bool
+	SkipCompact           bool
+	SkipHostStepReminders bool
+	BestEffort            bool
+	TerminalStop          StopReason
+	Reminders             []string
 }
 
-// EffectiveWindow returns the usable input context window after subtracting
-// ReservedOutput headroom (or 0 when ContextWindow is unknown). If a direct
-// caller supplies ReservedOutput >= ContextWindow, it defensively clamps to
-// ContextWindow/2 so ratio triggers remain well-defined.
-func (s CompactState) EffectiveWindow() int {
-	if s.ContextWindow <= 0 {
-		return 0
+// NormalStepPlan constructs a default normal-step plan for model and reasoning.
+func NormalStepPlan(model string, reasoning ReasoningEffort) StepPlan {
+	return StepPlan{
+		Mode:      StepModeNormal,
+		Model:     model,
+		Reasoning: reasoning,
 	}
-	if s.ReservedOutput <= 0 {
-		return s.ContextWindow
+}
+
+// WrapUpStepPlan constructs a terminal tool-less wrap-up plan.
+func WrapUpStepPlan(model string, reasoning ReasoningEffort, terminalStop StopReason) StepPlan {
+	return StepPlan{
+		Mode:                  StepModeWrapUp,
+		Model:                 model,
+		Reasoning:             reasoning,
+		DisableTools:          true,
+		SkipCompact:           true,
+		SkipHostStepReminders: true,
+		BestEffort:            true,
+		TerminalStop:          terminalStop,
 	}
-	if s.ReservedOutput >= s.ContextWindow {
-		return s.ContextWindow / 2
-	}
-	return s.ContextWindow - s.ReservedOutput
 }
 
-type CompactTrigger interface {
-	ShouldCompact(ctx context.Context, state CompactState) (bool, string)
+// RunBudgets is the immutable per-Agent execution budget snapshot reported by
+// registered LoopPolicies and tool concurrency configuration.
+type RunBudgets struct {
+	MaxSteps           int
+	MaxTotalTokens     int
+	MaxDuration        time.Duration
+	RepeatFailLimit    int
+	MaxToolConcurrency int
 }
 
-type CompactTriggerFunc func(ctx context.Context, state CompactState) (bool, string)
-
-func (f CompactTriggerFunc) ShouldCompact(ctx context.Context, state CompactState) (bool, string) {
-	return f(ctx, state)
+// LoopProgress holds mutable per-run progress tracked across steps and
+// checkpointed across Suspend/Resume.
+type LoopProgress struct {
+	Steps                 int
+	TotalUsage            Usage
+	ConsecutiveToolErrors int
+	LastFailSig           string
+	RepeatFailCount       int
+	LastBatch             ToolBatchStats
 }
 
-type CompactOutput struct {
-	Summary string
-	Usage   *Usage
-	Meta    map[string]any
+func (p *LoopProgress) ResetErrorCounters() {
+	p.ConsecutiveToolErrors = 0
+	p.LastFailSig = ""
+	p.RepeatFailCount = 0
 }
 
-type Compactor interface {
-	Compact(ctx context.Context, state CompactState) (CompactOutput, error)
+func (p *LoopProgress) ClearLastBatch() {
+	p.LastBatch = ToolBatchStats{}
 }
 
-type CompactorFunc func(ctx context.Context, state CompactState) (CompactOutput, error)
-
-func (f CompactorFunc) Compact(ctx context.Context, state CompactState) (CompactOutput, error) {
-	return f(ctx, state)
+// LoopSnapshot is a read-only view of the active loop state passed to LoopPolicy hooks.
+type LoopSnapshot struct {
+	SessionID              string
+	Mode                   StepMode
+	Step                   int
+	Budgets                RunBudgets
+	Elapsed                time.Duration
+	TotalUsage             Usage
+	ConsecutiveToolErrors  int
+	RepeatFailCount        int
+	LastBatch              ToolBatchStats
+	LastAssistant          Message
+	Records                []Record
+	SubAgent               bool
+	SubAgentBudgetExceeded bool
+	Meta                   map[string]any
 }
 
-type SessionMeta struct {
-	Cwd   string         `json:"cwd,omitempty"`
-	Model string         `json:"model,omitempty"`
-	Meta  map[string]any `json:"meta,omitempty"`
-}
-
-// SessionStore persists and loads session records.
-//
-// Load returns the active log needed to continue execution: records still stored
-// in the live session file, including the latest compaction checkpoint, its
-// KeepFrom tail, and any earlier checkpoints retained by the store. Stores that
-// rotate older history into archives should also implement SessionHistoryReader
-// so History, Fork, recall_history, and replay surfaces can read the complete
-// linear timeline.
-type SessionStore interface {
-	OpenOrCreate(ctx context.Context, sessionID string, meta SessionMeta) (string, error)
-	Append(ctx context.Context, sessionID string, rec Record) error
-	Load(ctx context.Context, sessionID string) ([]Record, error)
-}
-
-// BlobReader is an optional SessionStore extension for hydrating externalized
-// large tool outputs or media blobs on demand (e.g. during recall_history).
-type BlobReader interface {
-	ReadBlob(ref string) ([]byte, error)
-}
-
-// BlobPrefixReader is an optional SessionStore extension for reading at most
-// maxBytes from an externalized blob without loading large files completely into memory.
-type BlobPrefixReader interface {
-	ReadBlobPrefix(ref string, maxBytes int) ([]byte, error)
-}
-
-// SessionForker is an optional SessionStore extension for native session forking.
-type SessionForker interface {
-	Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error)
-}
-
-// SessionHistoryReader is an optional SessionStore extension for loading a
-// session's complete chronological timeline across all retained archives and the
-// active log while keeping SessionStore.Load bounded to the active log.
-type SessionHistoryReader interface {
-	LoadHistory(ctx context.Context, sessionID string) ([]Record, error)
-}
-
-// --- Skills ---
-
-// SkillMeta is the catalog entry injected into the static prompt. Reading
-// SKILL.md and companion files belongs to the skill package.
-type SkillMeta struct {
-	Name          string            `json:"name"`
-	Description   string            `json:"description"`
-	Path          string            `json:"path,omitempty"`
-	Compatibility string            `json:"compatibility,omitempty"`
-	AllowedTools  []string          `json:"allowedTools,omitempty"`
-	License       string            `json:"license,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
-}
-
-type SkillSource interface {
-	List(ctx context.Context) ([]SkillMeta, error)
-}
-
-// --- Events & Extensions ---
-
-type EventSink interface {
-	Emit(ev Event)
-}
-
-type EventSinkFunc func(ev Event)
-
-func (f EventSinkFunc) Emit(ev Event) { f(ev) }
-
-// ExtensionRegistrar is passed to optional Extension modules during harness
-// assembly to attach dynamic ToolSources and lifecycle cleanup without pulling
-// optional dependencies into the assembly root or making extensions import it.
-type ExtensionRegistrar interface {
-	Cwd() string
-	Sink() EventSink
-	AddToolSources(sources ...ToolSource)
-	OnClose(fn func() error)
-}
-
-// Extension attaches optional external capabilities (such as MCP servers) to a
-// harness with automatic cleanup on Close and failure rollback.
-type Extension interface {
-	Install(ctx context.Context, r ExtensionRegistrar) error
-}
-
-// ExtensionFunc adapts a function to Extension.
-type ExtensionFunc func(ctx context.Context, r ExtensionRegistrar) error
-
-func (f ExtensionFunc) Install(ctx context.Context, r ExtensionRegistrar) error {
-	return f(ctx, r)
+// LoopControl exposes narrow state-mutation hooks to LoopPolicy implementations.
+type LoopControl struct {
+	Progress *LoopProgress
+	Emit     func(Event)
 }

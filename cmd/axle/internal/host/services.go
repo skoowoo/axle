@@ -9,6 +9,7 @@ import (
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 )
 
 // ModelCatalog is the narrow model discovery contract shared by TUI and ACP.
@@ -73,44 +74,49 @@ type SessionInfo struct {
 
 // SessionCatalog is the narrow session browsing/renaming contract for interactive surfaces.
 type SessionCatalog interface {
-	List() ([]session.SessionInfo, error)
+	List() ([]sessionstore.SessionInfo, error)
 	Rename(ctx context.Context, sessionID, title string) error
 }
 
 // SessionService unifies persisted session listing, filtering, resolution, and deletion
 // across CLI, TUI, and ACP.
 type SessionService struct {
-	store *session.JSONLStore
+	catalog sessionstore.Catalog
+	store   runtime.SessionStore
 }
 
-// NewSessionService wraps a JSONLStore (may be nil for ephemeral runs).
-func NewSessionService(store *session.JSONLStore) *SessionService {
-	if store == nil {
+// NewSessionService wraps a host session catalog (may be nil for ephemeral runs).
+func NewSessionService(catalog sessionstore.Catalog) *SessionService {
+	if catalog == nil {
 		return nil
 	}
-	return &SessionService{store: store}
+	svc := &SessionService{catalog: catalog}
+	if st, ok := catalog.(runtime.SessionStore); ok {
+		svc.store = st
+	}
+	return svc
 }
 
-func (s *SessionService) List() ([]session.SessionInfo, error) {
-	if s == nil || s.store == nil {
+func (s *SessionService) List() ([]sessionstore.SessionInfo, error) {
+	if s == nil || s.catalog == nil {
 		return nil, nil
 	}
-	return s.store.List()
+	return s.catalog.List()
 }
 
 func (s *SessionService) Rename(ctx context.Context, sessionID, title string) error {
-	if s == nil || s.store == nil {
+	if s == nil || s.catalog == nil {
 		return nil
 	}
-	return s.store.Rename(ctx, sessionID, title)
+	return s.catalog.Rename(ctx, sessionID, title)
 }
 
 // ListByCwd implements acp.SessionAdmin.
 func (s *SessionService) ListByCwd(_ context.Context, cwd string) ([]SessionInfo, error) {
-	if s == nil || s.store == nil {
+	if s == nil || s.catalog == nil {
 		return nil, nil
 	}
-	list, err := s.store.List()
+	list, err := s.catalog.List()
 	if err != nil {
 		return nil, err
 	}
@@ -132,38 +138,45 @@ func (s *SessionService) ListByCwd(_ context.Context, cwd string) ([]SessionInfo
 
 // Delete implements acp.SessionAdmin.
 func (s *SessionService) Delete(_ context.Context, sessionID string) error {
-	if s == nil || s.store == nil {
+	if s == nil || s.catalog == nil {
 		return nil
 	}
-	return s.store.Delete(sessionID)
+	return s.catalog.Delete(sessionID)
 }
 
 // ResolveSessionID resolves CLI session flags (--session-id / --fork / --continue).
 func (s *SessionService) ResolveSessionID(ctx context.Context, sessionID, forkFrom string, continueLast bool) (string, error) {
-	if s == nil || s.store == nil {
+	if s == nil || s.catalog == nil {
 		return strings.TrimSpace(sessionID), nil
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	forkFrom = strings.TrimSpace(forkFrom)
 	if forkFrom != "" {
-		srcID, err := s.store.ResolveID(forkFrom)
+		srcID, err := s.catalog.ResolveID(forkFrom)
 		if err != nil {
 			return "", err
 		}
-		return s.store.Fork(ctx, srcID, "", sessionID)
+		if s.store == nil {
+			return "", errors.New("session store is required to fork")
+		}
+		return session.Fork(ctx, session.ForkOptions{
+			Store:           s.store,
+			SourceSessionID: srcID,
+			NewSessionID:    sessionID,
+		})
 	}
 	if sessionID != "" {
-		resolved, err := s.store.ResolveID(sessionID)
+		resolved, err := s.catalog.ResolveID(sessionID)
 		if err == nil {
 			return resolved, nil
 		}
-		if errors.Is(err, session.ErrSessionNotFound) {
+		if errors.Is(err, sessionstore.ErrSessionNotFound) {
 			return sessionID, nil
 		}
 		return "", err
 	}
 	if continueLast {
-		if latest, err := s.store.LatestID(); err == nil && latest != "" {
+		if latest, err := s.catalog.LatestID(); err == nil && latest != "" {
 			return latest, nil
 		}
 	}

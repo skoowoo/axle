@@ -7,6 +7,8 @@ import (
 	"fmt"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session"
+	"github.com/skoowoo/axle/skill"
 )
 
 func (s *Server) handleSteer(msg rpcMessage, followUp bool) {
@@ -156,7 +158,11 @@ func (s *Server) handleCompact(ctx context.Context, msg rpcMessage) {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: "session is busy"})
 		return
 	}
-	summary, err := ag.Compact(ctx, p.SessionID, model)
+	summary, err := session.Compact(ctx, session.CompactOptions{
+		Agent:     ag,
+		SessionID: p.SessionID,
+		Model:     model,
+	})
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
@@ -182,7 +188,12 @@ func (s *Server) handleFork(ctx context.Context, msg rpcMessage) {
 	sess.mu.Lock()
 	ag := sess.ag
 	sess.mu.Unlock()
-	newID, err := ag.Fork(ctx, p.SessionID, p.AtRecordID, p.NewSessionID)
+	newID, err := session.Fork(ctx, session.ForkOptions{
+		Agent:           ag,
+		SourceSessionID: p.SessionID,
+		AtRecordID:      p.AtRecordID,
+		NewSessionID:    p.NewSessionID,
+	})
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
@@ -204,11 +215,14 @@ func (s *Server) handleSkills(ctx context.Context, msg rpcMessage) {
 		return
 	}
 	sess.mu.Lock()
-	ag := sess.ag
+	lister := sess.skillLister
 	sess.mu.Unlock()
-	list := ag.Skills(ctx)
+	var list []skill.Meta
+	if lister != nil {
+		list = lister(ctx)
+	}
 	if list == nil {
-		list = []runtime.SkillMeta{}
+		list = []skill.Meta{}
 	}
 	s.reply(msg.ID, map[string]any{"skills": list}, nil)
 }

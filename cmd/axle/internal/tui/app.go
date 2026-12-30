@@ -20,6 +20,7 @@ import (
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
+	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 )
 
@@ -29,7 +30,7 @@ type Config struct {
 	Models                 host.ModelCatalog
 	Sessions               host.SessionCatalog
 	MCP                    host.MCPInspector
-	Skills                 []runtime.SkillSource
+	Skills                 []skill.Source
 	Bridge                 *Bridge
 	ContextRecorder        *observe.ContextRecorder
 	Cwd                    string
@@ -104,8 +105,8 @@ func NewApp(cfg Config) *App {
 		}
 	}
 	skillCount := 0
-	if cfg.Agent != nil {
-		skillCount = len(cfg.Agent.Skills(context.Background()))
+	if list, err := skill.List(context.Background(), cfg.Skills...); err == nil {
+		skillCount = len(list)
 	}
 
 	return &App{
@@ -542,10 +543,10 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 }
 
 func (a *App) handleSkillsSlash(args []string) tea.Cmd {
-	if a.cfg.Agent == nil {
-		return a.println(a.theme.Muted.Render("· no skills configured"))
+	list, err := skill.List(context.Background(), a.cfg.Skills...)
+	if err != nil {
+		return a.println(a.theme.Warning.Render("· failed to list skills: " + err.Error()))
 	}
-	list := a.cfg.Agent.Skills(context.Background())
 	if len(list) == 0 {
 		return a.println(a.theme.Muted.Render("· no Agent Skills discovered (add SKILL.md under .agents/skills or ~/.agents/skills)"))
 	}
@@ -571,7 +572,7 @@ func (a *App) handleSkillsSlash(args []string) tea.Cmd {
 	return nil
 }
 
-func (a *App) renderSkillCard(sk runtime.SkillMeta) string {
+func (a *App) renderSkillCard(sk skill.Meta) string {
 	var sb strings.Builder
 	sb.WriteString(a.theme.Accent.Bold(true).Render(sk.Name) + "\n")
 	for _, line := range wrapLines(strings.Join(strings.Fields(sk.Description), " "), min(max(a.width-6, 40), 84), 4) {
@@ -977,7 +978,7 @@ func (a *App) openModelPicker() tea.Cmd {
 	return nil
 }
 
-func (a *App) openSessionPicker(sessions []session.SessionInfo) {
+func (a *App) openSessionPicker(sessions []sessionstore.SessionInfo) {
 	items := make([]PickerItem, 0, len(sessions))
 	for _, s := range sessions {
 		short := s.ID
@@ -1025,7 +1026,7 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 	case PickerSkill:
 		a.composer.SetValue("Use the " + item.ID + " skill to ")
 		hint := "· skill → " + item.ID
-		if sk, ok := item.Payload.(runtime.SkillMeta); ok && sk.Path != "" {
+		if sk, ok := item.Payload.(skill.Meta); ok && sk.Path != "" {
 			hint += " (" + ShortenHome(sk.Path) + ")"
 		}
 		return a.println(a.theme.Muted.Render(hint))
@@ -1280,70 +1281,58 @@ func (a *App) statusBar() string {
 	return bar
 }
 
-func (a *App) boundSession() *axle.Session {
-	if a.cfg.Harness == nil {
-		return nil
+func (a *App) activeAgent() *runtime.Agent {
+	if a.cfg.Harness != nil && a.cfg.Harness.Agent != nil {
+		return a.cfg.Harness.Agent
 	}
-	id := strings.TrimSpace(a.cfg.SessionID)
-	if id == "" {
-		return nil
-	}
-	return a.cfg.Harness.Session(id)
+	return a.cfg.Agent
 }
 
 func (a *App) runPrompt(ctx context.Context, prompt string) (*runtime.RunResult, error) {
-	in := runtime.RunInput{
+	ag := a.activeAgent()
+	if ag == nil {
+		return nil, fmt.Errorf("agent is not configured")
+	}
+	return ag.Run(ctx, runtime.RunInput{
 		SessionID: a.cfg.SessionID,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 		Model:     a.cfg.Model,
 		Reasoning: a.cfg.Reasoning,
-	}
-	if sess := a.boundSession(); sess != nil {
-		return sess.Run(ctx, in)
-	}
-	if a.cfg.Agent == nil {
-		return nil, fmt.Errorf("agent is not configured")
-	}
-	return a.cfg.Agent.Run(ctx, in)
+	})
 }
 
 func (a *App) steerRun(text string) bool {
-	if sess := a.boundSession(); sess != nil {
-		return sess.Steer(runtime.TextBlock(text))
-	}
-	return a.cfg.Agent != nil && a.cfg.Agent.Steer(a.cfg.SessionID, runtime.TextBlock(text))
+	ag := a.activeAgent()
+	return ag != nil && ag.Steer(a.cfg.SessionID, runtime.TextBlock(text))
 }
 
 func (a *App) forkSession() (string, error) {
-	if sess := a.boundSession(); sess != nil {
-		forked, err := sess.Fork(context.Background(), "", "")
-		if err != nil {
-			return "", err
-		}
-		return forked.ID(), nil
-	}
-	if a.cfg.Agent == nil {
+	ag := a.activeAgent()
+	if ag == nil {
 		return "", fmt.Errorf("agent is not configured")
 	}
-	return a.cfg.Agent.Fork(context.Background(), a.cfg.SessionID, "", "")
+	return session.Fork(context.Background(), session.ForkOptions{
+		Agent:           ag,
+		SourceSessionID: a.cfg.SessionID,
+	})
 }
 
 func (a *App) loadHistory(sessionID string) ([]runtime.Record, error) {
-	if a.cfg.Harness != nil {
-		return a.cfg.Harness.Session(sessionID).History(context.Background())
-	}
-	if a.cfg.Agent == nil {
+	ag := a.activeAgent()
+	if ag == nil {
 		return nil, fmt.Errorf("agent is not configured")
 	}
-	return a.cfg.Agent.History(context.Background(), sessionID)
+	return session.History(context.Background(), ag.SessionStore(), sessionID)
 }
 
 func (a *App) compactSession() (string, error) {
-	if sess := a.boundSession(); sess != nil {
-		return sess.Compact(context.Background(), a.cfg.Model)
-	}
-	if a.cfg.Agent == nil {
+	ag := a.activeAgent()
+	if ag == nil {
 		return "", fmt.Errorf("agent is not configured")
 	}
-	return a.cfg.Agent.Compact(context.Background(), a.cfg.SessionID, a.cfg.Model)
+	return session.Compact(context.Background(), session.CompactOptions{
+		Agent:     ag,
+		SessionID: a.cfg.SessionID,
+		Model:     a.cfg.Model,
+	})
 }
