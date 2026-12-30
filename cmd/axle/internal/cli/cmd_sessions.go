@@ -130,7 +130,7 @@ func newSessionsShowCmd() *cobra.Command {
 			if err != nil {
 				return sessionError(err.Error(), err)
 			}
-			recs, err := store.Load(cmd.Context(), id)
+			recs, err := store.LoadHistory(cmd.Context(), id)
 			if err != nil {
 				return err
 			}

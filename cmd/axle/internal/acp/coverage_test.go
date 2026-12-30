@@ -268,6 +268,18 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed a prior turn so compaction has real history to summarize while keeping the new prompt as KeepFrom.
+	if _, err := store.OpenOrCreate(context.Background(), "sess-ev", runtime.SessionMeta{Cwd: "/tmp"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []runtime.Record{
+		{ID: "u-prior", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("prior turn")}}},
+		{ID: "a-prior", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("prior reply")}}},
+	} {
+		if err := store.Append(context.Background(), "sess-ev", rec); err != nil {
+			t.Fatal(err)
+		}
+	}
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
 			runtime.WithLLMProvider(usageProvider{}),
@@ -284,7 +296,7 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 	}
 	raw := serveACP(t, factory,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{},"notices":{}}}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-ev"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"sess-ev","cwd":"/tmp"}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-ev","prompt":[{"type":"text","text":"hello usage"}]}}`,
 	)
 	if !strings.Contains(raw, `"sessionUpdate":"usage_update"`) {
@@ -928,5 +940,58 @@ func TestACPForkExtension(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"forkedFrom":"sess-orig"`) {
 		t.Fatalf("expected fork reply: %s", raw)
+	}
+}
+
+func TestACPSessionLoadReplaysRotatedArchives(t *testing.T) {
+	store, err := session.NewJSONLStore(t.TempDir(), session.WithRotation(session.RotationConfig{
+		KeepCheckpoints: 1,
+		RotateIdleGap:   -1,
+		MaxActiveBytes:  -1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sid, err := store.OpenOrCreate(ctx, "sess-acp-rot", runtime.SessionMeta{Cwd: "/tmp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []runtime.Record{
+		{ID: "u1", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("ACP_ARCHIVED_USER")}}},
+		{ID: "a1", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("ACP_ARCHIVED_ASSISTANT")}}},
+		{ID: "u2", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("ACP_MID_USER")}}},
+		{ID: "cp1", Kind: runtime.RecordCompact, Summary: "sum 1", KeepFrom: "u2"},
+		{ID: "u3", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{
+			runtime.TextBlock("ACP_ACTIVE_USER"),
+			runtime.ImageBase64Block("image/png", "iVBORw0KGgoAAAANSUhEUg=="),
+		}}},
+		{ID: "cp2", Kind: runtime.RecordCompact, Summary: "sum 2", KeepFrom: "u3"},
+	} {
+		if err := store.Append(ctx, sid, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+		ag, err := runtime.New(
+			runtime.WithLLMProvider(echoProvider{}),
+			runtime.WithSessionStore(store),
+			runtime.WithEventSinks(cfg.Sink),
+		)
+		return ag, nil, err
+	}
+	raw := serveACP(t, factory,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"sess-acp-rot","cwd":"/tmp"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"sess-acp-rot","cwd":"/tmp"}}`,
+	)
+	for _, want := range []string{"ACP_ARCHIVED_USER", "ACP_ARCHIVED_ASSISTANT", "ACP_ACTIVE_USER", "iVBORw0KGgoAAAANSUhEUg=="} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("expected session/load replay to include %q after rotation, got:\n%s", want, raw)
+		}
+	}
+	if !strings.Contains(raw, `"id":3`) || strings.Contains(raw, `"session not found"`) {
+		t.Fatalf("expected session/resume to succeed on rotated session, got:\n%s", raw)
 	}
 }

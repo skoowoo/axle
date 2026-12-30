@@ -135,3 +135,46 @@ func TestSessionsMultiDeleteAndVerboseShow(t *testing.T) {
 		t.Fatalf("unexpected multi-delete json: %q", out.String())
 	}
 }
+
+func TestSessionsShowIncludesRotatedArchives(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("AXLE_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+	t.Setenv("AXLE_DATA_DIR", dataDir)
+
+	store, err := session.NewJSONLStore(filepath.Join(dataDir, "sessions"), session.WithRotation(session.RotationConfig{
+		KeepCheckpoints: 1,
+		RotateIdleGap:   -1,
+		MaxActiveBytes:  -1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sid, err := store.OpenOrCreate(ctx, "sess-rot-show", runtime.SessionMeta{Model: "mock/m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []runtime.Record{
+		{ID: "u1", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("ARCHIVED_TURN_ONE")}}},
+		{ID: "a1", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("ARCHIVED_REPLY_ONE")}}},
+		{ID: "u2", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("TURN_TWO")}}},
+		{ID: "cp1", Kind: runtime.RecordCompact, Summary: "summary one", KeepFrom: "u2"},
+		{ID: "u3", Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("ACTIVE_TURN_THREE")}}},
+		{ID: "cp2", Kind: runtime.RecordCompact, Summary: "summary two", KeepFrom: "u3"},
+	} {
+		if err := store.Append(ctx, sid, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	code := executeWithIO(ctx, []string{"sessions", "show", sid}, strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || errBuf.Len() != 0 {
+		t.Fatalf("sessions show failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	for _, want := range []string{"ARCHIVED_TURN_ONE", "ARCHIVED_REPLY_ONE", "ACTIVE_TURN_THREE"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("sessions show missing %q after rotation:\n%s", want, out.String())
+		}
+	}
+}

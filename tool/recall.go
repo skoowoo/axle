@@ -16,8 +16,13 @@ const (
 	maxRecallBytes = 24 * 1024
 	// maxNeighborBytes caps each surrounding context record around a recalled target.
 	maxNeighborBytes = 4 * 1024
-	// maxSearchBlobBytes bounds how much of an externalized blob recall_history(query=...) scans.
+	// maxSearchBlobBytes bounds how much of each externalized blob recall_history(query=...) scans.
 	maxSearchBlobBytes = 64 * 1024
+	// maxSearchTotalBlobBytes bounds total externalized blob bytes read from disk
+	// during a single recall_history(query=...) call so long-running sessions stay fast.
+	maxSearchTotalBlobBytes = 2 * 1024 * 1024
+	// maxTimelineEntries caps the number of recent timeline rows returned by recall_history{}.
+	maxTimelineEntries = 60
 )
 
 // NewRecallTool creates the read-only recall_history tool scoped to a session store,
@@ -33,7 +38,15 @@ func NewRecallTool(store runtime.SessionStore, sessionID string) runtime.Tool {
 		"recall_history",
 		"Search or read earlier turns and tool outputs from this session's full history log.",
 		func(ctx context.Context, in recallIn) (string, error) {
-			records, err := store.Load(ctx, sessionID)
+			var (
+				records []runtime.Record
+				err     error
+			)
+			if hr, ok := store.(runtime.SessionHistoryReader); ok {
+				records, err = hr.LoadHistory(ctx, sessionID)
+			} else {
+				records, err = store.Load(ctx, sessionID)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -92,28 +105,33 @@ type compactedHistoryChecker interface {
 }
 
 func (s *recallToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
-	if s.store == nil || sc.SessionID == "" {
+	store := sc.Store
+	if store == nil {
+		store = s.store
+	}
+	if store == nil || sc.SessionID == "" {
 		return nil, nil
 	}
-	if hc, ok := s.store.(compactedHistoryChecker); ok {
+	if hc, ok := store.(compactedHistoryChecker); ok {
 		has, err := hc.HasCompactedHistory(ctx, sc.SessionID)
 		if err != nil || !has {
 			return nil, nil
 		}
-		return []runtime.Tool{NewRecallTool(s.store, sc.SessionID)}, nil
+		return []runtime.Tool{NewRecallTool(store, sc.SessionID)}, nil
 	}
-	recs, err := s.store.Load(ctx, sc.SessionID)
+	recs, err := store.Load(ctx, sc.SessionID)
 	if err != nil || !runtime.HasCompactedHistory(recs) {
 		return nil, nil
 	}
-	return []runtime.Tool{NewRecallTool(s.store, sc.SessionID)}, nil
+	return []runtime.Tool{NewRecallTool(store, sc.SessionID)}, nil
 }
 
-// NewRecallCueReminder returns a zero-cost RunReminder that scans archived
-// in-memory session records (including inline tool-result previews) for
-// distinctive lexical matches against the current user prompt. It never reads
-// externalized blob files from disk, and emits concise ephemeral tail cues
-// pointing to recall_history without modifying StaticPrefix or cached history.
+// NewRecallCueReminder returns a zero-cost RunReminder that scans compacted
+// in-memory session records still present in the active log (including inline
+// tool-result previews) for distinctive lexical matches against the current
+// user prompt. It never reads archive files or externalized blobs from disk,
+// and emits concise ephemeral tail cues pointing to recall_history without
+// modifying StaticPrefix or cached history.
 func NewRecallCueReminder() runtime.RunReminder {
 	return runtime.RunReminderFunc(func(_ context.Context, state runtime.ReminderState) (string, error) {
 		if !runtime.HasCompactedHistory(state.Records) {
@@ -132,11 +150,11 @@ func NewRecallCueReminder() runtime.RunReminder {
 		if len(tokens) == 0 {
 			return "", nil
 		}
-		archived := archivedRecords(state.Records)
-		if len(archived) == 0 {
+		compacted := compactedRecords(state.Records)
+		if len(compacted) == 0 {
 			return "", nil
 		}
-		return buildRecallCueHint(archived, tokens), nil
+		return buildRecallCueHint(compacted, tokens), nil
 	})
 }
 
@@ -291,24 +309,42 @@ func formatRecalledRecord(r runtime.Record, br runtime.BlobReader, maxBytes int)
 	return strings.TrimSpace(sb.String())
 }
 
+func checkpointPreview(summary string, maxRunes int) string {
+	for _, line := range strings.Split(summary, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		trimmed = strings.TrimSpace(strings.TrimLeft(trimmed, "-*•"))
+		if trimmed != "" {
+			return firstLinePreview(trimmed, maxRunes)
+		}
+	}
+	return firstLinePreview(summary, maxRunes)
+}
+
 func formatHistoryTimelineIndex(eff []runtime.Record) string {
-	var sb strings.Builder
-	sb.WriteString("Session history timeline (pass record_id or query to recall_history):\n")
-	count := 0
+	var rows []string
 	for _, r := range eff {
 		if r.Kind == runtime.RecordCompact && strings.TrimSpace(r.Summary) != "" {
-			fmt.Fprintf(&sb, "- %s (seq %d) [checkpoint]: %s\n", r.ID, r.Seq, firstLinePreview(r.Summary, 100))
-			count++
+			rows = append(rows, fmt.Sprintf("- %s (seq %d) [checkpoint]: %s", r.ID, r.Seq, checkpointPreview(r.Summary, 100)))
 			continue
 		}
 		if r.Kind == runtime.RecordMessage && r.Message != nil && r.Message.Role == runtime.RoleUser {
-			fmt.Fprintf(&sb, "- %s (seq %d) [user]: %s\n", r.ID, r.Seq, firstLinePreview(r.Message.Text(), 100))
-			count++
+			rows = append(rows, fmt.Sprintf("- %s (seq %d) [user]: %s", r.ID, r.Seq, firstLinePreview(r.Message.Text(), 100)))
 		}
 	}
-	if count == 0 {
+	if len(rows) == 0 {
 		return "(no earlier history records)"
 	}
+	var sb strings.Builder
+	if len(rows) > maxTimelineEntries {
+		fmt.Fprintf(&sb, "Session history timeline (showing latest %d of %d entries; pass query to search older history, or record_id to read):\n", maxTimelineEntries, len(rows))
+		rows = rows[len(rows)-maxTimelineEntries:]
+	} else {
+		sb.WriteString("Session history timeline (pass record_id or query to recall_history):\n")
+	}
+	sb.WriteString(strings.Join(rows, "\n"))
 	return strings.TrimSpace(sb.String())
 }
 
@@ -317,10 +353,11 @@ func searchRecords(records []runtime.Record, query string, limit int, br runtime
 	if len(terms) == 0 {
 		return formatHistoryTimelineIndex(records)
 	}
+	blobBudget := maxSearchTotalBlobBytes
 	var matches []string
 	for i := len(records) - 1; i >= 0 && len(matches) < limit; i-- {
 		r := records[i]
-		haystack := recordSearchText(r, br)
+		haystack := recordSearchText(r, br, &blobBudget)
 		if haystack == "" {
 			continue
 		}
@@ -349,9 +386,9 @@ func searchRecords(records []runtime.Record, query string, limit int, br runtime
 		len(matches), strings.Join(matches, "\n"))
 }
 
-// archivedRecords returns original message records that are no longer
+// compactedRecords returns original message records that are no longer
 // verbatim in the active LLM window (earlier turns folded by compaction).
-func archivedRecords(records []runtime.Record) []runtime.Record {
+func compactedRecords(records []runtime.Record) []runtime.Record {
 	lastCompact := -1
 	keepFrom := 0
 	for i := len(records) - 1; i >= 0; i-- {
@@ -478,7 +515,7 @@ func extractCueTokens(text string) []cueToken {
 	return tokens
 }
 
-// indexRecordTokens builds the exact lexical token set of an archived record
+// indexRecordTokens builds the exact lexical token set of a compacted record
 // using the same ASCII/camelCase/CJK-bigram tokenizer as extractCueTokens.
 func indexRecordTokens(text string) map[string]struct{} {
 	set := make(map[string]struct{}, 64)
@@ -750,17 +787,17 @@ func isHighSignalIdentifier(s string) bool {
 	return false
 }
 
-func buildRecallCueHint(archived []runtime.Record, tokens []cueToken) string {
+func buildRecallCueHint(compacted []runtime.Record, tokens []cueToken) string {
 	type doc struct {
 		rec      runtime.Record
 		haystack string
 		lower    string
 		tokens   map[string]struct{}
 	}
-	docs := make([]doc, 0, len(archived))
+	docs := make([]doc, 0, len(compacted))
 	df := make([]int, len(tokens))
-	for _, r := range archived {
-		h := recordSearchText(r, nil)
+	for _, r := range compacted {
+		h := recordSearchText(r, nil, nil)
 		if h == "" {
 			continue
 		}
@@ -800,7 +837,7 @@ func buildRecallCueHint(archived []runtime.Record, tokens []cueToken) string {
 			if df[ti] == 0 {
 				continue
 			}
-			// Ignore overly common terms when enough archived records exist.
+			// Ignore overly common terms when enough compacted records exist.
 			if n >= 4 && df[ti]*10 > n*6 {
 				continue
 			}
@@ -846,7 +883,17 @@ func buildRecallCueHint(archived []runtime.Record, tokens []cueToken) string {
 	return sb.String()
 }
 
-func recordSearchText(r runtime.Record, br runtime.BlobReader) string {
+func needsBlobSearchRead(tr *runtime.ToolResult, txt string) bool {
+	if tr == nil || tr.BlobRef == "" {
+		return false
+	}
+	if tr.ByteCount > 0 {
+		return tr.ByteCount > len(txt)
+	}
+	return len(txt) < 4096
+}
+
+func recordSearchText(r runtime.Record, br runtime.BlobReader, blobBudget *int) string {
 	switch r.Kind {
 	case runtime.RecordCompact:
 		return r.Summary
@@ -868,11 +915,24 @@ func recordSearchText(r runtime.Record, br runtime.BlobReader) string {
 			case runtime.BlockToolResult:
 				if b.ToolResult != nil {
 					txt := b.ToolResult.TextContent()
-					if b.ToolResult.BlobRef != "" && br != nil && len(txt) < 4096 {
-						if data, _, err := readBlobBounded(br, b.ToolResult.BlobRef, maxSearchBlobBytes); err == nil && len(data) > 0 {
-							s := string(data)
-							s = s[:runtime.AlignUTF8End(s, len(s))]
-							txt = s
+					if br != nil && needsBlobSearchRead(b.ToolResult, txt) {
+						readCap := maxSearchBlobBytes
+						if blobBudget != nil {
+							if *blobBudget <= 0 {
+								readCap = 0
+							} else if *blobBudget < readCap {
+								readCap = *blobBudget
+							}
+						}
+						if readCap > 0 {
+							if data, _, err := readBlobBounded(br, b.ToolResult.BlobRef, readCap); err == nil && len(data) > 0 {
+								if blobBudget != nil {
+									*blobBudget -= len(data)
+								}
+								s := string(data)
+								s = s[:runtime.AlignUTF8End(s, len(s))]
+								txt = s
+							}
 						}
 					}
 					parts = append(parts, b.ToolResult.Name+": "+txt)

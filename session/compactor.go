@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/skoowoo/axle/runtime"
 )
@@ -24,6 +25,48 @@ func ThresholdTrigger(ratio float64) runtime.CompactTrigger {
 		limit := int(float64(eff) * ratio)
 		if s.EstimatedTokens >= limit {
 			return true, fmt.Sprintf("tokens %d >= %d", s.EstimatedTokens, limit)
+		}
+		return false, ""
+	})
+}
+
+// IdleTrigger triggers compacting when a long-lived session has been idle for at
+// least idleAfter (for example, past provider prompt-cache TTL), has accumulated
+// new steps since the last compaction, and estimated tokens reach minRatio of the
+// effective input context window. Setting minRatio <= 0 skips the token floor.
+func IdleTrigger(idleAfter time.Duration, minRatio float64) runtime.CompactTrigger {
+	return runtime.CompactTriggerFunc(func(_ context.Context, s runtime.CompactState) (bool, string) {
+		if idleAfter <= 0 || s.IdleDuration < idleAfter || s.StepsSinceLastCompact <= 0 {
+			return false, ""
+		}
+		if minRatio > 0 {
+			eff := s.EffectiveWindow()
+			if eff <= 0 {
+				return false, ""
+			}
+			limit := int(float64(eff) * minRatio)
+			if s.EstimatedTokens < limit {
+				return false, ""
+			}
+		}
+		return true, fmt.Sprintf("idle %s >= %s", s.IdleDuration.Round(time.Second), idleAfter)
+	})
+}
+
+// AnyTrigger composes multiple CompactTriggers, firing as soon as any non-nil
+// trigger returns true.
+func AnyTrigger(triggers ...runtime.CompactTrigger) runtime.CompactTrigger {
+	var active []runtime.CompactTrigger
+	for _, t := range triggers {
+		if t != nil {
+			active = append(active, t)
+		}
+	}
+	return runtime.CompactTriggerFunc(func(ctx context.Context, s runtime.CompactState) (bool, string) {
+		for _, t := range active {
+			if ok, reason := t.ShouldCompact(ctx, s); ok {
+				return true, reason
+			}
 		}
 		return false, ""
 	})

@@ -115,25 +115,42 @@ func (s *JSONLStore) rebuildSummaryUnlocked(sessionID string) SessionInfo {
 		sum.UpdatedAt = info.ModTime()
 		sum.Bytes = info.Size()
 	}
-	f, err := os.Open(p)
-	if err != nil {
-		return sum
-	}
-	defer f.Close()
 
-	r := bufio.NewReaderSize(f, 32*1024)
-	for {
-		lineBytes, err := r.ReadBytes('\n')
-		if len(lineBytes) > 0 {
-			var rec runtime.Record
-			if json.Unmarshal(bytes.TrimSpace(lineBytes), &rec) == nil {
-				applyRecordToSummary(&sum, rec)
+	seenIDs := make(map[string]struct{})
+	scanFile := func(filePath string) {
+		f, ferr := os.Open(filePath)
+		if ferr != nil {
+			return
+		}
+		defer f.Close()
+		r := bufio.NewReaderSize(f, 32*1024)
+		for {
+			lineBytes, rerr := r.ReadBytes('\n')
+			if len(lineBytes) > 0 {
+				var rec runtime.Record
+				if json.Unmarshal(bytes.TrimSpace(lineBytes), &rec) == nil {
+					if rec.ID != "" {
+						if _, dup := seenIDs[rec.ID]; dup {
+							continue
+						}
+						seenIDs[rec.ID] = struct{}{}
+					}
+					applyRecordToSummary(&sum, rec)
+				}
+			}
+			if rerr != nil {
+				break
 			}
 		}
-		if err != nil {
-			break
+	}
+
+	if files, serr := s.listArchiveFilesUnlocked(sessionID); serr == nil {
+		sum.ArchiveCount = len(files)
+		for _, af := range files {
+			scanFile(af.path)
 		}
 	}
+	scanFile(p)
 	return sum
 }
 
@@ -159,13 +176,7 @@ func applyRecordToSummary(sum *SessionInfo, rec runtime.Record) {
 		if rec.Message != nil && rec.Message.Role == runtime.RoleUser {
 			sum.TurnCount++
 			if sum.Preview == "" {
-				text := strings.Join(strings.Fields(rec.Message.Text()), " ")
-				runes := []rune(text)
-				if len(runes) > 64 {
-					sum.Preview = string(runes[:64]) + "…"
-				} else {
-					sum.Preview = text
-				}
+				sum.Preview = formatPreview(rec.Message.Text())
 			}
 		}
 	}

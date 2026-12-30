@@ -238,6 +238,7 @@ type ResourceInspector interface {
 type ToolSourceState struct {
 	Step      int
 	SessionID string
+	Store     SessionStore   // active run's SessionStore (ephemeral during NoPersist runs)
 	Meta      map[string]any // caller-supplied RunInput.Meta (read-only view)
 }
 
@@ -402,7 +403,11 @@ type CompactState struct {
 	LastUsage             Usage
 	Records               []Record
 	StepsSinceLastCompact int
-	Meta                  map[string]any
+	// IdleDuration is the elapsed time since the latest message or checkpoint
+	// recorded in this session (zero when no prior timestamp exists). Useful
+	// for cache-TTL-aware compaction triggers on long-running sessions.
+	IdleDuration time.Duration
+	Meta         map[string]any
 	// System, Tools, and ProjectedMessages capture the live request prefix when
 	// compacting within-window so same-model compactors can reuse warm prompt caches.
 	// ProjectedMessages is intentionally left nil during context-overflow compaction.
@@ -463,6 +468,14 @@ type SessionMeta struct {
 	Meta  map[string]any `json:"meta,omitempty"`
 }
 
+// SessionStore persists and loads session records.
+//
+// Load returns the active log needed to continue execution: records still stored
+// in the live session file, including the latest compaction checkpoint, its
+// KeepFrom tail, and any earlier checkpoints retained by the store. Stores that
+// rotate older history into archives should also implement SessionHistoryReader
+// so History, Fork, recall_history, and replay surfaces can read the complete
+// linear timeline.
 type SessionStore interface {
 	OpenOrCreate(ctx context.Context, sessionID string, meta SessionMeta) (string, error)
 	Append(ctx context.Context, sessionID string, rec Record) error
@@ -484,6 +497,13 @@ type BlobPrefixReader interface {
 // SessionForker is an optional SessionStore extension for native session forking.
 type SessionForker interface {
 	Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error)
+}
+
+// SessionHistoryReader is an optional SessionStore extension for loading a
+// session's complete chronological timeline across all retained archives and the
+// active log while keeping SessionStore.Load bounded to the active log.
+type SessionHistoryReader interface {
+	LoadHistory(ctx context.Context, sessionID string) ([]Record, error)
 }
 
 // --- Skills ---

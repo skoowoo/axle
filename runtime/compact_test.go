@@ -55,7 +55,7 @@ func TestForceCompactRuleFallbackWhenCompactorFailsOrNil(t *testing.T) {
 		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := session.NewMemoryStore()
+			store := runtime.NewEphemeralSessionStore()
 			sid, err := store.OpenOrCreate(ctx, "overflow-"+tc.name, runtime.SessionMeta{})
 			if err != nil {
 				t.Fatal(err)
@@ -142,7 +142,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("persists_in_background_without_blocking_run", func(t *testing.T) {
-		store := session.NewMemoryStore()
+		store := runtime.NewEphemeralSessionStore()
 		sid, err := store.OpenOrCreate(ctx, "async-ok", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -244,7 +244,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	})
 
 	t.Run("next_run_cancels_stale_background_compaction_without_blocking", func(t *testing.T) {
-		store := session.NewMemoryStore()
+		store := runtime.NewEphemeralSessionStore()
 		sid, err := store.OpenOrCreate(ctx, "async-cancel", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -334,7 +334,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	})
 
 	t.Run("close_cancels_and_waits_for_inflight_background_compaction", func(t *testing.T) {
-		store := session.NewMemoryStore()
+		store := runtime.NewEphemeralSessionStore()
 		sid, err := store.OpenOrCreate(ctx, "async-close", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -402,7 +402,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 
 func TestManualCompactReusesCacheWarmPrefixOnSameModel(t *testing.T) {
 	ctx := context.Background()
-	store := session.NewMemoryStore()
+	store := runtime.NewEphemeralSessionStore()
 	sid, err := store.OpenOrCreate(ctx, "manual-warm", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -464,4 +464,262 @@ func TestManualCompactReusesCacheWarmPrefixOnSameModel(t *testing.T) {
 	if len(diffReq.Messages) != 1 || diffReq.Messages[0].Ephemeral {
 		t.Fatalf("expected single transcript user message for different model, got %+v", diffReq.Messages)
 	}
+}
+
+func TestAgentIdleTriggerAndMonotonicSeqAcrossCompactRotation(t *testing.T) {
+	ctx := context.Background()
+	// Default semantic rotation config (KeepCheckpoints=1, RotateIdleGap=12h + new day, MaxActiveBytes=4MiB).
+	store, err := session.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := "ops-idle-rotate"
+	if _, err := store.OpenOrCreate(ctx, sid, runtime.SessionMeta{Model: "mock/main"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 2 stale turns from yesterday (> 24h ago, guaranteed different calendar day AND >= 12h idle)
+	// so IdleTrigger compacts AND strict new-day+idle rotation fires cleanly on Run 1.
+	stale := time.Now().Add(-26 * time.Hour)
+	seed := []runtime.Record{
+		{ID: "u1", Seq: 2, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Check host-01 memory")}}},
+		{ID: "a1", Seq: 3, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("host-01 memory at 61%")}}},
+		{ID: "u2", Seq: 4, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Check host-01 disk")}}},
+		{ID: "a2", Seq: 5, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("host-01 disk at 48%")}}},
+	}
+	for _, r := range seed {
+		if err := store.Append(ctx, sid, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var compactCalls int
+	prov := &dynamicStreamProvider{
+		fn: func(_ int, _ runtime.ModelRequest) ([]runtime.ModelEvent, error) {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventTextDelta, Delta: "All systems healthy."},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			}, nil
+		},
+	}
+
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithModel("mock/main"),
+		runtime.WithSessionStore(store),
+		runtime.WithCompactTrigger(session.AnyTrigger(
+			session.ThresholdTrigger(0.80),
+			session.IdleTrigger(30*time.Minute, 0),
+		)),
+		runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, st runtime.CompactState) (runtime.CompactOutput, error) {
+			compactCalls++
+			if st.IdleDuration < 30*time.Minute {
+				t.Errorf("expected IdleDuration >= 30m, got %s", st.IdleDuration)
+			}
+			return runtime.CompactOutput{Summary: "Host-01 memory 61%, disk 48%."}, nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	// Run 1 (after 1h idle): pre-turn IdleTrigger compacts once and rotates u1/a1 into archive/000001.jsonl.
+	if _, err := ag.Run(ctx, runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("Check host-01 CPU now")},
+	}); err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+	if compactCalls != 1 {
+		t.Fatalf("expected exactly 1 idle compaction call, got %d", compactCalls)
+	}
+
+	// Run 2 immediately after: session is active (idle ~0s), so IdleTrigger must NOT fire again.
+	if _, err := ag.Run(ctx, runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("Follow up status")},
+	}); err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	if compactCalls != 1 {
+		t.Fatalf("expected no compaction on active follow-up turn, got %d calls", compactCalls)
+	}
+
+	// Verify active log stayed small, preserved a non-empty KeepFrom tail,
+	// and full timeline across archive + active has strictly monotonic Seq.
+	active, err := store.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compactRec *runtime.Record
+	for i := range active {
+		if active[i].Kind == runtime.RecordCompact {
+			compactRec = &active[i]
+		}
+	}
+	if compactRec == nil || compactRec.KeepFrom == "" {
+		t.Fatalf("expected rotated active log to carry a RecordCompact with non-empty KeepFrom, got %+v", compactRec)
+	}
+	if compactRec.KeepFrom != "u2" {
+		t.Fatalf("expected 2-turn idle compaction to preserve turn 2 (u2) verbatim, got KeepFrom=%q", compactRec.KeepFrom)
+	}
+	// Agent.History returns the complete timeline across archives + active (matching store.LoadHistory),
+	// while store.Load remains bounded to the active file.
+	full, err := ag.History(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) >= len(full) {
+		t.Fatalf("expected active file (%d) strictly smaller than Agent.History (%d)", len(active), len(full))
+	}
+	if full[1].ID != "u1" {
+		t.Fatalf("expected Agent.History to include rotated first turn u1, got %q", full[1].ID)
+	}
+	var prevSeq int64
+	for i, r := range full {
+		if i > 0 && r.Seq <= prevSeq {
+			t.Fatalf("non-monotonic Seq across rotated archive+active at idx=%d id=%s: prev=%d cur=%d", i, r.ID, prevSeq, r.Seq)
+		}
+		prevSeq = r.Seq
+	}
+}
+
+func TestPreTurnCompactionFeedsRunReminderAndStepCompactionUnlocksToolsSameStep(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pre-turn compaction runs before RunReminder", func(t *testing.T) {
+		store := runtime.NewEphemeralSessionStore()
+		sid, _ := store.OpenOrCreate(ctx, "preturn-cue", runtime.SessionMeta{})
+		stale := time.Now().Add(-2 * time.Hour)
+		for _, r := range []runtime.Record{
+			{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Old topic Alpha")}}},
+			{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("Reply Alpha")}}},
+			{ID: "u2", Seq: 3, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Old topic Beta")}}},
+			{ID: "a2", Seq: 4, Kind: runtime.RecordMessage, CreatedAt: stale, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("Reply Beta")}}},
+		} {
+			_ = store.Append(ctx, sid, r)
+		}
+
+		sawCompactedInReminder := false
+		prov := &dynamicStreamProvider{
+			fn: func(_ int, _ runtime.ModelRequest) ([]runtime.ModelEvent, error) {
+				return []runtime.ModelEvent{
+					{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+				}, nil
+			},
+		}
+		ag, err := runtime.New(
+			runtime.WithLLMProvider(prov),
+			runtime.WithSessionStore(store),
+			runtime.WithCompactTrigger(session.IdleTrigger(30*time.Minute, 0)),
+			runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
+				return runtime.CompactOutput{Summary: "Compacted Alpha."}, nil
+			})),
+			runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
+				if runtime.HasCompactedHistory(st.Records) {
+					sawCompactedInReminder = true
+					return "CUE_PRESENT", nil
+				}
+				return "", nil
+			})),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ag.Run(ctx, runtime.RunInput{
+			SessionID: sid,
+			Blocks:    []runtime.ContentBlock{runtime.TextBlock("Revisiting Alpha")},
+		}); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !sawCompactedInReminder {
+			t.Fatal("expected RunReminder to observe post-compaction records on the same turn")
+		}
+	})
+
+	t.Run("first-time in-step and overflow compaction unlocks dynamic tools on the same step", func(t *testing.T) {
+		for _, mode := range []string{"in_step", "overflow"} {
+			t.Run(mode, func(t *testing.T) {
+				store := runtime.NewEphemeralSessionStore()
+				sid, _ := store.OpenOrCreate(ctx, "unlock-"+mode, runtime.SessionMeta{})
+				for _, r := range []runtime.Record{
+					{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}}},
+					{ID: "a1", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("reply 1")}}},
+				} {
+					_ = store.Append(ctx, sid, r)
+				}
+
+				dynamicRecall := runtime.ToolSourceFunc(func(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
+					st := sc.Store
+					if st == nil {
+						st = store
+					}
+					recs, err := st.Load(ctx, sc.SessionID)
+					if err != nil || !runtime.HasCompactedHistory(recs) {
+						return nil, nil
+					}
+					return []runtime.Tool{compactStubTool{name: "recall_history"}}, nil
+				})
+
+				var sawRecallInModelReq bool
+				prov := &dynamicStreamProvider{
+					fn: func(call int, req runtime.ModelRequest) ([]runtime.ModelEvent, error) {
+						if mode == "overflow" && call == 1 {
+							return nil, overflowMockError{}
+						}
+						for _, ts := range req.Tools {
+							if ts.Name == "recall_history" {
+								sawRecallInModelReq = true
+							}
+						}
+						return []runtime.ModelEvent{
+							{Type: runtime.ModelEventTextDelta, Delta: "done"},
+							{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+						}, nil
+					},
+				}
+
+				opts := []runtime.Option{
+					runtime.WithLLMProvider(prov),
+					runtime.WithSessionStore(store),
+					runtime.WithToolSources(dynamicRecall),
+					runtime.WithCompactor(runtime.CompactorFunc(func(_ context.Context, _ runtime.CompactState) (runtime.CompactOutput, error) {
+						return runtime.CompactOutput{Summary: "Compacted turn 1."}, nil
+					})),
+				}
+				if mode == "in_step" {
+					// Fire only on step 1 (after user turn 2 is appended), not pre-turn.
+					opts = append(opts, runtime.WithCompactTrigger(runtime.CompactTriggerFunc(func(_ context.Context, st runtime.CompactState) (bool, string) {
+						return len(st.Records) >= 2 && len(st.ProjectedMessages) >= 3, "in-step"
+					})))
+				}
+
+				ag, err := runtime.New(opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ag.Run(ctx, runtime.RunInput{
+					SessionID: sid,
+					Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 2")},
+				}); err != nil {
+					t.Fatalf("Run (%s): %v", mode, err)
+				}
+				if !sawRecallInModelReq {
+					t.Fatalf("expected recall_history unlocked in req.Tools on the same step (%s)", mode)
+				}
+			})
+		}
+	})
+}
+
+type compactStubTool struct{ name string }
+
+func (t compactStubTool) Spec() runtime.ToolSpec {
+	return runtime.ToolSpec{Name: t.name, Description: "stub", ReadOnly: true}
+}
+
+func (t compactStubTool) Execute(_ context.Context, _ runtime.ToolCall) (runtime.ToolResult, error) {
+	return runtime.ToolResult{Name: t.name, Content: "ok"}, nil
 }

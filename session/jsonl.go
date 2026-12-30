@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,20 +24,33 @@ var (
 	ErrInvalidSessionID   = errors.New("invalid session id")
 )
 
-// JSONLStore persists each session as an append-only linear JSONL log with
-// externalized content-addressed blobs (blobs/<sha256>) and a self-healing
-// metadata index (index.json).
+// JSONLStore persists each session as an active JSONL log (<session-id>.jsonl)
+// with compact-triggered rotation into archive/<session-id>/<NNNNNN>.jsonl,
+// externalized content-addressed blobs (blobs/<sha256>), stable per-session
+// lockfiles (.locks/<session-id>.lock), and a self-healing metadata index (index.json).
 type JSONLStore struct {
 	dir       string
+	rotation  RotationConfig
+	retention ArchiveRetention
 	mu        sync.Mutex
 	compacted map[string]bool
 }
 
-func NewJSONLStore(dir string) (*JSONLStore, error) {
+func NewJSONLStore(dir string, opts ...JSONLStoreOption) (*JSONLStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &JSONLStore{dir: dir, compacted: map[string]bool{}}, nil
+	s := &JSONLStore{
+		dir:       dir,
+		rotation:  defaultRotationConfig(),
+		compacted: map[string]bool{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s, nil
 }
 
 func (s *JSONLStore) setCompactedUnlocked(sessionID string, has bool) {
@@ -75,31 +87,41 @@ func (s *JSONLStore) OpenOrCreate(_ context.Context, sessionID string, meta runt
 	if err != nil {
 		return "", err
 	}
-	if _, err := os.Stat(p); err == nil {
-		return sessionID, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	var createdHeader *runtime.Record
+	err = s.withSessionLockUnlocked(sessionID, func() error {
+		if _, serr := os.Stat(p); serr == nil {
+			return nil
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return serr
+		}
+
+		headerMeta := make(map[string]any, len(meta.Meta)+3)
+		for k, v := range meta.Meta {
+			headerMeta[k] = v
+		}
+		headerMeta["sessionId"] = sessionID
+		headerMeta["cwd"] = meta.Cwd
+		headerMeta["model"] = meta.Model
+
+		header := runtime.Record{
+			ID:        uuid.NewString(),
+			Seq:       1,
+			Kind:      runtime.RecordMeta,
+			CreatedAt: time.Now(),
+			Meta:      headerMeta,
+		}
+		if aerr := s.appendUnlocked(sessionID, header); aerr != nil {
+			return aerr
+		}
+		createdHeader = &header
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
-
-	headerMeta := make(map[string]any, len(meta.Meta)+3)
-	for k, v := range meta.Meta {
-		headerMeta[k] = v
+	if createdHeader != nil {
+		s.updateIndexForRecordUnlocked(sessionID, *createdHeader)
 	}
-	headerMeta["sessionId"] = sessionID
-	headerMeta["cwd"] = meta.Cwd
-	headerMeta["model"] = meta.Model
-
-	header := runtime.Record{
-		ID:        uuid.NewString(),
-		Seq:       1,
-		Kind:      runtime.RecordMeta,
-		CreatedAt: time.Now(),
-		Meta:      headerMeta,
-	}
-	if err := s.appendUnlocked(sessionID, header); err != nil {
-		return "", err
-	}
-	s.updateIndexForRecordUnlocked(sessionID, header)
 	return sessionID, nil
 }
 
@@ -115,20 +137,45 @@ func (s *JSONLStore) Append(_ context.Context, sessionID string, rec runtime.Rec
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now()
 	}
-	if rec.Seq <= 0 {
-		rec.Seq = s.nextSeqUnlocked(sessionID)
-	}
 	ext, err := s.externalizeRecord(rec)
 	if err != nil {
 		return err
 	}
-	if err := s.appendUnlocked(sessionID, ext); err != nil {
+
+	rotated := false
+	err = s.withSessionLockUnlocked(sessionID, func() error {
+		if ext.Seq <= 0 {
+			ext.Seq = s.nextSeqUnlocked(sessionID)
+		}
+		if aerr := s.appendUnlocked(sessionID, ext); aerr != nil {
+			return aerr
+		}
+		if ext.Kind == runtime.RecordCompact && strings.TrimSpace(ext.Summary) != "" {
+			s.setCompactedUnlocked(sessionID, true)
+			var rerr error
+			rotated, rerr = s.rotateIfNeededUnlocked(sessionID)
+			if rerr != nil {
+				return fmt.Errorf("rotate session %q: %w", sessionID, rerr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if ext.Kind == runtime.RecordCompact && strings.TrimSpace(ext.Summary) != "" {
-		s.setCompactedUnlocked(sessionID, true)
+
+	if rotated {
+		s.withIndexLockUnlocked(func() {
+			if s.retention.enabled() {
+				_, _ = s.pruneSessionArchivesUnlocked(sessionID, time.Now())
+			}
+			doc := s.loadIndexUnlocked()
+			doc.Sessions[sessionID] = s.rebuildSummaryUnlocked(sessionID)
+			s.saveIndexUnlocked(doc)
+		})
+	} else {
+		s.updateIndexForRecordUnlocked(sessionID, ext)
 	}
-	s.updateIndexForRecordUnlocked(sessionID, ext)
 	return nil
 }
 
@@ -179,10 +226,6 @@ func (s *JSONLStore) appendUnlocked(sessionID string, rec runtime.Record) error 
 		return err
 	}
 	defer f.Close()
-	if err := lockFile(f); err != nil {
-		return err
-	}
-	defer unlockFile(f)
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -194,29 +237,39 @@ func (s *JSONLStore) appendUnlocked(sessionID string, rec runtime.Record) error 
 func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]runtime.Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	recs, err := s.loadUnlocked(sessionID, true)
-	if err != nil {
-		return nil, err
-	}
-	s.setCompactedUnlocked(sessionID, runtime.HasCompactedHistory(recs))
-	return recs, nil
+	var recs []runtime.Record
+	err := s.withSessionLockUnlocked(sessionID, func() error {
+		var lerr error
+		recs, lerr = s.loadUnlocked(sessionID, true)
+		if lerr != nil {
+			return lerr
+		}
+		s.setCompactedUnlocked(sessionID, runtime.HasCompactedHistory(recs) || s.hasArchivesUnlocked(sessionID))
+		return nil
+	})
+	return recs, err
 }
 
-// HasCompactedHistory reports whether sessionID has a non-empty compaction checkpoint,
-// using the in-memory cache populated by Load and Append to avoid per-step disk reads.
+// HasCompactedHistory reports whether sessionID has a non-empty compaction checkpoint
+// or rotated archive files, using the in-memory cache populated by Load and Append
+// to avoid per-step disk reads.
 func (s *JSONLStore) HasCompactedHistory(_ context.Context, sessionID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if v, ok := s.compacted[sessionID]; ok {
 		return v, nil
 	}
-	recs, err := s.loadUnlocked(sessionID, false)
-	if err != nil {
-		return false, err
-	}
-	has := runtime.HasCompactedHistory(recs)
-	s.setCompactedUnlocked(sessionID, has)
-	return has, nil
+	var has bool
+	err := s.withSessionLockUnlocked(sessionID, func() error {
+		recs, lerr := s.loadUnlocked(sessionID, false)
+		if lerr != nil {
+			return lerr
+		}
+		has = runtime.HasCompactedHistory(recs) || s.hasArchivesUnlocked(sessionID)
+		s.setCompactedUnlocked(sessionID, has)
+		return nil
+	})
+	return has, err
 }
 
 func (s *JSONLStore) loadUnlocked(sessionID string, hydrate bool) ([]runtime.Record, error) {
@@ -224,42 +277,9 @@ func (s *JSONLStore) loadUnlocked(sessionID string, hydrate bool) ([]runtime.Rec
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(p)
+	out, err := readRecordsFile(p, sessionID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
-	}
-	defer f.Close()
-	if err := lockFile(f); err != nil {
-		return nil, err
-	}
-	defer unlockFile(f)
-
-	var out []runtime.Record
-	r := bufio.NewReaderSize(f, 64*1024)
-	for {
-		lineBytes, err := r.ReadBytes('\n')
-		if len(lineBytes) > 0 {
-			line := bytes.TrimSpace(lineBytes)
-			if len(line) > 0 {
-				var rec runtime.Record
-				if uerr := json.Unmarshal(line, &rec); uerr != nil {
-					return nil, fmt.Errorf("corrupt session %s: %w", sessionID, uerr)
-				}
-				if rec.Seq == 0 {
-					rec.Seq = int64(len(out) + 1)
-				}
-				out = append(out, rec)
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
 	}
 	if hydrate {
 		s.hydrateActiveWindow(out)
@@ -279,17 +299,21 @@ func (s *JSONLStore) Rename(_ context.Context, sessionID, title string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(p); err != nil {
-		return fmt.Errorf("session %q not found", sessionID)
-	}
-	rec := runtime.Record{
-		ID:        uuid.NewString(),
-		Seq:       s.nextSeqUnlocked(sessionID),
-		Kind:      runtime.RecordMeta,
-		CreatedAt: time.Now(),
-		Meta:      map[string]any{"title": title},
-	}
-	if err := s.appendUnlocked(sessionID, rec); err != nil {
+	var rec runtime.Record
+	err = s.withSessionLockUnlocked(sessionID, func() error {
+		if _, serr := os.Stat(p); serr != nil {
+			return fmt.Errorf("session %q not found", sessionID)
+		}
+		rec = runtime.Record{
+			ID:        uuid.NewString(),
+			Seq:       s.nextSeqUnlocked(sessionID),
+			Kind:      runtime.RecordMeta,
+			CreatedAt: time.Now(),
+			Meta:      map[string]any{"title": title},
+		}
+		return s.appendUnlocked(sessionID, rec)
+	})
+	if err != nil {
 		return err
 	}
 	s.updateIndexForRecordUnlocked(sessionID, rec)
@@ -303,27 +327,35 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	srcRecs, err := s.loadUnlocked(sourceSessionID, false)
+	var (
+		slice    []runtime.Record
+		actualAt string
+	)
+	err := s.withSessionLockUnlocked(sourceSessionID, func() error {
+		srcRecs, lerr := s.loadHistoryUnlocked(sourceSessionID, false)
+		if lerr != nil {
+			return lerr
+		}
+		if len(srcRecs) == 0 {
+			return fmt.Errorf("session %q not found", sourceSessionID)
+		}
+		cut := len(srcRecs)
+		if strings.TrimSpace(atRecordID) != "" {
+			idx, rerr := runtime.ResolveRecordID(srcRecs, atRecordID)
+			if rerr != nil {
+				return fmt.Errorf("session %q: %w", sourceSessionID, rerr)
+			}
+			cut = idx + 1
+			actualAt = srcRecs[idx].ID
+		} else {
+			actualAt = srcRecs[len(srcRecs)-1].ID
+		}
+		slice = srcRecs[:cut]
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	if len(srcRecs) == 0 {
-		return "", fmt.Errorf("session %q not found", sourceSessionID)
-	}
-
-	cut := len(srcRecs)
-	actualAt := ""
-	if strings.TrimSpace(atRecordID) != "" {
-		idx, rerr := runtime.ResolveRecordID(srcRecs, atRecordID)
-		if rerr != nil {
-			return "", fmt.Errorf("session %q: %w", sourceSessionID, rerr)
-		}
-		cut = idx + 1
-		actualAt = srcRecs[idx].ID
-	} else if len(srcRecs) > 0 {
-		actualAt = srcRecs[len(srcRecs)-1].ID
-	}
-	slice := srcRecs[:cut]
 
 	if strings.TrimSpace(newSessionID) == "" {
 		newSessionID = uuid.NewString()
@@ -331,9 +363,6 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 	newPath, err := s.path(newSessionID)
 	if err != nil {
 		return "", err
-	}
-	if _, err := os.Stat(newPath); err == nil {
-		return "", fmt.Errorf("target session %q already exists", newSessionID)
 	}
 
 	var srcCwd, srcModel, srcTitle string
@@ -361,17 +390,15 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 	}
 
 	var seq int64 = 1
-	header := runtime.Record{
+	outRecs := make([]runtime.Record, 0, len(slice)+1)
+	outRecs = append(outRecs, runtime.Record{
 		ID:         uuid.NewString(),
 		Seq:        seq,
 		Kind:       runtime.RecordMeta,
 		ForkedFrom: &runtime.ForkOrigin{SessionID: sourceSessionID, RecordID: actualAt},
 		CreatedAt:  time.Now(),
 		Meta:       headerMeta,
-	}
-	if err := s.appendUnlocked(newSessionID, header); err != nil {
-		return "", err
-	}
+	})
 	for _, r := range slice {
 		if r.Kind == runtime.RecordMeta || r.Kind == runtime.RecordSuspend || r.Kind == runtime.RecordResume {
 			continue
@@ -379,9 +406,17 @@ func (s *JSONLStore) Fork(_ context.Context, sourceSessionID, atRecordID, newSes
 		seq++
 		cp := r
 		cp.Seq = seq
-		if err := s.appendUnlocked(newSessionID, cp); err != nil {
-			return "", err
+		outRecs = append(outRecs, cp)
+	}
+
+	err = s.withSessionLockUnlocked(newSessionID, func() error {
+		if _, serr := os.Stat(newPath); serr == nil {
+			return fmt.Errorf("target session %q already exists", newSessionID)
 		}
+		return writeRecordsAtomic(s.dir, ".fork-*", newPath, outRecs)
+	})
+	if err != nil {
+		return "", err
 	}
 	s.withIndexLockUnlocked(func() {
 		doc := s.loadIndexUnlocked()
@@ -436,51 +471,58 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return 0, err
-	}
-	var kept [][]byte
 	dropped := 0
-	for _, raw := range bytes.Split(data, []byte{'\n'}) {
-		line := bytes.TrimSpace(raw)
-		if len(line) == 0 {
-			continue
+	err = s.withSessionLockUnlocked(sessionID, func() error {
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
 		}
-		var rec runtime.Record
-		if json.Unmarshal(line, &rec) != nil {
-			dropped++
-			continue
+		var kept [][]byte
+		for _, raw := range bytes.Split(data, []byte{'\n'}) {
+			line := bytes.TrimSpace(raw)
+			if len(line) == 0 {
+				continue
+			}
+			var rec runtime.Record
+			if json.Unmarshal(line, &rec) != nil {
+				dropped++
+				continue
+			}
+			kept = append(kept, line)
 		}
-		kept = append(kept, line)
-	}
-	if dropped == 0 {
-		return 0, nil
-	}
-	var out bytes.Buffer
-	for _, line := range kept {
-		out.Write(line)
-		out.WriteByte('\n')
-	}
-	tmp, err := os.CreateTemp(s.dir, ".axle-repair-*")
-	if err != nil {
-		return 0, err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(out.Bytes()); err != nil {
-		_ = tmp.Close()
-		return 0, err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return 0, err
-	}
-	if err := tmp.Close(); err != nil {
-		return 0, err
-	}
-	if err := os.Rename(tmpName, p); err != nil {
-		return 0, err
+		if dropped == 0 {
+			return nil
+		}
+		var out bytes.Buffer
+		for _, line := range kept {
+			out.Write(line)
+			out.WriteByte('\n')
+		}
+		tmp, cerr := os.CreateTemp(s.dir, ".axle-repair-*")
+		if cerr != nil {
+			return cerr
+		}
+		tmpName := tmp.Name()
+		defer func() { _ = os.Remove(tmpName) }()
+		if _, werr := tmp.Write(out.Bytes()); werr != nil {
+			_ = tmp.Close()
+			return werr
+		}
+		if werr := tmp.Chmod(0o600); werr != nil {
+			_ = tmp.Close()
+			return werr
+		}
+		if werr := tmp.Sync(); werr != nil {
+			_ = tmp.Close()
+			return werr
+		}
+		if werr := tmp.Close(); werr != nil {
+			return werr
+		}
+		return os.Rename(tmpName, p)
+	})
+	if err != nil || dropped == 0 {
+		return dropped, err
 	}
 	delete(s.compacted, sessionID)
 	s.withIndexLockUnlocked(func() {
@@ -492,15 +534,16 @@ func (s *JSONLStore) Repair(sessionID string) (int, error) {
 }
 
 type SessionInfo struct {
-	ID         string              `json:"id"`
-	Title      string              `json:"title,omitempty"`
-	Cwd        string              `json:"cwd,omitempty"`
-	Model      string              `json:"model,omitempty"`
-	ForkedFrom *runtime.ForkOrigin `json:"forkedFrom,omitempty"`
-	TurnCount  int                 `json:"turnCount,omitempty"`
-	UpdatedAt  time.Time           `json:"updatedAt"`
-	Bytes      int64               `json:"bytes"`
-	Preview    string              `json:"preview,omitempty"`
+	ID           string              `json:"id"`
+	Title        string              `json:"title,omitempty"`
+	Cwd          string              `json:"cwd,omitempty"`
+	Model        string              `json:"model,omitempty"`
+	ForkedFrom   *runtime.ForkOrigin `json:"forkedFrom,omitempty"`
+	TurnCount    int                 `json:"turnCount,omitempty"`
+	ArchiveCount int                 `json:"archiveCount,omitempty"`
+	UpdatedAt    time.Time           `json:"updatedAt"`
+	Bytes        int64               `json:"bytes"`
+	Preview      string              `json:"preview,omitempty"`
 }
 
 // DisplayTitle returns the user-assigned Title when present, falling back to the first user message preview.
@@ -521,7 +564,16 @@ func (s *JSONLStore) Delete(sessionID string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(p); err != nil {
+	err = s.withSessionLockUnlocked(sessionID, func() error {
+		if rerr := os.Remove(p); rerr != nil {
+			return rerr
+		}
+		if archDir, aerr := s.sessionArchiveDir(sessionID); aerr == nil {
+			_ = os.RemoveAll(archDir)
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	delete(s.compacted, sessionID)
@@ -594,7 +646,9 @@ func (s *JSONLStore) List() ([]SessionInfo, error) {
 }
 
 var (
-	_ runtime.SessionStore  = (*JSONLStore)(nil)
-	_ runtime.BlobReader    = (*JSONLStore)(nil)
-	_ runtime.SessionForker = (*JSONLStore)(nil)
+	_ runtime.SessionStore         = (*JSONLStore)(nil)
+	_ runtime.BlobReader           = (*JSONLStore)(nil)
+	_ runtime.BlobPrefixReader     = (*JSONLStore)(nil)
+	_ runtime.SessionForker        = (*JSONLStore)(nil)
+	_ runtime.SessionHistoryReader = (*JSONLStore)(nil)
 )

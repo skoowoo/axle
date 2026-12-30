@@ -592,7 +592,7 @@ func resolveSessionStore(cfg SessionConfig) (runtime.SessionStore, error) {
 		}
 		return jsonl, nil
 	}
-	return session.NewMemoryStore(), nil
+	return runtime.NewEphemeralSessionStore(), nil
 }
 
 func buildPromptComposer(cfg PromptConfig) runtime.PromptComposer {

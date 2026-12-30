@@ -16,7 +16,7 @@ import (
 func (a *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	store := a.sessions
 	if in.NoPersist {
-		store = NewMemoryStore()
+		store = NewEphemeralSessionStore()
 	}
 	return a.run(ctx, store, in.NoPersist, in)
 }
@@ -66,26 +66,20 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 		return nil, ErrSessionSuspended
 	}
 
-	runReminder, err := a.collectRunReminder(ctx, sessionID, in.Reminder, in.Blocks, records, meta)
-	if err != nil {
-		return nil, err
-	}
-
 	l := a.newLoop(ctx, loopConfig{
 		started:        started,
 		store:          store,
 		sessionID:      sessionID,
 		model:          model,
 		reasoning:      reasoning,
-		runReminder:    runReminder,
 		responseFormat: in.ResponseFormat,
 		meta:           meta,
 		records:        records,
 		currentInput:   in.Blocks,
 	})
 
-	// Compact prior history before appending the new user message so a full session
-	// rolls cleanly before this run begins.
+	// Compact prior history before collecting run reminders and appending the new
+	// user message so reminders (such as lexical recall cues) see the post-compact state.
 	prePrompt, err := l.composeSystemPrompt(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -93,6 +87,12 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	if err := l.maybeCompact(ctx, prePrompt, nil, ""); err != nil {
 		return nil, err
 	}
+
+	runReminder, err := a.collectRunReminder(ctx, sessionID, in.Reminder, in.Blocks, l.records, meta)
+	if err != nil {
+		return nil, err
+	}
+	l.runReminder = runReminder
 
 	userMsg := Message{
 		ID:        uuid.NewString(),
@@ -290,10 +290,28 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 		return true, out, ferr
 	}
 
+	prevLen := len(l.records)
 	sysPrompt, msgs, reminder, err := l.prepareStepContext(ctx, specs)
 	if err != nil {
 		out, ferr := l.finish(ctx, StopError, err)
 		return true, out, ferr
+	}
+	if len(l.records) > prevLen {
+		// In-step compaction may unlock dynamic tools (such as recall_history);
+		// refresh tools and system prompt before calling the model on this step.
+		newSpecs, newToolMap, rerr := l.resolveStepTools(ctx, l.steps)
+		if rerr != nil {
+			out, ferr := l.finish(ctx, StopError, rerr)
+			return true, out, ferr
+		}
+		if !sameToolSpecNames(specs, newSpecs) {
+			specs, toolMap = newSpecs, newToolMap
+			sysPrompt, err = l.composeSystemPrompt(ctx, specs)
+			if err != nil {
+				out, ferr := l.finish(ctx, StopError, err)
+				return true, out, ferr
+			}
+		}
 	}
 	l.lastSysPrompt = sysPrompt
 	l.lastTools = specs
@@ -311,7 +329,7 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 	}
 
 	stepStarted := time.Now()
-	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, specs)
+	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, &specs, &toolMap)
 	if err != nil {
 		out, ferr := l.finish(ctx, StopError, err)
 		return true, out, ferr
@@ -353,7 +371,7 @@ func (l *loop) step(ctx context.Context) (done bool, res *RunResult, err error) 
 }
 
 func (l *loop) resolveStepTools(ctx context.Context, step int) ([]ToolSpec, map[string]Tool, error) {
-	tools, err := l.agent.resolveTools(ctx, step, l.sessionID, l.meta)
+	tools, err := l.agent.resolveTools(ctx, step, l.sessionID, l.store, l.meta)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -365,6 +383,18 @@ func (l *loop) resolveStepTools(ctx context.Context, step int) ([]ToolSpec, map[
 		toolMap[sp.Name] = t
 	}
 	return specs, toolMap, nil
+}
+
+func sameToolSpecNames(a, b []ToolSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *loop) composeSystemPrompt(ctx context.Context, tools []ToolSpec) (SystemPrompt, error) {
@@ -446,7 +476,8 @@ func (l *loop) callModelWithOverflowFallback(
 	stepStarted time.Time,
 	req ModelRequest,
 	reminder string,
-	tools []ToolSpec,
+	specs *[]ToolSpec,
+	toolMap *map[string]Tool,
 ) (modelCallOutcome, error) {
 	outcome, err := l.agent.callModel(ctx, l.sessionID, l.steps, stepStarted, req)
 	if err == nil || !isContextOverflow(err) || len(l.records) == 0 {
@@ -455,8 +486,22 @@ func (l *loop) callModelWithOverflowFallback(
 
 	// Reactive compaction fallback when the provider rejects the prompt as too long.
 	prevLen := len(l.records)
-	if cerr := l.forceCompact(ctx, req.System, tools, "context_overflow"); cerr != nil || len(l.records) <= prevLen {
+	if cerr := l.forceCompact(ctx, req.System, req.Tools, "context_overflow"); cerr != nil || len(l.records) <= prevLen {
 		return outcome, err
+	}
+	if specs != nil {
+		if newSpecs, newToolMap, rerr := l.resolveStepTools(ctx, l.steps); rerr == nil && !sameToolSpecNames(req.Tools, newSpecs) {
+			if newSys, serr := l.composeSystemPrompt(ctx, newSpecs); serr == nil {
+				req.Tools = newSpecs
+				req.System = newSys
+				l.lastTools = newSpecs
+				l.lastSysPrompt = newSys
+				*specs = newSpecs
+				if toolMap != nil {
+					*toolMap = newToolMap
+				}
+			}
+		}
 	}
 	newMsgs, perr := l.agent.historyView.Messages(ctx, l.records)
 	if perr != nil {
@@ -768,7 +813,7 @@ func (l *loop) synthesizeSubAgentFinal(ctx context.Context) {
 		Meta:           l.meta,
 	}
 	stepStarted := time.Now()
-	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, nil)
+	outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, nil, nil)
 	if err != nil {
 		return
 	}
@@ -832,9 +877,22 @@ func appendEphemeralReminder(msgs []Message, reminder string) []Message {
 	return out
 }
 
+func nextRecordSeq(records []Record) int64 {
+	var maxSeq int64
+	for _, r := range records {
+		if r.Seq > maxSeq {
+			maxSeq = r.Seq
+		}
+	}
+	if n := int64(len(records)); n > maxSeq {
+		return n + 1
+	}
+	return maxSeq + 1
+}
+
 func appendRecord(ctx context.Context, store SessionStore, sessionID string, records []Record, rec Record) ([]Record, error) {
 	if rec.Seq <= 0 {
-		rec.Seq = int64(len(records) + 1)
+		rec.Seq = nextRecordSeq(records)
 	}
 	if err := store.Append(ctx, sessionID, rec); err != nil {
 		return records, err

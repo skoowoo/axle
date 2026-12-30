@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
 )
 
 func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
@@ -59,7 +58,7 @@ func TestRunTypedNoPersistPreservesHistoryAcrossRepair(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: `{"title":"Fixed"}`}, {Type: runtime.ModelEventDone, StopReason: "stop"}},
 		},
 	}
-	store := session.NewMemoryStore()
+	store := runtime.NewEphemeralSessionStore()
 	ag, err := runtime.New(
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionStore(store),

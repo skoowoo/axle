@@ -185,6 +185,13 @@ func activeCheckpoint(records []Record) *SuspendCheckpoint {
 	return nil
 }
 
+// HasActiveSuspension reports whether records contain an unresolved
+// SuspendCheckpoint whose ResumeToken has not been matched by a subsequent
+// RecordResume.
+func HasActiveSuspension(records []Record) bool {
+	return activeCheckpoint(records) != nil
+}
+
 // PendingAction inspects sessionID and returns its active unresolved PendingAction,
 // or (nil, nil) if the session is not suspended.
 func (a *Agent) Pending(ctx context.Context, sessionID string) (*PendingAction, error) {

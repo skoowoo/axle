@@ -326,7 +326,7 @@ axle.Config
 | **`Workspace`** | `FS`, `Exec`, `Shell` (`Builtins`, `BaseEnv`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`) | Virtual/remote FS, custom shell executor, pure-Go `agsh` builtins, structured `AuditSink` |
 | **`Permission`** | `Rules` (including `Mode` and `Sandbox.Backend`), `Checkers` (`runtime.PermissionCheckerFunc` + `runtime.PermissionPass`), `Approver` | Declarative `permissions.json` delta rules, Engine-evaluated tool checkers preserved across `SetPermissionMode`, sync/async approvals |
 | **`Stop`** | `StopConditions` (`runtime.DefaultStopConditions`, `MaxSteps`, `MaxTotalTokens`, `MaxDuration`, `RepeatFailLimit`) | Empty list uses `MaxSteps(64)` + `RepeatFailLimit(3)`; a non-empty list is the complete run guard set (append onto `runtime.DefaultStopConditions()` to keep defaults) |
-| **`Session`** | `Dir`, `Store`, `Compactor`, `CompactTrigger` | Custom DB/Redis/S3 store (`BlobReader`, `SessionForker`), custom summarization, or trigger. Long-lived hosts call `h.SetAsyncCompaction(true)` after `Open` |
+| **`Session`** | `Dir`, `Store`, `Compactor`, `CompactTrigger` | Custom DB/Redis/S3 store (`BlobReader`, `SessionHistoryReader`, `SessionForker`), custom summarization, or trigger. Long-lived hosts call `h.SetAsyncCompaction(true)` after `Open` |
 | **`Sinks`** | `[]EventSink` (`EventSinkFunc`) | Multi-sink lifecycle event streaming (plus per-call `RunInput.Sink` / `Approver` / `Meta`) |
 
 ### 6.1 Common Customization Snippets (`axle` + `runtime`)
@@ -400,7 +400,7 @@ Root package `github.com/skoowoo/axle` keeps a concise entry-point surface (`Ope
 | Custom prompt sections & project context sources | `github.com/skoowoo/axle/prompt` | `DefaultSections`, `DefaultProjectContext`, `ProjectContextSource` |
 | Fine-grained permission rules, custom `FS`/`Exec`, or `agsh` hooks | `permission` / `workspace` / `agsh` | Pass delta rules via `Permission.Rules`, layered tool checkers via `Permission.Checkers`, shell runtime knobs via `Workspace.Shell` |
 
-**Stability commitment**: Core interfaces (`LLMProvider`, `Tool`, `SessionStore`, `Approver`, `EventSink`, `PermissionChecker`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`ReadOnlyClassifier`, `BlobReader`, `SessionForker`, `ModelLister`, `skill.Reader`) or additive struct fields/options.
+**Stability commitment**: Core interfaces (`LLMProvider`, `Tool`, `SessionStore`, `Approver`, `EventSink`, `PermissionChecker`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`ReadOnlyClassifier`, `BlobReader`, `BlobPrefixReader`, `SessionHistoryReader`, `SessionForker`, `ModelLister`, `skill.Reader`) or additive struct fields/options.
 
 ---
 

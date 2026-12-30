@@ -84,7 +84,7 @@ func ActiveWindowRecords(records []Record) []Record {
 }
 
 // HasCompactedHistory reports whether the session log has undergone compaction,
-// meaning earlier turns are archived and recall_history is useful.
+// meaning earlier turns are compacted and recall_history is useful.
 func HasCompactedHistory(records []Record) bool {
 	for _, r := range records {
 		if r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "" {

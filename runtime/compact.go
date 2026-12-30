@@ -61,6 +61,7 @@ func (a *Agent) buildCompactState(ctx context.Context, req compactRequest, prefi
 		LastUsage:             req.lastUsage,
 		Records:               prefix,
 		StepsSinceLastCompact: stepsSinceCompact(req.records),
+		IdleDuration:          sessionIdleDuration(req.records, time.Now()),
 		Meta:                  req.meta,
 		System:                req.sysPrompt,
 		Tools:                 req.tools,
@@ -91,8 +92,8 @@ func (a *Agent) maybeCompact(ctx context.Context, req compactRequest) ([]Record,
 
 	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
 	effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, effWindow)
-	prefix := recordsBefore(req.records, effectiveKeepFrom)
-	if len(prefix) == 0 {
+	prefix := compactPrefixRecords(req.records, effectiveKeepFrom)
+	if effectiveKeepFrom == "" || len(prefix) == 0 {
 		return req.records, nil, nil
 	}
 	cState, err := a.buildCompactState(ctx, req, prefix, true)
@@ -114,9 +115,16 @@ func (a *Agent) forceCompact(ctx context.Context, req compactRequest, reason str
 	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
 	if a.compactor != nil {
 		effectiveKeepFrom := a.selectCompactTail(req.records, req.keepFrom, effWindow)
-		prefix := recordsBefore(req.records, effectiveKeepFrom)
-		if len(prefix) == 0 {
-			// Nothing before tail; compact everything up to the current records.
+		prefix := compactPrefixRecords(req.records, effectiveKeepFrom)
+		if (effectiveKeepFrom == "" || len(prefix) == 0) && req.keepFrom != "" {
+			// Nothing precedes the explicit tail (e.g. a long single-turn tool loop);
+			// select an in-turn non-tool boundary so compaction still preserves a live tail.
+			effectiveKeepFrom = a.selectCompactTail(req.records, "", effWindow)
+			prefix = compactPrefixRecords(req.records, effectiveKeepFrom)
+		}
+		if effectiveKeepFrom == "" || len(prefix) == 0 {
+			// Last-resort overflow recovery when a single oversized message fills
+			// the entire window and no smaller tail boundary exists.
 			prefix = req.records
 			effectiveKeepFrom = ""
 		}
@@ -424,10 +432,9 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	resolvedModel := a.resolveModel(model)
 	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
 	keepFrom := a.selectCompactTail(records, "", effWindow)
-	prefix := recordsBefore(records, keepFrom)
-	if len(prefix) == 0 {
-		prefix = records
-		keepFrom = ""
+	prefix := compactPrefixRecords(records, keepFrom)
+	if keepFrom == "" || len(prefix) == 0 {
+		return "", errors.New("axle: not enough conversation history to compact")
 	}
 
 	// Assemble the session's current SystemPrompt and ToolSpecs so manual /compact
@@ -444,7 +451,7 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 		if a.projectContext != nil {
 			projectCtx = a.projectContext.Load(ctx, a.cwd)
 		}
-		tools, terr := a.resolveTools(ctx, 1, sessionID, nil)
+		tools, terr := a.resolveTools(ctx, 1, sessionID, store, nil)
 		if terr != nil {
 			return "", terr
 		}
@@ -481,8 +488,10 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 	return summary, err
 }
 
-// selectCompactTail picks a RoleUser boundary for KeepFrom so recent turns stay verbatim
-// after compaction (~1/6 of effective window, aligned to clean user turn boundaries).
+// selectCompactTail picks a clean tail boundary for KeepFrom so compaction always
+// preserves a verbatim tail (~1/6 of effective window along RoleUser boundaries when
+// >= 2 user turns exist, falling back to the latest non-tool message on single-turn
+// sessions). Returns "" only when active history has nothing before a valid tail.
 func (a *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, contextWindow int) string {
 	if explicitKeepFrom != "" {
 		return explicitKeepFrom
@@ -494,52 +503,68 @@ func (a *Agent) selectCompactTail(eff []Record, explicitKeepFrom string, context
 			userIndices = append(userIndices, i)
 		}
 	}
-	// Keep at least 1 older turn to summarize; if <= 2 user turns, compact all of them.
-	if len(userIndices) <= 2 {
-		return ""
-	}
-	budget := contextWindow / 6
-	if budget <= 0 {
-		budget = 16_000
-	}
-	estimator := a.tokenEstimator
-	if estimator == nil {
-		estimator = TokenEstimatorFunc(DefaultTokenEstimator)
-	}
-	// Walk backwards over user turns while remaining within tail token budget.
-	chosen := userIndices[len(userIndices)-1]
-	tokens := 0
-	for ui := len(userIndices) - 1; ui >= 1; ui-- {
-		from := userIndices[ui]
-		to := len(active)
-		if ui+1 < len(userIndices) {
-			to = userIndices[ui+1]
+	if len(userIndices) >= 2 {
+		budget := contextWindow / 6
+		if budget <= 0 {
+			budget = 16_000
 		}
-		turnTokens := 0
-		for j := from; j < to; j++ {
-			if active[j].Kind == RecordMessage && active[j].Message != nil {
-				turnTokens += estimator.Estimate(SystemPrompt{}, []Message{*active[j].Message}, Usage{})
+		estimator := a.tokenEstimator
+		if estimator == nil {
+			estimator = TokenEstimatorFunc(DefaultTokenEstimator)
+		}
+		// Walk backwards over user turns while remaining within tail token budget,
+		// always leaving at least the earliest active turn (userIndices[0]) to summarize.
+		chosen := userIndices[len(userIndices)-1]
+		tokens := 0
+		for ui := len(userIndices) - 1; ui >= 1; ui-- {
+			from := userIndices[ui]
+			to := len(active)
+			if ui+1 < len(userIndices) {
+				to = userIndices[ui+1]
 			}
+			turnTokens := 0
+			for j := from; j < to; j++ {
+				if active[j].Kind == RecordMessage && active[j].Message != nil {
+					turnTokens += estimator.Estimate(SystemPrompt{}, []Message{*active[j].Message}, Usage{})
+				}
+			}
+			if tokens+turnTokens > budget && ui < len(userIndices)-1 {
+				break
+			}
+			tokens += turnTokens
+			chosen = from
 		}
-		if tokens+turnTokens > budget && ui < len(userIndices)-1 {
-			break
-		}
-		tokens += turnTokens
-		chosen = from
+		return active[chosen].ID
 	}
-	return active[chosen].ID
+	// Fewer than 2 user turns in the active window: keep the latest non-tool message
+	// as the verbatim tail as long as at least one message or checkpoint precedes it.
+	for i := len(active) - 1; i >= 1; i-- {
+		r := active[i]
+		if r.Kind == RecordMessage && r.Message != nil && r.Message.Role != RoleTool && hasCompactablePrefix(active[:i]) {
+			return r.ID
+		}
+	}
+	return ""
 }
 
-func recordsBefore(records []Record, keepFrom string) []Record {
-	if keepFrom == "" {
-		return records
-	}
-	for i, r := range records {
-		if r.ID == keepFrom {
-			return records[:i]
+func hasCompactablePrefix(records []Record) bool {
+	for _, r := range records {
+		if (r.Kind == RecordMessage && r.Message != nil) || (r.Kind == RecordCompact && strings.TrimSpace(r.Summary) != "") {
+			return true
 		}
 	}
-	return records
+	return false
+}
+
+func compactPrefixRecords(records []Record, keepFrom string) []Record {
+	if keepFrom == "" {
+		return nil
+	}
+	prefix := activeRecordsBefore(ActiveWindowRecords(records), keepFrom)
+	if !hasCompactablePrefix(prefix) {
+		return nil
+	}
+	return prefix
 }
 
 func isContextOverflow(err error) bool {
@@ -561,6 +586,24 @@ func stepsSinceCompact(records []Record) int {
 		}
 	}
 	return n
+}
+
+func sessionIdleDuration(records []Record, now time.Time) time.Duration {
+	for i := len(records) - 1; i >= 0; i-- {
+		r := records[i]
+		if r.Kind != RecordMessage && r.Kind != RecordCompact {
+			continue
+		}
+		if r.CreatedAt.IsZero() {
+			continue
+		}
+		d := now.Sub(r.CreatedAt)
+		if d < 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
 }
 
 const defaultAsyncCompactTimeout = 2 * time.Minute
@@ -659,8 +702,8 @@ func (a *Agent) scheduleAsyncCompact(ctx context.Context, req compactRequest) {
 	}
 	effWindow := effectiveContextWindow(a.ContextWindow(), a.maxTokens)
 	keepFrom := a.selectCompactTail(req.records, "", effWindow)
-	prefix := recordsBefore(req.records, keepFrom)
-	if len(prefix) == 0 {
+	prefix := compactPrefixRecords(req.records, keepFrom)
+	if keepFrom == "" || len(prefix) == 0 {
 		return
 	}
 	cState, err := a.buildCompactState(ctx, req, prefix, true)

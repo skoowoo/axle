@@ -262,6 +262,21 @@ func (s *JSONLStore) GCBlobs() (BlobGCReport, error) {
 			for i := range recs {
 				collectRecordBlobRefs(&recs[i], referenced)
 			}
+			files, serr := s.listArchiveFilesUnlocked(id)
+			if serr != nil {
+				gcErr = fmt.Errorf("gc blobs: list archives %q: %w", id, serr)
+				return
+			}
+			for _, af := range files {
+				arecs, aerr := readRecordsFile(af.path, id+"/"+af.name)
+				if aerr != nil {
+					gcErr = fmt.Errorf("gc blobs: load archive %q/%s: %w", id, af.name, aerr)
+					return
+				}
+				for i := range arecs {
+					collectRecordBlobRefs(&arecs[i], referenced)
+				}
+			}
 		}
 		report.Referenced = len(referenced)
 

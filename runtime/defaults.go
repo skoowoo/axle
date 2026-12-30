@@ -222,65 +222,65 @@ func DefaultOutputTruncator(_ string, output string) string {
 	return output[:head] + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", dropped) + output[tailStart:]
 }
 
-// MemoryStore is a thread-safe in-memory SessionStore used as the runtime
-// fallback and for ephemeral NoPersist runs.
-type MemoryStore struct {
+// EphemeralSessionStore is a thread-safe non-persistent SessionStore kept in RAM
+// for runtime defaults, isolated sub-agents, and NoPersist runs.
+type EphemeralSessionStore struct {
 	mu        sync.RWMutex
 	sessions  map[string][]Record
 	compacted map[string]bool
 }
 
-// NewMemoryStore returns a thread-safe in-memory SessionStore.
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
+// NewEphemeralSessionStore returns a thread-safe non-persistent SessionStore.
+func NewEphemeralSessionStore() *EphemeralSessionStore {
+	return &EphemeralSessionStore{
 		sessions:  map[string][]Record{},
 		compacted: map[string]bool{},
 	}
 }
 
-func (m *MemoryStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
+func (s *EphemeralSessionStore) OpenOrCreate(_ context.Context, sessionID string, _ SessionMeta) (string, error) {
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessions == nil {
-		m.sessions = map[string][]Record{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		s.sessions = map[string][]Record{}
 	}
-	if _, ok := m.sessions[sessionID]; !ok {
-		m.sessions[sessionID] = nil
+	if _, ok := s.sessions[sessionID]; !ok {
+		s.sessions[sessionID] = nil
 	}
 	return sessionID, nil
 }
 
-func (m *MemoryStore) Append(_ context.Context, sessionID string, rec Record) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.sessions == nil {
-		m.sessions = map[string][]Record{}
+func (s *EphemeralSessionStore) Append(_ context.Context, sessionID string, rec Record) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		s.sessions = map[string][]Record{}
 	}
-	m.sessions[sessionID] = append(m.sessions[sessionID], rec)
+	s.sessions[sessionID] = append(s.sessions[sessionID], rec)
 	if rec.Kind == RecordCompact && strings.TrimSpace(rec.Summary) != "" {
-		if m.compacted == nil {
-			m.compacted = map[string]bool{}
+		if s.compacted == nil {
+			s.compacted = map[string]bool{}
 		}
-		m.compacted[sessionID] = true
+		s.compacted[sessionID] = true
 	}
 	return nil
 }
 
-func (m *MemoryStore) Load(_ context.Context, sessionID string) ([]Record, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	recs := m.sessions[sessionID]
+func (s *EphemeralSessionStore) Load(_ context.Context, sessionID string) ([]Record, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	recs := s.sessions[sessionID]
 	out := make([]Record, len(recs))
 	copy(out, recs)
 	return out, nil
 }
 
 // HasCompactedHistory reports in O(1) whether sessionID has a non-empty compaction checkpoint.
-func (m *MemoryStore) HasCompactedHistory(_ context.Context, sessionID string) (bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.compacted[sessionID], nil
+func (s *EphemeralSessionStore) HasCompactedHistory(_ context.Context, sessionID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.compacted[sessionID], nil
 }

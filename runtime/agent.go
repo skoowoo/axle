@@ -265,8 +265,30 @@ func (a *Agent) SetAsyncCompaction(enabled bool) {
 	a.live.setAsyncCompaction(enabled)
 }
 
-func (a *Agent) History(ctx context.Context, sessionID string) ([]Record, error) {
+func (a *Agent) loadSessionHistory(ctx context.Context, sessionID string) ([]Record, error) {
+	if hr, ok := a.sessions.(SessionHistoryReader); ok {
+		return hr.LoadHistory(ctx, sessionID)
+	}
 	return a.sessions.Load(ctx, sessionID)
+}
+
+// History returns the complete chronological record timeline for sessionID
+// across all retained archives and the active log.
+func (a *Agent) History(ctx context.Context, sessionID string) ([]Record, error) {
+	return a.loadSessionHistory(ctx, sessionID)
+}
+
+// HasSession reports whether sessionID has any persisted records in the active
+// log without reading rotated archive files.
+func (a *Agent) HasSession(ctx context.Context, sessionID string) (bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return false, nil
+	}
+	recs, err := a.sessions.Load(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	return len(recs) > 0, nil
 }
 
 // Fork branches a new independent linear session from sourceSessionID at atRecordID
@@ -286,7 +308,7 @@ func (a *Agent) Fork(ctx context.Context, sourceSessionID, atRecordID, newSessio
 		return forker.Fork(ctx, sourceSessionID, atRecordID, newSessionID)
 	}
 
-	srcRecs, err := a.sessions.Load(ctx, sourceSessionID)
+	srcRecs, err := a.loadSessionHistory(ctx, sourceSessionID)
 	if err != nil {
 		return "", err
 	}
@@ -393,13 +415,13 @@ func (a *Agent) fillDefaults() {
 		a.stopCondition = ComposeStopConditions(conds...)
 	}
 	if a.sessions == nil {
-		a.sessions = NewMemoryStore()
+		a.sessions = NewEphemeralSessionStore()
 	}
 }
 
 // resolveTools collects tools from registered sources, deduplicating by name so
 // later registrations cleanly override earlier ones (e.g. overriding a built-in tool).
-func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, meta map[string]any) ([]Tool, error) {
+func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, store SessionStore, meta map[string]any) ([]Tool, error) {
 	var raw []Tool
 	sources := a.toolSources
 	if len(a.staticTools) > 0 {
@@ -414,6 +436,7 @@ func (a *Agent) resolveTools(ctx context.Context, step int, sessionID string, me
 		state := ToolSourceState{
 			Step:      step,
 			SessionID: sessionID,
+			Store:     store,
 			Meta:      metaCopy,
 		}
 		tools, err := ts.Tools(ctx, state)

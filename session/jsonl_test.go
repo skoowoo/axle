@@ -153,7 +153,7 @@ func TestJSONLStoreBlobsIndexForkRenameAndResolve(t *testing.T) {
 		t.Fatalf("expected JSONL file (%d bytes) smaller than offloaded output (%d bytes)", info.Size(), len(bigOutput))
 	}
 
-	// Load hydrates active window transparently.
+	// Load hydrates blobs from the latest KeepFrom boundary onward.
 	loaded, err := store.Load(ctx, id)
 	if err != nil {
 		t.Fatal(err)

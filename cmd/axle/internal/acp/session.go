@@ -156,8 +156,9 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		}
 	}
 
+	replay := kind == sessionLoad && (p.Meta.Replay == nil || *p.Meta.Replay)
 	var records []runtime.Record
-	if kind == sessionLoad || kind == sessionResume {
+	if replay {
 		records, err = ag.History(ctx, sid)
 		if err != nil {
 			if cleanup != nil {
@@ -167,6 +168,22 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 			return
 		}
 		if !alreadyActive && len(records) == 0 {
+			if cleanup != nil {
+				cleanup()
+			}
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeSessionNotFound, Message: "session not found: " + sid})
+			return
+		}
+	} else if kind == sessionLoad || kind == sessionResume {
+		exists, herr := ag.HasSession(ctx, sid)
+		if herr != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: herr.Error()})
+			return
+		}
+		if !alreadyActive && !exists {
 			if cleanup != nil {
 				cleanup()
 			}
@@ -192,11 +209,8 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		prevCleanup()
 	}
 
-	if kind == sessionLoad {
-		replay := p.Meta.Replay == nil || *p.Meta.Replay
-		if replay {
-			s.replayRecords(sid, records)
-		}
+	if replay {
+		s.replayRecords(sid, records)
 	}
 
 	result := s.sessionStateResult(ctx, cfg)

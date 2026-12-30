@@ -418,7 +418,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		runtime.WithTools(tools...),
 		runtime.WithPermissionChecker(checker),
 		runtime.WithMaxSteps(maxSteps),
-		runtime.WithSessionStore(session.NewMemoryStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralSessionStore()),
 	}
 	if wsNote != "" {
 		opts = append(opts, runtime.WithRunReminders(runtime.RunReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {

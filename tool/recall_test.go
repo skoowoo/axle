@@ -3,6 +3,7 @@ package tool_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 func TestRecallHistorySurroundingWindow(t *testing.T) {
 	ctx := context.Background()
-	store := session.NewMemoryStore()
+	store := runtime.NewEphemeralSessionStore()
 	sid, err := store.OpenOrCreate(ctx, "s-window", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +88,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 		t.Fatalf("expected silent cue on uncompacted session, got %q err=%v", got, err)
 	}
 
-	// 2. Compacted session: archived prefix has retry.go & SECRET_PORT=9876 & 数据库分片;
+	// 2. Compacted session: compacted prefix has retry.go & SECRET_PORT=9876 & 数据库分片;
 	// active KeepFrom tail has active_visible_file.go.
 	compactedRecs := []runtime.Record{
 		{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("We fixed backoff bugs in cmd/gateway/retry.go and set SECRET_PORT=9876.")}}},
@@ -116,27 +117,27 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 		t.Fatalf("expected silent cue for generic prompt, got %q err=%v", got, err)
 	}
 
-	// Mentioning archived file path must surface exact record_id=u1 cue.
+	// Mentioning compacted file path must surface exact record_id=u1 cue.
 	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("revisit cmd/gateway/retry.go backoff")},
 		Records:   compactedRecs,
 	})
 	if err != nil || !strings.Contains(got, "record_id=u1") || !strings.Contains(got, "cmd/gateway/retry.go") {
-		t.Fatalf("expected archived path cue for u1, got %q err=%v", got, err)
+		t.Fatalf("expected compacted path cue for u1, got %q err=%v", got, err)
 	}
 
-	// Mentioning archived CJK topic must surface record_id=u2 cue.
+	// Mentioning compacted CJK topic must surface record_id=u2 cue.
 	got, err = rem.Remind(ctx, runtime.ReminderState{
 		SessionID: "s1",
 		Input:     []runtime.ContentBlock{runtime.TextBlock("回头再确认一下数据库分片的方案")},
 		Records:   compactedRecs,
 	})
 	if err != nil || !strings.Contains(got, "record_id=u2") || !strings.Contains(got, "数据库分片") {
-		t.Fatalf("expected archived CJK cue for u2, got %q err=%v", got, err)
+		t.Fatalf("expected compacted CJK cue for u2, got %q err=%v", got, err)
 	}
 
-	// Archived tool outputs with BlobRef must match inline previews without reading disk blobs.
+	// Compacted tool outputs with BlobRef must match inline previews without reading disk blobs.
 	blobRecs := []runtime.Record{
 		{
 			ID:   "t-blob",
@@ -169,7 +170,7 @@ func TestRecallCueReminderPrecisionAndArchiveScope(t *testing.T) {
 
 func TestRecallHistoryRecordWideByteCapAcrossMultipleBlocks(t *testing.T) {
 	ctx := context.Background()
-	store := session.NewMemoryStore()
+	store := runtime.NewEphemeralSessionStore()
 	sid, err := store.OpenOrCreate(ctx, "s-cap", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +221,7 @@ func TestRecallCueReminderMixedCJKCamelCaseAndWordBoundaries(t *testing.T) {
 		{ID: "u2", Seq: 2, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("关于数据库分片策略，我们决定先按租户路由。")}}},
 		{ID: "u3", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Fixed nil panic in runtime/compact.go CompactState handling.")}}},
 		{ID: "u4", Seq: 4, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("import fmt; report export support status code 200")}}},
-		{ID: "cp1", Seq: 5, Kind: runtime.RecordCompact, Summary: "Earlier turns archived."},
+		{ID: "cp1", Seq: 5, Kind: runtime.RecordCompact, Summary: "Earlier turns compacted."},
 	}
 
 	// 1. Mixed CJK+ASCII without spaces must still extract paths & camelCase identifiers cleanly.
@@ -331,7 +332,7 @@ func (s *prefixOnlyBlobStore) ReadBlobPrefix(ref string, maxBytes int) ([]byte, 
 
 func TestRecallToolUsesBlobPrefixReaderWithoutFullRead(t *testing.T) {
 	ctx := context.Background()
-	mem := session.NewMemoryStore()
+	mem := runtime.NewEphemeralSessionStore()
 	sid, err := mem.OpenOrCreate(ctx, "s-prefix", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -440,5 +441,222 @@ func TestRecallToolSourceAvoidsPerStepDiskLoads(t *testing.T) {
 	}
 	if store.loadCalls != 0 {
 		t.Fatalf("expected 0 Load calls via HasCompactedHistory fast path, got %d", store.loadCalls)
+	}
+}
+
+func TestRecallHistorySearchesAndHydratesRotatedArchives(t *testing.T) {
+	ctx := context.Background()
+	store, err := session.NewJSONLStore(t.TempDir(), session.WithRotation(session.RotationConfig{
+		KeepCheckpoints: 1,
+		RotateIdleGap:   -1,
+		MaxActiveBytes:  -1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, err := store.OpenOrCreate(ctx, "rot-recall", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archiveBlob := "ARCHIVED_REDIS_INCIDENT_8841\n" + strings.Repeat("log-line\n", 3000)
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:      "u1",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Investigate redis-primary outage")}},
+	})
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:   "t1",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type:       runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{ToolCallID: "c1", Name: "bash", Content: archiveBlob},
+			}},
+		},
+	})
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:      "u2",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Check nginx status now")}},
+	})
+	// Compact #1 stays in the active log (KeepCheckpoints=1).
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:       "cp1",
+		Kind:     runtime.RecordCompact,
+		Summary:  "Earlier redis-primary issue was logged; now checking nginx.",
+		KeepFrom: "u2",
+	})
+	// Compact #2 rotates the first compacted span (u1, t1, u2, cp1) into archive/000001.jsonl while keeping
+	// u3 (WARM_KAFKA_TOKEN_9921) in the active file before KeepFrom=u4.
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:      "u3",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Inspect WARM_KAFKA_TOKEN_9921 consumer lag")}},
+	})
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:      "u4",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("Verify prometheus alerts")}},
+	})
+	_ = store.Append(ctx, sid, runtime.Record{
+		ID:       "cp2",
+		Kind:     runtime.RecordCompact,
+		Summary:  "Checked kafka lag; now verifying prometheus.",
+		KeepFrom: "u4",
+	})
+
+	active, err := store.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Active log holds [Meta, u3 (retained compacted turn), u4 (live tail), cp2].
+	if len(active) != 4 {
+		t.Fatalf("expected rotated active log with 4 records, got %d", len(active))
+	}
+
+	// RecallToolSource still exposes recall_history on the rotated session.
+	tools, err := tool.NewRecallToolSource(store).Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid})
+	if err != nil || len(tools) != 1 || tools[0].Spec().Name != "recall_history" {
+		t.Fatalf("expected recall_history on rotated session, got %v err=%v", tools, err)
+	}
+	recall := tools[0]
+
+	// Query search must find the rotated tool blob across retained archive files.
+	searchRes, err := recall.Execute(ctx, runtime.ToolCall{
+		ID:    "rc-1",
+		Name:  "recall_history",
+		Input: []byte(`{"query":"ARCHIVED_REDIS_INCIDENT_8841"}`),
+	})
+	if err != nil || searchRes.IsError || !strings.Contains(searchRes.Content, "record_id=t1") {
+		t.Fatalf("expected archive search match for t1, got res=%+v err=%v", searchRes, err)
+	}
+
+	// Contextual read by record_id must hydrate the archive blob and include neighboring archive context.
+	readRes, err := recall.Execute(ctx, runtime.ToolCall{
+		ID:    "rc-2",
+		Name:  "recall_history",
+		Input: []byte(`{"record_id":"t1","surrounding":1}`),
+	})
+	if err != nil || readRes.IsError || !strings.Contains(readRes.Content, "ARCHIVED_REDIS_INCIDENT_8841") || !strings.Contains(readRes.Content, "redis-primary outage") {
+		t.Fatalf("expected hydrated archive record with surrounding context, got res=%+v err=%v", readRes, err)
+	}
+
+	// RecallCueReminder stays alive for the recently compacted turn (u3) still in the active log...
+	warmCue, err := tool.NewRecallCueReminder().Remind(ctx, runtime.ReminderState{
+		SessionID: sid,
+		Records:   active,
+		Input:     []runtime.ContentBlock{runtime.TextBlock("Re-check WARM_KAFKA_TOKEN_9921")},
+	})
+	if err != nil || !strings.Contains(warmCue, "record_id=u3") {
+		t.Fatalf("expected RecallCueReminder to match retained compacted record u3, got cue=%q err=%v", warmCue, err)
+	}
+	// ...while staying bounded to active-log records and never reading archive files from disk.
+	archiveCue, err := tool.NewRecallCueReminder().Remind(ctx, runtime.ReminderState{
+		SessionID: sid,
+		Records:   active,
+		Input:     []runtime.ContentBlock{runtime.TextBlock("Check ARCHIVED_REDIS_INCIDENT_8841 again")},
+	})
+	if err != nil || archiveCue != "" {
+		t.Fatalf("expected RecallCueReminder to stay bounded to active-log records, got cue=%q err=%v", archiveCue, err)
+	}
+}
+
+type countingBlobStore struct {
+	*session.JSONLStore
+	prefixCalls int
+}
+
+func (s *countingBlobStore) ReadBlobPrefix(ref string, maxBytes int) ([]byte, error) {
+	s.prefixCalls++
+	return s.JSONLStore.ReadBlobPrefix(ref, maxBytes)
+}
+
+func TestRecallTimelineBoundsCheckpointPreviewBlobBudgetAndStoreOverride(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Timeline overview caps at 60 latest entries and skips Markdown heading lines on checkpoints.
+	mem := runtime.NewEphemeralSessionStore()
+	sid, _ := mem.OpenOrCreate(ctx, "long-timeline", runtime.SessionMeta{})
+	for i := 1; i <= 75; i++ {
+		_ = mem.Append(ctx, sid, runtime.Record{
+			ID:      fmt.Sprintf("u%02d", i),
+			Kind:    runtime.RecordMessage,
+			Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(fmt.Sprintf("Turn number %02d", i))}},
+		})
+	}
+	_ = mem.Append(ctx, sid, runtime.Record{
+		ID:       "cp-heading",
+		Kind:     runtime.RecordCompact,
+		Summary:  "## User Preferences & Standing Constraints\n- Always verify backups before migration.\n",
+		KeepFrom: "u75",
+	})
+	rt := tool.NewRecallTool(mem, sid)
+	tl, err := rt.Execute(ctx, runtime.ToolCall{ID: "tl1", Name: "recall_history", Input: []byte(`{}`)})
+	if err != nil || tl.IsError {
+		t.Fatalf("timeline failed: res=%+v err=%v", tl, err)
+	}
+	if !strings.Contains(tl.Content, "showing latest 60 of 76") {
+		t.Fatalf("expected bounded timeline header (60 of 76), got:\n%s", tl.Content)
+	}
+	if strings.Contains(tl.Content, "Turn number 01") || !strings.Contains(tl.Content, "Turn number 75") {
+		t.Fatalf("expected timeline to keep latest turns and drop oldest beyond cap:\n%s", tl.Content)
+	}
+	if !strings.Contains(tl.Content, "Always verify backups before migration.") || strings.Contains(tl.Content, "## User Preferences") {
+		t.Fatalf("expected checkpoint preview to skip Markdown heading line, got:\n%s", tl.Content)
+	}
+
+	// 2. Search respects total blob read budget (<= 2 MiB) across many externalized blobs
+	// while still matching inline previews beyond the budget.
+	rawStore, err := session.NewJSONLStore(t.TempDir(), session.WithoutRotation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsid, _ := rawStore.OpenOrCreate(ctx, "blob-budget", runtime.SessionMeta{})
+	// Record 1 (oldest): needle is in the inline head preview so it must STILL be found even after budget expires.
+	_ = rawStore.Append(ctx, bsid, runtime.Record{
+		ID:   "oldest-inline-match",
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role: runtime.RoleTool,
+			Blocks: []runtime.ContentBlock{{
+				Type:       runtime.BlockToolResult,
+				ToolResult: &runtime.ToolResult{ToolCallID: "c0", Name: "bash", Content: "OLDEST_INLINE_NEEDLE_777\n" + strings.Repeat("Z", 70*1024)},
+			}},
+		},
+	})
+	// 40 newer 70 KiB blobs (40 * 64 KiB = 2.5 MiB > 2 MiB budget) with no match.
+	for i := 1; i <= 40; i++ {
+		payload := fmt.Sprintf("BLOB_%02d_", i) + strings.Repeat("X", 70*1024)
+		_ = rawStore.Append(ctx, bsid, runtime.Record{
+			ID:   fmt.Sprintf("b%02d", i),
+			Kind: runtime.RecordMessage,
+			Message: &runtime.Message{
+				Role: runtime.RoleTool,
+				Blocks: []runtime.ContentBlock{{
+					Type:       runtime.BlockToolResult,
+					ToolResult: &runtime.ToolResult{ToolCallID: fmt.Sprintf("c%d", i), Name: "bash", Content: payload},
+				}},
+			},
+		})
+	}
+	wrapped := &countingBlobStore{JSONLStore: rawStore}
+	bt := tool.NewRecallTool(wrapped, bsid)
+	searchRes, err := bt.Execute(ctx, runtime.ToolCall{ID: "s1", Name: "recall_history", Input: []byte(`{"query":"OLDEST_INLINE_NEEDLE_777"}`)})
+	if err != nil || searchRes.IsError || !strings.Contains(searchRes.Content, "record_id=oldest-inline-match") {
+		t.Fatalf("expected inline match beyond blob budget, got res=%+v err=%v", searchRes, err)
+	}
+	// 2 MiB / 64 KiB = 32 blobs max read from disk (out of 41 total blobs).
+	if wrapped.prefixCalls > 33 {
+		t.Fatalf("expected total blob reads bounded by 2 MiB budget (<=33), got %d", wrapped.prefixCalls)
+	}
+
+	// 3. NewRecallToolSource honors ToolSourceState.Store (isolates NoPersist ephemeral runs).
+	src := tool.NewRecallToolSource(mem) // mem has compacted sid "long-timeline"
+	ephemeral := runtime.NewEphemeralSessionStore()
+	tools, err := src.Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid, Store: ephemeral})
+	if err != nil || len(tools) != 0 {
+		t.Fatalf("expected NoPersist ephemeral store override to hide persistent recall_history, got %v err=%v", tools, err)
 	}
 }
