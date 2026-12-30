@@ -9,29 +9,34 @@ import (
 )
 
 type Theme struct {
-	IsDark       bool
-	Accent       lipgloss.Style
-	Muted        lipgloss.Style
-	Bold         lipgloss.Style
-	Success      lipgloss.Style
-	Warning      lipgloss.Style
-	Danger       lipgloss.Style
-	Thought      lipgloss.Style
-	UserBar      lipgloss.Style
-	CodeInline   lipgloss.Style
-	CodeBlock    lipgloss.Style
-	Heading      lipgloss.Style
-	InputBox     lipgloss.Style
-	InputFocused lipgloss.Style
-	ApprovalBox  lipgloss.Style
-	DangerBox    lipgloss.Style
-	DangerBadge  lipgloss.Style
-	QuestionBox  lipgloss.Style
-	PickerBox    lipgloss.Style
-	PickerActive lipgloss.Style
-	SlashBox     lipgloss.Style
-	StatusBar    lipgloss.Style
-	Badge        lipgloss.Style
+	IsDark               bool
+	Accent               lipgloss.Style
+	Muted                lipgloss.Style
+	Bold                 lipgloss.Style
+	Success              lipgloss.Style
+	Warning              lipgloss.Style
+	Danger               lipgloss.Style
+	Thought              lipgloss.Style
+	UserBar              lipgloss.Style
+	CodeInline           lipgloss.Style
+	CodeBlock            lipgloss.Style
+	Heading              lipgloss.Style
+	InputBox             lipgloss.Style
+	InputFocused         lipgloss.Style
+	ApprovalBox          lipgloss.Style
+	DangerBox            lipgloss.Style
+	DangerBadge          lipgloss.Style
+	QuestionBox          lipgloss.Style
+	PickerBox            lipgloss.Style
+	PickerActive         lipgloss.Style
+	SlashBox             lipgloss.Style
+	WelcomeBox           lipgloss.Style
+	StatusBar            lipgloss.Style
+	Badge                lipgloss.Style
+	PermissionReadOnly   lipgloss.Style
+	PermissionSupervised lipgloss.Style
+	PermissionStandard   lipgloss.Style
+	PermissionPermissive lipgloss.Style
 }
 
 func DetectDarkBackground() bool {
@@ -52,6 +57,14 @@ func NewTheme(isDark bool) Theme {
 	codeFg := ld(lipgloss.Color("#111827"), lipgloss.Color("#E5E7EB"))   // crisp code text
 	badgeBg := ld(lipgloss.Color("#E5E7EB"), lipgloss.Color("#374151"))
 	badgeFg := ld(lipgloss.Color("#374151"), lipgloss.Color("#D1D5DB"))
+	roBg := ld(lipgloss.Color("#DCFCE7"), lipgloss.Color("#14532D"))
+	roFg := ld(lipgloss.Color("#166534"), lipgloss.Color("#86EFAC"))
+	supBg := ld(lipgloss.Color("#FEF3C7"), lipgloss.Color("#78350F"))
+	supFg := ld(lipgloss.Color("#92400E"), lipgloss.Color("#FDE68A"))
+	stdBg := ld(lipgloss.Color("#E0F2FE"), lipgloss.Color("#0C4A6E"))
+	stdFg := ld(lipgloss.Color("#075985"), lipgloss.Color("#7DD3FC"))
+	permBg := ld(lipgloss.Color("#FEE2E2"), lipgloss.Color("#7F1D1D"))
+	permFg := ld(lipgloss.Color("#991B1B"), lipgloss.Color("#FCA5A5"))
 
 	return Theme{
 		IsDark:  isDark,
@@ -106,8 +119,32 @@ func NewTheme(isDark bool) Theme {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(border).
 			Padding(0, 1),
+		WelcomeBox: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(border).
+			Padding(0, 1),
 		StatusBar: lipgloss.NewStyle().Foreground(muted),
 		Badge:     lipgloss.NewStyle().Background(badgeBg).Foreground(badgeFg).Padding(0, 1),
+		PermissionReadOnly: lipgloss.NewStyle().
+			Background(roBg).
+			Foreground(roFg).
+			Bold(true).
+			Padding(0, 1),
+		PermissionSupervised: lipgloss.NewStyle().
+			Background(supBg).
+			Foreground(supFg).
+			Bold(true).
+			Padding(0, 1),
+		PermissionStandard: lipgloss.NewStyle().
+			Background(stdBg).
+			Foreground(stdFg).
+			Bold(true).
+			Padding(0, 1),
+		PermissionPermissive: lipgloss.NewStyle().
+			Background(permBg).
+			Foreground(permFg).
+			Bold(true).
+			Padding(0, 1),
 	}
 }
 

@@ -159,36 +159,57 @@ AXLE_DATA_DIR=/var/lib/axle/tenant-a \
 
 ## 2. Interactive TUI
 
-Run `axle` with no prompt in a terminal to open the interactive TUI:
+Run `axle` with no prompt in a terminal to open the interactive AI workbench:
 
 ```sh
-axle                    # Start a new session
+axle                    # Open workbench (auto-launches setup wizard on first run)
+axle setup              # Re-run interactive provider & model setup wizard anytime
 axle -c                 # Continue the most recent saved session
 axle --fork <id>        # Fork a new independent session from an existing one
 axle --session-id <id>  # Open or resume a specific session (unique prefix supported)
 axle -m deepseek/deepseek-flash
 ```
 
+**First-run & workbench ergonomics**:
+- **Zero-friction setup**: If no provider is configured when opening `axle` in a terminal, an inline setup wizard guides you through choosing a provider (official APIs or local OpenAI-compatible servers like Ollama), pasting credentials, testing connectivity, and picking a default model.
+- **Context-aware Welcome Card**: Fresh sessions open with a quick glance at your workspace, active permission mode, connected skills/MCP servers, and tailored starter prompts (press `Tab` on an empty input to fill/cycle suggestions, `Esc` to clear).
+- **Live permission mode switching**: Press `Shift+Tab` while idle to cycle everyday permission modes (`Standard` → `Read-only` → `Supervised` → `Standard`), or use `/permission-mode` to pick any of the four modes (`readonly`, `supervised`, `standard`, `permissive`).
+- **Calm progress + `Ctrl+O` details toggle**: By default, the workbench shows plain-language progress (`Reading report.md…`, `Reviewed 4 items`) and a clean status bar (only surfacing context usage when ≥ 70%). Press `Ctrl+O` (or `/details`) anytime to inspect raw tool calls, per-step timings, thinking summaries, and full token/cache telemetry.
+- **Resource-first slash menu**: Type `/` to browse commands grouped by resource prefix (`/session-*`, `/permission-*`, `/context-*`), with prefix-first + substring filtering (typing `/session` lists all session commands; typing `/dump` or `/resume` jumps straight to the matching command).
+
 | Command | Action |
 | :--- | :--- |
-| `/model` | Switch model (persisted as `default_model`) |
-| `/resume` | Pick and resume a previous session |
-| `/new` / `/clear` / `/exit` / `/help` | Start a new session / clear screen / exit / show help |
-| `/fork [title]` / `/rename <title>` | Fork into a new session / rename the current session |
+| `/model` | Switch AI model (persisted as `default_model`) |
+| `/reasoning` | Switch reasoning effort (`none`, `low`, `medium`, `high`, `max`; default `medium`) |
+| `/permission-mode [mode]` | Switch permission mode (`readonly`, `supervised`, `standard`, `permissive`) |
+| `/permission-rules` | Inspect active permission rules and session allow rules |
+| `/session-new` | Start a fresh session |
+| `/session-resume` | Pick and resume a previous session |
+| `/session-fork [title]` | Fork current session into a new branch |
+| `/session-rename <title>` | Rename the current session |
+| `/session-compact` | Compact the current session context |
 | `/skills [name]` | Browse discovered Agent Skills or inspect one skill |
 | `/mcp [server]` | Inspect configured MCP servers, status, and tools |
-| `/permissions` | Inspect the active permission rules and session allow rules |
-| `/context [dump [path]]` | Inspect latest LLM prompt context, token breakdown, and cache hash (or dump to a file) |
-| `/compact` | Compact the current session context |
-| `/reasoning` | Switch reasoning effort (`none`, `low`, `medium`, `high`, `max`; default `medium`) |
+| `/context-inspect` | Inspect latest LLM prompt context, token breakdown, and cache hash |
+| `/context-dump [path]` | Dump full assembled prompt to a file |
+| `/details` | Toggle technical details & token stats (`Ctrl+O`) |
+| `/clear` / `/help` / `/exit` | Clear screen / show help / exit |
 
-**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `permissions.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands like `git reset --hard`, `git restore .`, and `rm -rf` allow single-use approval only).
+**In-flight interaction**: The input box stays live during a run; submitting text sends a `Steer` at the next tool boundary. Approval cards lead with a plain-language action headline above the exact file path or command, and accept `[y]` allow once, `[a]` allow for this session, `[p]` save to active `permissions.json`, `[r]` deny with feedback, and `[n/Esc]` deny (high-risk commands allow single-use approval only).
 
 ---
 
 ## 3. Subcommands
 
-All management subcommands (`models`, `sessions`, `skills`, `mcp`, `config`) support `--format text|json` (with `--json` as shorthand for `--format json`). In `json` mode, errors also emit a single structured JSON envelope (`{"ok": false, "error": {...}}`) on `stdout`.
+Management subcommands (`models`, `sessions`, `skills`, `mcp`, `config`) support `--format text|json` (with `--json` as shorthand for `--format json`). In `json` mode, errors also emit a single structured JSON envelope (`{"ok": false, "error": {...}}`) on `stdout`.
+
+### `axle setup`
+
+Launch the interactive terminal setup wizard to configure an LLM provider (DeepSeek, Anthropic, OpenAI, Google Gemini, OpenCode Go, or OpenAI-compatible endpoints such as Ollama/vLLM), verify connectivity, and save your credentials and `default_model` to `config.toml` (`0600` permissions):
+
+```sh
+axle setup
+```
 
 ### `axle models`
 

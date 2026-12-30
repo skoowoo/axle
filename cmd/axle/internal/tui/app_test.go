@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/skoowoo/axle/observe"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
 )
@@ -180,6 +181,8 @@ func TestFormatToolSummary(t *testing.T) {
 
 func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	th := DefaultTheme()
+
+	// Calm mode (default): shows answer and clean duration, hides raw thinking & token counts.
 	rv := newRunView()
 	rv.Start(nil)
 	rv.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
@@ -193,7 +196,30 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 		t.Fatalf("live view should hide thinking once the answer starts, got %q", live)
 	}
 
-	out := rv.Finish(&runtime.RunResult{
+	calmOut := ansi.Strip(rv.Finish(&runtime.RunResult{
+		Steps:    1,
+		Duration: 900 * time.Millisecond,
+		TotalUsage: runtime.Usage{
+			InputTokens:     6332,
+			CacheReadTokens: 6144,
+			OutputTokens:    33,
+		},
+	}, nil, th, 80))
+	if !strings.Contains(calmOut, "Hello! What can I help you with?") || !strings.Contains(calmOut, "0.9s") {
+		t.Fatalf("calm transcript missing answer or duration: %q", calmOut)
+	}
+	if strings.Contains(calmOut, "in 6332") || strings.Contains(calmOut, "Thinking") {
+		t.Fatalf("calm transcript should hide raw thinking & token metrics, got %q", calmOut)
+	}
+
+	// Details mode (Ctrl+O): shows collapsed thinking summary and full token/cache usage.
+	rvDetail := newRunView()
+	rvDetail.SetDetails(true)
+	rvDetail.Start(nil)
+	rvDetail.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
+	rvDetail.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
+
+	out := rvDetail.Finish(&runtime.RunResult{
 		Steps:    1,
 		Duration: 900 * time.Millisecond,
 		TotalUsage: runtime.Usage{
@@ -219,13 +245,22 @@ func TestHardwareCursorForIME(t *testing.T) {
 	if v1.Cursor == nil {
 		t.Fatalf("expected hardware cursor to be set for IME anchoring")
 	}
-	if v1.Cursor.Position.Y != 1 || v1.Cursor.Position.X < 4 {
-		t.Fatalf("unexpected idle cursor pos: %+v", v1.Cursor.Position)
+	// On a fresh session, Welcome Card sits above the composer so cursor Y > 1.
+	welcomeRows := strings.Count(app.renderWelcomeCard(app.width), "\n") + 1
+	if v1.Cursor.Position.Y != welcomeRows+1 || v1.Cursor.Position.X < 4 {
+		t.Fatalf("unexpected welcome-state cursor pos: %+v (welcomeRows=%d)", v1.Cursor.Position, welcomeRows)
 	}
 	m, _ := app.Update(cursorSyncMsg{})
 	v2 := m.(*App).View()
 	if v1.Content == v2.Content {
 		t.Fatalf("expected cursorSyncMsg to break viewEquals short-circuit")
+	}
+
+	// Once conversation starts, Welcome Card hides and composer sits at top (Y == 1).
+	app.hasActivity = true
+	v3 := app.View()
+	if v3.Cursor == nil || v3.Cursor.Position.Y != 1 || v3.Cursor.Position.X < 4 {
+		t.Fatalf("unexpected active-session cursor pos: %+v", v3.Cursor)
 	}
 }
 
@@ -440,12 +475,42 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 		t.Fatalf("expected second read-only tool buffered, got %q", out)
 	}
 
-	summary := rv.ApplyEvent(runtime.Event{
+	summary := ansi.Strip(rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "t3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
+	}, "/repo", th, 100))
+	if !strings.Contains(summary, "Reviewed 2 items") {
+		t.Fatalf("expected calm grouped read-only summary, got %q", summary)
+	}
+
+	// Details mode includes exact explored count and millisecond timing.
+	rvDetail := newRunView()
+	rvDetail.SetDetails(true)
+	rvDetail.Start(nil)
+	rvDetail.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "d1", Name: "bash", Input: []byte(`{"command":"git status --short"}`), ReadOnly: true},
 	}, "/repo", th, 100)
-	if !strings.Contains(summary, "explored 2 items") || !strings.Contains(summary, "25ms") {
-		t.Fatalf("expected grouped read-only summary, got %q", summary)
+	rvDetail.ApplyEvent(runtime.Event{
+		Type:       runtime.EventToolEnd,
+		DurationMs: 15,
+		ToolResult: &runtime.ToolResult{ToolCallID: "d1", Name: "bash", Content: "M a.go"},
+	}, "/repo", th, 100)
+	rvDetail.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "d2", Name: "read", Input: []byte(`{"path":"/repo/main.go"}`), ReadOnly: true},
+	}, "/repo", th, 100)
+	rvDetail.ApplyEvent(runtime.Event{
+		Type:       runtime.EventToolEnd,
+		DurationMs: 10,
+		ToolResult: &runtime.ToolResult{ToolCallID: "d2", Name: "read", Content: "package main"},
+	}, "/repo", th, 100)
+	detailSummary := ansi.Strip(rvDetail.ApplyEvent(runtime.Event{
+		Type:     runtime.EventToolStart,
+		ToolCall: &runtime.ToolCall{ID: "d3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
+	}, "/repo", th, 100))
+	if !strings.Contains(detailSummary, "explored 2 items") || !strings.Contains(detailSummary, "25ms") {
+		t.Fatalf("expected detailed grouped read-only summary, got %q", detailSummary)
 	}
 }
 
@@ -462,12 +527,12 @@ func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
 		t.Fatalf("expected steering placeholder in live view:\n%s", v.Content)
 	}
 
-	// Slash commands (other than /help and /permissions) should be blocked mid-run rather than sent as steer.
-	app.composer.ta.SetValue("/new")
+	// Slash commands (other than mid-run read-only commands) should be blocked mid-run rather than sent as steer.
+	app.composer.ta.SetValue("/session-new")
 	m, cmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
 	if cmd == nil {
-		t.Fatalf("expected warning println cmd when running /new mid-run")
+		t.Fatalf("expected warning println cmd when running /session-new mid-run")
 	}
 }
 
@@ -544,16 +609,23 @@ func TestExploringStatusSingularAndNoTrailingSeparator(t *testing.T) {
 	rv := newRunView()
 	rv.Start(nil)
 	rv.statusText = ""
-	rv.ro.Add("  ✓ read a.go", "read a.go", 10)
+	rv.ro.Add("  ✓ Read a.go", "a.go", 10)
 	liveRaw, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
 	live := ansi.Strip(liveRaw)
-	if !strings.Contains(live, "1 read-only op)") || strings.Contains(live, "· )") {
-		t.Fatalf("unexpected Exploring status line: %q", live)
+	if !strings.Contains(live, "Reviewing workspace… (1 item)") {
+		t.Fatalf("unexpected calm reviewing status line: %q", live)
+	}
+
+	rv.SetDetails(true)
+	detailRaw, _ := rv.View(NewApp(Config{}).spin, "", th, 80, 24)
+	detail := ansi.Strip(detailRaw)
+	if !strings.Contains(detail, "1 read-only op)") || strings.Contains(detail, "· )") {
+		t.Fatalf("unexpected details Exploring status line: %q", detail)
 	}
 }
 
 func TestIsKnownSlashCommandAllowsPathsAsSteer(t *testing.T) {
-	if !isKnownSlashCommand("/new") || !isKnownSlashCommand("/help") || !isKnownSlashCommand("/permissions") {
+	if !isKnownSlashCommand("/session-new") || !isKnownSlashCommand("/help") || !isKnownSlashCommand("/permission-rules") {
 		t.Fatalf("expected built-in slash commands recognized")
 	}
 	if isKnownSlashCommand("/Users/demo/foo.go") {
@@ -703,10 +775,10 @@ func TestStatusBarWidthAndUsageLifecycle(t *testing.T) {
 		t.Fatalf("statusBar overflowed terminal width (%d > %d): %q", ansi.StringWidth(bar), app.width, bar)
 	}
 
-	// /new resets all usage counters including cache read.
-	app.handleSlash("/new")
+	// /session-new resets all usage counters including cache read.
+	app.handleSlash("/session-new")
 	if app.lastInputTokens != 0 || app.lastCacheRead != 0 || app.lastTotalIn != 0 {
-		t.Fatalf("expected /new to reset usage counters, got in=%d cache=%d total=%d", app.lastInputTokens, app.lastCacheRead, app.lastTotalIn)
+		t.Fatalf("expected /session-new to reset usage counters, got in=%d cache=%d total=%d", app.lastInputTokens, app.lastCacheRead, app.lastTotalIn)
 	}
 
 	// Restoring history recovers lastInputTokens.
@@ -761,47 +833,353 @@ func TestShortenHomeRespectsPathBoundary(t *testing.T) {
 	}
 }
 
-type emptyStream struct{}
+type replyStream struct {
+	sent bool
+}
 
-func (emptyStream) Next() (runtime.ModelEvent, error) { return runtime.ModelEvent{}, io.EOF }
-func (emptyStream) Close() error                      { return nil }
+func (s *replyStream) Next() (runtime.ModelEvent, error) {
+	if s.sent {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	s.sent = true
+	return runtime.ModelEvent{Type: runtime.ModelEventTextDelta, Delta: "Final assistant answer."}, nil
+}
+func (s *replyStream) Close() error { return nil }
 
 func TestSlashContextInspectAndDump(t *testing.T) {
 	rec := observe.NewContextRecorder()
 	wrapped := rec.Interceptor()(func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
-		return emptyStream{}, nil
+		return &replyStream{}, nil
 	})
-	_, _ = wrapped(context.Background(), runtime.ModelRequest{
+	stream, err := wrapped(context.Background(), runtime.ModelRequest{
 		SessionID: "sess-ctx-test",
 		Model:     "deepseek/deepseek-flash",
 		System:    runtime.SystemPrompt{StaticPrefix: "Static rules."},
 		Tools:     []runtime.ToolSpec{{Name: "read", Description: "Read file", ReadOnly: true}},
 		Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := stream.Next(); err == io.EOF {
+			break
+		}
+	}
+	_ = stream.Close()
 
 	app := NewApp(Config{
 		Model:           "deepseek/deepseek-flash",
 		ContextRecorder: rec,
 	})
-	if cmd := app.handleSlash("/context"); cmd == nil {
-		t.Fatal("expected /context to return println cmd")
+	if cmd := app.handleSlash("/context-inspect"); cmd == nil {
+		t.Fatal("expected /context-inspect to return println cmd")
 	}
 
 	outFile := filepath.Join(t.TempDir(), "dump.md")
-	if cmd := app.handleSlash("/context dump " + outFile); cmd == nil {
-		t.Fatal("expected /context dump to return println cmd")
+	if cmd := app.handleSlash("/context-dump " + outFile); cmd == nil {
+		t.Fatal("expected /context-dump to return println cmd")
 	}
 	data, err := os.ReadFile(outFile)
 	if err != nil {
 		t.Fatalf("read dumped context: %v", err)
 	}
-	if !strings.Contains(string(data), "Static rules.") || !strings.Contains(string(data), "deepseek/deepseek-flash") {
-		t.Fatalf("unexpected dumped context:\n%s", string(data))
+	for _, want := range []string{"Static rules.", "deepseek/deepseek-flash", "── RESPONSE (assistant) ──", "Final assistant answer."} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("unexpected dumped context missing %q:\n%s", want, string(data))
+		}
 	}
 
-	// /new resets recorded context.
-	app.handleSlash("/new")
+	// /session-new resets recorded context.
+	app.handleSlash("/session-new")
 	if _, _, _, ok := rec.Last(); ok {
-		t.Fatal("expected /new to reset ContextRecorder")
+		t.Fatal("expected /session-new to reset ContextRecorder")
+	}
+	if rec.LastResponse() != nil {
+		t.Fatal("expected /session-new to reset LastResponse")
+	}
+}
+
+func TestPermissionModeShiftTabAndSlashCommand(t *testing.T) {
+	var modes []permission.Mode
+	app := NewApp(Config{
+		Model:          "deepseek/deepseek-flash",
+		PermissionMode: "standard",
+		OnPermissionModeChange: func(m permission.Mode) error {
+			modes = append(modes, m)
+			return nil
+		},
+	})
+
+	// Shift+Tab cycles standard -> readonly -> supervised -> standard (never permissive).
+	for _, want := range []permission.Mode{permission.ModeReadOnly, permission.ModeSupervised, permission.ModeStandard} {
+		m, _ := app.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		app = m.(*App)
+		if app.cfg.PermissionMode != string(want) {
+			t.Fatalf("after Shift+Tab permission mode = %q, want %q", app.cfg.PermissionMode, want)
+		}
+	}
+	if len(modes) != 3 {
+		t.Fatalf("expected 3 permission mode callbacks, got %v", modes)
+	}
+
+	// /permission-mode permissive switches explicitly; subsequent Shift+Tab steps down to standard.
+	app.handleSlash("/permission-mode permissive")
+	if app.cfg.PermissionMode != string(permission.ModePermissive) {
+		t.Fatalf("expected permissive mode, got %q", app.cfg.PermissionMode)
+	}
+	m, _ := app.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	app = m.(*App)
+	if app.cfg.PermissionMode != string(permission.ModeStandard) {
+		t.Fatalf("Shift+Tab from permissive should step back to standard, got %q", app.cfg.PermissionMode)
+	}
+
+	// /permission-mode with no args opens Permission Mode Picker with all 4 modes.
+	app.handleSlash("/permission-mode")
+	if app.picker == nil || app.picker.Kind != PickerPermissionMode || len(app.picker.Items) != 4 {
+		t.Fatalf("expected PickerPermissionMode with 4 items, got %+v", app.picker)
+	}
+}
+
+func TestCtrlODetailsToggleAndStatusBar(t *testing.T) {
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(noopProvider{}),
+		runtime.WithContextWindow(100_000),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(Config{
+		Agent:          ag,
+		Model:          "deepseek/deepseek-flash",
+		PermissionMode: "readonly",
+		Reasoning:      runtime.ReasoningHigh,
+	})
+	app.width = 110
+
+	// Default calm status bar: shows permission badge, model, and non-default reasoning; hides ctx 0.
+	calmBar := ansi.Strip(app.statusBar())
+	if !strings.Contains(calmBar, "Read-only") || !strings.Contains(calmBar, "deepseek-flash") || !strings.Contains(calmBar, "reasoning:high") {
+		t.Fatalf("calm status bar missing permission mode, model, or non-default reasoning: %q", calmBar)
+	}
+	if strings.Contains(calmBar, "ctx ") {
+		t.Fatalf("calm status bar should hide low-value ctx 0 telemetry: %q", calmBar)
+	}
+
+	// Default medium reasoning stays hidden in calm mode.
+	app.cfg.Reasoning = runtime.ReasoningMedium
+	if strings.Contains(ansi.Strip(app.statusBar()), "reasoning:") {
+		t.Fatalf("calm status bar should hide default medium reasoning: %q", ansi.Strip(app.statusBar()))
+	}
+	app.cfg.Reasoning = runtime.ReasoningHigh
+
+	// High context usage (>=70%) surfaces a warning even in calm mode.
+	app.lastInputTokens = 75_000
+	warnBar := ansi.Strip(app.statusBar())
+	if !strings.Contains(warnBar, "ctx 75%") {
+		t.Fatalf("expected high-context warning in calm status bar: %q", warnBar)
+	}
+
+	// Ctrl+O enables details mode with full token/cache/reasoning telemetry.
+	app.lastTotalIn = 75_000
+	app.lastCacheRead = 60_000
+	m, _ := app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if !app.details || !app.run.details {
+		t.Fatalf("expected Ctrl+O to enable details mode")
+	}
+	detailBar := ansi.Strip(app.statusBar())
+	if !strings.Contains(detailBar, "ctx 75.0k/100.0k") || !strings.Contains(detailBar, "cache 80%") || !strings.Contains(detailBar, "reasoning:high") {
+		t.Fatalf("details status bar missing telemetry: %q", detailBar)
+	}
+}
+
+func TestHumanToolActivityAndApprovalHeadlines(t *testing.T) {
+	active, done := humanToolActivity("read", "Q4-report.md")
+	if active != "Reading Q4-report.md" || done != "Read Q4-report.md" {
+		t.Fatalf("read activity = (%q, %q)", active, done)
+	}
+	active, done = humanToolActivity("bash", "python3 analyze.py data.csv")
+	if active != "Processing data" || done != "Processed data" {
+		t.Fatalf("python bash activity = (%q, %q)", active, done)
+	}
+	active, done = humanToolActivity("notion__search", `query="roadmap"`)
+	if active != "Using notion: search" || done != "Used notion: search" {
+		t.Fatalf("mcp activity = (%q, %q)", active, done)
+	}
+
+	if got := humanApprovalHeadline("write", "summary.md"); got != "Create or overwrite file?" {
+		t.Fatalf("write headline = %q", got)
+	}
+	if got := humanApprovalHeadline("bash", "mv a.pdf archive/"); got != "Move or rename files?" {
+		t.Fatalf("mv headline = %q", got)
+	}
+	if got := humanApprovalHeadline("bash", "curl https://example.com"); got != "Access external network?" {
+		t.Fatalf("curl headline = %q", got)
+	}
+	if got := humanApprovalHeadline("gmail__send", ""); got != "Run gmail tool (send)?" {
+		t.Fatalf("mcp headline = %q", got)
+	}
+}
+
+func TestSlashMenuFitsTerminalHeightAndHidesWelcomeCard(t *testing.T) {
+	app := NewApp(Config{
+		Model:          "deepseek/deepseek-flash",
+		PermissionMode: "standard",
+	})
+	app.width = 80
+	app.height = 24
+
+	m, _ := app.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	app = m.(*App)
+	view := ansi.Strip(app.View().Content)
+	lines := strings.Split(view, "\n")
+	if len(lines) > app.height {
+		t.Fatalf("slash menu overflowed 24-row terminal (%d lines):\n%s", len(lines), view)
+	}
+	if strings.Contains(view, "AI Workbench") {
+		t.Fatalf("Welcome Card should yield while slash menu is open:\n%s", view)
+	}
+	for _, want := range []string{"/model", "/reasoning", "/permission-mode", "/session-new", "/session-resume"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q visible at top of slash menu:\n%s", want, view)
+		}
+	}
+
+	// Resource-prefix filter: /session reveals all 5 session commands grouped together.
+	app.composer.SetValue("/session")
+	sessionMatches := app.composer.matchingSlash()
+	if len(sessionMatches) != 5 {
+		t.Fatalf("expected 5 /session-* matches, got %+v", sessionMatches)
+	}
+	// Substring filter: /dump finds /context-dump and /mode finds /permission-mode.
+	app.composer.SetValue("/dump")
+	dumpMatches := app.composer.matchingSlash()
+	if len(dumpMatches) != 1 || dumpMatches[0].Name != "/context-dump" {
+		t.Fatalf("expected /dump to match /context-dump, got %+v", dumpMatches)
+	}
+	app.composer.SetValue("/mode")
+	modeMatches := app.composer.matchingSlash()
+	if len(modeMatches) < 2 || modeMatches[0].Name != "/model" || modeMatches[1].Name != "/permission-mode" {
+		t.Fatalf("expected /mode prefix /model first then substring /permission-mode, got %+v", modeMatches)
+	}
+}
+
+func TestSlashAndPickerScrollStabilityAndShiftTabInMenu(t *testing.T) {
+	app := NewApp(Config{
+		Model:          "deepseek/deepseek-flash",
+		PermissionMode: "standard",
+	})
+	app.width = 80
+	app.height = 18 // maxRows = 10 (< 17 slash commands)
+
+	m, _ := app.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	app = m.(*App)
+	_ = app.View()
+
+	// Scroll down past the viewport so slashScroll advances to 2.
+	for i := 0; i < 11; i++ {
+		m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		app = m.(*App)
+		_ = app.View()
+	}
+	scrollAt11 := app.composer.slashScroll
+	if scrollAt11 != 2 {
+		t.Fatalf("expected slashScroll=2 at cursor 11, got %d", scrollAt11)
+	}
+
+	// Stepping Up once must keep viewport steady (scroll stays 2, does not snap back to 0!).
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	app = m.(*App)
+	_ = app.View()
+	if app.composer.slashScroll != 2 {
+		t.Fatalf("expected stable slashScroll=2 when moving up inside viewport, got %d", app.composer.slashScroll)
+	}
+
+	// Shift+Tab inside slash menu moves selection up instead of mutating permission mode.
+	prevCursor := app.composer.slashCursor
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	app = m.(*App)
+	if app.cfg.PermissionMode != "standard" {
+		t.Fatalf("Shift+Tab inside slash menu should not change permission mode, got %q", app.cfg.PermissionMode)
+	}
+	if app.composer.slashCursor != prevCursor-1 {
+		t.Fatalf("Shift+Tab inside slash menu should move cursor up: got %d, want %d", app.composer.slashCursor, prevCursor-1)
+	}
+
+	// Same scroll stability in Picker.
+	items := make([]PickerItem, 15)
+	for i := range items {
+		items[i] = PickerItem{ID: string(rune('a' + i)), Title: "item-" + string(rune('a'+i))}
+	}
+	p := NewPicker(PickerModel, "Models", items)
+	for i := 0; i < 11; i++ {
+		p.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		_ = p.View(DefaultTheme(), 80, 18) // maxRows = 10
+	}
+	if p.Scroll != 2 {
+		t.Fatalf("expected Picker.Scroll=2 at cursor 11, got %d", p.Scroll)
+	}
+	p.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	_ = p.View(DefaultTheme(), 80, 18)
+	if p.Scroll != 2 {
+		t.Fatalf("expected stable Picker.Scroll=2 when moving up inside viewport, got %d", p.Scroll)
+	}
+}
+
+func TestRunViewAntiJitterHeightAndWidthInvariants(t *testing.T) {
+	th := DefaultTheme()
+	rv := newRunView()
+	rv.Start(nil)
+
+	// 1. Calm-mode parallel tools stay locked to exactly 1 physical line within terminal width.
+	for i := 1; i <= 5; i++ {
+		id := string(rune('a' + i))
+		rv.ApplyEvent(runtime.Event{
+			Type: runtime.EventToolStart,
+			ToolCall: &runtime.ToolCall{
+				ID:       id,
+				Name:     "read",
+				Input:    []byte(`{"path":"/very/long/path/to/some/quarterly-financial-analysis-document-2026.md"}`),
+				ReadOnly: true,
+			},
+		}, "", th, 64)
+		live, _ := rv.View(NewApp(Config{}).spin, "", th, 64, 24)
+		lines := strings.Split(live, "\n")
+		if len(lines) != 1 {
+			t.Fatalf("calm parallel tools (%d active) should stay locked to 1 line, got %d:\n%s", i, len(lines), live)
+		}
+		if w := ansi.StringWidth(lines[0]); w > 63 {
+			t.Fatalf("active tool line exceeded terminal width (%d > 63): %q", w, ansi.Strip(lines[0]))
+		}
+	}
+
+	// 2. Long unwrapped streaming paragraph is visually wrapped and clamped to terminal height.
+	rv2 := newRunView()
+	rv2.Start(nil)
+	longParagraph := strings.Repeat("word ", 300) // single logical line, > 20 visual rows at width=60
+	rv2.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: longParagraph}, "", th, 60)
+	live, _ := rv2.View(NewApp(Config{}).spin, "", th, 60, 18)
+	lines := strings.Split(live, "\n")
+	if len(lines) > 10 {
+		t.Fatalf("wrapped streaming paragraph should clamp to <= 10 rows at height=18, got %d", len(lines))
+	}
+	for i, ln := range lines {
+		if w := ansi.StringWidth(ln); w > 59 {
+			t.Fatalf("streaming line %d exceeded terminal width (%d > 59): %q", i, w, ansi.Strip(ln))
+		}
+	}
+
+	// 3. Spinner does not stay active when idle or while streaming text.
+	if rv2.NeedsSpinner() {
+		t.Fatal("NeedsSpinner should be false while streaming text")
+	}
+	app := NewApp(Config{Model: "deepseek/deepseek-flash"})
+	if app.run.NeedsSpinner() {
+		t.Fatal("NeedsSpinner should be false while idle")
+	}
+	_, cmd := app.Update(app.spin.Tick())
+	if cmd != nil {
+		t.Fatal("idle spinner tick should not reschedule itself")
 	}
 }

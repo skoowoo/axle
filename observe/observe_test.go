@@ -161,6 +161,82 @@ func TestDumpToDirAndContextRecorder(t *testing.T) {
 	}
 }
 
+type scriptedStream struct {
+	events []runtime.ModelEvent
+	idx    int
+}
+
+func (s *scriptedStream) Next() (runtime.ModelEvent, error) {
+	if s.idx >= len(s.events) {
+		return runtime.ModelEvent{}, io.EOF
+	}
+	ev := s.events[s.idx]
+	s.idx++
+	return ev, nil
+}
+func (s *scriptedStream) Close() error { return nil }
+
+func TestRecorderAndDumpToDirCaptureAssistantResponse(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ctx-dumps")
+	rec := NewContextRecorder()
+	next := func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
+		return &scriptedStream{
+			events: []runtime.ModelEvent{
+				{Type: runtime.ModelEventThoughtDelta, Delta: "Plan the final summary."},
+				{Type: runtime.ModelEventTextDelta, Delta: "Here is the final assistant reply."},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 120, OutputTokens: 34}},
+			},
+		}, nil
+	}
+	fn := DumpToDir(dir, FormatOptions{})(rec.Interceptor()(next))
+
+	stream, err := fn(context.Background(), sampleModelRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := stream.Next(); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stream.Close()
+
+	snap, ok := rec.LastSnapshot()
+	if !ok || snap.Response == nil || snap.Response.Role != runtime.RoleAssistant || snap.Response.Text() != "Here is the final assistant reply." {
+		t.Fatalf("unexpected LastSnapshot: ok=%v snap=%+v", ok, snap)
+	}
+	if snap.Response.Usage == nil || snap.Response.Usage.InputTokens != 120 || snap.Response.Usage.OutputTokens != 34 {
+		t.Fatalf("expected trailing usage after Done captured, got %+v", snap.Response.Usage)
+	}
+
+	md := FormatRequest(snap.Request, FormatOptions{Step: snap.Step, PrevPrefixHash: snap.PrevPrefixHash, Full: true, Response: snap.Response})
+	for _, want := range []string{"── RESPONSE (assistant) ──", "Plan the final summary.", "Here is the final assistant reply."} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("FormatRequest markdown missing %q:\n%s", want, md)
+		}
+	}
+
+	js := FormatRequest(snap.Request, FormatOptions{Step: snap.Step, JSON: true, Response: snap.Response})
+	if !strings.Contains(js, `"response"`) || !strings.Contains(js, "Here is the final assistant reply.") {
+		t.Fatalf("FormatRequest JSON missing response:\n%s", js)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 dump file, got entries=%v err=%v", entries, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "── RESPONSE (assistant) ──") || !strings.Contains(string(raw), "Here is the final assistant reply.") {
+		t.Fatalf("DumpToDir file missing captured assistant response:\n%s", string(raw))
+	}
+}
+
 func TestAnalyzeAndFormatRequestSeparatesThoughtTokens(t *testing.T) {
 	req := sampleModelRequest()
 	req.Messages = []runtime.Message{

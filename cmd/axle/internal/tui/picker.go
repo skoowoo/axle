@@ -11,11 +11,12 @@ import (
 type PickerKind string
 
 const (
-	PickerModel     PickerKind = "model"
-	PickerSession   PickerKind = "session"
-	PickerReasoning PickerKind = "reasoning"
-	PickerSkill     PickerKind = "skill"
-	PickerMCP       PickerKind = "mcp"
+	PickerModel          PickerKind = "model"
+	PickerPermissionMode PickerKind = "permission-mode"
+	PickerSession        PickerKind = "session"
+	PickerReasoning      PickerKind = "reasoning"
+	PickerSkill          PickerKind = "skill"
+	PickerMCP            PickerKind = "mcp"
 )
 
 type PickerItem struct {
@@ -33,6 +34,7 @@ type Picker struct {
 	Filtered []PickerItem
 	Query    string
 	Cursor   int
+	Scroll   int
 	MaxRows  int
 }
 
@@ -66,6 +68,15 @@ func (p *Picker) applyFilter() {
 	}
 	if p.Cursor >= len(p.Filtered) {
 		p.Cursor = max(0, len(p.Filtered)-1)
+	}
+	p.Scroll = 0
+}
+
+// Paste appends sanitized pasted text to the filter query.
+func (p *Picker) Paste(text string) {
+	if s := sanitizeSingleLinePaste(text); s != "" {
+		p.Query += s
+		p.applyFilter()
 	}
 }
 
@@ -117,11 +128,21 @@ func (p *Picker) Update(msg tea.KeyPressMsg) (selected *PickerItem, closed bool)
 	switch msg.String() {
 	case "ctrl+c":
 		return nil, true
-	case "shift+tab":
+	case "shift+tab", "ctrl+p":
 		p.moveUp()
 		return nil, false
-	case "tab":
+	case "tab", "ctrl+n":
 		p.moveDown()
+		return nil, false
+	case "pgup":
+		if len(p.Filtered) > 0 {
+			p.Cursor = max(p.Cursor-5, 0)
+		}
+		return nil, false
+	case "pgdown":
+		if len(p.Filtered) > 0 {
+			p.Cursor = min(p.Cursor+5, len(p.Filtered)-1)
+		}
 		return nil, false
 	}
 
@@ -132,7 +153,7 @@ func (p *Picker) Update(msg tea.KeyPressMsg) (selected *PickerItem, closed bool)
 	return nil, false
 }
 
-func (p *Picker) View(th Theme, width int) string {
+func (p *Picker) View(th Theme, width int, height ...int) string {
 	var sb strings.Builder
 	countLabel := fmt.Sprintf("%d", len(p.Filtered))
 	if len(p.Filtered) > 0 {
@@ -146,15 +167,39 @@ func (p *Picker) View(th Theme, width int) string {
 	}
 
 	boxWidth := min(max(width-2, 42), 88)
+	if width > 0 && boxWidth > width {
+		boxWidth = width
+	}
 	innerWidth := max(boxWidth-4, 24)
+	maxRows := p.MaxRows
+	if maxRows <= 0 {
+		maxRows = 10
+	}
+	if len(height) > 0 && height[0] > 0 {
+		maxRows = min(maxRows, max(height[0]-8, 4))
+	}
+
 	if len(p.Filtered) == 0 {
 		sb.WriteString(th.Muted.Render("  (no matches)") + "\n")
 	} else {
-		start := 0
-		if p.Cursor >= p.MaxRows {
-			start = p.Cursor - p.MaxRows + 1
+		if len(p.Filtered) <= maxRows {
+			p.Scroll = 0
+		} else {
+			if p.Cursor < p.Scroll {
+				p.Scroll = p.Cursor
+			} else if p.Cursor >= p.Scroll+maxRows {
+				p.Scroll = p.Cursor - maxRows + 1
+			}
+			maxStart := len(p.Filtered) - maxRows
+			if p.Scroll > maxStart {
+				p.Scroll = maxStart
+			}
+			if p.Scroll < 0 {
+				p.Scroll = 0
+			}
 		}
-		end := min(len(p.Filtered), start+p.MaxRows)
+		start := p.Scroll
+		end := min(len(p.Filtered), start+maxRows)
 		for i := start; i < end; i++ {
 			it := p.Filtered[i]
 			prefix := "  "

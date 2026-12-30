@@ -26,6 +26,7 @@ type activeTool struct {
 // approval prompts, and interactive ask_user cards.
 type runView struct {
 	running     bool
+	details     bool
 	cancel      context.CancelFunc
 	started     time.Time
 	statusText  string
@@ -49,6 +50,16 @@ type runView struct {
 
 func newRunView() runView {
 	return runView{activeTools: map[string]activeTool{}}
+}
+
+func (r *runView) SetDetails(on bool) {
+	r.details = on
+}
+
+// NeedsSpinner reports whether an animated spinner is currently visible on screen.
+// Avoids ticking 12 FPS when idle, waiting on an interactive card, or streaming text.
+func (r *runView) NeedsSpinner() bool {
+	return r.running && r.pending == nil && r.question == nil && r.textBuf.Len() == 0
 }
 
 func (r *runView) Start(cancel context.CancelFunc) {
@@ -156,8 +167,12 @@ func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
 	if single != "" {
 		return single
 	}
-	return th.Success.Render("  ✓ ") + header +
-		th.Muted.Render(fmt.Sprintf("  (%dms)", totalMs))
+	if r.details {
+		return th.Success.Render("  ✓ ") + header +
+			th.Muted.Render(fmt.Sprintf("  (%dms)", totalMs))
+	}
+	calmHeader := strings.Replace(header, "explored ", "Reviewed ", 1)
+	return th.Success.Render("  ✓ ") + th.Muted.Render(calmHeader)
 }
 
 // ApplyEvent updates live state and optionally returns completed lines to print above the view.
@@ -218,6 +233,7 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 		if summary != "" {
 			display = fmt.Sprintf("%-5s %s", name, truncateDisplay(summary, max(width-28, 24)))
 		}
+		_, calmDone := humanToolActivity(name, truncateDisplay(summary, max(width-24, 24)))
 
 		// ask_user already prints a clean Q&A (or cancelled) summary in HandleQuestionKey.
 		if name == "ask_user" && (!ev.ToolResult.IsError || strings.Contains(ev.ToolResult.Content, "User cancelled")) {
@@ -230,21 +246,39 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 				lines = append(lines, roLine)
 			}
 			errPreview := truncateDisplay(ev.ToolResult.Content, max(width-10, 32))
+			errLabel := display
+			timing := ""
+			if r.details {
+				timing = th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
+			} else {
+				errLabel = calmDone
+			}
 			lines = append(lines, th.Danger.Render("  ✗ ")+
-				th.Bold.Render(display)+
-				th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))+"\n"+
+				th.Bold.Render(errLabel)+
+				timing+"\n"+
 				th.Danger.Render("    "+errPreview))
 			return strings.Join(lines, "\n")
 		}
 
-		line := th.Success.Render("  ✓ ") + display + th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
+		var line string
+		if r.details {
+			line = th.Success.Render("  ✓ ") + display + th.Muted.Render(fmt.Sprintf("  (%dms)", ev.DurationMs))
+		} else {
+			line = th.Success.Render("  ✓ ") + th.Muted.Render(calmDone)
+		}
 		if isRO {
 			lbl := name
 			if summary != "" {
 				if name == "bash" {
-					lbl = CompactBashLabel(summary)
-				} else {
+					if r.details {
+						lbl = CompactBashLabel(summary)
+					} else {
+						_, lbl = humanBashActivity(summary)
+					}
+				} else if r.details {
 					lbl = name + " " + truncateDisplay(summary, 24)
+				} else {
+					lbl = truncateDisplay(summary, 24)
 				}
 			}
 			r.ro.Add(line, lbl, ev.DurationMs)
@@ -310,7 +344,7 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 	if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
 		blocks = append(blocks, roLine)
 	}
-	if r.thoughtBuf.Len() > 0 {
+	if r.details && r.thoughtBuf.Len() > 0 {
 		elapsed := time.Since(r.started).Seconds()
 		blocks = append(blocks, th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars)", elapsed, r.thoughtBuf.Len())))
 	}
@@ -327,8 +361,12 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 		if res.StopReason == "max_tokens" {
 			blocks = append(blocks, th.Warning.Render("⚠ output truncated (hit max_tokens limit)"))
 		}
-		if res.TotalUsage.Total() > 0 {
-			blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
+		if r.details {
+			if res.TotalUsage.Total() > 0 {
+				blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
+			}
+		} else if res.Duration >= 500*time.Millisecond {
+			blocks = append(blocks, th.Muted.Render(fmt.Sprintf("· %.1fs", res.Duration.Seconds())))
 		}
 	}
 	r.thoughtBuf.Reset()
@@ -558,24 +596,50 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 	if !r.running {
 		return "", nil
 	}
+	maxW := max(width-1, 20)
 	if r.textBuf.Len() > 0 {
 		rendered := RenderMarkdown(r.textBuf.String(), th, width)
+		lines := wrapVisualLines(rendered, maxW)
 		if height > 0 {
 			maxLines := max(height-8, 6)
-			lines := strings.Split(rendered, "\n")
 			if len(lines) > maxLines {
 				hidden := len(lines) - (maxLines - 1)
 				tail := lines[len(lines)-(maxLines-1):]
-				header := th.Muted.Render(fmt.Sprintf("… (streaming · %d lines above)", hidden))
+				header := th.Muted.Render(ansi.Truncate(fmt.Sprintf("… (streaming · %d lines above)", hidden), maxW, "…"))
 				return header + "\n" + strings.Join(tail, "\n"), nil
 			}
 		}
-		return rendered, nil
+		return strings.Join(lines, "\n"), nil
 	}
 	if len(r.activeOrder) > 0 {
+		if !r.details {
+			// Lock calm-mode tool activity to a single stable line so parallel tools never
+			// bounce the composer and status bar up and down.
+			first, ok := r.activeTools[r.activeOrder[0]]
+			if !ok {
+				return ansi.Truncate(fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render("Working…")), maxW, "…"), nil
+			}
+			activeLbl, _ := humanToolActivity(first.Name, truncateDisplay(first.Summary, max(maxW-20, 20)))
+			var meta []string
+			if extra := len(r.activeOrder) - 1; extra > 0 {
+				meta = append(meta, fmt.Sprintf("+%d active", extra))
+			}
+			if c := r.ro.Count(); c > 0 {
+				meta = append(meta, fmt.Sprintf("%d reviewed", c))
+			}
+			suffix := ""
+			if len(meta) > 0 {
+				suffix = " (" + strings.Join(meta, " · ") + ")"
+			}
+			line := fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(activeLbl+"…"+suffix))
+			return ansi.Truncate(line, maxW, "…"), nil
+		}
+
+		// Details mode: show up to 4 active tools cleanly, each clamped to a single row.
 		var rows []string
-		maxSum := max(width-16, 24)
-		for _, id := range r.activeOrder {
+		maxSum := max(maxW-16, 20)
+		limit := min(len(r.activeOrder), 4)
+		for _, id := range r.activeOrder[:limit] {
 			at, ok := r.activeTools[id]
 			if !ok {
 				continue
@@ -584,35 +648,67 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 			if at.Summary != "" {
 				line += "  " + th.Muted.Render(truncateDisplay(at.Summary, maxSum))
 			}
-			rows = append(rows, line)
+			rows = append(rows, ansi.Truncate(line, maxW, "…"))
+		}
+		if extra := len(r.activeOrder) - limit; extra > 0 {
+			rows = append(rows, ansi.Truncate(th.Muted.Render(fmt.Sprintf("    (+%d more active)", extra)), maxW, "…"))
 		}
 		if c := r.ro.Count(); c > 0 {
 			unit := "ops"
 			if c == 1 {
 				unit = "op"
 			}
-			rows = append(rows, th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", c, unit)))
+			rows = append(rows, ansi.Truncate(th.Muted.Render(fmt.Sprintf("    (%d read-only %s completed)", c, unit)), maxW, "…"))
 		}
 		return strings.Join(rows, "\n"), nil
 	}
 	if c := r.ro.Count(); c > 0 {
-		unit := "ops"
-		if c == 1 {
-			unit = "op"
+		var detail string
+		if r.details {
+			unit := "ops"
+			if c == 1 {
+				unit = "op"
+			}
+			detail = fmt.Sprintf("Exploring… (%d read-only %s)", c, unit)
+			if st := strings.TrimSpace(r.statusText); st != "" {
+				detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", c, unit, st)
+			}
+		} else {
+			unit := "items"
+			if c == 1 {
+				unit = "item"
+			}
+			detail = fmt.Sprintf("Reviewing workspace… (%d %s)", c, unit)
 		}
-		detail := fmt.Sprintf("Exploring… (%d read-only %s)", c, unit)
-		if st := strings.TrimSpace(r.statusText); st != "" {
-			detail = fmt.Sprintf("Exploring… (%d read-only %s · %s)", c, unit, st)
-		}
-		return fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail)), nil
+		line := fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(detail))
+		return ansi.Truncate(line, maxW, "…"), nil
 	}
-	line := fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(r.statusText))
-	if r.thoughtBuf.Len() > 0 {
-		if preview := lastLinePreview(r.thoughtBuf.String(), max(width-8, 24)); preview != "" {
-			line += "\n    " + th.Thought.Render(preview)
+	line := ansi.Truncate(fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(r.statusText)), maxW, "…")
+	if r.details && r.thoughtBuf.Len() > 0 {
+		if preview := lastLinePreview(r.thoughtBuf.String(), max(maxW-6, 20)); preview != "" {
+			line += "\n" + ansi.Truncate("    "+th.Thought.Render(preview), maxW, "…")
 		}
 	}
 	return line, nil
+}
+
+// wrapVisualLines guarantees every output line fits within maxWidth terminal cells
+// while preserving ANSI styling and keeping already-fitted lines (like code boxes) verbatim.
+func wrapVisualLines(rendered string, maxWidth int) []string {
+	raw := strings.Split(rendered, "\n")
+	if maxWidth <= 8 {
+		return raw
+	}
+	out := make([]string, 0, len(raw))
+	for _, line := range raw {
+		if ansi.StringWidth(line) <= maxWidth {
+			out = append(out, line)
+			continue
+		}
+		wrapped := ansi.Hardwrap(ansi.Wordwrap(line, maxWidth, ""), maxWidth, true)
+		out = append(out, strings.Split(wrapped, "\n")...)
+	}
+	return out
 }
 
 func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *tea.Cursor) {
@@ -621,11 +717,12 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 	boxW := min(max(width-2, 48), 96)
 	innerW := max(boxW-6, 32)
 
+	headline := humanApprovalHeadline(req.Call.Name, summary)
 	var body strings.Builder
 	if req.Dangerous {
-		body.WriteString(th.DangerBadge.Render("DANGEROUS") + " " + th.Danger.Render("Allow "+req.Call.Name+"?") + "\n")
+		body.WriteString(th.DangerBadge.Render("DANGEROUS") + " " + th.Danger.Render(headline) + "\n")
 	} else {
-		body.WriteString(th.Warning.Render("Allow "+req.Call.Name+"?") + "\n")
+		body.WriteString(th.Warning.Render(headline) + "\n")
 	}
 
 	if summary != "" {

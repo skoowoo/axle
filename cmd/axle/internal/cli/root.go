@@ -65,7 +65,7 @@ func NewRootCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "axle [flags] [prompt...]",
-		Short:         "Lightweight, integrable, code-extensible AI agent harness",
+		Short:         "Lightweight AI agent workbench & embeddable Go harness",
 		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -149,8 +149,20 @@ func NewRootCmd() *cobra.Command {
 			if f, ok := stdin.(*os.File); ok {
 				stdinIsTTY = isTerminal(f)
 			}
+			stdoutIsTTY := false
+			if f, ok := stdout.(*os.File); ok {
+				stdoutIsTTY = isTerminal(f)
+			}
 			if cmd.Flags().Changed("prompt") && len(args) > 0 {
 				return usageError("cannot pass positional prompt arguments together with -p/--prompt", "")
+			}
+			if !cmd.Flags().Changed("prompt") && len(args) == 1 && stdinIsTTY {
+				if suggestion, ok := suggestUnknownSubcommand(cmd, args[0]); ok {
+					return usageError(
+						fmt.Sprintf("unknown command %q", args[0]),
+						fmt.Sprintf("did you mean %s? (or pass -p %q to send it as a prompt)", suggestion, args[0]),
+					)
+				}
 			}
 			isOneShot := cmd.Flags().Changed("prompt") || len(args) > 0 || !stdinIsTTY
 			if isOneShot {
@@ -173,7 +185,27 @@ func NewRootCmd() *cobra.Command {
 				if isOneShot {
 					return authError("no LLM provider configured", missingProviderHint())
 				}
-				startupNotices = append(startupNotices, missingProviderMessage())
+				if stdinIsTTY && stdoutIsTTY {
+					setupRes, serr := runInteractiveSetup(cfg, true)
+					if serr != nil {
+						return configError("setup failed", "", serr)
+					}
+					if setupRes.Cancelled || !setupRes.Completed {
+						fmt.Fprintln(stdout, "Setup cancelled. Run `axle setup` anytime to connect an AI provider.")
+						return nil
+					}
+					printSetupSuccess(stdout, setupRes, true)
+					reloaded, rerr := axlecfg.LoadStrict()
+					if rerr != nil {
+						return configError("failed to reload config after setup", "", rerr)
+					}
+					cfg = reloaded
+					if !cmd.Flags().Changed("model") {
+						model = cfg.DefaultModel
+					}
+				} else {
+					startupNotices = append(startupNotices, missingProviderMessage())
+				}
 			}
 
 			var (
@@ -360,22 +392,24 @@ func NewRootCmd() *cobra.Command {
 
 			if !isOneShot {
 				return tui.Run(tui.Config{
-					Agent:           h.Agent,
-					Harness:         h.Harness,
-					Models:          h.ModelCatalog(),
-					Sessions:        h.SessionCatalog(),
-					MCP:             h.MCPInspector(),
-					Skills:          h.SkillSources(),
-					Bridge:          bridge,
-					ContextRecorder: ctxRecorder,
-					Cwd:             h.Cwd(),
-					NoWorkspace:     noWorkspace,
-					SessionID:       sessionID,
-					Model:           model,
-					Reasoning:       parsedReasoning,
-					PermissionMode:  modeLabel,
-					StartupNotices:  startupNotices,
-					OnModelChange:   axlecfg.SaveDefaultModel,
+					Agent:                  h.Agent,
+					Harness:                h.Harness,
+					Models:                 h.ModelCatalog(),
+					Sessions:               h.SessionCatalog(),
+					MCP:                    h.MCPInspector(),
+					Skills:                 h.SkillSources(),
+					Bridge:                 bridge,
+					ContextRecorder:        ctxRecorder,
+					Cwd:                    h.Cwd(),
+					NoWorkspace:            noWorkspace,
+					IsTempWorkspace:        !noWorkspace && resolvedCwd == "",
+					SessionID:              sessionID,
+					Model:                  model,
+					Reasoning:              parsedReasoning,
+					PermissionMode:         modeLabel,
+					StartupNotices:         startupNotices,
+					OnModelChange:          axlecfg.SaveDefaultModel,
+					OnPermissionModeChange: h.SetPermissionMode,
 				})
 			}
 
@@ -512,6 +546,7 @@ func NewRootCmd() *cobra.Command {
 	f.BoolVarP(&showVersion, "version", "V", false, "Print axle version and exit")
 
 	cmd.AddCommand(
+		newSetupCmd(),
 		newACPCmd(),
 		newModelsCmd(),
 		newSessionsCmd(),
@@ -623,7 +658,7 @@ func missingProviderHint() string {
 	if p, err := axlecfg.ConfigPath(); err == nil && p != "" {
 		cfgPath = tui.ShortenHome(p)
 	}
-	return fmt.Sprintf("set %s or edit %s", strings.Join(llmprovider.APIKeyEnvNames(), " / "), cfgPath)
+	return fmt.Sprintf("run `axle setup`, set %s, or edit %s", strings.Join(llmprovider.APIKeyEnvNames(), " / "), cfgPath)
 }
 
 func missingProviderMessage() string {
@@ -635,4 +670,74 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return term.IsTerminal(int(f.Fd()))
+}
+
+// suggestUnknownSubcommand catches mistyped or common single-word subcommands
+// (such as "axle init" or "axle modles") before positional-prompt fallback silently
+// sends them to the LLM.
+func suggestUnknownSubcommand(root *cobra.Command, arg string) (string, bool) {
+	w := strings.TrimSpace(arg)
+	if w == "" || strings.ContainsAny(w, " \t\n") {
+		return "", false
+	}
+	for _, r := range w {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return "", false
+		}
+	}
+	lower := strings.ToLower(w)
+	switch lower {
+	case "init", "login", "auth", "configure":
+		return "`axle setup`", true
+	case "version":
+		return "`axle --version`", true
+	case "model":
+		return "`axle models`", true
+	}
+	if root == nil {
+		return "", false
+	}
+	bestName := ""
+	bestDist := 3
+	for _, sub := range root.Commands() {
+		if sub.Hidden {
+			continue
+		}
+		name := sub.Name()
+		if d := levenshteinDistance(lower, name); d > 0 && d < bestDist && d <= max(len(name)/2, 1) {
+			bestDist = d
+			bestName = name
+		}
+	}
+	if bestName != "" {
+		return fmt.Sprintf("`axle %s`", bestName), true
+	}
+	return "", false
+}
+
+func levenshteinDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }

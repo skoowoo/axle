@@ -146,11 +146,11 @@ axle -p "Review runtime/loop.go" --dump-context -
 export AXLE_DUMP_CONTEXT=./tmp/ctx
 ```
 
-### 4.2 Interactive TUI Inspection (`/context`)
+### 4.2 Interactive TUI Inspection (`/context-inspect` & `/context-dump`)
 
 Inside the TUI (even mid-run):
-- `/context` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
-- `/context dump [path]` — Writes the full assembled `ModelRequest` to `path` (or a temp `.md` file if omitted) for reading in your editor.
+- `/context-inspect` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
+- `/context-dump [path]` — Writes the full assembled `ModelRequest` and its captured assistant response to `path` (or a temp `.md` file if omitted) for reading in your editor.
 
 ### 4.3 Go SDK Interceptors (`observe` package)
 

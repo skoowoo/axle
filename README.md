@@ -97,26 +97,26 @@ See the [Go SDK Embedding Guide](./docs/embed.md) for full SDK integration, or c
 ```sh
 # Install directly (or build from source: go build -o axle ./cmd/axle)
 go install github.com/skoowoo/axle/cmd/axle@latest
-export DEEPSEEK_API_KEY="sk-..."   # or ANTHROPIC / OPENAI / GEMINI / OPENCODE / AXLE_COMPAT_*
+
+# Open the interactive AI workbench (auto-runs setup wizard on first launch; Shift+Tab switches permission mode, Ctrl+O toggles details)
+axle
+axle setup                         # Configure or update an AI provider anytime
+axle models                        # List live available models
 
 # Single-shot headless (final answer to stdout; progress/errors to stderr via -v / -vv / -vvv)
-axle -p "Summarize this repo" --permission-mode readonly
+axle -p "Summarize the documents in this folder" --permission-mode readonly
 
 # Unix pipes + structured JSON output validated against a JSON Schema
-git diff | axle -p "Review this diff" --output-schema '{"type":"object","properties":{"risk":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}}},"required":["risk","issues"]}'
+cat meeting-notes.md | axle -p "Extract action items and owners" --output-schema '{"type":"object","properties":{"summary":{"type":"string"},"actions":{"type":"array","items":{"type":"string"}}},"required":["summary","actions"]}'
 
 # Single JSON summary or real-time NDJSON event stream for subprocess integration
-axle -p "List all Go packages" --format json --max-steps 8 --max-duration 2m
-axle -p "List all Go packages" --format stream-json --max-steps 8 --max-duration 2m
+axle -p "Inventory the files here and group by topic" --format json --max-steps 8 --max-duration 2m
+axle -p "Inventory the files here and group by topic" --format stream-json --max-steps 8 --max-duration 2m
 
 # Multi-turn session continuity or stateless tool-less runs
-axle -p "Analyze runtime/loop.go" --session-id review-42
-axle -p "Now list the concurrency risks" --session-id review-42
-axle -p "Draft a release note" --no-workspace --no-session
-
-# Interactive TUI and live models
-axle                               # Interactive TUI (type / to browse commands)
-axle models                        # List live available models
+axle -p "Analyze Q4-report.csv and highlight anomalies" --session-id q4-review
+axle -p "Draft an executive summary from those findings" --session-id q4-review
+axle -p "Draft a concise status update" --no-workspace --no-session
 ```
 
 > Local config (`~/.config/axle/config.toml`, overridable via `AXLE_CONFIG`) and default skill-directory scanning exist only in the CLI, never in `axle.Open`.

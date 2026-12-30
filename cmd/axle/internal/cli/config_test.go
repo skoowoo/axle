@@ -114,3 +114,76 @@ func TestMaskKey(t *testing.T) {
 		t.Fatalf("maskKey(long) = %q", got)
 	}
 }
+
+func TestSaveProviderPreservesExistingEntries(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.toml")
+	if err := axlecfg.SaveMCPServerAt(p, mcpclient.ServerConfig{
+		Name: "notes",
+		Type: "http",
+		URL:  "https://mcp.notes.local",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := axlecfg.SaveProviderAt(p, axlecfg.ProviderSetup{
+		ProviderID:   "deepseek",
+		APIKey:       "sk-new-key",
+		DefaultModel: "deepseek/deepseek-flash",
+	}); err != nil {
+		t.Fatalf("SaveProviderAt deepseek: %v", err)
+	}
+	if err := axlecfg.SaveProviderAt(p, axlecfg.ProviderSetup{
+		ProviderID:   "compat",
+		BaseURL:      "http://localhost:11434/v1",
+		Model:        "llama3.2",
+		DefaultModel: "compat/llama3.2",
+	}); err != nil {
+		t.Fatalf("SaveProviderAt compat: %v", err)
+	}
+
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{"sk-new-key", "http://localhost:11434/v1", "llama3.2", "compat/llama3.2", "https://mcp.notes.local"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q preserved in config.toml:\n%s", want, text)
+		}
+	}
+}
+
+func TestSetupRequiresInteractiveTTY(t *testing.T) {
+	cmd := NewRootCmd()
+	cmd.SetArgs([]string{"setup"})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected axle setup without TTY to return usage error")
+	}
+	if !strings.Contains(err.Error(), "interactive terminal") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSuggestUnknownSubcommand(t *testing.T) {
+	root := NewRootCmd()
+	cases := map[string]string{
+		"init":     "`axle setup`",
+		"setp":     "`axle setup`",
+		"modles":   "`axle models`",
+		"model":    "`axle models`",
+		"version":  "`axle --version`",
+		"sessinos": "`axle sessions`",
+	}
+	for arg, want := range cases {
+		got, ok := suggestUnknownSubcommand(root, arg)
+		if !ok || got != want {
+			t.Fatalf("suggestUnknownSubcommand(%q) = (%q, %v), want (%q, true)", arg, got, ok, want)
+		}
+	}
+	for _, prompt := range []string{"hello", "Summarize this folder", "hi!"} {
+		if got, ok := suggestUnknownSubcommand(root, prompt); ok {
+			t.Fatalf("did not expect subcommand suggestion for normal prompt %q, got %q", prompt, got)
+		}
+	}
+}

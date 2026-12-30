@@ -92,6 +92,56 @@ func ProjectLegacyRulesPath(cwd string) string {
 	return filepath.Join(cwd, ".axle", "policy.json")
 }
 
+// ProviderSetup holds credentials and defaults collected during interactive setup.
+type ProviderSetup struct {
+	ProviderID   string
+	APIKey       string
+	BaseURL      string
+	Model        string
+	DefaultModel string
+}
+
+// SaveProvider persists provider credentials and optional default_model into config.toml
+// while preserving all other fields.
+func SaveProvider(setup ProviderSetup) error {
+	p, err := ConfigPath()
+	if err != nil {
+		return err
+	}
+	return SaveProviderAt(p, setup)
+}
+
+// SaveProviderAt persists provider credentials and optional default_model at path.
+func SaveProviderAt(path string, setup ProviderSetup) error {
+	pid := strings.TrimSpace(setup.ProviderID)
+	if pid == "" {
+		return fmt.Errorf("provider ID is required")
+	}
+	return mutateConfigTOML(path, func(doc map[string]any) {
+		sec, _ := doc[pid].(map[string]any)
+		if sec == nil {
+			sec = map[string]any{}
+		}
+		if key := strings.TrimSpace(setup.APIKey); key != "" {
+			sec["api_key"] = key
+		}
+		if pid == "compat" {
+			if base := strings.TrimSpace(setup.BaseURL); base != "" {
+				sec["base_url"] = base
+			}
+			if m := strings.TrimSpace(setup.Model); m != "" {
+				sec["model"] = m
+			}
+		}
+		if len(sec) > 0 {
+			doc[pid] = sec
+		}
+		if dm := strings.TrimSpace(setup.DefaultModel); dm != "" {
+			doc["default_model"] = dm
+		}
+	})
+}
+
 // SaveDefaultModel persists default_model into config.toml while preserving all other fields.
 func SaveDefaultModel(model string) error {
 	p, err := ConfigPath()

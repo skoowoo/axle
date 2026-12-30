@@ -6,6 +6,7 @@ import (
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type slashCmd struct {
@@ -14,26 +15,26 @@ type slashCmd struct {
 }
 
 var slashCommands = []slashCmd{
-	{"/model", "Switch llm/model"},
-	{"/skills", "Browse and use available skills"},
+	{"/model", "Switch AI model"},
+	{"/reasoning", "Set reasoning effort (none/low/medium/high/max)"},
+	{"/permission-mode", "Switch permission mode (readonly/supervised/standard/permissive)"},
+	{"/permission-rules", "Inspect active permission rules"},
+	{"/session-new", "Start a fresh session"},
+	{"/session-resume", "Resume a previous session"},
+	{"/session-fork", "Fork current session into a new branch"},
+	{"/session-rename", "Rename current session"},
+	{"/session-compact", "Compact current session context"},
+	{"/skills", "Browse and use Agent Skills"},
 	{"/mcp", "Inspect connected MCP servers & tools"},
-	{"/reasoning", "Set reasoning effort"},
-	{"/permissions", "Show active agsh security policy"},
-	{"/context", "Inspect prompt context & cache stats (/context dump [path])"},
-	{"/resume", "Resume a previous session"},
-	{"/fork", "Fork current session into a new session"},
-	{"/rename", "Rename current session"},
-	{"/compact", "Compact current session context"},
-	{"/new", "Start a fresh session"},
+	{"/context-inspect", "Inspect prompt context & cache stats"},
+	{"/context-dump", "Dump full assembled prompt to file [path]"},
+	{"/details", "Toggle technical details & token stats (Ctrl+O)"},
 	{"/clear", "Clear screen"},
 	{"/help", "Show available commands"},
 	{"/exit", "Quit axle"},
 }
 
 func isKnownSlashCommand(cmd string) bool {
-	if cmd == "/quit" {
-		return true
-	}
 	for _, sc := range slashCommands {
 		if sc.Name == cmd {
 			return true
@@ -42,18 +43,33 @@ func isKnownSlashCommand(cmd string) bool {
 	return false
 }
 
+func isMidRunAllowedSlash(cmd string) bool {
+	switch cmd {
+	case "/help", "/permission-rules", "/context-inspect", "/context-dump", "/details":
+		return true
+	default:
+		return false
+	}
+}
+
 // composer encapsulates the multiline input, prompt history, and interactive "/" menu.
 type composer struct {
 	ta          textarea.Model
 	running     bool
 	slashCursor int
+	slashScroll int
 	history     []string
 	histIdx     int
 }
 
+const (
+	defaultPlaceholderWide   = "Ask axle to summarize, organize, analyze, or draft…"
+	defaultPlaceholderNarrow = "Ask axle anything…"
+)
+
 func newComposer(th Theme) composer {
 	ta := textarea.New()
-	ta.Placeholder = "Message axle…"
+	ta.Placeholder = defaultPlaceholderWide
 	ta.ShowLineNumbers = false
 	ta.Prompt = "› "
 	ta.SetHeight(1)
@@ -65,12 +81,25 @@ func newComposer(th Theme) composer {
 	return composer{ta: ta, histIdx: -1}
 }
 
-func (c *composer) SetTheme(th Theme)       { c.ta.SetStyles(th.TextAreaStyles()) }
-func (c *composer) SetWidth(w int)          { c.ta.SetWidth(max(w-6, 24)) }
+func (c *composer) SetTheme(th Theme) { c.ta.SetStyles(th.TextAreaStyles()) }
+func (c *composer) SetWidth(w int) {
+	c.ta.SetWidth(max(w-6, 24))
+	if !c.running {
+		c.ta.Placeholder = idlePlaceholderForWidth(w)
+	}
+}
 func (c *composer) SetPlaceholder(s string) { c.ta.Placeholder = s }
+
+func idlePlaceholderForWidth(w int) string {
+	if w > 0 && w < 64 {
+		return defaultPlaceholderNarrow
+	}
+	return defaultPlaceholderWide
+}
 func (c *composer) SetRunning(running bool) {
 	c.running = running
 	c.slashCursor = 0
+	c.slashScroll = 0
 }
 func (c *composer) Focus()        { c.ta.Focus() }
 func (c *composer) Blur()         { c.ta.Blur() }
@@ -79,6 +108,7 @@ func (c *composer) SetValue(s string) {
 	c.ta.SetValue(s)
 	c.ta.CursorEnd()
 	c.slashCursor = 0
+	c.slashScroll = 0
 	c.syncHeight()
 }
 func (c *composer) Cursor() *tea.Cursor {
@@ -89,6 +119,7 @@ func (c *composer) Reset() {
 	c.ta.Reset()
 	c.histIdx = -1
 	c.slashCursor = 0
+	c.slashScroll = 0
 	c.syncHeight()
 }
 
@@ -102,16 +133,21 @@ func (c *composer) matchingSlash() []slashCmd {
 	if !strings.HasPrefix(val, "/") || strings.ContainsAny(val, " \n") {
 		return nil
 	}
-	var out []slashCmd
+	q := strings.ToLower(strings.TrimPrefix(val, "/"))
+	var prefixMatches []slashCmd
+	var subMatches []slashCmd
 	for _, cmd := range slashCommands {
-		if c.running && cmd.Name != "/help" && cmd.Name != "/permissions" && cmd.Name != "/context" {
+		if c.running && !isMidRunAllowedSlash(cmd.Name) {
 			continue
 		}
-		if strings.HasPrefix(cmd.Name, val) {
-			out = append(out, cmd)
+		bare := strings.ToLower(strings.TrimPrefix(cmd.Name, "/"))
+		if q == "" || strings.HasPrefix(bare, q) {
+			prefixMatches = append(prefixMatches, cmd)
+		} else if strings.Contains(bare, q) {
+			subMatches = append(subMatches, cmd)
 		}
 	}
-	return out
+	return append(prefixMatches, subMatches...)
 }
 
 // HandleKey processes input keys and returns a submitted string when Enter triggers a prompt or slash command.
@@ -120,26 +156,33 @@ func (c *composer) HandleKey(msg tea.KeyPressMsg) (submitted string, cmd tea.Cmd
 		if c.slashCursor >= len(matches) {
 			c.slashCursor = len(matches) - 1
 		}
-		switch msg.Code {
-		case tea.KeyUp:
+		switch msg.String() {
+		case "up", "ctrl+p", "shift+tab":
 			c.slashCursor = (c.slashCursor - 1 + len(matches)) % len(matches)
 			return "", nil
-		case tea.KeyDown:
+		case "down", "ctrl+n":
 			c.slashCursor = (c.slashCursor + 1) % len(matches)
 			return "", nil
-		case tea.KeyTab:
+		case "pgup":
+			c.slashCursor = max(c.slashCursor-5, 0)
+			return "", nil
+		case "pgdown":
+			c.slashCursor = min(c.slashCursor+5, len(matches)-1)
+			return "", nil
+		case "tab":
 			name := matches[c.slashCursor].Name
-			if name == "/rename" || name == "/fork" {
+			if name == "/session-rename" || name == "/session-fork" || name == "/context-dump" {
 				name += " "
 			}
 			c.ta.SetValue(name)
 			c.ta.CursorEnd()
 			c.slashCursor = 0
+			c.slashScroll = 0
 			return "", nil
-		case tea.KeyEsc:
+		case "esc":
 			c.Reset()
 			return "", nil
-		case tea.KeyEnter:
+		case "enter":
 			chosen := matches[c.slashCursor].Name
 			c.Reset()
 			return chosen, nil
@@ -191,6 +234,7 @@ func (c *composer) HandleKey(msg tea.KeyPressMsg) (submitted string, cmd tea.Cmd
 	c.ta, cmd = c.ta.Update(msg)
 	if c.ta.Value() != prev {
 		c.slashCursor = 0
+		c.slashScroll = 0
 		if c.histIdx >= 0 && c.ta.Value() != c.history[c.histIdx] {
 			c.histIdx = -1
 		}
@@ -207,11 +251,11 @@ func (c *composer) UpdateNonKey(msg tea.Msg) tea.Cmd {
 }
 
 // View renders the optional slash menu above the input box and returns the relative cursor.
-func (c *composer) View(th Theme, width int) (string, *tea.Cursor) {
+func (c *composer) View(th Theme, width, height int) (string, *tea.Cursor) {
 	var sections []string
 	prefixRows := 0
 	if matches := c.matchingSlash(); len(matches) > 0 {
-		menu := c.renderSlashMenu(matches, th, width)
+		menu := c.renderSlashMenu(matches, th, width, height)
 		sections = append(sections, menu)
 		prefixRows += strings.Count(menu, "\n") + 1
 	}
@@ -227,19 +271,56 @@ func (c *composer) View(th Theme, width int) (string, *tea.Cursor) {
 	return strings.Join(sections, "\n"), cur
 }
 
-func (c *composer) renderSlashMenu(matches []slashCmd, th Theme, width int) string {
+func (c *composer) renderSlashMenu(matches []slashCmd, th Theme, width, height int) string {
 	cur := min(c.slashCursor, len(matches)-1)
-	rows := make([]string, 0, len(matches)+1)
-	for i, cmd := range matches {
+	boxW := min(max(width-2, 46), 84)
+	if width > 0 && boxW > width {
+		boxW = width
+	}
+	innerW := max(boxW-4, 24)
+	descMax := max(innerW-22, 10)
+
+	maxRows := 12
+	if height > 0 {
+		maxRows = min(max(height-8, 5), 14)
+	}
+	// Keep scroll viewport stable when moving up/down so the menu never jumps abruptly.
+	if len(matches) <= maxRows {
+		c.slashScroll = 0
+	} else {
+		if cur < c.slashScroll {
+			c.slashScroll = cur
+		} else if cur >= c.slashScroll+maxRows {
+			c.slashScroll = cur - maxRows + 1
+		}
+		maxStart := len(matches) - maxRows
+		if c.slashScroll > maxStart {
+			c.slashScroll = maxStart
+		}
+		if c.slashScroll < 0 {
+			c.slashScroll = 0
+		}
+	}
+	start := c.slashScroll
+	end := min(len(matches), start+maxRows)
+
+	rows := make([]string, 0, (end-start)+2)
+	for i := start; i < end; i++ {
+		cmd := matches[i]
 		prefix := "  "
-		name := th.Accent.Render(fmt.Sprintf("%-12s", cmd.Name))
+		name := th.Accent.Render(fmt.Sprintf("%-18s", cmd.Name))
 		if i == cur {
 			prefix = th.Accent.Render("▸ ")
-			name = th.PickerActive.Render(fmt.Sprintf("%-12s", cmd.Name))
+			name = th.PickerActive.Render(fmt.Sprintf("%-18s", cmd.Name))
 		}
-		rows = append(rows, fmt.Sprintf("%s%s %s", prefix, name, th.Muted.Render(cmd.Desc)))
+		desc := truncateDisplay(cmd.Desc, descMax)
+		line := fmt.Sprintf("%s%s %s", prefix, name, th.Muted.Render(desc))
+		rows = append(rows, ansi.Truncate(line, innerW, "…"))
 	}
-	rows = append(rows, th.Muted.Render("  ↑/↓ move · Tab complete · Enter run · Esc close"))
-	boxW := min(max(width-2, 42), 72)
+	footer := "  ↑/↓ move · Tab complete · Enter run · Esc close"
+	if len(matches) > maxRows {
+		footer = fmt.Sprintf("  %d/%d · ↑/↓ scroll · Tab complete · Enter run · Esc close", cur+1, len(matches))
+	}
+	rows = append(rows, th.Muted.Render(ansi.Truncate(footer, innerW, "…")))
 	return th.SlashBox.Width(boxW).Render(strings.Join(rows, "\n"))
 }

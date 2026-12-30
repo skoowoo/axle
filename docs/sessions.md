@@ -85,9 +85,9 @@ Estimated projected tokens
 
 ### 3.1 Rolling Compaction, Cache-Warm Reuse, Rule Fallback & Async Pre-Compaction
 
-Runs when estimated tokens cross the configured trigger (default `session.ThresholdTrigger(0.80)` on `EffectiveWindow()`), on manual `/compact` (`Agent.Compact`), optionally asynchronously after a completed turn (`WithAsyncCompaction`), or reactively via `forceCompact` after a context-overflow error:
+Runs when estimated tokens cross the configured trigger (default `session.ThresholdTrigger(0.80)` on `EffectiveWindow()`), on manual `/session-compact` (`Agent.Compact`), optionally asynchronously after a completed turn (`WithAsyncCompaction`), or reactively via `forceCompact` after a context-overflow error:
 
-- **Cache-warm same-model compaction**: `session.SummaryCompactor` always tries cache-warm prefix reuse first, then falls back to standalone budgeted transcript summarization. Across automatic step compaction, post-run async pre-compaction, and manual `/compact` on the same model, it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate llm/model is configured or if cache-warm fails/returns empty text.
+- **Cache-warm same-model compaction**: `session.SummaryCompactor` always tries cache-warm prefix reuse first, then falls back to standalone budgeted transcript summarization. Across automatic step compaction, post-run async pre-compaction, and manual `/session-compact` on the same model, it first reuses the main conversation's `System`, `Tools`, and `ProjectedMessages` with an ephemeral tail summarization instruction to hit warm provider prompt caches, and transparently falls back to standalone budgeted transcript summarization (`MaxInputChars`) when a separate llm/model is configured or if cache-warm fails/returns empty text.
 - **Deterministic zero-model overflow fallback**: On context overflow (`forceCompact`), if no compactor is configured or LLM summarization fails/returns empty, Axle automatically falls back to deterministic rule-based compaction—structurally truncating the older prefix while preserving any prior checkpoint plus `recall_history` pointers for dropped user turns.
 - **Optional post-run async pre-compaction**: Enabled via `runtime.WithAsyncCompaction(true)` or `h.SetAsyncCompaction(true)` after `axle.Open` (on by default for long-lived interactive TUI and ACP hosts; off for one-shot CLI). After a normal `StopEndTurn` when the configured `CompactTrigger` fires (default `session.ThresholdTrigger(0.80)`), summarization runs lock-free in the background while the prompt cache is hot and commits via optimistic tail-record check. New turns cancel in-flight background compaction immediately without blocking; `Agent.Close()` / `Harness.Close()` is a terminal shutdown hook that cancels and drains cleanly.
 - **Verbatim tail (`KeepFrom`)**: Compaction always preserves a verbatim tail whenever at least two compactable records exist. With `>= 2` user turns in the active window, `selectCompactTail` walks backward along `RoleUser` boundaries to retain roughly **1/6 of the effective window** (defaulting to **16,000 tokens** when no window size is configured), always keeping at least the latest user turn verbatim; on single-turn sessions it falls back to keeping the latest non-`RoleTool` message. Only last-resort overflow recovery on a single oversized message compacts without a `KeepFrom` tail.
@@ -226,11 +226,11 @@ All host surfaces share the same `JSONLStore` format and compaction + recall pip
 
 | Capability | CLI Subcommand / Flags | TUI Interaction | ACP Method |
 | :--- | :--- | :--- | :--- |
-| List & Resume | `axle sessions list` / `axle -c` / `--session-id <id>` | `/resume` | `session/list` / `session/load` / `session/resume` |
+| List & Resume | `axle sessions list` / `axle -c` / `--session-id <id>` | `/session-resume` | `session/list` / `session/load` / `session/resume` |
 | Inspect Details | `axle sessions show <id> [-v] [--json]` | — | `session/load` (auto-replays history) |
-| Independent Fork | `axle sessions fork <id> [--at <rec>]` / `axle --fork <id>` | `/fork [title]` | `_local.axle/session/fork` |
-| Rename | `axle sessions rename <id> <title>` | `/rename <title>` | — |
-| Manual Compact | — | `/compact` | `_local.axle/session/compact` |
+| Independent Fork | `axle sessions fork <id> [--at <rec>]` / `axle --fork <id>` | `/session-fork [title]` | `_local.axle/session/fork` |
+| Rename | `axle sessions rename <id> <title>` | `/session-rename <title>` | — |
+| Manual Compact | — | `/session-compact` | `_local.axle/session/compact` |
 | Delete Session | `axle sessions delete <id> [id...]` | — | `session/delete` |
 
 See the [CLI Guide](./cli.md) and [ACP Integration](./acp.md) for surface-specific details.

@@ -17,28 +17,31 @@ import (
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/observe"
+	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
 )
 
 type Config struct {
-	Agent           *runtime.Agent
-	Harness         *axle.Harness
-	Models          host.ModelCatalog
-	Sessions        host.SessionCatalog
-	MCP             host.MCPInspector
-	Skills          []runtime.SkillSource
-	Bridge          *Bridge
-	ContextRecorder *observe.ContextRecorder
-	Cwd             string
-	NoWorkspace     bool
-	SessionID       string
-	Model           string
-	Reasoning       runtime.ReasoningEffort
-	PermissionMode  string
-	StartupNotices  []string
-	OnModelChange   func(model string) error
+	Agent                  *runtime.Agent
+	Harness                *axle.Harness
+	Models                 host.ModelCatalog
+	Sessions               host.SessionCatalog
+	MCP                    host.MCPInspector
+	Skills                 []runtime.SkillSource
+	Bridge                 *Bridge
+	ContextRecorder        *observe.ContextRecorder
+	Cwd                    string
+	NoWorkspace            bool
+	IsTempWorkspace        bool
+	SessionID              string
+	Model                  string
+	Reasoning              runtime.ReasoningEffort
+	PermissionMode         string
+	StartupNotices         []string
+	OnModelChange          func(model string) error
+	OnPermissionModeChange func(mode permission.Mode) error
 }
 
 type App struct {
@@ -52,47 +55,77 @@ type App struct {
 	spin     spinner.Model
 	picker   *Picker
 
-	cachedModels    []runtime.ModelInfo
-	lastInputTokens int
-	lastCacheRead   int
-	lastTotalIn     int
-	lastCtrlC       time.Time
-	cursorNonce     bool
+	details        bool
+	hasActivity    bool
+	glance         workspaceGlance
+	suggestionIdx  int
+	skillCount     int
+	mcpConnected   int
+	welcomeNotices []string
+
+	cachedModels      []runtime.ModelInfo
+	lastInputTokens   int
+	lastCacheRead     int
+	lastTotalIn       int
+	lastCtrlC         time.Time
+	cursorNonce       bool
+	cursorSyncPending bool
+	spinnerActive     bool
 }
 
 func NewApp(cfg Config) *App {
 	if cfg.SessionID == "" {
 		cfg.SessionID = uuid.NewString()
 	}
+	if strings.TrimSpace(cfg.PermissionMode) == "" {
+		cfg.PermissionMode = string(permission.ModeStandard)
+	}
 	cfg.Reasoning = runtime.NormalizeReasoningEffort(cfg.Reasoning)
-	th := DefaultTheme()
+	// Start immediately with a non-blocking dark theme; Init() queries the terminal
+	// asynchronously via tea.RequestBackgroundColor and updates to light if needed.
+	th := NewTheme(true)
 	sp := spinner.New()
 	sp.Spinner = spinner.MiniDot
 
+	notices := make([]string, 0, len(cfg.StartupNotices))
+	for _, note := range cfg.StartupNotices {
+		if trimmed := strings.TrimSpace(note); trimmed != "" {
+			notices = append(notices, trimmed)
+		}
+	}
+	mcpConnected := 0
+	if cfg.MCP != nil {
+		for _, st := range cfg.MCP.Statuses() {
+			if st.Connected {
+				mcpConnected++
+			} else {
+				notices = append(notices, fmt.Sprintf("MCP %s offline: %s", st.Name, truncateDisplay(st.Error, 96)))
+			}
+		}
+	}
+	skillCount := 0
+	if cfg.Agent != nil {
+		skillCount = len(cfg.Agent.Skills(context.Background()))
+	}
+
 	return &App{
-		cfg:      cfg,
-		theme:    th,
-		width:    80,
-		height:   24,
-		composer: newComposer(th),
-		run:      newRunView(),
-		spin:     sp,
+		cfg:            cfg,
+		theme:          th,
+		width:          80,
+		height:         24,
+		composer:       newComposer(th),
+		run:            newRunView(),
+		spin:           sp,
+		glance:         inspectWorkspace(cfg.Cwd, cfg.NoWorkspace, cfg.IsTempWorkspace),
+		suggestionIdx:  -1,
+		skillCount:     skillCount,
+		mcpConnected:   mcpConnected,
+		welcomeNotices: notices,
 	}
 }
 
 func Run(cfg Config) error {
 	app := NewApp(cfg)
-	fmt.Println(app.banner())
-	for _, note := range cfg.StartupNotices {
-		if strings.TrimSpace(note) != "" {
-			fmt.Println(app.theme.Warning.Render("· " + note))
-		}
-	}
-	if cfg.MCP != nil {
-		for _, st := range cfg.MCP.FailedStatuses() {
-			fmt.Println(app.theme.Warning.Render(fmt.Sprintf("· MCP %s offline: %s", st.Name, truncateDisplay(st.Error, 96))))
-		}
-	}
 	p := tea.NewProgram(app)
 	if cfg.Bridge != nil {
 		cfg.Bridge.Attach(p)
@@ -103,30 +136,41 @@ func Run(cfg Config) error {
 
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
-		a.spin.Tick,
 		tea.RequestBackgroundColor,
 		a.fetchModelsCmd(false),
 		a.loadHistoryCmd(a.cfg.SessionID, ""),
 	)
 }
 
+func (a *App) ensureSpinner() tea.Cmd {
+	if !a.run.NeedsSpinner() || a.spinnerActive {
+		return nil
+	}
+	a.spinnerActive = true
+	return a.spin.Tick
+}
+
 func (a *App) banner() string {
 	loc := ShortenHome(a.cfg.Cwd)
 	if a.cfg.NoWorkspace {
 		loc = "no workspace"
-	} else if loc == "" {
+	} else if a.cfg.IsTempWorkspace || loc == "" {
 		loc = "temp workspace"
 	}
 	return fmt.Sprintf("%s  %s  %s",
 		a.theme.Bold.Render("axle"),
 		a.theme.Muted.Render(loc),
-		a.theme.Badge.Render(strings.ToUpper(a.cfg.PermissionMode)),
+		renderPermissionModeBadge(a.cfg.PermissionMode, a.theme),
 	)
 }
 
-// println prints above the inline view and schedules a follow-up frame so Bubble Tea v2
-// restores the hardware cursor from (0,0) back into the focused input box.
+// println prints above the inline view and schedules a single coalesced follow-up frame
+// so Bubble Tea v2 restores the hardware cursor from (0,0) back into the focused input box.
 func (a *App) println(s string) tea.Cmd {
+	if a.cursorSyncPending {
+		return tea.Println(s)
+	}
+	a.cursorSyncPending = true
 	return tea.Sequence(
 		tea.Println(s),
 		tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return cursorSyncMsg{} }),
@@ -137,6 +181,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case cursorSyncMsg:
 		// Break Bubble Tea v2's viewEquals fast-path so flushLocked runs MoveTo after insertAbove.
+		a.cursorSyncPending = false
 		a.cursorNonce = !a.cursorNonce
 		return a, nil
 
@@ -151,6 +196,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case spinner.TickMsg:
+		if !a.run.NeedsSpinner() {
+			a.spinnerActive = false
+			return a, nil
+		}
 		var cmd tea.Cmd
 		a.spin, cmd = a.spin.Update(msg)
 		return a, cmd
@@ -189,7 +238,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.lastInputTokens = lastIn
 		}
 		out := formatHistory(msg.Records, a.theme, a.width)
+		if out != "" {
+			if !a.hasActivity && msg.Announce == "" {
+				var header []string
+				header = append(header, a.banner())
+				for _, note := range a.welcomeNotices {
+					header = append(header, a.theme.Warning.Render("· "+note))
+				}
+				out = strings.Join(header, "\n") + "\n\n" + out
+			}
+			a.hasActivity = true
+		}
 		if msg.Announce != "" {
+			a.hasActivity = true
 			if out != "" {
 				out = msg.Announce + "\n" + out
 			} else {
@@ -241,12 +302,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.lastCacheRead = msg.Event.Usage.CacheReadTokens
 			}
 		}
+		var cmds []tea.Cmd
 		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width); line != "" {
-			return a, a.println(line)
+			cmds = append(cmds, a.println(line))
 		}
-		return a, nil
+		if sc := a.ensureSpinner(); sc != nil {
+			cmds = append(cmds, sc)
+		}
+		return a, tea.Batch(cmds...)
 
 	case runDoneMsg:
+		a.spinnerActive = false
 		if msg.Err == nil && msg.Result != nil && msg.Result.TotalUsage.Total() > 0 {
 			a.lastInputTokens = msg.Result.LastInputTokens
 			a.lastCacheRead = msg.Result.TotalUsage.CacheReadTokens
@@ -254,7 +320,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		out := a.run.Finish(msg.Result, msg.Err, a.theme, a.width)
 		a.composer.SetRunning(false)
-		a.composer.SetPlaceholder("Message axle…")
+		a.composer.SetPlaceholder(idlePlaceholderForWidth(a.width))
 		if a.picker == nil {
 			a.composer.Focus()
 		}
@@ -262,6 +328,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		return a, a.println(out)
+
+	case tea.PasteMsg:
+		if a.picker != nil {
+			a.picker.Paste(msg.Content)
+			return a, nil
+		}
+		if a.run.pending == nil && a.run.question == nil {
+			return a, a.composer.UpdateNonKey(msg)
+		}
+		return a, nil
 
 	case tea.KeyPressMsg:
 		return a.handleKey(msg)
@@ -275,23 +351,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if handled, audit := a.run.HandleApprovalKey(msg, a.cfg.Cwd, a.theme, a.width); handled {
+		var cmds []tea.Cmd
 		if a.run.pending == nil && a.run.question == nil {
 			a.composer.Focus()
+			if sc := a.ensureSpinner(); sc != nil {
+				cmds = append(cmds, sc)
+			}
 		}
 		if audit != "" {
-			return a, a.println(audit)
+			cmds = append(cmds, a.println(audit))
 		}
-		return a, nil
+		return a, tea.Batch(cmds...)
 	}
 
 	if handled, audit := a.run.HandleQuestionKey(msg, a.theme, a.width); handled {
+		var cmds []tea.Cmd
 		if a.run.pending == nil && a.run.question == nil {
 			a.composer.Focus()
+			if sc := a.ensureSpinner(); sc != nil {
+				cmds = append(cmds, sc)
+			}
 		}
 		if audit != "" {
-			return a, a.println(audit)
+			cmds = append(cmds, a.println(audit))
 		}
-		return a, nil
+		return a, tea.Batch(cmds...)
 	}
 
 	if a.picker != nil {
@@ -315,6 +399,7 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if strings.TrimSpace(a.composer.Value()) != "" {
 			a.composer.Reset()
+			a.suggestionIdx = -1
 			return a, nil
 		}
 		if time.Since(a.lastCtrlC) < 2*time.Second {
@@ -322,19 +407,25 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		a.lastCtrlC = time.Now()
 		return a, a.println(a.theme.Muted.Render("· press Ctrl+C again to quit"))
+	case "ctrl+o":
+		return a, a.toggleDetails()
+	case "shift+tab":
+		if len(a.composer.matchingSlash()) == 0 {
+			if a.run.running {
+				return a, a.println(a.theme.Muted.Render("· finish or stop the current run before switching permission mode"))
+			}
+			return a, a.cyclePermissionMode()
+		}
 	}
 
 	if a.run.running {
 		submitted, cmd := a.composer.HandleKey(msg)
 		if submitted != "" {
 			fields := strings.Fields(submitted)
-			if len(fields) == 1 && (fields[0] == "/help" || fields[0] == "/permissions") {
+			if len(fields) > 0 && isMidRunAllowedSlash(fields[0]) {
 				return a, a.handleSlash(submitted)
 			}
-			if len(fields) > 0 && fields[0] == "/context" {
-				return a, a.handleSlash(submitted)
-			}
-			if len(fields) > 0 && isKnownSlashCommand(fields[0]) && fields[0] != "/help" {
+			if len(fields) > 0 && isKnownSlashCommand(fields[0]) {
 				return a, a.println(a.theme.Warning.Render("· slash commands are disabled mid-run (press Ctrl+C to stop first)"))
 			}
 			if a.steerRun(submitted) {
@@ -344,7 +435,27 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, cmd
 	}
+
+	// On a fresh Welcome Card, Tab cycles starter suggestions and Esc clears an unmodified suggestion.
+	if !a.hasActivity && len(a.glance.Suggestions) > 0 && len(a.composer.matchingSlash()) == 0 {
+		val := a.composer.Value()
+		holdingSuggestion := a.suggestionIdx >= 0 && a.suggestionIdx < len(a.glance.Suggestions) && val == a.glance.Suggestions[a.suggestionIdx]
+		if msg.Code == tea.KeyTab && (val == "" || holdingSuggestion) {
+			a.suggestionIdx = (a.suggestionIdx + 1) % len(a.glance.Suggestions)
+			a.composer.SetValue(a.glance.Suggestions[a.suggestionIdx])
+			return a, nil
+		}
+		if msg.Code == tea.KeyEsc && holdingSuggestion {
+			a.composer.Reset()
+			a.suggestionIdx = -1
+			return a, nil
+		}
+	}
+
 	submitted, cmd := a.composer.HandleKey(msg)
+	if a.suggestionIdx >= 0 && (a.suggestionIdx >= len(a.glance.Suggestions) || a.composer.Value() != a.glance.Suggestions[a.suggestionIdx]) {
+		a.suggestionIdx = -1
+	}
 	if submitted != "" {
 		if strings.HasPrefix(submitted, "/") {
 			return a, a.handleSlash(submitted)
@@ -357,7 +468,7 @@ func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (a *App) handleSlash(raw string) tea.Cmd {
 	fields := strings.Fields(raw)
 	switch fields[0] {
-	case "/exit", "/quit":
+	case "/exit":
 		return tea.Quit
 	case "/clear":
 		return tea.ClearScreen
@@ -365,12 +476,15 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 		var sb strings.Builder
 		sb.WriteString(a.theme.Bold.Render("Commands") + "\n")
 		for _, c := range slashCommands {
-			fmt.Fprintf(&sb, "  %-14s %s\n", a.theme.Accent.Render(c.Name), a.theme.Muted.Render(c.Desc))
+			fmt.Fprintf(&sb, "  %-19s %s\n", a.theme.Accent.Render(c.Name), a.theme.Muted.Render(c.Desc))
 		}
 		return a.println(strings.TrimRight(sb.String(), "\n"))
-	case "/new":
+	case "/session-new":
 		a.cfg.SessionID = uuid.NewString()
 		a.resetUsageStats()
+		a.hasActivity = false
+		a.suggestionIdx = -1
+		a.glance = inspectWorkspace(a.cfg.Cwd, a.cfg.NoWorkspace, a.cfg.IsTempWorkspace)
 		return a.println(a.theme.Muted.Render("· new session → " + a.cfg.SessionID[:8]))
 	case "/model":
 		if len(fields) >= 2 {
@@ -380,22 +494,28 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 			return a.openModelPicker()
 		}
 		return a.fetchModelsCmd(true)
+	case "/permission-mode":
+		return a.handlePermissionModeSlash(fields[1:])
+	case "/permission-rules":
+		return a.handlePermissionRulesSlash(fields[1:])
+	case "/details":
+		return a.toggleDetails()
 	case "/skills":
 		return a.handleSkillsSlash(fields[1:])
 	case "/mcp":
 		return a.handleMCPSlash(fields[1:])
-	case "/resume":
+	case "/session-resume":
 		return a.fetchSessionsCmd(true)
-	case "/fork":
-		return a.handleForkSlash(fields[1:])
-	case "/rename":
-		return a.handleRenameSlash(fields[1:])
-	case "/permissions":
-		return a.handlePermissionsSlash(fields[1:])
-	case "/context":
-		return a.handleContextSlash(fields[1:])
-	case "/compact":
+	case "/session-fork":
+		return a.handleSessionForkSlash(fields[1:])
+	case "/session-rename":
+		return a.handleSessionRenameSlash(fields[1:])
+	case "/session-compact":
 		return a.compactCmd()
+	case "/context-inspect":
+		return a.handleContextInspectSlash(fields[1:])
+	case "/context-dump":
+		return a.handleContextDumpSlash(fields[1:])
 	case "/reasoning":
 		efforts := runtime.ReasoningEfforts()
 		levels := make([]string, len(efforts))
@@ -553,7 +673,7 @@ func (a *App) renderMCPServerCard(st mcpclient.ServerStatus) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-func (a *App) handleForkSlash(args []string) tea.Cmd {
+func (a *App) handleSessionForkSlash(args []string) tea.Cmd {
 	newID, err := a.forkSession()
 	if err != nil {
 		return a.println(a.theme.Warning.Render("· fork failed: " + err.Error()))
@@ -570,10 +690,10 @@ func (a *App) handleForkSlash(args []string) tea.Cmd {
 	return a.println(a.theme.Success.Render("· forked → session " + short))
 }
 
-func (a *App) handleRenameSlash(args []string) tea.Cmd {
+func (a *App) handleSessionRenameSlash(args []string) tea.Cmd {
 	title := strings.TrimSpace(strings.Join(args, " "))
 	if title == "" {
-		return a.println(a.theme.Warning.Render("· usage: /rename <title>"))
+		return a.println(a.theme.Warning.Render("· usage: /session-rename <title>"))
 	}
 	if a.cfg.Sessions == nil {
 		return a.println(a.theme.Warning.Render("· session persistence is disabled"))
@@ -584,16 +704,16 @@ func (a *App) handleRenameSlash(args []string) tea.Cmd {
 	return a.println(a.theme.Muted.Render("· session renamed → " + title))
 }
 
-func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
+func (a *App) handlePermissionRulesSlash(args []string) tea.Cmd {
 	if a.cfg.Bridge == nil {
 		return a.println(a.theme.Muted.Render("· permission bridge is not active"))
 	}
 	if len(args) > 0 {
-		return a.println(a.theme.Warning.Render("· usage: /permissions (edit .axle/permissions.json or ~/.config/axle/permissions.json to customize rules)"))
+		return a.println(a.theme.Warning.Render("· usage: /permission-rules (edit .axle/permissions.json or ~/.config/axle/permissions.json to customize rules)"))
 	}
 	cfgPath, saved, sess := a.cfg.Bridge.PermissionSummary()
 	var sb strings.Builder
-	sb.WriteString(a.theme.Bold.Render("Active Permissions") + "\n")
+	sb.WriteString(a.theme.Bold.Render("Active Permission Rules") + "\n")
 	if cfgPath != "" {
 		sb.WriteString(a.theme.Muted.Render("  config: ") + ShortenHome(cfgPath) + "\n")
 	} else {
@@ -611,53 +731,59 @@ func (a *App) handlePermissionsSlash(args []string) tea.Cmd {
 	return a.println(strings.TrimRight(sb.String(), "\n"))
 }
 
-func (a *App) handleContextSlash(args []string) tea.Cmd {
+func (a *App) handleContextDumpSlash(args []string) tea.Cmd {
+	if a.cfg.ContextRecorder == nil {
+		return a.println(a.theme.Muted.Render("· context recorder is not active"))
+	}
+	snap, ok := a.cfg.ContextRecorder.LastSnapshot()
+	if !ok {
+		return a.println(a.theme.Muted.Render("· no model request recorded yet (send a message first)"))
+	}
+
+	outPath := strings.TrimSpace(strings.Join(args, " "))
+	if outPath == "" {
+		sid := snap.Request.SessionID
+		if len(sid) > 8 {
+			sid = sid[:8]
+		}
+		if sid == "" {
+			sid = "session"
+		}
+		outPath = filepath.Join(os.TempDir(), fmt.Sprintf("axle-context-%s-step%d.md", sid, snap.Step))
+	} else if outPath == "~" || strings.HasPrefix(outPath, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if outPath == "~" {
+				outPath = home
+			} else {
+				outPath = filepath.Join(home, outPath[2:])
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
+	}
+	content := observe.FormatRequest(snap.Request, observe.FormatOptions{
+		Step:           snap.Step,
+		PrevPrefixHash: snap.PrevPrefixHash,
+		Full:           true,
+		Response:       snap.Response,
+	})
+	if err := os.WriteFile(outPath, []byte(content), 0o600); err != nil {
+		return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
+	}
+	return a.println(a.theme.Success.Render("· context dumped → ") + ShortenHome(outPath))
+}
+
+func (a *App) handleContextInspectSlash(args []string) tea.Cmd {
+	if len(args) > 0 {
+		return a.println(a.theme.Warning.Render("· usage: /context-inspect (use /context-dump [path] to save full prompt)"))
+	}
 	if a.cfg.ContextRecorder == nil {
 		return a.println(a.theme.Muted.Render("· context recorder is not active"))
 	}
 	req, step, prevHash, ok := a.cfg.ContextRecorder.Last()
 	if !ok {
 		return a.println(a.theme.Muted.Render("· no model request recorded yet (send a message first)"))
-	}
-
-	if len(args) > 0 {
-		if strings.ToLower(args[0]) != "dump" {
-			return a.println(a.theme.Warning.Render("· usage: /context or /context dump [path]"))
-		}
-		outPath := ""
-		if len(args) >= 2 {
-			outPath = strings.TrimSpace(strings.Join(args[1:], " "))
-		}
-		if outPath == "" {
-			sid := req.SessionID
-			if len(sid) > 8 {
-				sid = sid[:8]
-			}
-			if sid == "" {
-				sid = "session"
-			}
-			outPath = filepath.Join(os.TempDir(), fmt.Sprintf("axle-context-%s-step%d.md", sid, step))
-		} else if outPath == "~" || strings.HasPrefix(outPath, "~/") {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				if outPath == "~" {
-					outPath = home
-				} else {
-					outPath = filepath.Join(home, outPath[2:])
-				}
-			}
-		}
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
-		}
-		content := observe.FormatRequest(req, observe.FormatOptions{
-			Step:           step,
-			PrevPrefixHash: prevHash,
-			Full:           true,
-		})
-		if err := os.WriteFile(outPath, []byte(content), 0o600); err != nil {
-			return a.println(a.theme.Danger.Render("· context dump failed: " + err.Error()))
-		}
-		return a.println(a.theme.Success.Render("· context dumped → ") + ShortenHome(outPath))
 	}
 
 	stats := observe.AnalyzeRequest(req)
@@ -703,22 +829,110 @@ func (a *App) handleContextSlash(args []string) tea.Cmd {
 	if len(toolNames) > 0 {
 		sb.WriteString(a.theme.Muted.Render(fmt.Sprintf("  tools (%d): ", len(toolNames))) + strings.Join(toolNames, ", ") + "\n")
 	}
-	sb.WriteString(a.theme.Muted.Render("  tip:      run /context dump [path] to save the full assembled prompt"))
+	sb.WriteString(a.theme.Muted.Render("  tip:      run /context-dump [path] to save the full assembled prompt"))
 	return a.println(sb.String())
 }
 
 func (a *App) startRun(prompt string) tea.Cmd {
+	firstTurn := !a.hasActivity
+	a.hasActivity = true
+	a.suggestionIdx = -1
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	a.run.Start(cancel)
 	a.composer.SetRunning(true)
 	a.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
 
-	userEcho := "\n" + renderUserBar(prompt, a.theme, a.width) + "\n"
+	var echoParts []string
+	if firstTurn {
+		echoParts = append(echoParts, a.banner())
+	}
+	echoParts = append(echoParts, renderUserBar(prompt, a.theme, a.width))
+	userEcho := "\n" + strings.Join(echoParts, "\n\n") + "\n"
 	runCmd := func() tea.Msg {
 		res, err := a.runPrompt(runCtx, prompt)
 		return runDoneMsg{Result: res, Err: err}
 	}
-	return tea.Batch(tea.Println(userEcho), runCmd)
+	return tea.Batch(a.println(userEcho), a.ensureSpinner(), runCmd)
+}
+
+func (a *App) toggleDetails() tea.Cmd {
+	a.details = !a.details
+	a.run.SetDetails(a.details)
+	if !a.hasActivity && !a.run.running {
+		return nil
+	}
+	if a.details {
+		return a.println(a.theme.Muted.Render("· details ON (tokens, timings & raw tool calls)"))
+	}
+	return a.println(a.theme.Muted.Render("· details OFF (calm progress view)"))
+}
+
+// nextPermissionModeCycle cycles everyday permission modes on Shift+Tab without ever
+// stepping accidentally into permissive mode. Use /permission-mode permissive for autonomous runs.
+func nextPermissionModeCycle(current string) permission.Mode {
+	_, _, cur := permissionModeDisplay(current)
+	switch cur {
+	case permission.ModeStandard:
+		return permission.ModeReadOnly
+	case permission.ModeReadOnly:
+		return permission.ModeSupervised
+	case permission.ModeSupervised:
+		return permission.ModeStandard
+	default:
+		return permission.ModeStandard
+	}
+}
+
+func (a *App) cyclePermissionMode() tea.Cmd {
+	return a.setPermissionMode(nextPermissionModeCycle(a.cfg.PermissionMode))
+}
+
+func (a *App) handlePermissionModeSlash(args []string) tea.Cmd {
+	if len(args) > 0 {
+		parsed, ok := permission.ParseMode(args[0])
+		if !ok {
+			return a.println(a.theme.Warning.Render("· invalid permission mode: " + args[0] + " (want: readonly|supervised|standard|permissive)"))
+		}
+		return a.setPermissionMode(parsed)
+	}
+	_, _, cur := permissionModeDisplay(a.cfg.PermissionMode)
+	modes := []permission.Mode{
+		permission.ModeReadOnly,
+		permission.ModeSupervised,
+		permission.ModeStandard,
+		permission.ModePermissive,
+	}
+	items := make([]PickerItem, 0, len(modes))
+	for _, m := range modes {
+		label, desc, _ := permissionModeDisplay(string(m))
+		items = append(items, PickerItem{
+			ID:      string(m),
+			Title:   label,
+			Meta:    desc,
+			Current: cur == m,
+		})
+	}
+	a.openPicker(NewPicker(PickerPermissionMode, "Permission Mode", items))
+	return nil
+}
+
+func (a *App) setPermissionMode(mode permission.Mode) tea.Cmd {
+	var err error
+	if a.cfg.OnPermissionModeChange != nil {
+		err = a.cfg.OnPermissionModeChange(mode)
+	} else if a.cfg.Harness != nil {
+		err = a.cfg.Harness.SetPermissionMode(mode)
+	}
+	if err != nil {
+		return a.println(a.theme.Danger.Render("· failed to switch permission mode: " + err.Error()))
+	}
+	a.cfg.PermissionMode = string(mode)
+	if !a.hasActivity {
+		return nil
+	}
+	label, desc, _ := permissionModeDisplay(string(mode))
+	return a.println(a.theme.Muted.Render(fmt.Sprintf("· permission mode → %s (%s)", label, desc)))
 }
 
 func (a *App) resetUsageStats() {
@@ -795,9 +1009,15 @@ func (a *App) applyPickerChoice(kind PickerKind, item PickerItem) tea.Cmd {
 			cw = m.ContextWindow
 		}
 		return a.switchModel(item.ID, cw)
+	case PickerPermissionMode:
+		if parsed, ok := permission.ParseMode(item.ID); ok {
+			return a.setPermissionMode(parsed)
+		}
+		return nil
 	case PickerSession:
 		a.cfg.SessionID = item.ID
 		a.resetUsageStats()
+		a.hasActivity = true
 		return a.loadHistoryCmd(item.ID, a.theme.Muted.Render("· session → "+item.Title))
 	case PickerReasoning:
 		a.cfg.Reasoning = runtime.ReasoningEffort(item.ID)
@@ -936,6 +1156,10 @@ func (a *App) View() tea.View {
 		return rows
 	}
 
+	if !a.hasActivity && !a.run.running && a.picker == nil && a.run.pending == nil && a.run.question == nil && len(a.composer.matchingSlash()) == 0 {
+		sections = append(sections, a.renderWelcomeCard(a.width))
+	}
+
 	if live, liveCur := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, a.height); live != "" {
 		top := prefixRows()
 		sections = append(sections, live)
@@ -947,7 +1171,7 @@ func (a *App) View() tea.View {
 
 	if a.picker != nil {
 		top := prefixRows()
-		sections = append(sections, a.picker.View(a.theme, a.width))
+		sections = append(sections, a.picker.View(a.theme, a.width, a.height))
 		if c := a.picker.CursorPos(); c != nil {
 			c.Position.X += 2
 			c.Position.Y += top + 1
@@ -955,7 +1179,7 @@ func (a *App) View() tea.View {
 		}
 	} else if a.run.pending == nil && a.run.question == nil {
 		top := prefixRows()
-		viewStr, c := a.composer.View(a.theme, a.width)
+		viewStr, c := a.composer.View(a.theme, a.width, a.height)
 		sections = append(sections, viewStr)
 		if c != nil {
 			c.Position.Y += top
@@ -974,41 +1198,71 @@ func (a *App) statusBar() string {
 	if a.run.running {
 		dot = a.theme.Accent.Render("●")
 	}
+
+	modeBadge := renderPermissionModeBadge(a.cfg.PermissionMode, a.theme)
+	modelText := shortModelLabel(a.cfg.Model)
+	if a.details && a.cfg.Model != "" {
+		modelText = a.cfg.Model
+	}
+	if modelText == "" {
+		modelText = "no model"
+	}
+
 	cw := 0
 	if a.cfg.Agent != nil {
 		cw = a.cfg.Agent.ContextWindow()
 	}
-	ctxStr := fmt.Sprintf("ctx %s", formatTokens(a.lastInputTokens))
+	var ctxWarn string
+	var ctxFull string
 	if cw > 0 {
-		ctxStr = fmt.Sprintf("ctx %s/%s", formatTokens(a.lastInputTokens), formatTokens(cw))
+		ctxFull = fmt.Sprintf("ctx %s/%s", formatTokens(a.lastInputTokens), formatTokens(cw))
 		if a.lastInputTokens > 0 {
 			pct := float64(a.lastInputTokens) / float64(cw)
 			switch {
 			case pct >= 0.85:
-				ctxStr = a.theme.Danger.Render(ctxStr)
+				ctxFull = a.theme.Danger.Render(ctxFull)
+				ctxWarn = a.theme.Danger.Render(fmt.Sprintf("ctx %d%%", int(pct*100)))
 			case pct >= 0.70:
-				ctxStr = a.theme.Warning.Render(ctxStr)
+				ctxFull = a.theme.Warning.Render(ctxFull)
+				ctxWarn = a.theme.Warning.Render(fmt.Sprintf("ctx %d%%", int(pct*100)))
 			}
 		}
-	}
-	parts := []string{dot + " " + a.cfg.Model}
-	if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.DefaultReasoning {
-		parts = append(parts, "reasoning:"+string(a.cfg.Reasoning))
-	}
-	parts = append(parts, ctxStr)
-
-	var optional []string
-	if a.lastTotalIn > 0 && a.lastCacheRead > 0 {
-		optional = append(optional, fmt.Sprintf("cache %d%%", a.lastCacheRead*100/a.lastTotalIn))
-	}
-	if a.run.running {
-		optional = append(optional, "Ctrl+C stop")
 	} else {
-		optional = append(optional, "/ commands")
+		ctxFull = fmt.Sprintf("ctx %s", formatTokens(a.lastInputTokens))
 	}
 
-	// Keep the status bar strictly single-line within terminal width so inline view height never jitters.
-	maxW := max(a.width-1, 24)
+	parts := []string{modeBadge + " " + dot + " " + modelText}
+	var optional []string
+
+	if a.details {
+		if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.DefaultReasoning {
+			optional = append(optional, "reasoning:"+string(a.cfg.Reasoning))
+		}
+		optional = append(optional, ctxFull)
+		if a.lastTotalIn > 0 && a.lastCacheRead > 0 {
+			optional = append(optional, fmt.Sprintf("cache %d%%", a.lastCacheRead*100/a.lastTotalIn))
+		}
+		if a.run.running {
+			optional = append(optional, "Ctrl+C stop")
+		} else {
+			optional = append(optional, "details ON (Ctrl+O)")
+		}
+	} else {
+		if a.cfg.Reasoning != "" && a.cfg.Reasoning != runtime.DefaultReasoning {
+			optional = append(optional, "reasoning:"+string(a.cfg.Reasoning))
+		}
+		if ctxWarn != "" {
+			optional = append(optional, ctxWarn)
+		}
+		if a.run.running {
+			optional = append(optional, "Ctrl+O details", "Ctrl+C stop")
+		} else {
+			optional = append(optional, "Shift+Tab mode", "Ctrl+O details", "/ commands")
+		}
+	}
+
+	// Keep the status bar strictly single-line with 1-cell margin for cursorNonce so it never wraps.
+	maxW := max(a.width-2, 24)
 	joined := strings.Join(parts, " · ")
 	for _, extra := range optional {
 		candidate := joined + " · " + extra

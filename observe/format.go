@@ -26,10 +26,13 @@ type FormatOptions struct {
 	IncludeToolSchemas bool
 	// JSON outputs sanitized pretty-printed JSON instead of human-readable Markdown/text.
 	JSON bool
+	// Response optionally appends the assistant message produced by this model call.
+	Response *runtime.Message
 }
 
-// FormatRequest renders an assembled runtime.ModelRequest into a developer-friendly
-// diagnostic view (human-readable text/Markdown by default, or sanitized JSON when opts.JSON is true).
+// FormatRequest renders an assembled runtime.ModelRequest (and optional opts.Response
+// assistant reply) into a developer-friendly diagnostic view (human-readable Markdown/text
+// by default, or sanitized JSON when opts.JSON is true).
 func FormatRequest(req runtime.ModelRequest, opts FormatOptions) string {
 	stats := AnalyzeRequest(req)
 	if opts.JSON {
@@ -139,6 +142,14 @@ func FormatRequest(req runtime.ModelRequest, opts FormatOptions) string {
 		}
 	}
 
+	// 5. Assistant Response (optional)
+	if opts.Response != nil && len(opts.Response.Blocks) > 0 {
+		sb.WriteString("\n── RESPONSE (assistant) ──\n\n[assistant]\n")
+		for _, b := range opts.Response.Blocks {
+			formatBlock(&sb, b)
+		}
+	}
+
 	return sb.String()
 }
 
@@ -189,6 +200,11 @@ func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
 	}
 	return func(next runtime.StreamFunc) runtime.StreamFunc {
 		return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+			var (
+				filePath string
+				callOpts FormatOptions
+				reqCopy  runtime.ModelRequest
+			)
 			if strings.TrimSpace(dir) != "" {
 				curHash := prefixHash(req)
 				mu.Lock()
@@ -200,10 +216,11 @@ func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
 				prevHash[req.SessionID] = curHash
 				mu.Unlock()
 
-				callOpts := opts
+				callOpts = opts
 				callOpts.Step = step
 				callOpts.PrevPrefixHash = prev
-				rendered := FormatRequest(req, callOpts)
+				reqCopy = cloneModelRequest(req)
+				rendered := FormatRequest(reqCopy, callOpts)
 
 				if err := os.MkdirAll(dir, 0o755); err == nil {
 					sid := sanitizeFilenamePart(shortID(req.SessionID))
@@ -211,10 +228,19 @@ func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
 						sid = "session"
 					}
 					name := fmt.Sprintf("%03d-%s-step%d%s", mySeq, sid, step, ext)
-					_ = os.WriteFile(filepath.Join(dir, name), []byte(rendered), 0o600)
+					filePath = filepath.Join(dir, name)
+					_ = writeFileAtomic(filePath, []byte(rendered), 0o600)
 				}
 			}
-			return next(ctx, req)
+			stream, err := next(ctx, req)
+			if err != nil || stream == nil || filePath == "" {
+				return stream, err
+			}
+			return newCaptureStream(stream, func(msg *runtime.Message) {
+				updatedOpts := callOpts
+				updatedOpts.Response = msg
+				_ = writeFileAtomic(filePath, []byte(FormatRequest(reqCopy, updatedOpts)), 0o600)
+			}), nil
 		}
 	}
 }
@@ -255,6 +281,27 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 		}
 		msgs = append(msgs, sm)
 	}
+	var respView *sanitizedMessage
+	if opts.Response != nil && len(opts.Response.Blocks) > 0 {
+		rm := sanitizedMessage{
+			Role:   opts.Response.Role,
+			Blocks: make([]sanitizedBlock, 0, len(opts.Response.Blocks)),
+		}
+		for _, b := range opts.Response.Blocks {
+			sb := sanitizedBlock{
+				Type:       b.Type,
+				Text:       b.Text,
+				Thought:    b.Thought,
+				ToolCall:   b.ToolCall,
+				ToolResult: b.ToolResult,
+			}
+			if b.Type == runtime.BlockImage {
+				sb.Image = imageSummary(b)
+			}
+			rm.Blocks = append(rm.Blocks, sb)
+		}
+		respView = &rm
+	}
 	payload := struct {
 		Step           int                     `json:"step,omitempty"`
 		SessionID      string                  `json:"sessionId,omitempty"`
@@ -266,6 +313,7 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 		Tools          []runtime.ToolSpec      `json:"tools,omitempty"`
 		ResponseFormat *runtime.ResponseFormat `json:"responseFormat,omitempty"`
 		Messages       []sanitizedMessage      `json:"messages,omitempty"`
+		Response       *sanitizedMessage       `json:"response,omitempty"`
 	}{
 		Step:           opts.Step,
 		SessionID:      req.SessionID,
@@ -277,6 +325,7 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 		Tools:          req.Tools,
 		ResponseFormat: req.ResponseFormat,
 		Messages:       msgs,
+		Response:       respView,
 	}
 	b, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -397,4 +446,34 @@ func sanitizeFilenamePart(s string) string {
 		}
 	}
 	return sb.String()
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".axle-ctx-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
