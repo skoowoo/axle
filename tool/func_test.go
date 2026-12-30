@@ -106,7 +106,15 @@ func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	if len(prov.reqs[0].Tools) != 1 || prov.reqs[0].Tools[0].Description != "v2" {
 		t.Fatalf("expected single overridden tool spec v2, got: %+v", prov.reqs[0].Tools)
 	}
-	if got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Blocks[0].ToolResult.Content; got != "v2" {
+	var got string
+	for _, msg := range prov.reqs[1].Messages {
+		for _, b := range msg.Blocks {
+			if b.ToolResult != nil {
+				got = b.ToolResult.Content
+			}
+		}
+	}
+	if got != "v2" {
 		t.Fatalf("expected overridden tool execution v2, got %q", got)
 	}
 }

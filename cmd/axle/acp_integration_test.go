@@ -79,9 +79,14 @@ func (r chatReq) systemText() string {
 
 func (r chatReq) lastUserText() string {
 	for i := len(r.Messages) - 1; i >= 0; i-- {
-		if r.Messages[i].Role == "user" {
-			return extractMsgText(r.Messages[i].Content)
+		if r.Messages[i].Role != "user" {
+			continue
 		}
+		text := extractMsgText(r.Messages[i].Content)
+		if strings.HasPrefix(strings.TrimSpace(text), "<system-reminder>") {
+			continue
+		}
+		return text
 	}
 	return ""
 }

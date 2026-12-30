@@ -624,6 +624,13 @@ func TestSubAgentSynthesizesFinalAnswerOnMaxSteps(t *testing.T) {
 	if len(subProv.reqs[1].Tools) != 0 {
 		t.Fatalf("expected synthesis call to disable tools, got %d tools", len(subProv.reqs[1].Tools))
 	}
+	synthTail := subProv.reqs[1].Messages[len(subProv.reqs[1].Messages)-1].Text()
+	if !strings.Contains(synthTail, "Run state: final wrap-up (step limit 1 reached).") {
+		t.Fatalf("synthesis reminder missing loop state, got %q", synthTail)
+	}
+	if !strings.Contains(synthTail, "Step limit reached. Tools are now disabled.") {
+		t.Fatalf("synthesis reminder missing wrap-up notice, got %q", synthTail)
+	}
 	// Verify parent received synthesized partial result instead of empty placeholder.
 	var gotSubResult string
 	for _, m := range parentProv.reqs[1].Messages {

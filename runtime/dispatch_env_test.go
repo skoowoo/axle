@@ -228,7 +228,11 @@ func TestLoopRepeatFailLimitWarningReminder(t *testing.T) {
 	if !strings.Contains(lastMsg.Text(), "Failure repetition notice: the exact same failing tool call has failed 2 consecutive times") {
 		t.Fatalf("step 3 reminder missing repeat-fail warning:\n%s", lastMsg.Text())
 	}
-	if got := repeatFailWarningReminder(1, 3); got != "" {
+	if got := failureNotice(loopSnapshot{
+		Mode:            stepModeNormal,
+		RepeatFailCount: 1,
+		Budgets:         runBudgets{repeatFailLimit: 3},
+	}); got != "" {
 		t.Fatalf("expected no repeat-fail warning at 1/3, got %q", got)
 	}
 }

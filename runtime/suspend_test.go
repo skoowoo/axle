@@ -400,3 +400,207 @@ func TestCancelPendingUnblocksSessionForNewRuns(t *testing.T) {
 		t.Fatalf("expected fresh Run to succeed after cancel, res=%+v err=%v", res2, err)
 	}
 }
+
+func TestResumeRestoresRepeatFailProgress(t *testing.T) {
+	broken := &funcTool{
+		name:     "broken",
+		readOnly: true,
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			if call.ID == "c3" {
+				return runtime.ToolResult{}, runtime.Suspend("hold broken", nil)
+			}
+			return runtime.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "boom", IsError: true}, nil
+		},
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "broken", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c2", Name: "broken", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c3", Name: "broken", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "should not continue"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(broken),
+		runtime.WithRepeatFailLimit(3),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "resume-repeat-fail"
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("retry broken")},
+	})
+	if err != nil || res1.StopReason != runtime.StopSuspended || res1.PendingAction == nil {
+		t.Fatalf("expected suspend after two failures, res=%+v err=%v", res1, err)
+	}
+
+	recs, err := ag.History(context.Background(), sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cp *runtime.SuspendCheckpoint
+	for i := range recs {
+		if recs[i].Suspend != nil {
+			cp = recs[i].Suspend
+		}
+	}
+	if cp == nil || cp.RepeatFailCount != 2 || cp.ConsecutiveToolErrors != 2 || cp.LastFailSig == "" {
+		t.Fatalf("checkpoint missing fail progress: %+v", cp)
+	}
+
+	res2, err := ag.Resume(context.Background(), runtime.ResumeInput{
+		SessionID: sid,
+		Token:     res1.PendingAction.Token,
+		ToolResult: &runtime.ToolResult{
+			ToolCallID: "c3",
+			Name:       "broken",
+			Content:    "boom",
+			IsError:    true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res2.StopReason != runtime.StopRepeatFail {
+		t.Fatalf("expected StopRepeatFail after restored streak, got %q", res2.StopReason)
+	}
+	if len(prov.reqs) != 3 {
+		t.Fatalf("resume must stop on restored repeat-fail without another model call, got %d requests", len(prov.reqs))
+	}
+}
+
+func TestResumeRecordsLastStepReminder(t *testing.T) {
+	peek := &funcTool{
+		name:     "peek",
+		readOnly: true,
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "ok"}, nil
+		},
+	}
+	hold := &funcTool{
+		name:     "hold",
+		readOnly: true,
+		fn: func(_ context.Context, _ runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{}, runtime.Suspend("hold", nil)
+		},
+	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "h1", Name: "hold", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek, hold),
+		runtime.WithMaxSteps(8),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "resume-last-step"
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("peek then hold")},
+	})
+	if err != nil || res1.PendingAction == nil {
+		t.Fatalf("expected suspend, res=%+v err=%v", res1, err)
+	}
+	if _, err := ag.Resume(context.Background(), runtime.ResumeInput{
+		SessionID:  sid,
+		Token:      res1.PendingAction.Token,
+		ToolResult: &runtime.ToolResult{ToolCallID: "h1", Name: "hold", Content: "released"},
+	}); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if len(prov.reqs) != 3 {
+		t.Fatalf("expected 3 model requests, got %d", len(prov.reqs))
+	}
+	got := prov.reqs[2].Messages[len(prov.reqs[2].Messages)-1].Text()
+	if !strings.Contains(got, "Last step: 1 tool call, 0 errors, parallel used 1 of 8 budget.") {
+		t.Fatalf("resume missing last-step reminder, got %q", got)
+	}
+}
+
+func TestResumeReportsFactualParallelismAcrossSuspend(t *testing.T) {
+	peek := &funcTool{
+		name:     "peek",
+		readOnly: true,
+		fn: func(_ context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: call.Name, Content: "ok"}, nil
+		},
+	}
+	// Require approval on the first call so the 2-call parallel wave suspends
+	// in Phase 1 admission before either call runs concurrently.
+	askFirst := runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		if call.ID == "p1" {
+			return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "confirm"}, nil
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+	})
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p1", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "p2", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek),
+		runtime.WithPermissionChecker(askFirst),
+		runtime.WithApprover(runtime.SuspendApprover()),
+		runtime.WithMaxSteps(8),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "resume-factual-parallel"
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("peek twice")},
+	})
+	if err != nil || res1.PendingAction == nil {
+		t.Fatalf("expected suspend, res=%+v err=%v", res1, err)
+	}
+	approved := true
+	if _, err := ag.Resume(context.Background(), runtime.ResumeInput{
+		SessionID: sid,
+		Token:     res1.PendingAction.Token,
+		Approved:  &approved,
+	}); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
+	if !strings.Contains(got, "Last step: 2 tool calls, 0 errors, parallel used 1 of 8 budget.") {
+		t.Fatalf("expected factual sequential parallelism 1 of 8 across suspend, got %q", got)
+	}
+}

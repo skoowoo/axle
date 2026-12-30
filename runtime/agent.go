@@ -167,38 +167,35 @@ func (l *agentLive) setAsyncCompaction(enabled bool) {
 
 // agentConfig holds fields that are immutable once New completes.
 type agentConfig struct {
-	model              string
-	reasoning          ReasoningEffort
-	maxTokens          int
-	cwd                string
-	extraWritableDirs  []string
-	readOnlyDirs       []string
-	instructions       string
-	retry              RetryPolicy
-	modelInterceptors  []ModelInterceptor
-	promptComposer     PromptComposer
-	projectContext     ProjectContextSource
-	historyView        HistoryView
-	tokenEstimator     TokenEstimator
-	compactTrigger     CompactTrigger
-	compactor          Compactor
-	staticTools        []Tool
-	toolSources        []ToolSource
-	toolInterceptors   []ToolInterceptor
-	truncator          OutputTruncator
-	approver           Approver
-	stopCondition      StopCondition
-	stopOwned          bool
-	maxSteps           int
-	maxTotalTokens     int
-	toolTimeout        time.Duration
-	maxToolConcurrency int
-	repeatFailLimit    int
-	sessions           SessionStore
-	skillSources       []SkillSource
-	sinks              []EventSink
-	runReminders       []RunReminder
-	stepReminders      []StepReminder
+	model             string
+	reasoning         ReasoningEffort
+	maxTokens         int
+	cwd               string
+	extraWritableDirs []string
+	readOnlyDirs      []string
+	instructions      string
+	retry             RetryPolicy
+	modelInterceptors []ModelInterceptor
+	promptComposer    PromptComposer
+	projectContext    ProjectContextSource
+	historyView       HistoryView
+	tokenEstimator    TokenEstimator
+	compactTrigger    CompactTrigger
+	compactor         Compactor
+	staticTools       []Tool
+	toolSources       []ToolSource
+	toolInterceptors  []ToolInterceptor
+	truncator         OutputTruncator
+	approver          Approver
+	stopCondition     StopCondition
+	stopOwned         bool
+	budgets           runBudgets
+	toolTimeout       time.Duration
+	sessions          SessionStore
+	skillSources      []SkillSource
+	sinks             []EventSink
+	runReminders      []RunReminder
+	stepReminders     []StepReminder
 }
 
 type Agent struct {
@@ -212,11 +209,13 @@ type Agent struct {
 func New(opts ...Option) (*Agent, error) {
 	a := &Agent{
 		agentConfig: agentConfig{
-			reasoning:          DefaultReasoning,
-			maxSteps:           DefaultMaxSteps,
-			toolTimeout:        DefaultToolTimeout,
-			maxToolConcurrency: DefaultMaxToolConcurrency,
-			repeatFailLimit:    DefaultRepeatFailLimit,
+			reasoning:   DefaultReasoning,
+			toolTimeout: DefaultToolTimeout,
+			budgets: runBudgets{
+				maxSteps:           DefaultMaxSteps,
+				repeatFailLimit:    DefaultRepeatFailLimit,
+				maxToolConcurrency: DefaultMaxToolConcurrency,
+			},
 		},
 	}
 	for _, opt := range opts {
@@ -385,26 +384,17 @@ func (a *Agent) fillDefaults() {
 	}
 	var conds []StopCondition
 	if !a.stopOwned {
-		if a.maxSteps > 0 {
-			conds = append(conds, MaxSteps(a.maxSteps))
+		if a.budgets.maxSteps > 0 {
+			conds = append(conds, MaxSteps(a.budgets.maxSteps))
 		}
-		if a.maxTotalTokens > 0 {
-			conds = append(conds, MaxTotalTokens(a.maxTotalTokens))
+		if a.budgets.maxTotalTokens > 0 {
+			conds = append(conds, MaxTotalTokens(a.budgets.maxTotalTokens))
 		}
-		if a.repeatFailLimit > 0 {
-			conds = append(conds, RepeatFailLimit(a.repeatFailLimit))
+		if a.budgets.repeatFailLimit > 0 {
+			conds = append(conds, RepeatFailLimit(a.budgets.repeatFailLimit))
 		}
 		if a.stopCondition != nil {
 			conds = append(conds, a.stopCondition)
-			if b := StepBudget([]StopCondition{a.stopCondition}); b > 0 && (a.maxSteps == 0 || b < a.maxSteps) {
-				a.maxSteps = b
-			}
-			if b := tokenBudget([]StopCondition{a.stopCondition}); b > 0 && (a.maxTotalTokens == 0 || b < a.maxTotalTokens) {
-				a.maxTotalTokens = b
-			}
-			if b := repeatFailBudget([]StopCondition{a.stopCondition}); b > 0 && (a.repeatFailLimit == 0 || b < a.repeatFailLimit) {
-				a.repeatFailLimit = b
-			}
 		}
 	} else if a.stopCondition != nil {
 		conds = append(conds, a.stopCondition)
@@ -413,6 +403,17 @@ func (a *Agent) fillDefaults() {
 		a.stopCondition = StopConditionFunc(func(context.Context, StopState) (bool, StopReason) { return false, "" })
 	} else {
 		a.stopCondition = ComposeStopConditions(conds...)
+	}
+	concurrency := a.budgets.maxToolConcurrency
+	if concurrency <= 0 {
+		concurrency = DefaultMaxToolConcurrency
+	}
+	a.budgets = runBudgets{
+		maxSteps:           StepBudget([]StopCondition{a.stopCondition}),
+		maxTotalTokens:     tokenBudget([]StopCondition{a.stopCondition}),
+		maxDuration:        durationBudget([]StopCondition{a.stopCondition}),
+		repeatFailLimit:    repeatFailBudget([]StopCondition{a.stopCondition}),
+		maxToolConcurrency: concurrency,
 	}
 	if a.sessions == nil {
 		a.sessions = NewEphemeralSessionStore()

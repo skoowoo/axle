@@ -182,18 +182,22 @@ func TestACPImageAndResourceReachModel(t *testing.T) {
 	if len(last.Messages) == 0 {
 		t.Fatal("expected model request")
 	}
-	msg := last.Messages[len(last.Messages)-1]
 	var sawImage, sawResource bool
-	for _, b := range msg.Blocks {
-		if b.Type == runtime.BlockImage && b.ImageData == "aaaa" {
-			sawImage = true
+	for _, msg := range last.Messages {
+		if msg.Ephemeral {
+			continue
 		}
-		if b.Type == runtime.BlockText && strings.Contains(b.Text, "note body") {
-			sawResource = true
+		for _, b := range msg.Blocks {
+			if b.Type == runtime.BlockImage && b.ImageData == "aaaa" {
+				sawImage = true
+			}
+			if b.Type == runtime.BlockText && strings.Contains(b.Text, "note body") {
+				sawResource = true
+			}
 		}
 	}
 	if !sawImage || !sawResource {
-		t.Fatalf("expected image and resource blocks, got %+v", msg.Blocks)
+		t.Fatalf("expected image and resource blocks, got %+v", last.Messages)
 	}
 }
 

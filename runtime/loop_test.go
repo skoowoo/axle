@@ -357,10 +357,139 @@ func TestMaxStepsWrapUpReminder(t *testing.T) {
 	if !strings.Contains(lastMsgText(prov.reqs[3]), "final step (4 of 4)") {
 		t.Fatalf("step 4 missing final budget notice, got: %q", lastMsgText(prov.reqs[3]))
 	}
+	if !strings.Contains(lastMsgText(prov.reqs[0]), "Run state: step 1 of 4 (3 remaining).") {
+		t.Fatalf("step 1 missing loop state reminder, got: %q", lastMsgText(prov.reqs[0]))
+	}
+	if strings.Contains(lastMsgText(prov.reqs[0]), "Last step:") {
+		t.Fatalf("step 1 should not include last-step stats, got: %q", lastMsgText(prov.reqs[0]))
+	}
+	if !strings.Contains(lastMsgText(prov.reqs[1]), "Last step: 1 tool call, 0 errors, parallel used 1 of 8 budget.") {
+		t.Fatalf("step 2 missing last-step stats, got: %q", lastMsgText(prov.reqs[1]))
+	}
 	// StaticPrefix and Tools must stay identical across all 4 steps (cache-hot).
 	if prov.reqs[0].System.StaticPrefix != prov.reqs[3].System.StaticPrefix || len(prov.reqs[0].Tools) != len(prov.reqs[3].Tools) {
 		t.Fatalf("step budget notice must not mutate StaticPrefix or Tools")
 	}
+}
+
+func TestLoopStateReminderIgnoresPreviousTurnTools(t *testing.T) {
+	peek := tool.NewFunc("peek", "read-only peek", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, tool.WithReadOnly())
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "first"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "second"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek),
+		runtime.WithMaxSteps(8),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "loop-state-turn"
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("first turn")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("second turn")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := prov.reqs[2].Messages[len(prov.reqs[2].Messages)-1].Text()
+	if strings.Contains(got, "Last step:") {
+		t.Fatalf("new turn must not inherit previous last-step stats, got %q", got)
+	}
+	if !strings.Contains(got, "Run state: step 1 of 8 (7 remaining).") {
+		t.Fatalf("new turn missing fresh run state, got %q", got)
+	}
+}
+
+func TestLoopStateReminderReportsParallelBudget(t *testing.T) {
+	readTool := tool.NewFunc("peek", "read-only peek", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, tool.WithReadOnly())
+	writeTool := tool.NewFunc("poke", "exclusive poke", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	})
+
+	t.Run("parallel reads", func(t *testing.T) {
+		prov := &scriptProvider{
+			turns: [][]runtime.ModelEvent{
+				{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a", Name: "peek", Input: json.RawMessage(`{}`)}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b", Name: "peek", Input: json.RawMessage(`{}`)}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				},
+				{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			},
+		}
+		ag, err := runtime.New(
+			runtime.WithLLMProvider(prov),
+			runtime.WithProjectContext(nil),
+			runtime.WithTools(readTool),
+			runtime.WithMaxSteps(8),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ag.Run(context.Background(), runtime.RunInput{
+			Blocks: []runtime.ContentBlock{runtime.TextBlock("peek twice")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
+		if !strings.Contains(got, "Last step: 2 tool calls, 0 errors, parallel used 2 of 8 budget.") {
+			t.Fatalf("parallel last-step reminder = %q", got)
+		}
+		if prov.reqs[0].System.StaticPrefix != prov.reqs[1].System.StaticPrefix {
+			t.Fatal("loop state reminder must not mutate StaticPrefix")
+		}
+	})
+
+	t.Run("exclusive barrier", func(t *testing.T) {
+		prov := &scriptProvider{
+			turns: [][]runtime.ModelEvent{
+				{
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a", Name: "poke", Input: json.RawMessage(`{}`)}},
+					{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b", Name: "poke", Input: json.RawMessage(`{}`)}},
+					{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+				},
+				{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			},
+		}
+		ag, err := runtime.New(
+			runtime.WithLLMProvider(prov),
+			runtime.WithProjectContext(nil),
+			runtime.WithTools(writeTool),
+			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
+			runtime.WithMaxSteps(8),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ag.Run(context.Background(), runtime.RunInput{
+			Blocks: []runtime.ContentBlock{runtime.TextBlock("poke twice")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
+		if !strings.Contains(got, "Last step: 2 tool calls, 0 errors, parallel used 1 of 8 budget.") {
+			t.Fatalf("serial last-step reminder = %q", got)
+		}
+	})
 }
 
 func TestExclusiveStopConditionsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.T) {
@@ -498,4 +627,254 @@ func TestSetAsyncCompactionConcurrentSafe(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestLoopStateReminderClearsLastStepAfterNoToolFollowUp(t *testing.T) {
+	peek := tool.NewFunc("peek", "read-only peek", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, tool.WithReadOnly())
+
+	var ag *runtime.Agent
+	const sid = "followup-clears-last-step"
+	step2Seen := false
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "intermediate"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: "final"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	var err error
+	ag, err = runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek),
+		runtime.WithMaxSteps(8),
+		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventStepStart && ev.Step == 2 && !step2Seen {
+				step2Seen = true
+				ag.FollowUp(sid, runtime.TextBlock("one more thing"))
+			}
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: sid,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("start")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Steps != 3 || len(prov.reqs) != 3 {
+		t.Fatalf("expected 3 steps/requests, got steps=%d reqs=%d", res.Steps, len(prov.reqs))
+	}
+	step2Tail := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
+	if !strings.Contains(step2Tail, "Last step: 1 tool call, 0 errors, parallel used 1 of 8 budget.") {
+		t.Fatalf("step 2 missing last-step stats, got %q", step2Tail)
+	}
+	step3Tail := prov.reqs[2].Messages[len(prov.reqs[2].Messages)-1].Text()
+	if strings.Contains(step3Tail, "Last step:") {
+		t.Fatalf("step 3 after no-tool follow-up must clear stale Last step stats, got %q", step3Tail)
+	}
+}
+
+func TestLoopStateReminderReportsActualAdmittedParallelism(t *testing.T) {
+	peek := tool.NewFunc("peek", "read-only peek", func(context.Context, struct {
+		Allow bool `json:"allow"`
+	}) (string, error) {
+		return "ok", nil
+	}, tool.WithReadOnly())
+
+	checker := runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
+		if strings.Contains(string(call.Input), `"allow":true`) {
+			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
+		}
+		return runtime.PermissionDecision{Action: runtime.PermissionDeny, Reason: "blocked"}, nil
+	})
+
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "a", Name: "peek", Input: json.RawMessage(`{"allow":false}`)}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "b", Name: "peek", Input: json.RawMessage(`{"allow":true}`)}},
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c", Name: "peek", Input: json.RawMessage(`{"allow":false}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek),
+		runtime.WithPermissionChecker(checker),
+		runtime.WithMaxSteps(8),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("peek three")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := prov.reqs[1].Messages[len(prov.reqs[1].Messages)-1].Text()
+	if !strings.Contains(got, "Last step: 3 tool calls, 2 errors, parallel used 1 of 8 budget.") {
+		t.Fatalf("expected actual admitted parallelism 1 of 8, got %q", got)
+	}
+}
+
+func TestSubAgentWrapUpSkipsStepRemindersAndRetryNotices(t *testing.T) {
+	failTool := tool.NewFunc("broken", "always fails", func(context.Context, struct{}) (string, error) {
+		return "", errors.New("boom")
+	}, tool.WithReadOnly())
+
+	var stepReminderCalls atomic.Int32
+	subProv := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "f1", Name: "broken", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "f2", Name: "broken", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "partial wrap-up"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	subAg, err := runtime.New(
+		runtime.WithLLMProvider(subProv),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(failTool),
+		runtime.WithMaxSteps(2),
+		runtime.WithRepeatFailLimit(3),
+		runtime.WithStepReminders(runtime.StepReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
+			stepReminderCalls.Add(1)
+			return "host-step-notice", nil
+		})),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subCtx := runtime.WithSubAgentContext(context.Background(), "worker", "call-1")
+	res, err := subAg.Run(subCtx, runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("try broken")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StopReason != runtime.StopMaxSteps {
+		t.Fatalf("expected StopMaxSteps, got %q", res.StopReason)
+	}
+	if len(subProv.reqs) != 3 {
+		t.Fatalf("expected 3 sub-agent calls (2 steps + 1 wrap-up), got %d", len(subProv.reqs))
+	}
+	if got := stepReminderCalls.Load(); got != 2 {
+		t.Fatalf("wrap-up must not invoke host StepReminders; expected 2 calls, got %d", got)
+	}
+	wrapTail := subProv.reqs[2].Messages[len(subProv.reqs[2].Messages)-1].Text()
+	for _, want := range []string{
+		"Run state: final wrap-up (step limit 2 reached).",
+		"Step limit reached. Tools are now disabled.",
+	} {
+		if !strings.Contains(wrapTail, want) {
+			t.Fatalf("wrap-up reminder missing %q:\n%s", want, wrapTail)
+		}
+	}
+	for _, unwanted := range []string{
+		"host-step-notice",
+		"Failure repetition notice:",
+		"Consecutive failure notice:",
+		"Step budget notice:",
+	} {
+		if strings.Contains(wrapTail, unwanted) {
+			t.Fatalf("wrap-up reminder must not contain %q:\n%s", unwanted, wrapTail)
+		}
+	}
+}
+
+func TestStopBudgetsRespectExclusivePlusAdditionalStopConditions(t *testing.T) {
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithExclusiveStopConditions(runtime.MaxSteps(10)),
+		runtime.WithStopConditions(runtime.MaxSteps(4)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.Run(context.Background(), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := prov.reqs[0].Messages[len(prov.reqs[0].Messages)-1].Text()
+	if !strings.Contains(got, "Run state: step 1 of 4 (3 remaining).") {
+		t.Fatalf("expected tightest budget 4, got %q", got)
+	}
+}
+
+type cancelOnSecondCallProvider struct {
+	calls  atomic.Int32
+	cancel context.CancelFunc
+}
+
+func (p *cancelOnSecondCallProvider) ID() string { return "cancel-wrap" }
+
+func (p *cancelOnSecondCallProvider) Stream(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+	if p.calls.Add(1) == 1 {
+		return &sliceStream{
+			evs: []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "c1", Name: "peek", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			},
+		}, nil
+	}
+	p.cancel()
+	return nil, ctx.Err()
+}
+
+func TestSubAgentWrapUpPropagatesContextCancellation(t *testing.T) {
+	peek := tool.NewFunc("peek", "read-only peek", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	}, tool.WithReadOnly())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	prov := &cancelOnSecondCallProvider{cancel: cancel}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(prov),
+		runtime.WithProjectContext(nil),
+		runtime.WithTools(peek),
+		runtime.WithMaxSteps(1),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ag.Run(runtime.WithSubAgentContext(ctx, "worker", "sub-1"), runtime.RunInput{
+		Blocks: []runtime.ContentBlock{runtime.TextBlock("work")},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got res=%+v err=%v", res, err)
+	}
+	if res == nil || res.StopReason != runtime.StopCancelled {
+		t.Fatalf("expected StopCancelled, got %+v", res)
+	}
 }

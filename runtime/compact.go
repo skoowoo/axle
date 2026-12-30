@@ -466,7 +466,7 @@ func (a *Agent) Compact(ctx context.Context, sessionID, model string) (string, e
 			ProjectContext:     projectCtx,
 			Skills:             runSkills,
 			Tools:              specs,
-			MaxToolConcurrency: a.maxToolConcurrency,
+			MaxToolConcurrency: a.budgets.maxToolConcurrency,
 		})
 		if err != nil {
 			return "", err

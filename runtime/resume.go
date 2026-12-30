@@ -10,9 +10,15 @@ import (
 	"github.com/google/uuid"
 )
 
+type resumeSpec struct {
+	cp    *SuspendCheckpoint
+	input ResumeInput
+	step  int
+}
+
 // ResumeSuspended continues a suspended session from its persisted checkpoint—even from a
 // brand-new Agent instance or process—after an external approval or async tool completes.
-func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *RunResult, runErr error) {
+func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (*RunResult, error) {
 	started := time.Now()
 	if in.SessionID == "" {
 		return nil, ErrNoPendingAction
@@ -83,10 +89,6 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 		resumedStep = 1
 	}
 
-	a.emit(ctx, Event{Type: EventRunStart, SessionID: in.SessionID, Step: resumedStep, Status: "resuming", Meta: meta})
-	sq := a.active.register(in.SessionID)
-	defer a.active.unregister(in.SessionID, sq)
-
 	l := a.newLoop(ctx, loopConfig{
 		started:        resumeStarted,
 		store:          a.sessions,
@@ -99,43 +101,62 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 		records:        records,
 		userRecID:      cp.KeepFrom,
 		currentInput:   latestUserInputBlocks(records),
-		sq:             sq,
+		resume: &resumeSpec{
+			cp:    cp,
+			input: in,
+			step:  resumedStep,
+		},
 	})
-	l.steps = cp.Step
-	l.totalUsage = cp.TotalUsage
+	return l.run(ctx)
+}
+
+// Resume is a compatibility alias for ResumeSuspended.
+func (a *Agent) Resume(ctx context.Context, in ResumeInput) (*RunResult, error) {
+	return a.ResumeSuspended(ctx, in)
+}
+
+// resumeSuspendedBatch runs inside phaseResumeTools of loop.run: resolves the
+// suspended call, executes any remaining calls in the batch, persists
+// RecordResume + RoleTool, and returns either a completed toolBatchOutcome or
+// a re-suspended RunResult.
+func (l *loop) resumeSuspendedBatch(ctx context.Context, spec *resumeSpec) (toolBatchOutcome, *RunResult, error) {
+	cp := spec.cp
+	in := spec.input
+	resumedStep := spec.step
 
 	_, toolMap, err := l.resolveStepTools(ctx, resumedStep)
 	if err != nil {
-		return l.finish(ctx, StopError, err)
+		return toolBatchOutcome{}, nil, err
 	}
 
-	// Build map of already-completed tool results in this batch.
 	completedMap := make(map[string]ToolResult, len(cp.CompletedResults)+1+len(cp.RemainingCalls))
 	completedList := append([]ToolResult(nil), cp.CompletedResults...)
 	for _, r := range cp.CompletedResults {
 		completedMap[r.ToolCallID] = r
 	}
+	batchParallel := cp.ParallelUsed
 
-	// Helper to re-suspend cleanly (closes previous token and writes a fresh checkpoint).
-	reSuspend := func(sig *toolSuspendSignal) (*RunResult, error) {
+	reSuspend := func(sig *toolSuspendSignal) (toolBatchOutcome, *RunResult, error) {
 		if rerr := l.appendRecord(ctx, Record{
 			ID:          uuid.NewString(),
 			Kind:        RecordResume,
 			ResumeToken: cp.Action.Token,
 			CreatedAt:   time.Now(),
 		}); rerr != nil {
-			return l.finish(ctx, StopError, rerr)
+			return toolBatchOutcome{}, nil, rerr
 		}
 		allCompleted := append([]ToolResult(nil), completedList...)
 		allCompleted = append(allCompleted, sig.Completed...)
-		return l.persistSuspend(ctx, cp.Action.AssistantMsgID, &toolSuspendSignal{
+		suspRes, suspErr := l.persistSuspend(ctx, cp.Action.AssistantMsgID, &toolSuspendSignal{
 			Kind:          sig.Kind,
 			Call:          sig.Call,
 			Err:           sig.Err,
 			Completed:     allCompleted,
 			Remaining:     sig.Remaining,
 			OriginalOrder: cp.OriginalOrder,
+			ParallelUsed:  max(batchParallel, sig.ParallelUsed),
 		})
+		return toolBatchOutcome{}, suspRes, suspErr
 	}
 
 	// 1. Resolve the suspended call itself.
@@ -149,9 +170,12 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 		if resolved.Name == "" {
 			resolved.Name = cp.Action.ToolCall.Name
 		}
-		a.emit(ctx, Event{
+		if batchParallel < 1 {
+			batchParallel = 1
+		}
+		l.agent.emit(ctx, Event{
 			Type:       EventToolEnd,
-			SessionID:  in.SessionID,
+			SessionID:  l.sessionID,
 			Step:       resumedStep,
 			ToolResult: &resolved,
 		})
@@ -166,18 +190,18 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 			Content:    reason,
 			IsError:    true,
 		}
-		a.emit(ctx, Event{
+		l.agent.emit(ctx, Event{
 			Type:       EventToolEnd,
-			SessionID:  in.SessionID,
+			SessionID:  l.sessionID,
 			Step:       resumedStep,
 			ToolResult: &resolved,
 		})
 	default:
 		// Approved: run the tool directly (permission already granted).
 		var execErr error
-		l.usageAcc.setParentUsage(l.totalUsage)
-		resolved, execErr = a.executeToolApproved(ctx, in.SessionID, resumedStep, toolMap, cp.Action.ToolCall, l.usageAcc)
-		l.totalUsage.Add(l.usageAcc.drainSubUsage())
+		l.usageAcc.setParentUsage(l.progress.totalUsage)
+		resolved, execErr = l.agent.executeToolApproved(ctx, l.sessionID, resumedStep, toolMap, cp.Action.ToolCall, l.usageAcc)
+		l.progress.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if execErr != nil {
 			var isusp *internalSuspend
 			if errors.As(execErr, &isusp) {
@@ -189,15 +213,19 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 					Err:           isusp.Err,
 					Remaining:     cp.RemainingCalls,
 					OriginalOrder: cp.OriginalOrder,
+					ParallelUsed:  batchParallel,
 				})
 			}
-			return l.finish(ctx, StopError, execErr)
+			return toolBatchOutcome{}, nil, execErr
+		}
+		if batchParallel < 1 {
+			batchParallel = 1
 		}
 	}
 	completedMap[resolved.ToolCallID] = resolved
 	completedList = append(completedList, resolved)
 
-	persistBatch := func() error {
+	persistBatch := func(blocks []ContentBlock) error {
 		if err := l.appendRecord(ctx, Record{
 			ID:          uuid.NewString(),
 			Kind:        RecordResume,
@@ -209,7 +237,7 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 		toolMsg := Message{
 			ID:        uuid.NewString(),
 			Role:      RoleTool,
-			Blocks:    orderToolResultBlocks(completedMap, cp.OriginalOrder),
+			Blocks:    blocks,
 			CreatedAt: time.Now(),
 		}
 		return l.appendRecord(ctx, Record{
@@ -222,13 +250,14 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 
 	// 2. Run any remaining tool calls from the same batch.
 	if len(cp.RemainingCalls) > 0 {
-		l.usageAcc.setParentUsage(l.totalUsage)
-		remBlocks, suspSig, remErr := a.dispatchTools(ctx, in.SessionID, resumedStep, toolMap, cp.RemainingCalls, sq, l.usageAcc)
-		l.totalUsage.Add(l.usageAcc.drainSubUsage())
+		l.usageAcc.setParentUsage(l.progress.totalUsage)
+		remOutcome, suspSig, remErr := l.agent.dispatchTools(ctx, l.sessionID, resumedStep, toolMap, cp.RemainingCalls, l.sq, l.usageAcc)
+		l.progress.totalUsage.Add(l.usageAcc.drainSubUsage())
 		if suspSig != nil {
 			return reSuspend(suspSig)
 		}
-		for _, b := range remBlocks {
+		batchParallel = max(batchParallel, remOutcome.stats.parallelUsed)
+		for _, b := range remOutcome.blocks {
 			if b.ToolResult != nil {
 				completedMap[b.ToolResult.ToolCallID] = *b.ToolResult
 				completedList = append(completedList, *b.ToolResult)
@@ -236,33 +265,35 @@ func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (runRes *Ru
 		}
 		if remErr != nil {
 			// Persist resolution + tool results so history stays consistent even on fatal error.
-			_ = persistBatch()
-			return l.finish(ctx, StopError, remErr)
+			_ = persistBatch(orderToolResultBlocks(completedMap, cp.OriginalOrder))
+			return toolBatchOutcome{}, nil, remErr
 		}
 	}
 
 	// 3. Persist RecordResume (prevents token replay) + the completed RoleTool message.
-	if err := persistBatch(); err != nil {
-		return l.finish(ctx, StopError, err)
+	resultBlocks := orderToolResultBlocks(completedMap, cp.OriginalOrder)
+	if err := persistBatch(resultBlocks); err != nil {
+		return toolBatchOutcome{}, nil, err
 	}
 
-	// Drain any interrupt steering queued during resumed tool execution before
-	// entering the next model step.
-	if steered := sq.drainInterrupt(); len(steered) > 0 {
-		if err := l.applySteerMessages(ctx, steered); err != nil {
-			return l.finish(ctx, StopError, err)
-		}
-	}
-
-	// 4. Continue the shared loop.
-	res, err := l.run(ctx)
-	if err == nil && res != nil && res.StopReason == StopEndTurn {
-		l.maybeScheduleAsyncCompact(ctx)
-	}
-	return res, err
+	calls := toolCallsByMessageID(l.records, cp.Action.AssistantMsgID)
+	return buildToolBatchOutcome(calls, resultBlocks, batchParallel), nil, nil
 }
 
-// Resume is a compatibility alias for ResumeSuspended.
-func (a *Agent) Resume(ctx context.Context, in ResumeInput) (*RunResult, error) {
-	return a.ResumeSuspended(ctx, in)
+func toolCallsByMessageID(records []Record, id string) []ToolCall {
+	if id != "" {
+		for i := len(records) - 1; i >= 0; i-- {
+			if records[i].Message != nil && records[i].Message.ID == id {
+				return records[i].Message.ToolCalls()
+			}
+		}
+	}
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Message != nil && records[i].Message.Role == RoleAssistant {
+			if calls := records[i].Message.ToolCalls(); len(calls) > 0 {
+				return calls
+			}
+		}
+	}
+	return nil
 }

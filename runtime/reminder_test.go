@@ -111,7 +111,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	if !tail0.Ephemeral {
 		t.Fatalf("step 1 tail missing ephemeral meta: %+v", tail0)
 	}
-	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>", "one-shot step 1 notice"} {
+	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>", "one-shot step 1 notice", "Run state: step 1 of"} {
 		if !strings.Contains(tail0.Text(), want) {
 			t.Fatalf("step 1 reminder missing %q:\n%s", want, tail0.Text())
 		}
@@ -121,7 +121,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	if !tail1.Ephemeral {
 		t.Fatalf("step 2 tail missing ephemeral meta: %+v", tail1)
 	}
-	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>"} {
+	for _, want := range []string{"Limit answer to 2 bullets.", "<memory>User prefers concise Chinese.</memory>", "Last step: 1 tool call, 0 errors, parallel used 1 of 8 budget."} {
 		if !strings.Contains(tail1.Text(), want) {
 			t.Fatalf("step 2 reminder missing run-wide content %q:\n%s", want, tail1.Text())
 		}

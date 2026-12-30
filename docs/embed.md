@@ -259,7 +259,7 @@ res, err = sB.ResumeSuspended(ctx, axle.ResumeInput{
 })
 ```
 
-Call `sB.CancelPending(ctx, "timed out")` to abort and unlock a suspended session (or inspect `sB.Pending(ctx)`). See the runnable example in [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go).
+Call `sB.CancelPending(ctx, "timed out")` to abort and unlock a suspended session (or inspect `sB.Pending(ctx)`). See the runnable example in [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go). Resume restores the checkpointed step, usage, elapsed time, and tool-failure counters so stop conditions and the next loop-state reminder continue from the same run progress.
 
 ### 5.5 Dynamic Reminders (Run vs. Step)
 
@@ -269,6 +269,7 @@ To inject changing context (memory/RAG, live tenant state, mid-run notices) with
 | :--- | :--- | :--- | :--- |
 | **Run-wide** (all steps in one `Run`) | `RunInput.Reminder` or `Prompt.RunReminders` | Ephemeral (preserved across `Suspend`/`Resume`, never written to `SessionStore`) | Memory/RAG recall, live ticket/user context, per-run constraints (`Prompt.RunReminders` runs once per `Run`) |
 | **Single-step** (one model call only) | `Prompt.StepReminders` | Ephemeral (not carried over to the next step; return `""` when silent) | Live status probes, mid-run mode/state drift notices |
+| **Built-in loop notices** (every model call) | Runtime-injected | Ephemeral (never written to `SessionStore`) | Step budget, elapsed time, previous-step tool/parallel usage, wrap-up and failure notices |
 | **Session history** (persisted) | `h.Session(sid).Steer(...)` | Written to `SessionStore` | Mid-run user corrections or new facts that should remain in conversation history |
 
 ```go

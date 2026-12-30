@@ -224,6 +224,18 @@ func repeatFailBudget(conds []StopCondition) int {
 	return budget
 }
 
+func durationBudget(conds []StopCondition) time.Duration {
+	var budget time.Duration
+	walkStopConditions(conds, func(c StopCondition) {
+		if md, ok := c.(maxDurationCondition); ok && md.limit > 0 {
+			if budget == 0 || md.limit < budget {
+				budget = md.limit
+			}
+		}
+	})
+	return budget
+}
+
 func walkStopConditions(conds []StopCondition, fn func(StopCondition)) {
 	for _, c := range conds {
 		if c == nil {
@@ -280,9 +292,6 @@ func WithExclusiveStopConditions(conds ...StopCondition) Option {
 		} else {
 			a.stopCondition = ComposeStopConditions(list...)
 		}
-		a.maxSteps = StepBudget(list)
-		a.maxTotalTokens = tokenBudget(list)
-		a.repeatFailLimit = repeatFailBudget(list)
 	}
 }
 
@@ -290,11 +299,11 @@ func WithExclusiveStopConditions(conds ...StopCondition) Option {
 func WithMaxSteps(n int) Option {
 	return func(a *Agent) {
 		if n < 0 {
-			a.maxSteps = 0
+			a.budgets.maxSteps = 0
 			return
 		}
 		if n > 0 {
-			a.maxSteps = n
+			a.budgets.maxSteps = n
 		}
 	}
 }
@@ -304,11 +313,11 @@ func WithMaxSteps(n int) Option {
 func WithMaxTotalTokens(limit int) Option {
 	return func(a *Agent) {
 		if limit < 0 {
-			a.maxTotalTokens = 0
+			a.budgets.maxTotalTokens = 0
 			return
 		}
 		if limit > 0 {
-			a.maxTotalTokens = limit
+			a.budgets.maxTotalTokens = limit
 		}
 	}
 }
@@ -330,7 +339,7 @@ func WithToolTimeout(d time.Duration) Option {
 func WithMaxToolConcurrency(n int) Option {
 	return func(a *Agent) {
 		if n > 0 {
-			a.maxToolConcurrency = n
+			a.budgets.maxToolConcurrency = n
 		}
 	}
 }
@@ -340,11 +349,11 @@ func WithMaxToolConcurrency(n int) Option {
 func WithRepeatFailLimit(n int) Option {
 	return func(a *Agent) {
 		if n < 0 {
-			a.repeatFailLimit = 0
+			a.budgets.repeatFailLimit = 0
 			return
 		}
 		if n > 0 {
-			a.repeatFailLimit = n
+			a.budgets.repeatFailLimit = n
 		}
 	}
 }

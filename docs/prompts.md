@@ -11,7 +11,7 @@ Axle separates session-stable instructions from per-run dynamic context to **max
                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ Ephemeral Tail (not persisted)                                  │
-│   <system-reminder>  (RunReminder / Reminder + StepReminder)    │
+│   <system-reminder>  (host reminders + built-in loop notices)   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -19,7 +19,8 @@ Axle separates session-stable instructions from per-run dynamic context to **max
 - **Dynamic Reminders (`<system-reminder>`)**:
   - **Run-wide (`RunInput.Reminder`, `WithRunReminders`)**: Evaluated once per `Run` and reused across every step of that run (ideal for memory/RAG recall or live tenant/ticket context).
   - **Single-step transient (`WithStepReminders`)**: Evaluated before each individual model call and applies **only to that single step** (ideal for live status probes or mid-run notices).
-  - Both are merged into an ephemeral tail message that is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix. Use `Agent.Steer` when mid-run context should persist into conversation history.
+  - **Built-in loop notices**: Every model call, including a sub-agent's tool-less wrap-up, assembles runtime notices through one step-planning pipeline: step budget, elapsed time, actual previous-step tool/parallel usage, wrap-up warnings, and failure notices (tool-less wrap-up omits host `StepReminders` and retry-oriented failure notices). The loop records the previous-step summary when tools finish, including after `ResumeSuspended`, and clears it after no-tool steps.
+  - Host reminders (`RunInput.Reminder`, `RunReminders`, `StepReminders`) stay on the separate integration path. Both streams merge into one ephemeral tail message that is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix. Use `Agent.Steer` when mid-run context should persist into conversation history.
 
 ---
 

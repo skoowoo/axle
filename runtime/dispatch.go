@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +27,7 @@ import (
 // If a tool or approver triggers Suspend, dispatchTools returns a non-nil
 // *toolSuspendSignal capturing already-completed results and remaining unstarted
 // calls so Agent.Resume can continue cleanly.
-func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue, usageAcc *usageAccumulator) ([]ContentBlock, *toolSuspendSignal, error) {
+func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, calls []ToolCall, sq *steerQueue, usageAcc *usageAccumulator) (toolBatchOutcome, *toolSuspendSignal, error) {
 	results := make([]ToolResult, len(calls))
 	errs := make([]error, len(calls))
 	order := make([]string, len(calls))
@@ -34,7 +35,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		order[i] = c.ID
 	}
 
-	limit := a.maxToolConcurrency
+	limit := a.budgets.maxToolConcurrency
 	if limit <= 0 {
 		limit = DefaultMaxToolConcurrency
 	}
@@ -44,6 +45,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		parallel[i] = isParallelTool(ctx, toolMap[c.Name], c)
 	}
 
+	maxParallel := 0
 	var firstFatalErr error
 	for i := 0; i < len(calls); {
 		if sq.hasInterrupt() {
@@ -128,13 +130,14 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 							remaining = append(remaining, calls[item.pos])
 						}
 						remaining = append(remaining, calls[pos+1:]...)
-						return nil, &toolSuspendSignal{
+						return toolBatchOutcome{}, &toolSuspendSignal{
 							Kind:          isusp.Kind,
 							Call:          calls[pos],
 							Err:           isusp.Err,
 							Completed:     completed,
 							Remaining:     remaining,
 							OriginalOrder: order,
+							ParallelUsed:  maxParallel,
 						}, nil
 					}
 					results[pos] = immRes
@@ -182,6 +185,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 			// Phase 2: Concurrent execution of admitted calls bounded by maxToolConcurrency.
 			if len(admitted) > 0 {
 				sem := make(chan struct{}, limit)
+				var started atomic.Int32
 				var wg sync.WaitGroup
 				for _, item := range admitted {
 					wg.Add(1)
@@ -203,6 +207,7 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 								}
 								return
 							}
+							started.Add(1)
 							it.started = time.Now()
 							if !it.startEmitted {
 								a.emit(ctx, Event{Type: EventToolStart, SessionID: sessionID, Step: step, ToolCall: &it.call})
@@ -225,6 +230,9 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 					}(item)
 				}
 				wg.Wait()
+				if width := min(int(started.Load()), limit); width > maxParallel {
+					maxParallel = width
+				}
 			}
 
 			firstSuspIdx := -1
@@ -269,13 +277,14 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 					}
 				}
 				remaining = append(remaining, calls[end:]...)
-				return nil, &toolSuspendSignal{
+				return toolBatchOutcome{}, &toolSuspendSignal{
 					Kind:          firstSusp.Kind,
 					Call:          calls[firstSuspIdx],
 					Err:           firstSusp.Err,
 					Completed:     completed,
 					Remaining:     remaining,
 					OriginalOrder: order,
+					ParallelUsed:  maxParallel,
 				}, nil
 			}
 			i = end
@@ -298,19 +307,24 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 			i++
 			continue
 		}
-		results[i], errs[i] = a.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
+		var executed bool
+		results[i], errs[i], executed = a.executeTool(ctx, sessionID, step, toolMap, call, usageAcc)
+		if executed && maxParallel < 1 {
+			maxParallel = 1
+		}
 		if errs[i] != nil {
 			var isusp *internalSuspend
 			if errors.As(errs[i], &isusp) {
 				completed := append([]ToolResult(nil), results[:i]...)
 				remaining := append([]ToolCall(nil), calls[i+1:]...)
-				return nil, &toolSuspendSignal{
+				return toolBatchOutcome{}, &toolSuspendSignal{
 					Kind:          isusp.Kind,
 					Call:          call,
 					Err:           isusp.Err,
 					Completed:     completed,
 					Remaining:     remaining,
 					OriginalOrder: order,
+					ParallelUsed:  maxParallel,
 				}, nil
 			}
 			// Stop running remaining tools after a fatal error (e.g. approver error),
@@ -334,10 +348,11 @@ func (a *Agent) dispatchTools(ctx context.Context, sessionID string, step int, t
 		r := results[i]
 		blocks[i] = ContentBlock{Type: BlockToolResult, ToolResult: &r}
 	}
+	outcome := buildToolBatchOutcome(calls, blocks, maxParallel)
 	if firstFatalErr != nil {
-		return blocks, nil, firstFatalErr
+		return outcome, nil, firstFatalErr
 	}
-	return blocks, nil, nil
+	return outcome, nil, nil
 }
 
 func isReadOnlyTool(ctx context.Context, t Tool, call ToolCall) bool {
@@ -508,12 +523,13 @@ func (a *Agent) admitTool(ctx context.Context, sessionID string, step int, toolM
 	}
 }
 
-func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {
+func (a *Agent) executeTool(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error, bool) {
 	adm, immRes, immErr := a.admitTool(ctx, sessionID, step, toolMap, call, false)
 	if immErr != nil || adm == nil {
-		return immRes, immErr
+		return immRes, immErr, false
 	}
-	return a.executeToolBody(ctx, sessionID, step, adm.started, adm.tool, adm.spec, adm.call, usageAcc)
+	res, err := a.executeToolBody(ctx, sessionID, step, adm.started, adm.tool, adm.spec, adm.call, usageAcc)
+	return res, err, true
 }
 
 func (a *Agent) executeToolApproved(ctx context.Context, sessionID string, step int, toolMap map[string]Tool, call ToolCall, usageAcc *usageAccumulator) (ToolResult, error) {

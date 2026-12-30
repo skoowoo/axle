@@ -107,19 +107,23 @@ type PendingAction struct {
 // SuspendCheckpoint is persisted in a RecordSuspend log entry so Agent.Resume can
 // reconstruct the exact mid-batch execution state in any process.
 type SuspendCheckpoint struct {
-	Action           PendingAction   `json:"action"`
-	CompletedResults []ToolResult    `json:"completedResults,omitempty"`
-	RemainingCalls   []ToolCall      `json:"remainingCalls,omitempty"`
-	OriginalOrder    []string        `json:"originalOrder,omitempty"`
-	Model            string          `json:"model,omitempty"`
-	Reasoning        ReasoningEffort `json:"reasoning,omitempty"`
-	Reminder         string          `json:"reminder,omitempty"`
-	ResponseFormat   *ResponseFormat `json:"responseFormat,omitempty"`
-	KeepFrom         string          `json:"keepFrom,omitempty"`
-	Meta             map[string]any  `json:"meta,omitempty"`
-	Step             int             `json:"step,omitempty"`
-	TotalUsage       Usage           `json:"totalUsage,omitempty"`
-	ElapsedMs        int64           `json:"elapsedMs,omitempty"`
+	Action                PendingAction   `json:"action"`
+	CompletedResults      []ToolResult    `json:"completedResults,omitempty"`
+	RemainingCalls        []ToolCall      `json:"remainingCalls,omitempty"`
+	OriginalOrder         []string        `json:"originalOrder,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	Reasoning             ReasoningEffort `json:"reasoning,omitempty"`
+	Reminder              string          `json:"reminder,omitempty"`
+	ResponseFormat        *ResponseFormat `json:"responseFormat,omitempty"`
+	KeepFrom              string          `json:"keepFrom,omitempty"`
+	Meta                  map[string]any  `json:"meta,omitempty"`
+	Step                  int             `json:"step,omitempty"`
+	TotalUsage            Usage           `json:"totalUsage,omitempty"`
+	ElapsedMs             int64           `json:"elapsedMs,omitempty"`
+	ConsecutiveToolErrors int             `json:"consecutiveToolErrors,omitempty"`
+	RepeatFailCount       int             `json:"repeatFailCount,omitempty"`
+	LastFailSig           string          `json:"lastFailSig,omitempty"`
+	ParallelUsed          int             `json:"parallelUsed,omitempty"`
 }
 
 // ResumeInput carries the external decision or tool output needed to resume a
@@ -159,6 +163,7 @@ type toolSuspendSignal struct {
 	Completed     []ToolResult
 	Remaining     []ToolCall
 	OriginalOrder []string
+	ParallelUsed  int
 }
 
 // activeCheckpoint scans the append-only session records and returns the latest
@@ -290,19 +295,23 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 		CreatedAt:      time.Now(),
 	}
 	cp := SuspendCheckpoint{
-		Action:           action,
-		CompletedResults: sig.Completed,
-		RemainingCalls:   sig.Remaining,
-		OriginalOrder:    sig.OriginalOrder,
-		Model:            l.model,
-		Reasoning:        l.reasoning,
-		Reminder:         l.runReminder,
-		ResponseFormat:   l.responseFormat,
-		KeepFrom:         l.userRecID,
-		Meta:             l.meta,
-		Step:             l.steps,
-		TotalUsage:       l.totalUsage,
-		ElapsedMs:        time.Since(l.started).Milliseconds(),
+		Action:                action,
+		CompletedResults:      sig.Completed,
+		RemainingCalls:        sig.Remaining,
+		OriginalOrder:         sig.OriginalOrder,
+		Model:                 l.model,
+		Reasoning:             l.reasoning,
+		Reminder:              l.runReminder,
+		ResponseFormat:        l.responseFormat,
+		KeepFrom:              l.userRecID,
+		Meta:                  l.meta,
+		Step:                  l.progress.steps,
+		TotalUsage:            l.progress.totalUsage,
+		ElapsedMs:             time.Since(l.started).Milliseconds(),
+		ConsecutiveToolErrors: l.progress.consecutiveToolErrors,
+		RepeatFailCount:       l.progress.repeatFailCount,
+		LastFailSig:           l.progress.lastFailSig,
+		ParallelUsed:          sig.ParallelUsed,
 	}
 	if err := l.appendRecord(ctx, Record{
 		ID:        uuid.NewString(),
@@ -315,15 +324,15 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 	l.agent.emit(ctx, Event{
 		Type:          EventSuspended,
 		SessionID:     l.sessionID,
-		Step:          l.steps,
+		Step:          l.progress.steps,
 		PendingAction: &action,
 		StopReason:    StopSuspended,
 	})
 	l.agent.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  l.sessionID,
-		Step:       l.steps,
-		Usage:      &l.totalUsage,
+		Step:       l.progress.steps,
+		Usage:      &l.progress.totalUsage,
 		StopReason: StopSuspended,
 		DurationMs: time.Since(l.started).Milliseconds(),
 	})
@@ -331,8 +340,8 @@ func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *t
 		RunID:           runIDFromContext(ctx),
 		SessionID:       l.sessionID,
 		Message:         l.lastAssistant,
-		Steps:           l.steps,
-		TotalUsage:      l.totalUsage,
+		Steps:           l.progress.steps,
+		TotalUsage:      l.progress.totalUsage,
 		LastInputTokens: l.lastUsage.PromptTokens(),
 		ContextWindow:   l.agent.ContextWindow(),
 		StopReason:      StopSuspended,

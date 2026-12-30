@@ -27,7 +27,7 @@ func (echoProvider) ID() string { return "echo" }
 func (echoProvider) ListModels(_ context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
 
 func (echoProvider) Stream(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
-	text := "echo: " + req.Messages[len(req.Messages)-1].Text()
+	text := "echo: " + lastPersistedMessageText(req)
 	return &oneShotStream{
 		evs: []runtime.ModelEvent{
 			{Type: runtime.ModelEventTextDelta, Delta: text},
@@ -51,6 +51,15 @@ func (s *oneShotStream) Next() (runtime.ModelEvent, error) {
 }
 
 func (s *oneShotStream) Close() error { return nil }
+
+func lastPersistedMessageText(req runtime.ModelRequest) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if !req.Messages[i].Ephemeral {
+			return req.Messages[i].Text()
+		}
+	}
+	return ""
+}
 
 func TestACPInitializeNewPrompt(t *testing.T) {
 	input := strings.Join([]string{
