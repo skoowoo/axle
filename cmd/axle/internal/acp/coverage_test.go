@@ -27,8 +27,7 @@ import (
 
 func echoFactory(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 	ag, err := runtime.New(
-		runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
 	return ag, nil, err
 }
@@ -93,8 +92,7 @@ func TestACPSetModelAndConfigOptionReachPrompt(t *testing.T) {
 	var gotReasoning runtime.ReasoningEffort
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
 				mu.Lock()
@@ -172,8 +170,7 @@ func TestACPImageAndResourceReachModel(t *testing.T) {
 	var last runtime.ModelRequest
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
 				mu.Lock()
@@ -220,7 +217,6 @@ func TestACPLoadWithoutReplay(t *testing.T) {
 	}
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionEngine(compact.NewEngine()),
 			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithSessionStore(store), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
@@ -247,7 +243,6 @@ func TestACPNoPersistAndResponseFormat(t *testing.T) {
 	var gotReminder string
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionEngine(compact.NewEngine()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
 				gotFormat = req.ResponseFormat
@@ -331,8 +326,7 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 
 	errRaw := serveACP(t, func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(errProvider{}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	},
@@ -522,8 +516,7 @@ func TestACPCompactRejectsBusySession(t *testing.T) {
 	started := make(chan struct{})
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
 		return ag, nil, err
 	}
@@ -630,7 +623,6 @@ func (errProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelS
 func suspendFactory(store *sessionstore.JSONLStore) acp.SessionFactory {
 	return func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionEngine(compact.NewEngine()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(deployProvider{}),
 			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
@@ -651,8 +643,7 @@ func runPermissionPrompt(t *testing.T, memFS *workspace.MemFS, optionID string) 
 	t.Helper()
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(writeProvider{}),
 			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
@@ -812,8 +803,7 @@ func TestACPSkillsDiscoveryAvailableCommandsAndLoadSkillToolMeta(t *testing.T) {
 			})
 		}
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(&loadSkillOnceProvider{}),
 			runtime.WithToolSources(skill.NewToolSource(src)),
@@ -916,8 +906,7 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 			})
 		}
 		ag, err := runtime.New(
-			runtime.WithSessionStore(sessionstore.NewEphemeralStore()),
-			runtime.WithSessionEngine(compact.NewEngine()),
+			runtime.WithSessionStore(runtime.NewEphemeralStore()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(&callMCPToolOnceProvider{}),
 			runtime.WithTools(mcpMockTool{}),
@@ -965,7 +954,6 @@ func TestACPForkExtension(t *testing.T) {
 	}
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionEngine(compact.NewEngine()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithSessionStore(store),
@@ -1028,7 +1016,6 @@ func TestACPSessionLoadReplaysRotatedArchives(t *testing.T) {
 
 	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
 		ag, err := runtime.New(
-			runtime.WithSessionEngine(compact.NewEngine()),
 			runtime.WithToolDispatcher(dispatch.New()),
 			runtime.WithLLMProvider(echoProvider{}),
 			runtime.WithSessionStore(store),

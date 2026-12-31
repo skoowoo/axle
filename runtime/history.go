@@ -96,6 +96,103 @@ func ActiveWindowRecords(records []Record) []Record {
 	return out
 }
 
+// ProjectRecords projects linear session records into a cache-friendly,
+// sanitized Message slice ready for LLM requests.
+func ProjectRecords(records []Record) []Message {
+	if len(records) == 0 {
+		return nil
+	}
+
+	lastCompact, keepFrom := CompactWindowBounds(records)
+
+	var out []Message
+	emit := func(r Record) {
+		switch r.Kind {
+		case RecordCompact:
+			if strings.TrimSpace(r.Summary) != "" {
+				out = append(out, Message{
+					Role:      RoleUser,
+					Blocks:    []ContentBlock{TextBlock("[Conversation checkpoint]\n" + r.Summary)},
+					CreatedAt: r.CreatedAt,
+				})
+			}
+		case RecordMessage:
+			if r.Message == nil {
+				return
+			}
+			out = append(out, *r.Message)
+		}
+	}
+
+	if lastCompact >= 0 {
+		emit(records[lastCompact])
+	}
+	for i := keepFrom; i < len(records); i++ {
+		if i == lastCompact {
+			continue
+		}
+		emit(records[i])
+	}
+	return sanitizeProjectedMessages(out)
+}
+
+func sanitizeProjectedMessages(msgs []Message) []Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]Message, 0, len(msgs))
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role == RoleTool {
+			continue
+		}
+		out = append(out, m)
+		if m.Role != RoleAssistant {
+			continue
+		}
+		calls := m.ToolCalls()
+		if len(calls) == 0 {
+			continue
+		}
+		expected := make(map[string]ToolCall, len(calls))
+		for _, c := range calls {
+			expected[c.ID] = c
+		}
+		seen := make(map[string]bool, len(calls))
+		var toolBlocks []ContentBlock
+		for i+1 < len(msgs) && msgs[i+1].Role == RoleTool {
+			i++
+			for _, b := range msgs[i].Blocks {
+				if b.Type == BlockToolResult && b.ToolResult != nil {
+					if _, ok := expected[b.ToolResult.ToolCallID]; ok && !seen[b.ToolResult.ToolCallID] {
+						seen[b.ToolResult.ToolCallID] = true
+						toolBlocks = append(toolBlocks, b)
+					}
+				}
+			}
+		}
+		for _, c := range calls {
+			if !seen[c.ID] {
+				tr := ToolResult{
+					ToolCallID: c.ID,
+					Name:       c.Name,
+					Content:    "[tool execution interrupted]",
+					IsError:    true,
+				}
+				toolBlocks = append(toolBlocks, ContentBlock{Type: BlockToolResult, ToolResult: &tr})
+			}
+		}
+		if len(toolBlocks) > 0 {
+			out = append(out, Message{
+				Role:      RoleTool,
+				Blocks:    toolBlocks,
+				CreatedAt: m.CreatedAt,
+			})
+		}
+	}
+	return out
+}
+
 func nextRecordSeq(records []Record) int64 {
 	var maxSeq int64
 	for _, r := range records {

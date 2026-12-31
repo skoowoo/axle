@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
+	"os"
 	"strings"
 	"testing"
 
@@ -49,7 +51,7 @@ func (s *stubStream) Close() error { return nil }
 
 func TestStandaloneHistoryExistsForkAndCompact(t *testing.T) {
 	ctx := context.Background()
-	st := store.NewEphemeralStore()
+	st := runtime.NewEphemeralStore()
 
 	ok, err := session.Exists(ctx, st, "missing")
 	if err != nil || ok {
@@ -133,7 +135,7 @@ func TestStandaloneHistoryExistsForkAndCompact(t *testing.T) {
 
 func TestCompactWithAgentReusesCacheWarmPrefixAndRejectsSuspended(t *testing.T) {
 	ctx := context.Background()
-	st := store.NewEphemeralStore()
+	st := runtime.NewEphemeralStore()
 	sid, err := st.OpenOrCreate(ctx, "manual-warm", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +228,7 @@ func (noManualEngine) ForceCompact(_ context.Context, req runtime.SessionCompact
 
 func TestCompactRejectsEngineWithoutManualCompactor(t *testing.T) {
 	ctx := context.Background()
-	st := store.NewEphemeralStore()
+	st := runtime.NewEphemeralStore()
 	sid, err := st.OpenOrCreate(ctx, "no-manual", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -238,5 +240,79 @@ func TestCompactRejectsEngineWithoutManualCompactor(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "does not support manual compaction") {
 		t.Fatalf("expected unsupported manual compaction error, got %v", err)
+	}
+}
+
+type readOnlyStore struct{}
+
+func (readOnlyStore) OpenOrCreate(_ context.Context, id string, _ runtime.SessionMeta) (string, error) {
+	return id, nil
+}
+func (readOnlyStore) Append(context.Context, string, runtime.Record) error   { return nil }
+func (readOnlyStore) Load(context.Context, string) ([]runtime.Record, error) { return nil, nil }
+
+func TestDeleteStandaloneAndWithAgent(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Standalone delete on runtime.EphemeralStore.
+	mem := runtime.NewEphemeralStore()
+	sid, err := mem.OpenOrCreate(ctx, "mem-1", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Append(ctx, sid, runtime.Record{
+		ID:      "u1",
+		Seq:     1,
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{Store: mem, SessionID: sid}); err != nil {
+		t.Fatalf("session.Delete(mem): %v", err)
+	}
+	if ok, err := session.Exists(ctx, mem, sid); err != nil || ok {
+		t.Fatalf("Exists after delete = (%v, %v), want (false, nil)", ok, err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{Store: mem, SessionID: sid}); !errors.Is(err, fs.ErrNotExist) || !os.IsNotExist(err) {
+		t.Fatalf("delete missing from mem = %v, want fs.ErrNotExist", err)
+	}
+
+	// 2. Agent-coordinated delete on persistent JSONLStore (inherits Agent.SessionStore).
+	jsonl, err := store.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistedID, err := jsonl.OpenOrCreate(ctx, "disk-1", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := runtime.New(
+		runtime.WithLLMProvider(&stubProvider{}),
+		runtime.WithSessionStore(jsonl),
+		runtime.WithSessionEngine(compact.NewEngine()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{Agent: ag, SessionID: persistedID}); err != nil {
+		t.Fatalf("session.Delete(agent+jsonl): %v", err)
+	}
+	if ok, err := session.Exists(ctx, jsonl, persistedID); err != nil || ok {
+		t.Fatalf("Exists after jsonl delete = (%v, %v), want (false, nil)", ok, err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{Agent: ag, SessionID: persistedID}); !errors.Is(err, fs.ErrNotExist) || !os.IsNotExist(err) {
+		t.Fatalf("delete missing from jsonl = %v, want fs.ErrNotExist", err)
+	}
+
+	// 3. Error cases: empty session id, missing store, non-Deleter store.
+	if err := session.Delete(ctx, session.DeleteOptions{Store: mem}); err == nil || !strings.Contains(err.Error(), "session id is required") {
+		t.Fatalf("expected session id required, got %v", err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{SessionID: "x"}); err == nil || !strings.Contains(err.Error(), "store is required") {
+		t.Fatalf("expected store required, got %v", err)
+	}
+	if err := session.Delete(ctx, session.DeleteOptions{Store: readOnlyStore{}, SessionID: "x"}); err == nil || !strings.Contains(err.Error(), "does not support delete") {
+		t.Fatalf("expected unsupported delete error, got %v", err)
 	}
 }

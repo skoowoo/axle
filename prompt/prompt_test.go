@@ -10,8 +10,6 @@ import (
 
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 )
 
@@ -169,8 +167,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	// Core runtime.New performs no implicit disk reads unless a ProjectContextSource is supplied.
 	provNoDisk := &promptCaptureProvider{}
 	agPure, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(provNoDisk),
 		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: dir}),
 	)
@@ -189,8 +186,7 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	// Explicit DefaultProjectContextSource loads AGENTS.md.
 	prov := &promptCaptureProvider{}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: dir}),
 		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{

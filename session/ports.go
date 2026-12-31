@@ -7,7 +7,7 @@ import (
 )
 
 // Optional capability probes consumed by package session (History, Fork,
-// Compact, recall_history). Concrete stores and engines satisfy these
+// Delete, Compact, recall_history). Concrete stores and engines satisfy these
 // structurally without importing package session.
 
 // BlobReader is an optional runtime.SessionStore extension for hydrating
@@ -21,6 +21,12 @@ type BlobReader interface {
 // Forker is an optional runtime.SessionStore extension for native session forking.
 type Forker interface {
 	Fork(ctx context.Context, sourceSessionID, atRecordID, newSessionID string) (string, error)
+}
+
+// Deleter is an optional runtime.SessionStore extension for deleting a session
+// and its associated archives via session.Delete.
+type Deleter interface {
+	Delete(sessionID string) error
 }
 
 // HistoryReader is an optional runtime.SessionStore extension for loading a

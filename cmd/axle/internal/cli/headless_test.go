@@ -18,8 +18,6 @@ import (
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 )
 
 func TestResolveRulesFilePrecedence(t *testing.T) {
@@ -779,8 +777,7 @@ func TestLoadAndRunOutputSchemaValidation(t *testing.T) {
 	sink.SetSuppressStdout(true)
 
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithEventSinks(sink),
 	)

@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/dispatch"
 )
 
@@ -69,8 +67,7 @@ func TestSteerInterruptSkipsRemainingSequentialTools(t *testing.T) {
 	var steerEvents []runtime.Event
 	var evMu sync.Mutex
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithTools(toolA, toolB),

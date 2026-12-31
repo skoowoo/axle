@@ -22,7 +22,6 @@ import (
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tool/dispatch"
@@ -369,7 +368,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		guards = append(guards, policy.MaxDuration(t.cfg.MaxDuration))
 	}
 
-	sessionStore := store.NewEphemeralStore()
+	sessionStore := runtime.NewEphemeralStore()
 	opts := []runtime.Option{
 		runtime.WithLLMProvider(t.prov),
 		runtime.WithModel(t.model),

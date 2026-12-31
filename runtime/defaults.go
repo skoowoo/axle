@@ -45,6 +45,20 @@ func (noopPromptComposer) Compose(context.Context, PromptState) (SystemPrompt, e
 	return SystemPrompt{}, nil
 }
 
+type passthroughSessionEngine struct{}
+
+func (passthroughSessionEngine) Project(_ context.Context, records []Record) ([]Message, error) {
+	return ProjectRecords(records), nil
+}
+
+func (passthroughSessionEngine) MaybeCompact(_ context.Context, req SessionCompactRequest) ([]Record, *Usage, error) {
+	return req.Records, nil, nil
+}
+
+func (passthroughSessionEngine) ForceCompact(_ context.Context, req SessionCompactRequest, _ string) ([]Record, *Usage, error) {
+	return req.Records, nil, nil
+}
+
 func retryableError(err error) bool {
 	if _, retryable := ClassifyError(err); retryable {
 		return true

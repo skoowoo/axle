@@ -47,8 +47,6 @@ Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping a
 ```go
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithSessionEngine(compact.NewEngine()),
-    runtime.WithSessionStore(store.NewEphemeralStore()),
     runtime.WithPromptComposer(prompt.Static("You are a Go code review assistant. Focus strictly on real bugs and concurrency risks.")),
 )
 ```
@@ -60,8 +58,6 @@ Inject changing state at the request tail as `<system-reminder>` without mutatin
 ```go
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithSessionEngine(compact.NewEngine()),
-    runtime.WithSessionStore(store.NewEphemeralStore()),
     // Evaluated once per Run; automatically active across every step of the run:
     runtime.WithRunReminders(runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
         return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil

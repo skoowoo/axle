@@ -8,8 +8,6 @@ import (
 
 	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 )
 
 type typedTestProvider struct {
@@ -59,8 +57,7 @@ func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 	)
 	if err != nil {
@@ -96,9 +93,8 @@ func TestRunTypedNoPersistPreservesHistoryAcrossRepair(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: `{"title":"Fixed"}`}, {Type: runtime.ModelEventDone, StopReason: "stop"}},
 		},
 	}
-	memStore := store.NewEphemeralStore()
+	memStore := runtime.NewEphemeralStore()
 	ag, err := runtime.New(
-		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionStore(memStore),
 	)

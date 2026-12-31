@@ -12,8 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/dispatch"
 )
 
@@ -437,8 +435,7 @@ func TestDispatchUnknownConcurrencyFailsClosedAndDefersQueuedToolStart(t *testin
 
 func newDispatchTestAgent(opts ...runtime.Option) (*runtime.Agent, error) {
 	return runtime.New(append([]runtime.Option{
-		runtime.WithSessionEngine(compact.NewEngine()),
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 	}, opts...)...)
 }

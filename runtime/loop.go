@@ -28,7 +28,7 @@ func (a *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
 	if in.SessionStore != nil {
 		store = in.SessionStore
 	} else if in.NoPersist {
-		return nil, errors.New("axle: NoPersist requires SessionStore")
+		store = NewEphemeralStore()
 	}
 	return a.run(ctx, store, in.NoPersist, in)
 }

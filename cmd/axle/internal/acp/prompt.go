@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/store"
 )
 
 type promptBlock struct {
@@ -75,9 +74,6 @@ func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context
 		Reasoning: reasoning,
 		Reminder:  firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
 		NoPersist: p.Meta.NoPersist,
-	}
-	if p.Meta.NoPersist {
-		in.SessionStore = store.NewEphemeralStore()
 	}
 	if format := parseResponseFormat(p.Meta.ResponseFormat); format != nil {
 		in.ResponseFormat = format

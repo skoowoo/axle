@@ -14,8 +14,6 @@ import (
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool/builtin"
 )
@@ -669,8 +667,7 @@ func (noopProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { r
 
 func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(noopProvider{}),
 		runtime.WithContextWindow(200_000),
 	)
@@ -948,8 +945,7 @@ func TestPermissionModeShiftTabAndSlashCommand(t *testing.T) {
 
 func TestCtrlODetailsToggleAndStatusBar(t *testing.T) {
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(noopProvider{}),
 		runtime.WithContextWindow(100_000),
 	)

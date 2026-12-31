@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/dispatch"
 )
 
@@ -76,49 +76,155 @@ func (p *flakyRetryProvider) Stream(_ context.Context, _ runtime.ModelRequest) (
 	}}, nil
 }
 
-func TestNewRequiresSessionEngineStoreAndToolDispatcher(t *testing.T) {
-	prov := &scriptProvider{}
-	if _, err := runtime.New(runtime.WithLLMProvider(prov)); err == nil || !strings.Contains(err.Error(), "session engine is required") {
-		t.Fatalf("expected session engine required, got %v", err)
+func TestNewDefaultsSessionStoreAndEngine(t *testing.T) {
+	if _, err := runtime.New(); err == nil || !strings.Contains(err.Error(), "provider is required") {
+		t.Fatalf("expected provider required, got %v", err)
 	}
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "first reply"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+			{
+				{Type: runtime.ModelEventTextDelta, Delta: "second reply"},
+				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+			},
+		},
+	}
+	ag, err := runtime.New(runtime.WithLLMProvider(prov))
+	if err != nil {
+		t.Fatalf("expected bare runtime.New with only LLMProvider to succeed, got %v", err)
+	}
+	if _, ok := ag.SessionStore().(*runtime.EphemeralStore); !ok {
+		t.Fatalf("expected default SessionStore to be *runtime.EphemeralStore, got %T", ag.SessionStore())
+	}
+	if ag.SessionEngine() == nil {
+		t.Fatal("expected default SessionEngine to be non-nil")
+	}
+
+	// Verify default pass-through engine projects multi-turn history across runs.
+	res1, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "bare-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 1")},
+	})
+	if err != nil || res1.Message.Text() != "first reply" {
+		t.Fatalf("turn 1 = (%+v, %v)", res1, err)
+	}
+	res2, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "bare-1",
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 2")},
+	})
+	if err != nil || res2.Message.Text() != "second reply" {
+		t.Fatalf("turn 2 = (%+v, %v)", res2, err)
+	}
+	if len(prov.reqs) != 2 || len(prov.reqs[1].Messages) != 3 {
+		t.Fatalf("expected 3 projected messages on turn 2 (u1, a1, u2), got reqs=%d msgs=%d", len(prov.reqs), len(prov.reqs[1].Messages))
+	}
+
 	if _, err := runtime.New(
 		runtime.WithLLMProvider(prov),
-		runtime.WithSessionEngine(compact.NewEngine()),
-	); err == nil || !strings.Contains(err.Error(), "session store is required") {
-		t.Fatalf("expected session store required, got %v", err)
-	}
-	if _, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithSessionEngine(compact.NewEngine()),
-		runtime.WithSessionStore(store.NewEphemeralStore()),
 		runtime.WithTools(testTool{spec: runtime.ToolSpec{Name: "ping", ReadOnly: true}}),
 	); err == nil || !strings.Contains(err.Error(), "tool dispatcher is required") {
 		t.Fatalf("expected tool dispatcher required, got %v", err)
 	}
 }
 
-func TestRunNoPersistRequiresSessionStore(t *testing.T) {
+func TestProjectRecordsWindowAndToolSanitization(t *testing.T) {
+	records := []runtime.Record{
+		{ID: "u0", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("old")}}},
+		{ID: "c1", Seq: 2, Kind: runtime.RecordCompact, Summary: "compacted summary", KeepFrom: "u1"},
+		{ID: "u1", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("kept")}}},
+		{ID: "a1", Seq: 4, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "tc-1", Name: "read", Input: json.RawMessage(`{}`)}}}}},
+		{ID: "u2", Seq: 5, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("next")}}},
+	}
+	msgs := runtime.ProjectRecords(records)
+	if len(msgs) != 5 {
+		t.Fatalf("expected 5 projected messages (checkpoint, u1, a1, synthesized tool, u2), got %d: %+v", len(msgs), msgs)
+	}
+	if !strings.Contains(msgs[0].Text(), "compacted summary") {
+		t.Fatalf("expected checkpoint message first, got %q", msgs[0].Text())
+	}
+	if msgs[3].Role != runtime.RoleTool || msgs[3].Blocks[0].ToolResult.ToolCallID != "tc-1" {
+		t.Fatalf("expected synthesized tool result for dangling call tc-1, got %+v", msgs[3])
+	}
+}
+
+func TestRunNoPersistDefaultsToEphemeralStore(t *testing.T) {
+	st := runtime.NewEphemeralStore()
+	prov := &scriptProvider{
+		turns: [][]runtime.ModelEvent{{
+			{Type: runtime.ModelEventTextDelta, Delta: "ephemeral ok"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}},
+	}
 	ag, err := runtime.New(
-		runtime.WithLLMProvider(&scriptProvider{}),
-		runtime.WithSessionEngine(compact.NewEngine()),
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithLLMProvider(prov),
+		runtime.WithSessionStore(st),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), runtime.RunInput{
+		SessionID: "no-persist-id",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
-	}); err == nil || !strings.Contains(err.Error(), "NoPersist requires SessionStore") {
-		t.Fatalf("expected NoPersist to require SessionStore, got %v", err)
+	})
+	if err != nil {
+		t.Fatalf("expected NoPersist without SessionStore to use ephemeral store, got %v", err)
+	}
+	if res.Message.Text() != "ephemeral ok" {
+		t.Fatalf("unexpected text %q", res.Message.Text())
+	}
+	if recs, err := st.Load(context.Background(), "no-persist-id"); err != nil || len(recs) != 0 {
+		t.Fatalf("NoPersist must not write to agent's configured store, got recs=%d err=%v", len(recs), err)
+	}
+}
+
+func TestEphemeralStoreDelete(t *testing.T) {
+	ctx := context.Background()
+	st := runtime.NewEphemeralStore()
+
+	if err := st.Delete("  "); err == nil {
+		t.Fatal("expected error for empty session id")
+	}
+	if err := st.Delete("missing"); !errors.Is(err, fs.ErrNotExist) || !os.IsNotExist(err) {
+		t.Fatalf("expected fs.ErrNotExist/os.IsNotExist for missing session, got %v", err)
+	}
+
+	sid, err := st.OpenOrCreate(ctx, "s-del", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Append(ctx, sid, runtime.Record{
+		ID:      "c1",
+		Seq:     1,
+		Kind:    runtime.RecordCompact,
+		Summary: "summary",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if compacted, err := st.HasCompactedHistory(ctx, sid); err != nil || !compacted {
+		t.Fatalf("HasCompactedHistory before delete = (%v, %v), want (true, nil)", compacted, err)
+	}
+	if err := st.Delete(sid); err != nil {
+		t.Fatalf("Delete(%q): %v", sid, err)
+	}
+	if recs, err := st.Load(ctx, sid); err != nil || len(recs) != 0 {
+		t.Fatalf("Load after delete = (%d, %v), want (0, nil)", len(recs), err)
+	}
+	if compacted, err := st.HasCompactedHistory(ctx, sid); err != nil || compacted {
+		t.Fatalf("HasCompactedHistory after delete = (%v, %v), want (false, nil)", compacted, err)
+	}
+	if err := st.Delete(sid); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("second Delete(%q) = %v, want fs.ErrNotExist", sid, err)
 	}
 }
 
 func TestEventRunIDRetryStatusAndNoStreamingNoise(t *testing.T) {
 	var events []runtime.Event
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(&flakyRetryProvider{}),
 		runtime.WithRetryPolicy(runtime.RetryPolicyFunc(func(attempt int, err error) runtime.RetryDecision {
 			return runtime.RetryDecision{Retry: attempt == 0, Delay: time.Millisecond}
@@ -172,8 +278,7 @@ func TestEventEmitDoesNotBlockAcrossConcurrentSessions(t *testing.T) {
 	doneB := make(chan struct{})
 
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(&scriptProvider{
 			turns: [][]runtime.ModelEvent{
 				{{Type: runtime.ModelEventTextDelta, Delta: "a"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
@@ -268,8 +373,7 @@ func TestPerRunSinkApproverRunInfoAndClassifiedError(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithTools(inspectTool),
@@ -382,7 +486,7 @@ func TestReasoningEffortNormalizationAndDefault(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "c"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(runtime.WithSessionEngine(compact.NewEngine()), runtime.WithLLMProvider(prov), runtime.WithSessionStore(store.NewEphemeralStore()))
+	ag, err := runtime.New(runtime.WithLLMProvider(prov), runtime.WithSessionStore(runtime.NewEphemeralStore()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +516,7 @@ func TestZeroDefaultLimitsAndContextWindowReset(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := runtime.New(runtime.WithSessionEngine(compact.NewEngine()), runtime.WithLLMProvider(prov), runtime.WithSessionStore(store.NewEphemeralStore()))
+	ag, err := runtime.New(runtime.WithLLMProvider(prov), runtime.WithSessionStore(runtime.NewEphemeralStore()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,8 +565,7 @@ func TestRunApproverFromContextUsesEffectiveApprover(t *testing.T) {
 		},
 	}}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithModel("script/mock"),
 		runtime.WithApprover(defaultApprover),
@@ -528,8 +631,7 @@ func TestToolOverrideDeduplicatesSpecs(t *testing.T) {
 	}
 
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithTools(first, override),

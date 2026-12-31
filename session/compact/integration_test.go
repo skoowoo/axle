@@ -120,7 +120,7 @@ func TestMidRunCompactorKeepsLiveTail(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
@@ -201,7 +201,7 @@ func TestReactiveContextOverflowCompactsAndRetries(t *testing.T) {
 	prov := &overflowOnceCompactProvider{}
 	compacted := false
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionEngine(compact.NewEngine(
 			compact.WithCompactor(compact.CompactorFunc(func(_ context.Context, _ compact.State) (compact.Output, error) {
@@ -238,7 +238,7 @@ func (simpleOKProvider) Stream(_ context.Context, _ runtime.ModelRequest) (runti
 
 func TestSetAsyncCompactionConcurrentSafe(t *testing.T) {
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(simpleOKProvider{}),
 		runtime.WithSessionEngine(compact.NewEngine()),
 	)

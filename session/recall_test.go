@@ -15,7 +15,7 @@ import (
 
 func TestRecallHistorySurroundingWindow(t *testing.T) {
 	ctx := context.Background()
-	store := store.NewEphemeralStore()
+	store := runtime.NewEphemeralStore()
 	sid, err := store.OpenOrCreate(ctx, "s-window", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestRecallHistorySurroundingWindow(t *testing.T) {
 
 func TestRecallHistoryRecordWideByteCapAcrossMultipleBlocks(t *testing.T) {
 	ctx := context.Background()
-	store := store.NewEphemeralStore()
+	store := runtime.NewEphemeralStore()
 	sid, err := store.OpenOrCreate(ctx, "s-cap", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func (s *boundedBlobStore) ReadBlob(_ string, maxBytes int) ([]byte, error) {
 
 func TestRecallToolUsesBoundedBlobReaderWithoutFullRead(t *testing.T) {
 	ctx := context.Background()
-	mem := store.NewEphemeralStore()
+	mem := runtime.NewEphemeralStore()
 	sid, err := mem.OpenOrCreate(ctx, "s-prefix", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -383,7 +383,7 @@ func TestRecallTimelineBoundsCheckpointPreviewBlobBudgetAndStoreOverride(t *test
 	ctx := context.Background()
 
 	// 1. Timeline overview caps at 60 latest entries and skips Markdown heading lines on checkpoints.
-	mem := store.NewEphemeralStore()
+	mem := runtime.NewEphemeralStore()
 	sid, _ := mem.OpenOrCreate(ctx, "long-timeline", runtime.SessionMeta{})
 	for i := 1; i <= 75; i++ {
 		_ = mem.Append(ctx, sid, runtime.Record{
@@ -460,7 +460,7 @@ func TestRecallTimelineBoundsCheckpointPreviewBlobBudgetAndStoreOverride(t *test
 
 	// 3. NewRecallToolSource honors ToolSourceState.Store (isolates NoPersist ephemeral runs).
 	src := session.NewRecallToolSource(mem) // mem has compacted sid "long-timeline"
-	ephemeral := store.NewEphemeralStore()
+	ephemeral := runtime.NewEphemeralStore()
 	tools, err := src.Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid, Store: ephemeral})
 	if err != nil || len(tools) != 0 {
 		t.Fatalf("expected NoPersist ephemeral store override to hide persistent recall_history, got %v err=%v", tools, err)
@@ -473,7 +473,7 @@ type loadOnlyStore struct {
 
 func TestRecallToolSourceFallsBackToLoadWithoutCompactionChecker(t *testing.T) {
 	ctx := context.Background()
-	inner := store.NewEphemeralStore()
+	inner := runtime.NewEphemeralStore()
 	sid, err := inner.OpenOrCreate(ctx, "s-fallback", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)

@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/dispatch"
 )
 
@@ -40,7 +38,7 @@ func (p *concurrentCheckProvider) Stream(_ context.Context, _ runtime.ModelReque
 
 func TestSameSessionRunsSerialize(t *testing.T) {
 	prov := &concurrentCheckProvider{}
-	ag, err := runtime.New(runtime.WithSessionEngine(compact.NewEngine()), runtime.WithLLMProvider(prov), runtime.WithSessionStore(store.NewEphemeralStore()))
+	ag, err := runtime.New(runtime.WithLLMProvider(prov), runtime.WithSessionStore(runtime.NewEphemeralStore()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +70,7 @@ func TestNormalizeModelStopReasonAndRunEndMessage(t *testing.T) {
 	}
 	var endEv *runtime.Event
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventRunEnd {
@@ -127,8 +124,7 @@ func TestRunAndStepRemindersPreserveCachePrefixAndLifetimes(t *testing.T) {
 	var order []runtime.EventType
 	var stepEndMsgs []string
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithTools(echoTool),
@@ -265,8 +261,7 @@ func TestLoopPolicyHooksOrderAndOnFinishCandidateContinue(t *testing.T) {
 	}
 	pol := &recordingPolicy{continueOnce: true}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithTools(echoTool),
@@ -316,7 +311,7 @@ type fakeSessionEngine struct {
 }
 
 func (e *fakeSessionEngine) Project(ctx context.Context, records []runtime.Record) ([]runtime.Message, error) {
-	return compact.DefaultHistoryView(ctx, records)
+	return runtime.ProjectRecords(records), nil
 }
 func (e *fakeSessionEngine) MaybeCompact(_ context.Context, req runtime.SessionCompactRequest) ([]runtime.Record, *runtime.Usage, error) {
 	return req.Records, nil, nil
@@ -344,7 +339,7 @@ func (e *fakeSessionEngine) Close() error       { return nil }
 type minimalSessionEngine struct{}
 
 func (minimalSessionEngine) Project(ctx context.Context, records []runtime.Record) ([]runtime.Message, error) {
-	return compact.DefaultHistoryView(ctx, records)
+	return runtime.ProjectRecords(records), nil
 }
 func (minimalSessionEngine) MaybeCompact(_ context.Context, req runtime.SessionCompactRequest) ([]runtime.Record, *runtime.Usage, error) {
 	return req.Records, nil, nil
@@ -361,7 +356,7 @@ func TestLoopMinimalSessionEngineWithoutOptionalAsyncOrCloser(t *testing.T) {
 		}},
 	}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionEngine(minimalSessionEngine{}),
 	)
@@ -385,7 +380,7 @@ func TestLoopReactiveOverflowCallsSessionEnginePort(t *testing.T) {
 	prov := &fakeOverflowProvider{}
 	eng := &fakeSessionEngine{}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithSessionEngine(eng),
 	)
@@ -421,8 +416,7 @@ func TestCallModelRecordsInterceptorEffectiveModelAndSignatureProvider(t *testin
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithModel("deepseek/deepseek-flash"),
 		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {
@@ -464,8 +458,7 @@ func TestMidStepCancelEmitsStopCancelledWithoutEventError(t *testing.T) {
 	var sawError bool
 	var endStop runtime.StopReason
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(cancellingProvider{}),
 		runtime.WithModel("cancel/test"),
 		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {

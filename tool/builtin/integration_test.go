@@ -11,7 +11,6 @@ import (
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/session/compact"
 	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/builtin"
 	"github.com/skoowoo/axle/tool/dispatch"
@@ -71,8 +70,7 @@ func TestWorkspaceToolsLoopAndMemFS(t *testing.T) {
 
 	var locations []runtime.Location
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithModel("script/mock"),
 		runtime.WithToolDispatcher(dispatch.New()),
@@ -120,7 +118,6 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 		}},
 	}
 	agFresh, err := runtime.New(
-		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(provFresh),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithSessionStore(st),
@@ -192,7 +189,6 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 		},
 	}
 	agRecall, err := runtime.New(
-		runtime.WithSessionEngine(compact.NewEngine()),
 		runtime.WithLLMProvider(provRecall),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithSessionStore(st),

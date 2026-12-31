@@ -20,7 +20,6 @@ import (
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tool/dispatch"
@@ -209,9 +208,8 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -249,9 +247,8 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("hi")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -293,9 +290,8 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("read skill")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read skill")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -364,9 +360,8 @@ func TestOpenPolicyDenyReadBlocksBothReadAndBash(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -425,9 +420,8 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -536,9 +530,8 @@ func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("check shell")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check shell")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -585,9 +578,8 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	defer rt.Close()
 
 	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("create file")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -644,9 +636,8 @@ func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *t
 	defer h.Close()
 
 	if _, err := h.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("create and remove")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create and remove")},
+		NoPersist: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1581,9 +1572,8 @@ func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
 	defer h.Close()
 
 	res, err := h.Run(context.Background(), runtime.RunInput{
-		Blocks:       []runtime.ContentBlock{runtime.TextBlock("retry")},
-		NoPersist:    true,
-		SessionStore: store.NewEphemeralStore(),
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("retry")},
+		NoPersist: true,
 	})
 	if err != nil {
 		t.Fatal(err)

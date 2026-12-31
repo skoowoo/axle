@@ -13,8 +13,6 @@ import (
 
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool/dispatch"
 )
@@ -171,8 +169,7 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 		},
 	}
 	ag, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov),
 		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
@@ -307,8 +304,7 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag1, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov1),
 		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
@@ -361,8 +357,7 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 		},
 	}
 	ag2, err := runtime.New(
-		runtime.WithSessionStore(store.NewEphemeralStore()),
-		runtime.WithSessionEngine(compact.NewEngine()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLLMProvider(prov2),
 		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{

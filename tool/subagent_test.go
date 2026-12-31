@@ -13,8 +13,6 @@ import (
 	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tool/builtin"
 	"github.com/skoowoo/axle/tool/dispatch"
@@ -54,8 +52,7 @@ func (s *sliceStream) Close() error { return nil }
 
 func newSubTestAgent(opts ...runtime.Option) (*runtime.Agent, error) {
 	return runtime.New(append([]runtime.Option{
-		runtime.WithSessionEngine(compact.NewEngine()),
-		runtime.WithSessionStore(store.NewEphemeralStore()),
+		runtime.WithSessionStore(runtime.NewEphemeralStore()),
 		runtime.WithToolDispatcher(dispatch.New()),
 		runtime.WithLoopPolicies(policy.DefaultPolicies()...),
 	}, opts...)...)

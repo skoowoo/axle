@@ -17,7 +17,6 @@ import (
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool/builtin"
 	"github.com/skoowoo/axle/workspace"
 	"github.com/spf13/cobra"
@@ -447,9 +446,6 @@ func NewRootCmd() *cobra.Command {
 				Model:     model,
 				Reasoning: parsedReasoning,
 				NoPersist: noSession,
-			}
-			if noSession {
-				runIn.SessionStore = store.NewEphemeralStore()
 			}
 
 			if len(schemaBytes) > 0 {

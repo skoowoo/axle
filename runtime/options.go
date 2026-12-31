@@ -41,13 +41,15 @@ func WithRetryPolicy(rp RetryPolicy) Option {
 // --- Session ---
 
 // WithSessionStore configures where session records are persisted.
-// runtime.New requires a SessionStore.
+// When omitted, runtime.New defaults to an in-memory EphemeralStore.
 func WithSessionStore(store SessionStore) Option {
 	return func(a *Agent) { a.sessions = store }
 }
 
 // WithSessionEngine configures the session projection and compaction subsystem
-// (typically constructed via session/compact.NewEngine).
+// (typically constructed via session/compact.DefaultEngine or compact.NewEngine).
+// When omitted, runtime.New defaults to a pass-through engine that projects
+// active-window records via ProjectRecords without compaction.
 func WithSessionEngine(eng SessionEngine) Option {
 	return func(a *Agent) { a.sessionEngine = eng }
 }

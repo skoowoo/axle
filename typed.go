@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/store"
 )
 
 // --- Structured Output API ---
@@ -99,7 +98,7 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 	// When NoPersist is requested, share one ephemeral in-memory store across repair
 	// attempts so repair turns keep full prompt and tool history without writing to ag's store.
 	if in.NoPersist && runIn.SessionStore == nil {
-		runIn.SessionStore = store.NewEphemeralStore()
+		runIn.SessionStore = runtime.NewEphemeralStore()
 	}
 
 	var totalUsage runtime.Usage

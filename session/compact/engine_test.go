@@ -92,7 +92,7 @@ func TestForceCompactRuleFallbackWhenCompactorFailsOrNil(t *testing.T) {
 		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := store.NewEphemeralStore()
+			st := runtime.NewEphemeralStore()
 			sid, err := st.OpenOrCreate(ctx, "overflow-"+tc.name, runtime.SessionMeta{})
 			if err != nil {
 				t.Fatal(err)
@@ -180,7 +180,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("persists_in_background_without_blocking_run", func(t *testing.T) {
-		store := store.NewEphemeralStore()
+		store := runtime.NewEphemeralStore()
 		sid, err := store.OpenOrCreate(ctx, "async-ok", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -284,7 +284,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	})
 
 	t.Run("next_run_cancels_stale_background_compaction_without_blocking", func(t *testing.T) {
-		store := store.NewEphemeralStore()
+		store := runtime.NewEphemeralStore()
 		sid, err := store.OpenOrCreate(ctx, "async-cancel", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -376,7 +376,7 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 	})
 
 	t.Run("close_cancels_and_waits_for_inflight_background_compaction", func(t *testing.T) {
-		store := store.NewEphemeralStore()
+		store := runtime.NewEphemeralStore()
 		sid, err := store.OpenOrCreate(ctx, "async-close", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
@@ -569,7 +569,7 @@ func TestPreTurnCompactionFeedsRunReminderAndStepCompactionUnlocksToolsSameStep(
 	ctx := context.Background()
 
 	t.Run("pre-turn compaction runs before RunReminder", func(t *testing.T) {
-		store := store.NewEphemeralStore()
+		store := runtime.NewEphemeralStore()
 		sid, _ := store.OpenOrCreate(ctx, "preturn-cue", runtime.SessionMeta{})
 		stale := time.Now().Add(-2 * time.Hour)
 		for _, r := range []runtime.Record{
@@ -624,7 +624,7 @@ func TestPreTurnCompactionFeedsRunReminderAndStepCompactionUnlocksToolsSameStep(
 	t.Run("first-time in-step and overflow compaction unlocks dynamic tools on the same step", func(t *testing.T) {
 		for _, mode := range []string{"in_step", "overflow"} {
 			t.Run(mode, func(t *testing.T) {
-				store := store.NewEphemeralStore()
+				store := runtime.NewEphemeralStore()
 				sid, _ := store.OpenOrCreate(ctx, "unlock-"+mode, runtime.SessionMeta{})
 				for _, r := range []runtime.Record{
 					{ID: "u1", Seq: 1, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 1")}}},

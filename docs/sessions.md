@@ -160,28 +160,32 @@ forkID, err := session.Fork(ctx, session.ForkOptions{
 // 4. Load full session history records across active log + archives
 records, err := session.History(ctx, h.Store, res.SessionID)
 
-// 5. Delete a session and reclaim unreferenced content-addressed blobs
-if err := st.Delete(res.SessionID); err != nil {
+// 5. Delete a session (lock-coordinated with the live Agent) and optionally reclaim blobs
+if err := session.Delete(ctx, session.DeleteOptions{
+	Agent:     h.Agent,
+	SessionID: res.SessionID,
+}); err != nil {
 	return err
 }
 gcReport, err := st.GCBlobs() // mark-and-sweep across all live sessions (preserves forks)
 _ = forkID
 ```
 
-> `axle.Open` and `session.Open` use `compact.DefaultEngine()` (`compact.ThresholdTrigger(0.80)` + `compact.SummaryCompactor`) backed by the active Router/Provider. `compact.NewEngine(...)` keeps projection defaults and leaves trigger/compactor opt-in. Omitting both `Session.Dir` and `Session.Store` keeps sessions in memory via `store.EphemeralStore`. `axle.Open` also wires `session.NewRecallToolSource` and `session.NewRecallCueReminder`.
+> `axle.Open` and `session.Open` use `compact.DefaultEngine()` (`compact.ThresholdTrigger(0.80)` + `compact.SummaryCompactor`) backed by the active Router/Provider. `compact.NewEngine(...)` keeps projection defaults and leaves trigger/compactor opt-in. Omitting both `Session.Dir` and `Session.Store` keeps sessions in memory via `runtime.EphemeralStore`. `axle.Open` also wires `session.NewRecallToolSource` and `session.NewRecallCueReminder`.
 
 ### 4.2 Pluggable Extension Interfaces
 
 | Interface | Default Implementation | Typical Customization Use Cases |
 | :--- | :--- | :--- |
-| `runtime.SessionStore` | `store.JSONLStore` (or `store.EphemeralStore`) | Backing sessions with Postgres, SQLite, Redis, or S3 (`Load` returns the active log needed to continue execution) |
-| `runtime.SessionEngine` | `compact.Engine` | Replacing the core projection + sync/overflow compaction contract plugged into `runtime.WithSessionEngine` |
+| `runtime.SessionStore` | `store.JSONLStore` (or `runtime.EphemeralStore`) | Backing sessions with Postgres, SQLite, Redis, or S3 (`Load` returns the active log needed to continue execution) |
+| `runtime.SessionEngine` | `compact.Engine` (or `runtime` pass-through projector when omitted) | Replacing the core projection + sync/overflow compaction contract plugged into `runtime.WithSessionEngine` |
 | `runtime.AsyncCompactor` *(optional)* | `compact.Engine` | Post-run background pre-compaction coordinated with per-session locks (implement `io.Closer` as well for `Agent.Close()` drain) |
 | `session.ManualCompactor` *(optional)* | `compact.Engine.ManualCompact` | Explicit user-initiated rolling compaction via `session.Compact` |
 | `session.BlobReader` *(optional)* | `store.JSONLStore.ReadBlob` | Bounded/full blob externalization and on-demand `recall_history` hydration in custom stores |
 | `session.HistoryReader` *(optional)* | `store.JSONLStore.LoadHistory` | Complete cross-archive timeline for `History`, `Fork`, CLI `show`, ACP `session/load`, and `recall_history` while `Load` stays bounded to the active log |
-| `session.CompactionChecker` *(optional)* | `store.JSONLStore.HasCompactedHistory` | O(1) compacted-history probe so `recall_history` can appear without loading the active log |
+| `session.CompactionChecker` *(optional)* | `store.JSONLStore.HasCompactedHistory` / `runtime.EphemeralStore.HasCompactedHistory` | O(1) compacted-history probe so `recall_history` can appear without loading the active log |
 | `session.Forker` *(optional)* | `store.JSONLStore.Fork` | Native high-efficiency forking (`session.Fork` falls back to generic copying if unimplemented) |
+| `session.Deleter` *(optional)* | `store.JSONLStore.Delete` / `runtime.EphemeralStore.Delete` | Session deletion via `session.Delete` (with optional `Agent` per-session lock coordination) |
 | `store.Directory` | `store.JSONLStore` | Host-facing persistence port for CLI/TUI/ACP listing, inspection, and session admin |
 | `compact.HistoryView` | `compact.DefaultHistoryView` | Custom message trimming, filtering old thinking blocks, or model-specific adaptation |
 | `compact.TokenEstimator` | `compact.DefaultTokenEstimator` | Exact tokenizers or provider `count_tokens` endpoints |

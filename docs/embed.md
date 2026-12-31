@@ -134,7 +134,7 @@ In long-lived servers (desktop apps, web backends, multi-channel bots), separate
 2. **Long-lived per workspace/bot (`*axle.Harness`)**: Keep `Workspace.Cwd`, `Prompt.Instructions`, `Skills`, and `Tools.Static` stable so prompt caching (`StaticPrefix`) stays byte-stable and `h.Steer(sid, ...)` / `h.FollowUp(sid, ...)` work across turns.
 3. **Per invocation (`runtime.RunInput` / `runtime.ResumeInput`)**: Pass per-request `Reminder` (turn-wide ephemeral context), `Sink` (e.g., an HTTP SSE stream), `Approver` (e.g., interactive UI approver for chat, `runtime.DenyApprover()` for unattended cron/background jobs, or `runtime.SuspendApprover()` for async IM cards), and `Meta`. Inside tools and interceptors, read per-invocation state via `runtime.RunInfoFromContext(ctx)` (`RunID`, `SessionID`, `Meta`).
 
-> For raw, tool-less, instruction-less single-turn LLM completions (such as welcome messages or classifiers), call `runtime.New(runtime.WithLLMProvider(router), runtime.WithModel(model), runtime.WithSessionEngine(compact.NewEngine()), runtime.WithSessionStore(store.NewEphemeralStore()))` or `router.Stream(...)` directly rather than `axle.Open`. `runtime.New` always requires a `SessionEngine` and `SessionStore`; registering tools or tool sources also requires a `ToolDispatcher`.
+> For raw, tool-less, instruction-less single-turn LLM completions (such as welcome messages or classifiers), call `runtime.New(runtime.WithLLMProvider(router), runtime.WithModel(model))` or `router.Stream(...)` directly rather than `axle.Open`. `runtime.New` only requires `WithLLMProvider` (defaulting `SessionStore` to an in-memory `runtime.EphemeralStore` and `SessionEngine` to a pass-through projector without compaction); registering tools or tool sources also requires `WithToolDispatcher`.
 
 ---
 
@@ -187,7 +187,7 @@ out, err := axle.RunTypedText[Decision](ctx, h, sessionID, "Review this ticket..
 // out.Value is Decision
 ```
 
-Customize with `axle.WithTypedValidator`, `axle.WithTypedRetries`, and `axle.WithTypedName`. Both `*axle.Harness` and `*runtime.Agent` satisfy `axle.Runner`, so `axle.RunTyped[T]` and `axle.RunTypedText[T]` work identically with either. When `RunInput.NoPersist` is true, `RunTyped` keeps an ephemeral in-memory history across repair retries without touching the agent's configured `SessionStore`; `RunInput.NoPersist` requires `RunInput.SessionStore`. If a run stops early (e.g. `StopSuspended`), `RunTyped` returns immediately with `out.Result` intact.
+Customize with `axle.WithTypedValidator`, `axle.WithTypedRetries`, and `axle.WithTypedName`. Both `*axle.Harness` and `*runtime.Agent` satisfy `axle.Runner`, so `axle.RunTyped[T]` and `axle.RunTypedText[T]` work identically with either. When `RunInput.NoPersist` is true, `RunTyped` keeps a shared ephemeral in-memory history across repair retries without touching the agent's configured `SessionStore`. If a run stops early (e.g. `StopSuspended`), `RunTyped` returns immediately with `out.Result` intact.
 
 ### 5.2 Isolated Sub-Agents (`axle.NewSubAgentTool`)
 
@@ -391,7 +391,7 @@ Root package `github.com/skoowoo/axle` is strictly the assembly and lifecycle ba
 | Turnkey assembly & lifecycle (`Open`, `Harness`, `RunTyped`, `NewSubAgentTool`) | `github.com/skoowoo/axle` | Assembly backbone (embeds `*runtime.Agent`, zero alias wrappers) |
 | Pure microkernel: state machine, subsystem ports, interceptors, reminders, suspend/resume | `github.com/skoowoo/axle/runtime` | Pure kernel (zero OS/UI/schema deps) |
 | Unified loop governance policies (budgets, stop guards, wrap-up synthesis, loop notices, repeat-fail) | `github.com/skoowoo/axle/policy` | `DefaultPolicies`, `WithGuards`, `MaxSteps`, `MaxTotalTokens`, `MaxDuration`, `RepeatFail`, `StopFunc`, `WrapUp`, `Notices` |
-| Session timeline operations (`History`, `Exists`, `HasCompactedHistory`, `Fork`, `Compact`), persistence, recall & compaction | `github.com/skoowoo/axle/session` (`session/store`, `session/compact`) | `session.History`, `session.Exists`, `session.HasCompactedHistory`, `session.Fork`, `session.Compact`, `session.Open`, `session.NewRecallToolSource`, `session.NewRecallCueReminder`, `store.NewJSONLStore`, `compact.DefaultEngine`, `compact.NewEngine` |
+| Session timeline operations (`History`, `Exists`, `HasCompactedHistory`, `Fork`, `Delete`, `Compact`), persistence, recall & compaction | `github.com/skoowoo/axle/session` (`session/store`, `session/compact`) | `session.History`, `session.Exists`, `session.HasCompactedHistory`, `session.Fork`, `session.Delete`, `session.Compact`, `session.Open`, `session.NewRecallToolSource`, `session.NewRecallCueReminder`, `store.NewJSONLStore`, `compact.DefaultEngine`, `compact.NewEngine` |
 | Tool definition, parallel wave dispatcher, built-ins & sub-agents | `github.com/skoowoo/axle/tool` (`tool/dispatch`, `tool/builtin`) | `tool.NewFunc`, `tool.WrapAgent`, `dispatch.New`, `dispatch.WithTruncator`, `builtin.DefaultWorkspaceTools` |
 | Context dumps, request analysis & `ContextRecorder` | `github.com/skoowoo/axle/observe` | `DumpToDir`, `DumpToWriter`, `NewContextRecorder`, `AnalyzeRequest`, `FormatRequest` |
 | Connect remote/local MCP servers | `github.com/skoowoo/axle/mcpclient` | Opt-in `runtime.Extension` via `mcpclient.WithServers(...)`; zero compile cost when unused |
@@ -400,20 +400,19 @@ Root package `github.com/skoowoo/axle` is strictly the assembly and lifecycle ba
 | Custom prompt sections & project context sources | `github.com/skoowoo/axle/prompt` | `NewComposer`, `Static`, `DefaultSections`, `DefaultProjectContextSource`, `ProjectContextSource` |
 | Fine-grained permission rules, custom `FS`/`Exec`, or `agsh` hooks | `permission` / `workspace` / `agsh` | Pass delta rules via `Permission.Rules`, layered tool checkers via `Permission.Checkers`, shell runtime knobs via `Workspace.Shell` |
 
-**Stability commitment**: Core interfaces (`LLMProvider`, `Tool`, `SessionStore`, `SessionEngine`, `Approver`, `EventSink`, `PermissionChecker`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`runtime.ReadOnlyClassifier`, `runtime.ResourceInspector`, `runtime.BudgetReporter`, `runtime.AsyncCompactor`, `session.BlobReader`, `session.HistoryReader`, `session.Forker`, `session.CompactionChecker`, `session.ManualCompactor`, `llmprovider.ModelLister`) or additive struct fields/options. `skill.Source` includes `ReadSkill` so a listed skill can always be loaded.
+**Stability commitment**: Core interfaces (`LLMProvider`, `Tool`, `SessionStore`, `SessionEngine`, `Approver`, `EventSink`, `PermissionChecker`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`runtime.ReadOnlyClassifier`, `runtime.ResourceInspector`, `runtime.BudgetReporter`, `runtime.AsyncCompactor`, `session.BlobReader`, `session.HistoryReader`, `session.Forker`, `session.Deleter`, `session.CompactionChecker`, `session.ManualCompactor`, `llmprovider.ModelLister`) or additive struct fields/options. `skill.Source` includes `ReadSkill` so a listed skill can always be loaded.
 
 ---
 
 ## 7. Using `runtime.New` Directly
 
-Skip `axle.Open` and call `runtime.New` directly when you want the minimal microkernel with zero built-in workspace, compaction, or policy defaults. `runtime.New` requires `WithLLMProvider`, `WithSessionEngine`, and `WithSessionStore`; registering tools or tool sources also requires `WithToolDispatcher`. Plug in remaining subsystems via `runtime.WithLoopPolicies` and `runtime.WithPromptComposer`:
+Skip `axle.Open` and call `runtime.New` directly when you want the minimal microkernel with zero built-in workspace, compaction, or policy defaults. `runtime.New` requires `WithLLMProvider` (`WithSessionStore` defaults to an in-memory `runtime.EphemeralStore` and `WithSessionEngine` defaults to pass-through projection without compaction); registering tools or tool sources also requires `WithToolDispatcher`. Plug in remaining subsystems via `runtime.WithSessionEngine`, `runtime.WithLoopPolicies`, and `runtime.WithPromptComposer`:
 
 ```go
 ag, err := runtime.New(
 	runtime.WithLLMProvider(prov),
 	runtime.WithModel("deepseek/deepseek-flash"),
 	runtime.WithSessionEngine(compact.DefaultEngine()),
-	runtime.WithSessionStore(store.NewEphemeralStore()),
 	runtime.WithToolDispatcher(dispatch.New()),
 	runtime.WithTools(hostTools...),
 	runtime.WithEventSinks(sink),

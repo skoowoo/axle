@@ -58,8 +58,6 @@ deleteNote := tool.NewResultFunc(
 
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithSessionEngine(compact.NewEngine()),
-    runtime.WithSessionStore(store.NewEphemeralStore()),
     runtime.WithToolDispatcher(dispatch.New()),
     runtime.WithTools(weatherTool, deleteNote),
 )
@@ -76,8 +74,6 @@ Tool registration **deduplicates by `Name` — later registrations win**. Overri
 ```go
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithSessionEngine(compact.NewEngine()),
-    runtime.WithSessionStore(store.NewEphemeralStore()),
     runtime.WithToolDispatcher(dispatch.New()),
     runtime.WithTools(builtin.DefaultWorkspaceTools(fs, exec)...),
     runtime.WithTools(myCustomReadTool), // Name "read" replaces the built-in read tool
@@ -128,8 +124,6 @@ defer mgr.Close()
 
 ag, _ := runtime.New(
     runtime.WithLLMProvider(router),
-    runtime.WithSessionEngine(compact.NewEngine()),
-    runtime.WithSessionStore(store.NewEphemeralStore()),
     runtime.WithToolDispatcher(dispatch.New()),
     runtime.WithToolSources(mgr),
 )

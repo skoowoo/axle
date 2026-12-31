@@ -19,7 +19,7 @@ type RunInput struct {
 	Reminder       string // optional per-turn ephemeral reminder (<system-reminder>) appended to request tail
 	ResponseFormat *ResponseFormat
 	NoPersist      bool
-	SessionStore   SessionStore // required when NoPersist is true; otherwise optional per-run store override
+	SessionStore   SessionStore // optional per-run store override (when NoPersist is true and nil, a fresh EphemeralStore is used)
 	Sink           EventSink    // optional per-run EventSink (serialized alongside Agent-level sinks)
 	Approver       Approver     // optional per-run Approver override (e.g. DenyApprover() for unattended turns or SuspendApprover())
 	Meta           map[string]any
@@ -98,12 +98,6 @@ func New(opts ...Option) (*Agent, error) {
 	if a.live.llmProvider == nil {
 		return nil, errors.New("axle: provider is required")
 	}
-	if a.sessionEngine == nil {
-		return nil, errors.New("axle: session engine is required")
-	}
-	if a.sessions == nil {
-		return nil, errors.New("axle: session store is required")
-	}
 	if (len(a.staticTools) > 0 || len(a.toolSources) > 0) && a.toolDispatcher == nil {
 		return nil, errors.New("axle: tool dispatcher is required")
 	}
@@ -112,6 +106,12 @@ func New(opts ...Option) (*Agent, error) {
 }
 
 func (a *Agent) fillDefaults() {
+	if a.sessions == nil {
+		a.sessions = NewEphemeralStore()
+	}
+	if a.sessionEngine == nil {
+		a.sessionEngine = passthroughSessionEngine{}
+	}
 	if a.promptComposer == nil {
 		a.promptComposer = noopPromptComposer{}
 	}
