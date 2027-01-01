@@ -40,39 +40,15 @@ func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in 
 	meta := cloneMeta(in.Meta)
 	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, a.effectiveApprover(in.Approver), meta)
 
-	var unlock func()
-	if !ephemeral && in.SessionID != "" {
-		a.cancelAsyncCompact(in.SessionID)
-		var lerr error
-		unlock, lerr = a.locks.acquire(ctx, in.SessionID)
-		if lerr != nil {
-			return nil, lerr
-		}
-		defer unlock()
-	}
-
-	sessionID, err := store.OpenOrCreate(ctx, in.SessionID, a.sessionOpenMeta(model, meta))
+	sessionID, records, cp, release, err := a.admitSession(ctx, store, in.SessionID, a.sessionOpenMeta(model, meta), ephemeral)
 	if err != nil {
 		return nil, err
 	}
-	rc.sessionID = sessionID
-	if !ephemeral && unlock == nil {
-		a.cancelAsyncCompact(sessionID)
-		var lerr error
-		unlock, lerr = a.locks.acquire(ctx, sessionID)
-		if lerr != nil {
-			return nil, lerr
-		}
-		defer unlock()
-	}
-
-	records, err := store.Load(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if activeCheckpoint(records) != nil {
+	defer release()
+	if cp != nil {
 		return nil, ErrSessionSuspended
 	}
+	rc.sessionID = sessionID
 
 	l := a.newLoop(ctx, loopConfig{
 		started:        started,
@@ -109,20 +85,8 @@ type loopConfig struct {
 // loop represents one concrete execution of Agent.Run or Agent.ResumeSuspended,
 // holding all mutable per-run state while keeping Agent stateless across sessions.
 type loop struct {
-	agent          *Agent
-	store          SessionStore
-	ephemeral      bool
-	sessionID      string
-	started        time.Time
-	model          string
-	reasoning      ReasoningEffort
-	runReminder    string
-	responseFormat *ResponseFormat
-	meta           map[string]any
-	records        []Record
-	userRecID      string
-	currentInput   []ContentBlock
-	resume         *resumeSpec
+	loopConfig
+	agent *Agent
 
 	progress      LoopProgress
 	lastUsage     Usage
@@ -138,23 +102,11 @@ type loop struct {
 
 func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
 	return &loop{
-		agent:          a,
-		store:          cfg.store,
-		ephemeral:      cfg.ephemeral,
-		sessionID:      cfg.sessionID,
-		started:        cfg.started,
-		model:          cfg.model,
-		reasoning:      cfg.reasoning,
-		runReminder:    cfg.runReminder,
-		responseFormat: cfg.responseFormat,
-		meta:           cfg.meta,
-		records:        cfg.records,
-		userRecID:      cfg.userRecID,
-		currentInput:   cfg.currentInput,
-		resume:         cfg.resume,
-		policies:       a.loopPolicies,
-		subScope:       subAgentScopeFromContext(ctx),
-		usageAcc:       newUsageAccumulator(a.budgets.MaxTotalTokens),
+		loopConfig: cfg,
+		agent:      a,
+		policies:   a.loopPolicies,
+		subScope:   subAgentScopeFromContext(ctx),
+		usageAcc:   newUsageAccumulator(a.budgets.MaxTotalTokens),
 	}
 }
 
@@ -169,8 +121,8 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 	// ═══ 1. Before Loop: initialize run / resume lifecycle ═══════════════════
 	phase := phasePlan
 	if l.resume != nil {
-		l.restoreCheckpointProgress(l.resume.cp)
-		l.agent.emit(ctx, Event{
+		l.progress = l.resume.cp.progress()
+		l.emit(ctx, Event{
 			Type:      EventRunStart,
 			SessionID: l.sessionID,
 			Step:      l.resume.step,
@@ -184,7 +136,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 		if err := l.prepareNewRun(ctx); err != nil {
 			return nil, err
 		}
-		l.agent.emit(ctx, Event{
+		l.emit(ctx, Event{
 			Type:      EventRunStart,
 			SessionID: l.sessionID,
 			Status:    "working",
@@ -259,7 +211,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 			nextStep := l.progress.Steps + 1
 			if !plan.BestEffort {
 				l.progress.Steps = nextStep
-				l.agent.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
+				l.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
 			}
 
 			var (
@@ -288,7 +240,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 			}
 			if plan.BestEffort {
 				l.progress.Steps = nextStep
-				l.agent.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
+				l.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
 			}
 			if !plan.DisableTools {
 				l.lastSysPrompt = sysPrompt
@@ -346,7 +298,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 				phase = phaseFinish
 				continue
 			}
-			l.agent.emit(ctx, Event{
+			l.emit(ctx, Event{
 				Type:       EventStepEnd,
 				SessionID:  l.sessionID,
 				Step:       l.progress.Steps,
@@ -378,18 +330,7 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 				return l.persistSuspend(ctx, stepMsgID, suspSig)
 			}
 
-			toolMsg := Message{
-				ID:        uuid.NewString(),
-				Role:      RoleTool,
-				Blocks:    batch.Blocks,
-				CreatedAt: time.Now(),
-			}
-			if err := l.appendRecord(ctx, Record{
-				ID:        uuid.NewString(),
-				Kind:      RecordMessage,
-				Message:   &toolMsg,
-				CreatedAt: time.Now(),
-			}); err != nil {
+			if err := l.appendRecord(ctx, newToolResultRecord(batch.Blocks)); err != nil {
 				fatalErr = err
 				phase = phaseFinish
 				continue
@@ -459,4 +400,133 @@ func (l *loop) run(ctx context.Context) (*RunResult, error) {
 		l.maybeScheduleAsyncCompact(ctx)
 	}
 	return res, err
+}
+
+// resumeSpec carries the checkpoint being resumed into loop.run's phaseResumeTools.
+type resumeSpec struct {
+	cp    *SuspendCheckpoint
+	input ResumeInput
+	step  int
+}
+
+// newCheckpoint captures the loop's current execution state for a suspended batch.
+func (l *loop) newCheckpoint(assistantMsgID string, sig *ToolSuspendSignal) SuspendCheckpoint {
+	return SuspendCheckpoint{
+		Action: PendingAction{
+			Token:          uuid.NewString(),
+			Kind:           sig.Kind,
+			ToolCall:       sig.Call,
+			Reason:         sig.Err.Reason,
+			Payload:        sig.Err.Payload,
+			AssistantMsgID: assistantMsgID,
+			CreatedAt:      time.Now(),
+		},
+		CompletedResults:      sig.Completed,
+		RemainingCalls:        sig.Remaining,
+		OriginalOrder:         sig.OriginalOrder,
+		Model:                 l.model,
+		Reasoning:             l.reasoning,
+		Reminder:              l.runReminder,
+		ResponseFormat:        l.responseFormat,
+		KeepFrom:              l.userRecID,
+		Meta:                  l.meta,
+		Step:                  l.progress.Steps,
+		TotalUsage:            l.progress.TotalUsage,
+		ElapsedMs:             time.Since(l.started).Milliseconds(),
+		ConsecutiveToolErrors: l.progress.ConsecutiveToolErrors,
+		RepeatFailCount:       l.progress.RepeatFailCount,
+		LastFailSig:           l.progress.LastFailSig,
+		ParallelUsed:          sig.ParallelUsed,
+	}
+}
+
+// persistSuspend appends a RecordSuspend checkpoint, emits EventSuspended and
+// EventRunEnd, and returns a StopSuspended RunResult.
+func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *ToolSuspendSignal) (*RunResult, error) {
+	cp := l.newCheckpoint(assistantMsgID, sig)
+	action := cp.Action
+	if err := l.appendRecord(ctx, Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordSuspend,
+		Suspend:   &cp,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		return l.finish(ctx, StopError, err)
+	}
+	l.emit(ctx, Event{
+		Type:          EventSuspended,
+		SessionID:     l.sessionID,
+		Step:          l.progress.Steps,
+		PendingAction: &action,
+		StopReason:    StopSuspended,
+	})
+	l.emit(ctx, Event{
+		Type:       EventRunEnd,
+		SessionID:  l.sessionID,
+		Step:       l.progress.Steps,
+		Usage:      &l.progress.TotalUsage,
+		StopReason: StopSuspended,
+		DurationMs: time.Since(l.started).Milliseconds(),
+	})
+	return &RunResult{
+		RunID:           runIDFromContext(ctx),
+		SessionID:       l.sessionID,
+		Message:         l.lastAssistant,
+		Steps:           l.progress.Steps,
+		TotalUsage:      l.progress.TotalUsage,
+		LastInputTokens: l.lastUsage.PromptTokens(),
+		ContextWindow:   l.agent.ContextWindow(),
+		StopReason:      StopSuspended,
+		PendingAction:   &action,
+		Duration:        time.Since(l.started),
+	}, nil
+}
+
+// resumeSuspendedBatch runs inside phaseResumeTools of loop.run: delegates batch
+// execution to ToolDispatcher, persists RecordResume + RoleTool (or re-suspends),
+// and hands the completed ToolBatchOutcome into phaseSettleTools.
+func (l *loop) resumeSuspendedBatch(ctx context.Context, spec *resumeSpec) (ToolBatchOutcome, *RunResult, error) {
+	cp := spec.cp
+	_, toolMap, err := l.resolveStepTools(ctx, spec.step)
+	if err != nil {
+		return ToolBatchOutcome{}, nil, err
+	}
+
+	l.usageAcc.setParentUsage(l.progress.TotalUsage)
+	outcome, suspSig, remErr := l.agent.toolDispatcher.ResumeBatch(ctx, ToolResumeRequest{
+		Dispatch:       l.toolDispatchRequest(ctx, spec.step, toolMap, cp.RemainingCalls),
+		Checkpoint:     cp,
+		Input:          spec.input,
+		AssistantCalls: toolCallsByMessageID(l.records, cp.Action.AssistantMsgID),
+	})
+	l.progress.TotalUsage.Add(l.usageAcc.drainSubUsage())
+
+	resolve := func(blocks []ContentBlock, withToolResults bool) error {
+		if err := l.appendRecord(ctx, newResumeRecord(cp.Action.Token, nil)); err != nil {
+			return err
+		}
+		if !withToolResults {
+			return nil
+		}
+		return l.appendRecord(ctx, newToolResultRecord(blocks))
+	}
+
+	if suspSig != nil {
+		if err := resolve(nil, false); err != nil {
+			return ToolBatchOutcome{}, nil, err
+		}
+		suspRes, suspErr := l.persistSuspend(ctx, cp.Action.AssistantMsgID, suspSig)
+		return ToolBatchOutcome{}, suspRes, suspErr
+	}
+	if remErr != nil {
+		// Keep the checkpoint unresolved unless partial results were produced.
+		if len(outcome.Blocks) > 0 {
+			_ = resolve(outcome.Blocks, true)
+		}
+		return ToolBatchOutcome{}, nil, remErr
+	}
+	if err := resolve(outcome.Blocks, true); err != nil {
+		return ToolBatchOutcome{}, nil, err
+	}
+	return outcome, nil, nil
 }

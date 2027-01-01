@@ -18,11 +18,22 @@ type modelCallOutcome struct {
 	TTFTMs     int64
 }
 
-func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
-	prov := a.live.getLLMProvider()
+// modelClient owns the model-call pipeline: interceptor wrapping, retry with
+// status notices, stream consumption, and assistant Message assembly. Callers
+// pass the live Agent configuration and event bus so SetLLMProvider hot-swaps
+// apply without modelClient holding sibling pointers.
+type modelClient struct {
+	interceptors []ModelInterceptor
+	retry        RetryPolicy
+}
+
+// call streams one model step, retrying transient failures until any output has
+// been emitted to the caller.
+func (m *modelClient) call(ctx context.Context, live *agentLive, events *eventBus, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
+	prov := live.getLLMProvider()
 
 	effectiveModel := req.Model
-	streamFn := a.wrapModelStream(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
+	streamFn := m.wrap(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
 		effectiveModel = r.Model
 		return prov.Stream(ctx, r)
 	})
@@ -31,57 +42,66 @@ func (a *Agent) callModel(ctx context.Context, sessionID string, step int, stepS
 		effectiveModel = req.Model
 		stream, err := streamFn(ctx, req)
 		if err != nil {
-			if !a.waitRetry(ctx, sessionID, step, attempt, err) {
+			if !m.waitRetry(ctx, events, sessionID, step, attempt, err) {
 				return modelCallOutcome{}, err
 			}
 			continue
 		}
 
 		sigProvider := resolveLLMProviderID(prov, effectiveModel)
-		out, emittedAny, serr := a.consumeStream(ctx, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
+		out, emittedAny, serr := m.consume(ctx, events, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
 		_ = stream.Close()
 		if serr == nil {
 			return out, nil
 		}
 		// Only retry mid-stream failures if nothing was emitted to the caller yet.
-		if !emittedAny && a.waitRetry(ctx, sessionID, step, attempt, serr) {
+		if !emittedAny && m.waitRetry(ctx, events, sessionID, step, attempt, serr) {
 			continue
 		}
 		return out, serr
 	}
 }
 
-func (a *Agent) openStreamWithRetry(ctx context.Context, sessionID string, step int, streamFn StreamFunc, req ModelRequest) (ModelStream, error) {
-	for attempt := 0; ; attempt++ {
-		stream, err := streamFn(ctx, req)
-		if err == nil {
-			return stream, nil
+// compactionStream returns a raw StreamFunc (interceptors + retry on open, no
+// event emission of deltas) handed to SessionEngine for summary compaction.
+func (m *modelClient) compactionStream(live *agentLive, events *eventBus, sessionID string, step int) StreamFunc {
+	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
+		prov := live.getLLMProvider()
+		if prov == nil {
+			return nil, errors.New("axle: provider is not configured")
 		}
-		if !a.waitRetry(ctx, sessionID, step, attempt, err) {
-			return nil, err
+		streamFn := m.wrap(prov.Stream)
+		for attempt := 0; ; attempt++ {
+			stream, err := streamFn(ctx, req)
+			if err == nil {
+				return stream, nil
+			}
+			if !m.waitRetry(ctx, events, sessionID, step, attempt, err) {
+				return nil, err
+			}
 		}
 	}
 }
 
-func (a *Agent) wrapModelStream(base StreamFunc) StreamFunc {
+func (m *modelClient) wrap(base StreamFunc) StreamFunc {
 	fn := base
-	for i := len(a.modelInterceptors) - 1; i >= 0; i-- {
-		fn = a.modelInterceptors[i](fn)
+	for i := len(m.interceptors) - 1; i >= 0; i-- {
+		fn = m.interceptors[i](fn)
 	}
 	return fn
 }
 
-func (a *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt int, err error) bool {
-	if a.retry == nil || ctx.Err() != nil {
+func (m *modelClient) waitRetry(ctx context.Context, events *eventBus, sessionID string, step, attempt int, err error) bool {
+	if m.retry == nil || ctx.Err() != nil {
 		return false
 	}
-	dec := a.retry.Decide(attempt, err)
+	dec := m.retry.Decide(attempt, err)
 	if !dec.Retry {
 		return false
 	}
 	status := fmt.Sprintf("retrying model call (attempt %d, waiting %s): %s",
 		attempt+1, dec.Delay.Round(time.Millisecond), strings.TrimSpace(err.Error()))
-	a.emit(ctx, Event{
+	events.emit(ctx, Event{
 		Type:      EventStatus,
 		SessionID: sessionID,
 		Step:      step,
@@ -100,8 +120,9 @@ func (a *Agent) waitRetry(ctx context.Context, sessionID string, step, attempt i
 	}
 }
 
-func (a *Agent) consumeStream(
+func (m *modelClient) consume(
 	ctx context.Context,
+	events *eventBus,
 	stream ModelStream,
 	sessionID string,
 	step int,
@@ -134,7 +155,7 @@ func (a *Agent) consumeStream(
 					ttftMs = time.Since(stepStarted).Milliseconds()
 				}
 				textBuf.WriteString(ev.Delta)
-				a.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				events.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -147,7 +168,7 @@ func (a *Agent) consumeStream(
 					ttftMs = time.Since(stepStarted).Milliseconds()
 				}
 				thoughtBuf.WriteString(ev.Delta)
-				a.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
+				events.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
 			}
 			if ev.Signature != "" {
 				thoughtSig = ev.Signature
@@ -176,7 +197,7 @@ func (a *Agent) consumeStream(
 	}
 
 	if usage.Total() > 0 {
-		a.emit(ctx, Event{
+		events.emit(ctx, Event{
 			Type:       EventUsage,
 			SessionID:  sessionID,
 			Step:       step,

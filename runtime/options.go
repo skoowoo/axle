@@ -31,11 +31,11 @@ func WithReasoning(effort ReasoningEffort) Option {
 }
 
 func WithModelInterceptors(mi ...ModelInterceptor) Option {
-	return func(a *Agent) { a.modelInterceptors = append(a.modelInterceptors, mi...) }
+	return func(a *Agent) { a.models.interceptors = append(a.models.interceptors, mi...) }
 }
 
 func WithRetryPolicy(rp RetryPolicy) Option {
-	return func(a *Agent) { a.retry = rp }
+	return func(a *Agent) { a.models.retry = rp }
 }
 
 // --- Session ---
@@ -184,7 +184,7 @@ func WithEventSinks(sinks ...EventSink) Option {
 	return func(a *Agent) {
 		for _, s := range sinks {
 			if s != nil {
-				a.sinks = append(a.sinks, s)
+				a.events.sinks = append(a.events.sinks, s)
 			}
 		}
 	}

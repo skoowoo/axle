@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 // --- Record Log Helpers ---
@@ -19,6 +21,32 @@ func AppendRecord(ctx context.Context, store SessionStore, sessionID string, rec
 		return records, err
 	}
 	return append(records, rec), nil
+}
+
+func newResumeRecord(token string, meta map[string]any) Record {
+	return Record{
+		ID:          uuid.NewString(),
+		Kind:        RecordResume,
+		ResumeToken: token,
+		CreatedAt:   time.Now(),
+		Meta:        meta,
+	}
+}
+
+func newToolResultRecord(blocks []ContentBlock) Record {
+	now := time.Now()
+	msg := Message{
+		ID:        uuid.NewString(),
+		Role:      RoleTool,
+		Blocks:    blocks,
+		CreatedAt: now,
+	}
+	return Record{
+		ID:        uuid.NewString(),
+		Kind:      RecordMessage,
+		Message:   &msg,
+		CreatedAt: now,
+	}
 }
 
 // ResolveRecordID matches an exact record ID or unique ID prefix against records.
@@ -204,65 +232,4 @@ func nextRecordSeq(records []Record) int64 {
 		return n + 1
 	}
 	return maxSeq + 1
-}
-
-// --- Compaction Request Assembly ---
-
-// BuildCompactRequest assembles a live SessionCompactRequest for sessionID using
-// this Agent's active prompt, tools, model, retry-wrapped stream, and event sink.
-// Callers (such as session.Compact) should invoke it inside WithSessionLock.
-func (a *Agent) BuildCompactRequest(ctx context.Context, sessionID, model string, records []Record) (SessionCompactRequest, error) {
-	if a == nil {
-		return SessionCompactRequest{}, errors.New("axle: agent is required")
-	}
-	if sessionID == "" {
-		return SessionCompactRequest{}, errors.New("axle: session id is required")
-	}
-	resolvedModel := a.resolveModel(model)
-	sameModel := resolvedModel == a.model
-	var (
-		sysPrompt SystemPrompt
-		specs     []ToolSpec
-	)
-	if sameModel {
-		tools, err := a.resolveTools(ctx, 1, sessionID, a.sessions, nil)
-		if err != nil {
-			return SessionCompactRequest{}, err
-		}
-		specs = make([]ToolSpec, 0, len(tools))
-		for _, t := range tools {
-			specs = append(specs, t.Spec())
-		}
-		sysPrompt, err = a.promptComposer.Compose(ctx, PromptState{
-			SessionID: sessionID,
-			Tools:     specs,
-		})
-		if err != nil {
-			return SessionCompactRequest{}, err
-		}
-	}
-	return SessionCompactRequest{
-		Store:         a.sessions,
-		SessionID:     sessionID,
-		Model:         resolvedModel,
-		ContextWindow: a.ContextWindow(),
-		MaxTokens:     a.maxTokens,
-		System:        sysPrompt,
-		Tools:         specs,
-		Records:       records,
-		SameModel:     sameModel,
-		Stream:        a.compactionStreamFunc(sessionID, 0),
-		Emit:          func(ev Event) { a.emit(ctx, ev) },
-		AcquireLock:   a.locks.acquire,
-	}, nil
-}
-
-func (a *Agent) compactionStreamFunc(sessionID string, step int) StreamFunc {
-	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
-		prov := a.live.getLLMProvider()
-		if prov == nil {
-			return nil, errors.New("axle: provider is not configured")
-		}
-		return a.openStreamWithRetry(ctx, sessionID, step, a.wrapModelStream(prov.Stream), req)
-	}
 }

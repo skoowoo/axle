@@ -142,7 +142,7 @@ type ResumeInput struct {
 	Meta           map[string]any
 }
 
-// --- Pending Inspection & Cancellation ---
+// --- Pending Inspection, Cancellation & Resume ---
 
 // HasActiveSuspension reports whether records contain an unresolved
 // SuspendCheckpoint whose ResumeToken has not been matched by a subsequent
@@ -157,13 +157,9 @@ func (a *Agent) Pending(ctx context.Context, sessionID string) (*PendingAction, 
 	if sessionID == "" {
 		return nil, nil
 	}
-	records, err := a.sessions.Load(ctx, sessionID)
-	if err != nil {
+	_, cp, err := loadCheckpoint(ctx, a.sessions, sessionID)
+	if err != nil || cp == nil {
 		return nil, err
-	}
-	cp := activeCheckpoint(records)
-	if cp == nil {
-		return nil, nil
 	}
 	act := cp.Action
 	return &act, nil
@@ -175,70 +171,49 @@ func (a *Agent) CancelPending(ctx context.Context, sessionID string, reason stri
 	if sessionID == "" {
 		return ErrNoPendingAction
 	}
-	unlock, err := a.locks.acquire(ctx, sessionID)
+	records, cp, release, err := a.admitExistingSession(ctx, a.sessions, sessionID)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-
-	records, err := a.sessions.Load(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	cp := activeCheckpoint(records)
+	defer release()
 	if cp == nil {
 		return ErrNoPendingAction
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "suspended action cancelled"
 	}
-
-	completed := make(map[string]ToolResult, len(cp.CompletedResults)+1+len(cp.RemainingCalls))
-	for _, r := range cp.CompletedResults {
-		completed[r.ToolCallID] = r
-	}
-	completed[cp.Action.ToolCall.ID] = ToolResult{
-		ToolCallID: cp.Action.ToolCall.ID,
-		Name:       cp.Action.ToolCall.Name,
-		Content:    "cancelled: " + reason,
-		IsError:    true,
-	}
-	for _, rem := range cp.RemainingCalls {
-		completed[rem.ID] = ToolResult{
-			ToolCallID: rem.ID,
-			Name:       rem.Name,
-			Content:    "cancelled: " + reason,
-			IsError:    true,
-		}
-	}
-
-	blocks := orderToolResultBlocks(completed, cp.OriginalOrder)
-	records, err = AppendRecord(ctx, a.sessions, sessionID, records, Record{
-		ID:          uuid.NewString(),
-		Kind:        RecordResume,
-		ResumeToken: cp.Action.Token,
-		CreatedAt:   time.Now(),
-		Meta:        map[string]any{"cancelled": true, "reason": reason},
-	})
+	records, err = AppendRecord(ctx, a.sessions, sessionID, records,
+		newResumeRecord(cp.Action.Token, map[string]any{"cancelled": true, "reason": reason}))
 	if err != nil {
 		return err
 	}
-	toolMsg := Message{
-		ID:        uuid.NewString(),
-		Role:      RoleTool,
-		Blocks:    blocks,
-		CreatedAt: time.Now(),
-	}
-	_, err = AppendRecord(ctx, a.sessions, sessionID, records, Record{
-		ID:        uuid.NewString(),
-		Kind:      RecordMessage,
-		Message:   &toolMsg,
-		CreatedAt: time.Now(),
-	})
+	_, err = AppendRecord(ctx, a.sessions, sessionID, records, newToolResultRecord(cp.cancelledResultBlocks(reason)))
 	return err
 }
 
-// --- Internal Checkpoint Persistence ---
+// ResumeSuspended continues a suspended session from its persisted checkpoint—even from a
+// brand-new Agent instance or process—after an external approval or async tool completes.
+func (a *Agent) ResumeSuspended(ctx context.Context, in ResumeInput) (*RunResult, error) {
+	started := time.Now()
+	if in.SessionID == "" {
+		return nil, ErrNoPendingAction
+	}
+	records, cp, release, err := a.admitExistingSession(ctx, a.sessions, in.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if cp == nil {
+		return nil, ErrNoPendingAction
+	}
+	if err := cp.validateResume(in); err != nil {
+		return nil, err
+	}
+
+	cfg := a.resumeLoopConfig(cp, in, records, started)
+	ctx, _ = withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, a.effectiveApprover(in.Approver), cfg.meta)
+	return a.newLoop(ctx, cfg).run(ctx)
+}
 
 type suspendApprover struct{}
 
@@ -249,115 +224,4 @@ func (suspendApprover) Approve(_ context.Context, call ToolCall, reason string) 
 	return false, Suspend(reason, map[string]any{
 		"tool": call.Name,
 	})
-}
-
-// activeCheckpoint scans the append-only session records and returns the latest
-// unresolved SuspendCheckpoint, or nil if no suspension is active.
-func activeCheckpoint(records []Record) *SuspendCheckpoint {
-	resolved := map[string]bool{}
-	for i := len(records) - 1; i >= 0; i-- {
-		r := records[i]
-		switch r.Kind {
-		case RecordResume:
-			if r.ResumeToken != "" {
-				resolved[r.ResumeToken] = true
-			}
-		case RecordSuspend:
-			if r.Suspend != nil && r.Suspend.Action.Token != "" {
-				if resolved[r.Suspend.Action.Token] {
-					return nil
-				}
-				cp := *r.Suspend
-				return &cp
-			}
-		}
-	}
-	return nil
-}
-
-func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *ToolSuspendSignal) (*RunResult, error) {
-	action := PendingAction{
-		Token:          uuid.NewString(),
-		Kind:           sig.Kind,
-		ToolCall:       sig.Call,
-		Reason:         sig.Err.Reason,
-		Payload:        sig.Err.Payload,
-		AssistantMsgID: assistantMsgID,
-		CreatedAt:      time.Now(),
-	}
-	cp := SuspendCheckpoint{
-		Action:                action,
-		CompletedResults:      sig.Completed,
-		RemainingCalls:        sig.Remaining,
-		OriginalOrder:         sig.OriginalOrder,
-		Model:                 l.model,
-		Reasoning:             l.reasoning,
-		Reminder:              l.runReminder,
-		ResponseFormat:        l.responseFormat,
-		KeepFrom:              l.userRecID,
-		Meta:                  l.meta,
-		Step:                  l.progress.Steps,
-		TotalUsage:            l.progress.TotalUsage,
-		ElapsedMs:             time.Since(l.started).Milliseconds(),
-		ConsecutiveToolErrors: l.progress.ConsecutiveToolErrors,
-		RepeatFailCount:       l.progress.RepeatFailCount,
-		LastFailSig:           l.progress.LastFailSig,
-		ParallelUsed:          sig.ParallelUsed,
-	}
-	if err := l.appendRecord(ctx, Record{
-		ID:        uuid.NewString(),
-		Kind:      RecordSuspend,
-		Suspend:   &cp,
-		CreatedAt: time.Now(),
-	}); err != nil {
-		return l.finish(ctx, StopError, err)
-	}
-	l.agent.emit(ctx, Event{
-		Type:          EventSuspended,
-		SessionID:     l.sessionID,
-		Step:          l.progress.Steps,
-		PendingAction: &action,
-		StopReason:    StopSuspended,
-	})
-	l.agent.emit(ctx, Event{
-		Type:       EventRunEnd,
-		SessionID:  l.sessionID,
-		Step:       l.progress.Steps,
-		Usage:      &l.progress.TotalUsage,
-		StopReason: StopSuspended,
-		DurationMs: time.Since(l.started).Milliseconds(),
-	})
-	return &RunResult{
-		RunID:           runIDFromContext(ctx),
-		SessionID:       l.sessionID,
-		Message:         l.lastAssistant,
-		Steps:           l.progress.Steps,
-		TotalUsage:      l.progress.TotalUsage,
-		LastInputTokens: l.lastUsage.PromptTokens(),
-		ContextWindow:   l.agent.ContextWindow(),
-		StopReason:      StopSuspended,
-		PendingAction:   &action,
-		Duration:        time.Since(l.started),
-	}, nil
-}
-
-// orderToolResultBlocks arranges completed tool results in OriginalOrder,
-// appending any additional entries not listed in order.
-func orderToolResultBlocks(completed map[string]ToolResult, order []string) []ContentBlock {
-	seen := make(map[string]bool, len(completed))
-	out := make([]ContentBlock, 0, len(completed))
-	for _, id := range order {
-		if r, ok := completed[id]; ok {
-			rc := r
-			out = append(out, ContentBlock{Type: BlockToolResult, ToolResult: &rc})
-			seen[id] = true
-		}
-	}
-	for id, r := range completed {
-		if !seen[id] {
-			rc := r
-			out = append(out, ContentBlock{Type: BlockToolResult, ToolResult: &rc})
-		}
-	}
-	return out
 }

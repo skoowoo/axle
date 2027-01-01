@@ -19,7 +19,7 @@ func (l *loop) prepareNewRun(ctx context.Context) error {
 	if err := l.maybeCompact(ctx, l.model, prePrompt, nil, ""); err != nil {
 		return err
 	}
-	runReminder, err := l.agent.collectRunReminder(ctx, l.sessionID, l.runReminder, l.currentInput, l.records, l.meta)
+	runReminder, err := l.collectRunReminder(ctx)
 	if err != nil {
 		return err
 	}
@@ -45,16 +45,9 @@ func (l *loop) prepareNewRun(ctx context.Context) error {
 	return nil
 }
 
-func (a *Agent) collectRunReminder(
-	ctx context.Context,
-	sessionID string,
-	inline string,
-	input []ContentBlock,
-	records []Record,
-	meta map[string]any,
-) (string, error) {
-	runReminder := strings.TrimSpace(inline)
-	if len(a.runReminders) == 0 {
+func (l *loop) collectRunReminder(ctx context.Context) (string, error) {
+	runReminder := strings.TrimSpace(l.runReminder)
+	if len(l.agent.runReminders) == 0 {
 		return runReminder, nil
 	}
 	var parts []string
@@ -62,12 +55,12 @@ func (a *Agent) collectRunReminder(
 		parts = append(parts, runReminder)
 	}
 	rState := ReminderState{
-		SessionID: sessionID,
-		Input:     input,
-		Records:   records,
-		Meta:      meta,
+		SessionID: l.sessionID,
+		Input:     l.currentInput,
+		Records:   l.records,
+		Meta:      l.meta,
 	}
-	for _, rr := range a.runReminders {
+	for _, rr := range l.agent.runReminders {
 		chunk, err := rr.Remind(ctx, rState)
 		if err != nil {
 			return "", err
@@ -77,16 +70,6 @@ func (a *Agent) collectRunReminder(
 		}
 	}
 	return strings.Join(parts, "\n\n"), nil
-}
-
-func (l *loop) restoreCheckpointProgress(cp *SuspendCheckpoint) {
-	l.progress = LoopProgress{
-		Steps:                 cp.Step,
-		TotalUsage:            cp.TotalUsage,
-		ConsecutiveToolErrors: cp.ConsecutiveToolErrors,
-		RepeatFailCount:       cp.RepeatFailCount,
-		LastFailSig:           cp.LastFailSig,
-	}
 }
 
 // --- Phase: Plan & Policies ---
@@ -152,7 +135,7 @@ func (l *loop) snapshotCurrent() LoopSnapshot {
 func (l *loop) loopControl(ctx context.Context) LoopControl {
 	return LoopControl{
 		Progress: &l.progress,
-		Emit:     func(ev Event) { l.agent.emit(ctx, ev) },
+		Emit:     func(ev Event) { l.emit(ctx, ev) },
 	}
 }
 
@@ -263,7 +246,7 @@ func (l *loop) callModelWithOverflowFallback(
 	specs *[]ToolSpec,
 	toolMap *map[string]Tool,
 ) (modelCallOutcome, error) {
-	outcome, err := l.agent.callModel(ctx, l.sessionID, l.progress.Steps, stepStarted, req)
+	outcome, err := l.agent.models.call(ctx, &l.agent.live, &l.agent.events, l.sessionID, l.progress.Steps, stepStarted, req)
 	if err == nil || !isContextOverflow(err) || len(l.records) == 0 {
 		return outcome, err
 	}
@@ -292,7 +275,7 @@ func (l *loop) callModelWithOverflowFallback(
 		return outcome, err
 	}
 	req.Messages = appendEphemeralReminder(newMsgs, reminder)
-	return l.agent.callModel(ctx, l.sessionID, l.progress.Steps, time.Now(), req)
+	return l.agent.models.call(ctx, &l.agent.live, &l.agent.events, l.sessionID, l.progress.Steps, time.Now(), req)
 }
 
 // --- Phase: Run & Settle Tools ---
@@ -313,7 +296,7 @@ func (l *loop) toolDispatchRequest(ctx context.Context, step int, toolMap map[st
 		Approver:       ap,
 		Interceptors:   l.agent.toolInterceptors,
 		HasInterrupt:   l.sq.hasInterrupt,
-		Emit:           func(ev Event) { l.agent.emit(ctx, ev) },
+		Emit:           func(ev Event) { l.emit(ctx, ev) },
 		AddSubUsage:    l.usageAcc.addSubUsage,
 		BudgetExceeded: l.usageAcc.exceeded,
 	}
@@ -337,7 +320,7 @@ func (l *loop) applySteerMessages(ctx context.Context, steered []steerMessage) e
 		}); err != nil {
 			return err
 		}
-		l.agent.emit(ctx, Event{
+		l.emit(ctx, Event{
 			Type:      EventSteer,
 			SessionID: l.sessionID,
 			Step:      l.progress.Steps,
@@ -389,28 +372,16 @@ func (l *loop) compactRequest(ctx context.Context, model string, sysPrompt Syste
 	if model == "" {
 		model = l.model
 	}
-	return SessionCompactRequest{
-		Store:         l.store,
-		SessionID:     l.sessionID,
-		Step:          l.progress.Steps,
-		Model:         model,
-		ContextWindow: l.agent.ContextWindow(),
-		MaxTokens:     l.agent.maxTokens,
-		System:        sysPrompt,
-		Tools:         tools,
-		Records:       l.records,
-		LastUsage:     l.lastUsage,
-		Meta:          l.meta,
-		KeepFrom:      keepFrom,
-		Stream:        l.agent.compactionStreamFunc(l.sessionID, l.progress.Steps),
-		Emit:          func(ev Event) { l.agent.emit(ctx, ev) },
-		AcquireLock:   l.agent.locks.acquire,
-	}
+	req := l.agent.newCompactRequest(ctx, l.store, l.sessionID, l.progress.Steps, model, sysPrompt, tools, l.records, func(ev Event) { l.emit(ctx, ev) })
+	req.LastUsage = l.lastUsage
+	req.Meta = l.meta
+	req.KeepFrom = keepFrom
+	return req
 }
 
 func (l *loop) maybeScheduleAsyncCompact(ctx context.Context) {
-	ac, ok := l.agent.sessionEngine.(AsyncCompactor)
-	if !ok {
+	ac := l.agent.asyncCompactor()
+	if ac == nil {
 		return
 	}
 	req := l.compactRequest(ctx, l.model, l.lastSysPrompt, l.lastTools, "")
@@ -429,7 +400,7 @@ func (l *loop) finish(ctx context.Context, stopReason StopReason, err error) (*R
 		} else {
 			stopReason = StopError
 			kind, retryable := ClassifyError(err)
-			l.agent.emit(ctx, Event{
+			l.emit(ctx, Event{
 				Type:      EventError,
 				SessionID: l.sessionID,
 				Step:      l.progress.Steps,
@@ -447,7 +418,7 @@ func (l *loop) finish(ctx context.Context, stopReason StopReason, err error) (*R
 		msgCopy := l.lastAssistant
 		finalMsg = &msgCopy
 	}
-	l.agent.emit(ctx, Event{
+	l.emit(ctx, Event{
 		Type:       EventRunEnd,
 		SessionID:  l.sessionID,
 		Step:       l.progress.Steps,
@@ -474,6 +445,10 @@ func (l *loop) finish(ctx context.Context, stopReason StopReason, err error) (*R
 }
 
 // --- Loop State & Pure Helpers ---
+
+func (l *loop) emit(ctx context.Context, ev Event) {
+	l.agent.events.emit(ctx, ev)
+}
 
 func (l *loop) recordUsage(u Usage) {
 	if u.Total() == 0 {

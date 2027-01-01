@@ -71,7 +71,13 @@ type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
 
-func (a *Agent) emit(ctx context.Context, ev Event) {
+// eventBus fans each Event out to Agent-level sinks, the per-run sink, and the
+// enclosing sub-agent forwarder, serializing emission within a single run.
+type eventBus struct {
+	sinks []EventSink
+}
+
+func (b *eventBus) emit(ctx context.Context, ev Event) {
 	rc := runContextFrom(ctx)
 	if ev.RunID == "" && rc != nil {
 		ev.RunID = rc.runID
@@ -87,7 +93,7 @@ func (a *Agent) emit(ctx context.Context, ev Event) {
 		// without blocking other concurrent sessions on the same Agent.
 		rc.emitMu.Lock()
 	}
-	for _, s := range a.sinks {
+	for _, s := range b.sinks {
 		if s != nil {
 			s.Emit(ev)
 		}
