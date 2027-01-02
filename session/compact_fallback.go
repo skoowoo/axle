@@ -64,6 +64,7 @@ func (e *CompactionEngine) fallbackRuleCompact(ctx context.Context, req CompactR
 	if err != nil {
 		endStatus = "failed"
 	} else {
+		e.async.invalidate(req.SessionID)
 		afterTokens := 0
 		if afterMsgs, perr := e.historyView.Messages(ctx, records); perr == nil {
 			afterTokens = e.tokenEstimator.Estimate(req.System, afterMsgs, runtime.Usage{})

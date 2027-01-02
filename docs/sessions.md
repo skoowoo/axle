@@ -58,24 +58,34 @@ Long-running single sessions stay bounded automatically without changing `sessio
 
 ---
 
-## 3. Two-Tier Compaction & On-Demand Recall
+## 3. Two-Pipeline Compaction & On-Demand Recall
 
-Within each active log, historical messages remain **immutable** so LLM prompt caches hit 100% on every step. All ratio thresholds measure against the **effective input window** (`ContextWindow` minus reserved output tokens):
+Within each active log, historical messages remain **immutable** so LLM prompt caches hit 100% on every step. All ratio thresholds measure against the **effective input window** (`ContextWindow` minus reserved output tokens). Compaction is organized into **two clean pipelines**:
 
 ```text
-Estimated projected tokens
-  ├── Trigger fires (default 80% E)  ──▶ Cache-warm rolling checkpoint + verbatim tail
-  ├── Post-run async (optional)      ──▶ Background pre-compaction while cache is warm
-  ├── Context overflow error         ──▶ Reactive forceCompact (LLM → rule fallback) + retry
-  └── After any compaction           ──▶ Inject recall_history tool + zero-cost lexical cues
+1. Episode-Aware Pipeline (Async background + Manual /session-compact)
+   ├── Adaptive async trigger (60% @ <=64k -> 50% @ 200k -> 30% @ 1M+)
+   ├── Parallel cache-warm episode analysis + completed-chapter summary
+   └── Idle immediate commit OR staged commit on turn end (Manual runs synchronously)
+
+2. Synchronous Safety-Net Pipeline (MaybeCompact 80% + ForceCompact overflow)
+   ├── Fixed 80% threshold: adopt/join staged async in 0ms -> else fast single-pass compact
+   └── ContextOverflow: standalone transcript compact -> deterministic rule fallback + retry
+
+After any compaction ──▶ Inject recall_history tool + zero-cost lexical cues
 ```
 
 ### How Rolling Compaction Works
 
-- **Cache-warm prefix reuse first**: On the same model, `session.SummaryCompactor` first asks the model to summarize by appending an ephemeral instruction to the live `System + Tools + ProjectedMessages` prefix, hitting the warm provider prompt cache. If a dedicated compaction model is configured or cache-warm fails, it falls back seamlessly to standalone budgeted transcript summarization.
-- **Deterministic rule-based fallback**: If a context-overflow error occurs and no compactor is configured (or LLM summarization fails), Axle falls back to deterministic rule-based truncation—preserving prior checkpoints and adding `recall_history` pointers for dropped user turns.
-- **Optional post-run async pre-compaction**: Enable via `Session.AsyncCompaction: true` or `h.SetAsyncCompaction(true)` (on by default in interactive TUI and ACP; off in one-shot CLI). After a completed turn crosses the trigger threshold, compaction runs lock-free in the background while the cache is warm and commits only if no new turn intervened. Incoming turns cancel background compaction immediately; `h.Close()` cancels and drains cleanly.
-- **Verbatim tail (`KeepFrom`) & incremental merge**: Compaction preserves roughly the latest **1/6 of the effective window** verbatim along user-turn boundaries (always keeping at least the latest user turn). Each subsequent checkpoint incrementally folds only `[Previous checkpoint] + [Previous tail] + [Aged-out turns]`, never re-summarizing ancient archived history.
+- **Pipeline 1 — Episode-aware compaction (Async + Manual)**:
+  - **Adaptive async trigger (`AdaptiveAsyncTrigger`)**: Enabled via `Session.AsyncCompaction: true` or `h.SetAsyncCompaction(true)` (on by default in interactive TUI and ACP; off in one-shot CLI). Scales dynamically with `EffectiveWindow`—**60%** on small windows (`<=64k`), **55%** at `128k`, **50%** at `200k`, **40%** at `400k`, and **30%** on `1M+` windows—starting after a turn ends or mid-run when crossing the watermark, running **in parallel with active Chat turns** without cancelling or blocking incoming turns.
+  - **Episode segmentation (`ModelEpisodeSegmenter`)**: On the warm cache prefix, partitions active user turns into contiguous chronological `Episode` chapters (`completed`, `parked`, or `active`) via verbatim quote grounding without mutating the cached prefix, then computes deterministic per-episode token/message/turn/tool/time metrics. Completed/parked leading chapters are folded while active chapters stay intact; if no completed chapters exist or reclaim yield is below 20% of the async limit, async compaction skips quietly with a per-session cooldown.
+  - **Cache-warm summary with exact boundary guidance**: `session.SummaryCompactor` reuses the byte-identical live `System + Tools + ProjectedMessages` prefix, appending an ephemeral instruction naming the folded episodes and `KeepFrom` boundary so summaries do not duplicate preserved tail turns.
+  - **Parallel staged commit & manual trigger**: Background runs commit immediately when idle or stage and flush atomically when the active turn ends (verifying prefix-valid CAS so concurrent messages are never swallowed and newer compactions never regress). `ManualCompact` (`/session-compact`) is simply a manual trigger for the exact same async pipeline: it reuses any staged result in 0ms or awaits an in-flight background job without cancelling it, and otherwise launches the worker immediately (bypassing threshold/cooldown and falling back to heuristic tail selection when no completed chapters exist) and waits for completion.
+- **Pipeline 2 — Synchronous safety net & overflow fallback**:
+  - **Fixed 80% backstop (`DefaultSyncThreshold = 0.80`)**: `MaybeCompact` first adopts any ready staged async compaction in 0ms (or joins an in-flight async job) before running fast single-pass compaction.
+  - **Overflow recovery & deterministic rule fallback**: On `ContextOverflow`, `ForceCompact` runs the same sync pipeline in standalone transcript mode and falls back to deterministic rule-based truncation—preserving prior checkpoints and adding `recall_history` pointers for dropped user turns—when LLM summarization is unavailable or fails.
+- **Verbatim tail (`KeepFrom`) & incremental merge**: Episode-based compaction anchors `KeepFrom` on the start of the active chapter; heuristic fallback preserves roughly the latest **1/6 of the effective window** along user-turn boundaries (always keeping at least the latest user turn). Each subsequent checkpoint incrementally folds only `[Previous checkpoint] + [Previous tail] + [Aged-out turns]`, never re-summarizing ancient archived history.
 - **6-section checkpoint format**: Summaries target ~1,200 tokens using six concise sections (omitting empty ones): *User Preferences & Standing Constraints*, *Active Goal & Current State*, *Key Decisions & Conclusions*, *Key Facts, Entities & Artifacts*, *Open Items & Pitfalls*, and *Earlier Topics (Recall Pointers)*.
 
 ### On-Demand History Recall (`recall_history`) & Lexical Cues
@@ -91,14 +101,15 @@ Estimated projected tokens
 
 ## 4. Extension Points
 
-`axle.Open` defaults to `session.DefaultCompactionEngine()` (`ThresholdTrigger(0.80)` + `SummaryCompactor`). Swap any piece cleanly through narrow interfaces:
+`axle.Open` defaults to `session.DefaultCompactionEngine()` (fixed `ThresholdTrigger(0.80)` sync safety net + `AdaptiveAsyncTrigger()` + `ModelEpisodeSegmenter` + `SummaryCompactor`). Swap any piece cleanly through narrow interfaces:
 
 | Interface | Default | When to Customize |
 | :--- | :--- | :--- |
 | `runtime.SessionStore` | `store.JSONLStore` / `MemoryStore` | Persist sessions in Postgres, SQLite, Redis, or S3. |
 | Optional store capabilities (`HistoryReader`, `BlobReader`, `CompactionChecker`, `Forker`, `Deleter`) | Implemented by `JSONLStore` | Add cross-archive history, blob hydration, O(1) compaction checks, native forking, or deletion to a custom store. |
-| `session.Engine` / `AsyncEngine` / `ManualCompactor` | `session.CompactionEngine` | Replace projection and compaction orchestration completely via `Session.Engine`. |
-| `session.Trigger` | `ThresholdTrigger(0.80)` | Combine `ThresholdTrigger`, `IdleTrigger(idleAfter, minRatio)` (cache-TTL aware), or custom triggers via `AnyTrigger`. |
+| `session.Engine` / `AsyncEngine` / `StagedAsyncEngine` / `ManualCompactor` | `session.CompactionEngine` | Replace projection and compaction orchestration completely via `Session.Engine`. |
+| `session.Trigger` (`WithTrigger` / `WithAsyncTrigger`) | `ThresholdTrigger(0.80)` / `AdaptiveAsyncTrigger()` | Combine `ThresholdTrigger`, `AdaptiveAsyncTrigger`, `IdleTrigger(idleAfter, minRatio)` (cache-TTL aware), or custom triggers via `AnyTrigger`. |
+| `session.EpisodeSegmenter` (`WithEpisodeSegmenter`) | `ModelEpisodeSegmenter` | Customize chapter segmentation prompts, route segmentation to another model, or disable with `nil`. |
 | `session.Compactor` | `SummaryCompactor` | Route summarization to a cheaper model, customize the summary prompt, or use rule-based compaction. |
 | `session.HistoryView` / `TokenEstimator` | `store.ProjectRecords` / `DefaultTokenEstimator` | Custom message filtering or exact provider token counting. |
 

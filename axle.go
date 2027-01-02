@@ -589,6 +589,9 @@ func (h *Harness) execute(ctx context.Context, conv *session.Conversation, p exe
 	if res != nil {
 		res.ContextWindow = conv.ContextWindow()
 	}
+	if !p.ephemeral && res != nil && res.StopReason != runtime.StopSuspended {
+		_, _, _ = conv.FlushStaged(ctx)
+	}
 	if !p.ephemeral && err == nil && res != nil && res.StopReason == runtime.StopEndTurn {
 		conv.ScheduleAsync(ctx)
 	}

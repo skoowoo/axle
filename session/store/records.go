@@ -26,7 +26,8 @@ func metaString(meta map[string]any, key string) string {
 	return v
 }
 
-func hasCompactedRecords(records []runtime.Record) bool {
+// HasCompactedRecords reports whether records contain a non-empty compaction checkpoint.
+func HasCompactedRecords(records []runtime.Record) bool {
 	for _, r := range records {
 		if r.Kind == runtime.RecordCompact && strings.TrimSpace(r.Summary) != "" {
 			return true

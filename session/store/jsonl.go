@@ -213,7 +213,7 @@ func (s *JSONLStore) Load(_ context.Context, sessionID string) ([]runtime.Record
 		if lerr != nil {
 			return lerr
 		}
-		s.setCompactedUnlocked(sessionID, hasCompactedRecords(recs) || s.hasArchivesUnlocked(sessionID))
+		s.setCompactedUnlocked(sessionID, HasCompactedRecords(recs) || s.hasArchivesUnlocked(sessionID))
 		return nil
 	})
 	return recs, err
@@ -239,7 +239,7 @@ func (s *JSONLStore) HasCompactedHistory(_ context.Context, sessionID string) (b
 		if lerr != nil {
 			return lerr
 		}
-		has = hasCompactedRecords(recs) || s.hasArchivesUnlocked(sessionID)
+		has = HasCompactedRecords(recs) || s.hasArchivesUnlocked(sessionID)
 		s.setCompactedUnlocked(sessionID, has)
 		return nil
 	})

@@ -118,10 +118,10 @@ func (s *Service) Close() error {
 	return nil
 }
 
-// WithLock cancels any in-flight background compaction for sessionID, acquires
-// the non-reentrant per-session lock, and invokes fn. Callers should keep fn
-// brief (store mutations/snapshots) and avoid holding this lock across slow
-// external LLM calls or callbacks that may re-enter Service on the same session.
+// WithLock acquires the non-reentrant per-session lock and invokes fn. Callers
+// should keep fn brief (store mutations/snapshots) and avoid holding this lock
+// across slow external LLM calls or callbacks that may re-enter Service on the
+// same session.
 func (s *Service) WithLock(ctx context.Context, sessionID string, fn func() error) error {
 	if fn == nil {
 		return nil
@@ -129,7 +129,7 @@ func (s *Service) WithLock(ctx context.Context, sessionID string, fn func() erro
 	if s == nil {
 		return fn()
 	}
-	release, err := s.enter(ctx, sessionID)
+	release, err := s.locks.acquire(ctx, strings.TrimSpace(sessionID))
 	if err != nil {
 		return err
 	}
@@ -137,14 +137,31 @@ func (s *Service) WithLock(ctx context.Context, sessionID string, fn func() erro
 	return fn()
 }
 
-func (s *Service) enter(ctx context.Context, sessionID string) (func(), error) {
+func (s *Service) cancelAsync(sessionID string) {
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID != "" {
-		if ae, ok := s.engine.(AsyncEngine); ok {
-			ae.CancelAsync(sessionID)
-		}
+	if s == nil || sessionID == "" {
+		return
 	}
-	return s.locks.acquire(ctx, sessionID)
+	if ae, ok := s.engine.(AsyncEngine); ok {
+		ae.CancelAsync(sessionID)
+	}
+}
+
+func (s *Service) flushStagedIfIdle(sessionID string, st runtime.SessionStore, sys runtime.SystemPrompt) {
+	sessionID = strings.TrimSpace(sessionID)
+	if s == nil || sessionID == "" || st == nil {
+		return
+	}
+	sae, ok := s.engine.(StagedAsyncEngine)
+	if !ok {
+		return
+	}
+	sae.TryFlushStaged(context.Background(), CompactRequest{
+		Store:          st,
+		SessionID:      sessionID,
+		System:         sys,
+		TryAcquireLock: s.locks.tryAcquire,
+	})
 }
 
 // OpenOptions configures opening one locked Conversation handle for a run.
@@ -158,8 +175,9 @@ type OpenOptions struct {
 	AllowPending  bool
 }
 
-// Open admits sessionID, cancels any in-flight async compaction, acquires the
-// per-session lock, loads active records, and returns a scoped Conversation handle.
+// Open admits sessionID, acquires the per-session lock (preserving any
+// in-flight parallel background compaction), loads active records, flushes any
+// already-staged compaction, and returns a scoped Conversation handle.
 // Callers must invoke the returned release function when the run ends.
 func (s *Service) Open(ctx context.Context, requestedID string, opts OpenOptions) (*Conversation, func(), error) {
 	st := s.store
@@ -179,7 +197,7 @@ func (s *Service) Open(ctx context.Context, requestedID string, opts OpenOptions
 	release := func() {}
 	var err error
 	if !ephemeral && sessionID != "" {
-		release, err = s.enter(ctx, sessionID)
+		release, err = s.locks.acquire(ctx, sessionID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -199,7 +217,7 @@ func (s *Service) Open(ctx context.Context, requestedID string, opts OpenOptions
 		createdID = strings.TrimSpace(createdID)
 		if !ephemeral && createdID != "" && createdID != sessionID {
 			release()
-			release, err = s.enter(ctx, createdID)
+			release, err = s.locks.acquire(ctx, createdID)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -241,8 +259,17 @@ func (s *Service) Open(ctx context.Context, requestedID string, opts OpenOptions
 	}
 	if pending != nil {
 		conv.keepFrom = latestUserRecordID(records)
+	} else if !ephemeral {
+		_, _, _ = conv.FlushStaged(ctx)
 	}
-	return conv, release, nil
+	rawRelease := release
+	wrappedRelease := func() {
+		rawRelease()
+		if !ephemeral {
+			s.flushStagedIfIdle(sessionID, st, conv.lastSys)
+		}
+	}
+	return conv, wrappedRelease, nil
 }
 
 // Pending returns the unresolved PendingAction for sessionID, or (nil, nil).
@@ -553,6 +580,33 @@ func (c *Conversation) ResolvePending(ctx context.Context, token string, meta ma
 	return nil
 }
 
+// FlushStaged commits any completed background compaction staged for this
+// session while the Conversation holds the per-session lock.
+func (c *Conversation) FlushStaged(ctx context.Context) (bool, runtime.Usage, error) {
+	if c == nil || c.ephemeral {
+		return false, runtime.Usage{}, nil
+	}
+	sae, ok := c.svc.engine.(StagedAsyncEngine)
+	if !ok {
+		return false, runtime.Usage{}, nil
+	}
+	prevLen := len(c.records)
+	updated, cu, err := sae.FlushStaged(ctx, c.compactRequest(""))
+	var used runtime.Usage
+	if cu != nil {
+		used = *cu
+	}
+	if err != nil {
+		return false, used, err
+	}
+	if len(updated) > prevLen {
+		c.records = updated
+		c.keepFrom = ""
+		return true, used, nil
+	}
+	return false, used, nil
+}
+
 // ScheduleAsync schedules post-run background pre-compaction when enabled.
 func (c *Conversation) ScheduleAsync(ctx context.Context) {
 	if c == nil || c.ephemeral {
@@ -567,20 +621,22 @@ func (c *Conversation) ScheduleAsync(ctx context.Context) {
 
 func (c *Conversation) compactRequest(keepFrom string) CompactRequest {
 	return CompactRequest{
-		Store:         c.store,
-		SessionID:     c.sessionID,
-		ModelName:     c.model,
-		Model:         c.svc.model,
-		ContextWindow: c.ContextWindow(),
-		MaxTokens:     c.svc.maxTokens,
-		System:        c.lastSys,
-		Tools:         c.lastTools,
-		Records:       c.records,
-		LastUsage:     c.lastUsage,
-		Meta:          c.meta,
-		KeepFrom:      keepFrom,
-		SameModel:     c.model == c.svc.defaultModel,
-		AcquireLock:   c.svc.locks.acquire,
+		Store:          c.store,
+		SessionID:      c.sessionID,
+		Model:          c.model,
+		ModelClient:    c.svc.model,
+		ContextWindow:  c.ContextWindow(),
+		MaxTokens:      c.svc.maxTokens,
+		System:         c.lastSys,
+		Tools:          c.lastTools,
+		Records:        c.records,
+		LastUsage:      c.lastUsage,
+		Meta:           c.meta,
+		KeepFrom:       keepFrom,
+		SameModel:      c.model == c.svc.defaultModel,
+		AllowAsync:     !c.ephemeral,
+		AcquireLock:    c.svc.locks.acquire,
+		TryAcquireLock: c.svc.locks.tryAcquire,
 	}
 }
 

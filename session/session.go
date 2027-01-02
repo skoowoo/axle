@@ -21,4 +21,5 @@ var (
 	_ ManualCompactor      = (*CompactionEngine)(nil)
 	_ Engine               = (*CompactionEngine)(nil)
 	_ AsyncEngine          = (*CompactionEngine)(nil)
+	_ StagedAsyncEngine    = (*CompactionEngine)(nil)
 )

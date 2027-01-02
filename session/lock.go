@@ -16,10 +16,7 @@ type lockTable struct {
 	locks map[string]*sessionLock
 }
 
-func (t *lockTable) acquire(ctx context.Context, sessionID string) (func(), error) {
-	if sessionID == "" {
-		return func() {}, nil
-	}
+func (t *lockTable) refLock(sessionID string) (*sessionLock, func()) {
 	t.mu.Lock()
 	if t.locks == nil {
 		t.locks = map[string]*sessionLock{}
@@ -32,7 +29,7 @@ func (t *lockTable) acquire(ctx context.Context, sessionID string) (func(), erro
 	lk.refs++
 	t.mu.Unlock()
 
-	releaseRef := func() {
+	return lk, func() {
 		t.mu.Lock()
 		lk.refs--
 		if lk.refs == 0 && t.locks[sessionID] == lk {
@@ -40,7 +37,13 @@ func (t *lockTable) acquire(ctx context.Context, sessionID string) (func(), erro
 		}
 		t.mu.Unlock()
 	}
+}
 
+func (t *lockTable) acquire(ctx context.Context, sessionID string) (func(), error) {
+	if sessionID == "" {
+		return func() {}, nil
+	}
+	lk, releaseRef := t.refLock(sessionID)
 	select {
 	case lk.ch <- struct{}{}:
 		return func() {
@@ -50,5 +53,22 @@ func (t *lockTable) acquire(ctx context.Context, sessionID string) (func(), erro
 	case <-ctx.Done():
 		releaseRef()
 		return nil, ctx.Err()
+	}
+}
+
+func (t *lockTable) tryAcquire(sessionID string) (func(), bool) {
+	if sessionID == "" {
+		return func() {}, true
+	}
+	lk, releaseRef := t.refLock(sessionID)
+	select {
+	case lk.ch <- struct{}{}:
+		return func() {
+			<-lk.ch
+			releaseRef()
+		}, true
+	default:
+		releaseRef()
+		return nil, false
 	}
 }

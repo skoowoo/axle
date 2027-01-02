@@ -33,6 +33,9 @@ func Delete(ctx context.Context, opts DeleteOptions) error {
 		return errors.New("session: store does not support delete")
 	}
 	run := func() error {
+		if opts.Service != nil {
+			opts.Service.cancelAsync(sid)
+		}
 		if err := del.Delete(sid); err != nil {
 			return err
 		}

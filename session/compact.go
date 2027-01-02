@@ -10,10 +10,10 @@ import (
 )
 
 // CompactOptions configures session.Compact.
-// Provide Service to coordinate with a live session.Service (cancelling async
-// compaction, snapshotting and committing under brief per-session locks via
-// optimistic tail CAS while running summarization and event emission unlocked),
-// or provide Store + Model (+ optional Engine) for standalone offline compaction.
+// Provide Service to coordinate with a live session.Service (joining any
+// in-flight background compaction or triggering the unified async pipeline
+// manually and awaiting completion), or provide Store + Model (+ optional
+// Engine) for standalone offline compaction.
 type CompactOptions struct {
 	Store         runtime.SessionStore
 	Engine        Engine
@@ -66,18 +66,18 @@ func Compact(ctx context.Context, opts CompactOptions) (string, error) {
 		req = CompactRequest{
 			Store:         st,
 			SessionID:     sid,
-			ModelName:     strings.TrimSpace(opts.Model),
-			Model:         opts.ModelClient,
+			Model:         strings.TrimSpace(opts.Model),
+			ModelClient:   opts.ModelClient,
 			ContextWindow: opts.ContextWindow,
 			MaxTokens:     opts.MaxTokens,
 			Records:       records,
 		}
 		if opts.Service != nil {
-			if req.ModelName == "" {
-				req.ModelName = opts.Service.defaultModel
+			if req.Model == "" {
+				req.Model = opts.Service.defaultModel
 			}
-			if req.Model == nil {
-				req.Model = opts.Service.model
+			if req.ModelClient == nil {
+				req.ModelClient = opts.Service.model
 			}
 			if req.ContextWindow <= 0 {
 				req.ContextWindow = opts.Service.getContextWindow()
@@ -85,7 +85,7 @@ func Compact(ctx context.Context, opts CompactOptions) (string, error) {
 			if req.MaxTokens <= 0 {
 				req.MaxTokens = opts.Service.maxTokens
 			}
-			sameModel := req.ModelName == opts.Service.defaultModel
+			sameModel := req.Model == opts.Service.defaultModel
 			req.SameModel = sameModel
 			if sameModel {
 				pref := opts.Service.getPrefix(sid)
@@ -93,6 +93,7 @@ func Compact(ctx context.Context, opts CompactOptions) (string, error) {
 				req.Tools = pref.tools
 			}
 			req.AcquireLock = opts.Service.locks.acquire
+			req.TryAcquireLock = opts.Service.locks.tryAcquire
 		}
 		return nil
 	}

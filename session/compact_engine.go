@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -13,14 +12,24 @@ import (
 	"github.com/skoowoo/axle/session/store"
 )
 
-// DefaultThreshold is the default compaction trigger ratio of EffectiveWindow.
-const DefaultThreshold = 0.80
+// DefaultSyncThreshold is the fixed synchronous safety-net compaction ratio of EffectiveWindow.
+const DefaultSyncThreshold = 0.80
 
-// Engine owns history projection, automatic/overflow/manual compaction,
-// deterministic fallback, and post-run async pre-compaction.
+// CompactionEngine owns history projection and Axle's two compaction pipelines:
+//
+//  1. Episode-aware async pipeline (ScheduleAsync + ManualCompact): adaptive
+//     lower-threshold background chapter segmentation & summarization running
+//     in parallel with active chat turns (also invoked synchronously by
+//     ManualCompact).
+//  2. Synchronous safety-net pipeline (MaybeCompact + ForceCompact): fixed 80%
+//     threshold backstop that adopts/joins async work first, runs fast
+//     single-pass compaction if still needed, and falls back to deterministic
+//     rule truncation on context overflow.
 type CompactionEngine struct {
 	compactor      Compactor
+	segmenter      EpisodeSegmenter
 	trigger        Trigger
+	asyncTrigger   Trigger
 	historyView    HistoryView
 	tokenEstimator TokenEstimator
 	asyncEnabled   atomic.Bool
@@ -29,18 +38,21 @@ type CompactionEngine struct {
 
 var _ io.Closer = (*CompactionEngine)(nil)
 
-// DefaultEngine constructs the standard session compaction engine:
-// threshold-triggered cache-warm summary compaction.
+// DefaultCompactionEngine constructs the standard session compaction engine:
+// adaptive episode-aware background compaction backed by a fixed 80%
+// synchronous safety net and cache-warm rolling summarization.
 func DefaultCompactionEngine(opts ...CompactionOption) *CompactionEngine {
 	base := []CompactionOption{
-		WithTrigger(ThresholdTrigger(DefaultThreshold)),
+		WithTrigger(ThresholdTrigger(DefaultSyncThreshold)),
+		WithAsyncTrigger(AdaptiveAsyncTrigger()),
+		WithEpisodeSegmenter(&ModelEpisodeSegmenter{}),
 		WithCompactor(&SummaryCompactor{}),
 	}
 	return NewCompactionEngine(append(base, opts...)...)
 }
 
 // NewCompactionEngine constructs a CompactionEngine with safe defaults
-// (store.ProjectRecords and DefaultTokenEstimator; compactor and trigger opt-in).
+// (store.ProjectRecords and DefaultTokenEstimator; compactor, segmenter, and triggers opt-in).
 func NewCompactionEngine(opts ...CompactionOption) *CompactionEngine {
 	e := &CompactionEngine{}
 	for _, opt := range opts {
@@ -65,7 +77,15 @@ type CompactionOption func(*CompactionEngine)
 func WithCompactor(c Compactor) CompactionOption {
 	return func(e *CompactionEngine) { e.compactor = c }
 }
-func WithTrigger(t Trigger) CompactionOption { return func(e *CompactionEngine) { e.trigger = t } }
+func WithEpisodeSegmenter(s EpisodeSegmenter) CompactionOption {
+	return func(e *CompactionEngine) { e.segmenter = s }
+}
+func WithTrigger(t Trigger) CompactionOption {
+	return func(e *CompactionEngine) { e.trigger = t }
+}
+func WithAsyncTrigger(t Trigger) CompactionOption {
+	return func(e *CompactionEngine) { e.asyncTrigger = t }
+}
 func WithHistoryView(v HistoryView) CompactionOption {
 	return func(e *CompactionEngine) { e.historyView = v }
 }
@@ -80,34 +100,89 @@ func (e *CompactionEngine) Project(ctx context.Context, records []runtime.Record
 	return e.historyView.Messages(ctx, records)
 }
 
+// --- Pipeline 2: Synchronous Safety-Net & Overflow Compaction ---
+
+type syncCompactOpts struct {
+	reason            string
+	allowCacheWarm    bool
+	allowFullWindow   bool
+	allowRuleFallback bool
+}
+
 func (e *CompactionEngine) MaybeCompact(ctx context.Context, req CompactRequest) ([]runtime.Record, *runtime.Usage, error) {
-	if e.trigger == nil || e.compactor == nil || len(req.Records) == 0 {
+	if e.compactor == nil || (e.trigger == nil && e.asyncTrigger == nil) || len(req.Records) == 0 {
 		return req.Records, nil, nil
 	}
 
 	effWindow := effectiveContextWindow(req.ContextWindow, req.MaxTokens)
-	effectiveKeepFrom := e.selectCompactTail(req.Records, req.KeepFrom, effWindow)
-	prefix := compactPrefixRecords(req.Records, effectiveKeepFrom)
-	if (effectiveKeepFrom == "" || len(prefix) == 0) && req.KeepFrom != "" {
-		effectiveKeepFrom = e.selectCompactTail(req.Records, "", effWindow)
-		prefix = compactPrefixRecords(req.Records, effectiveKeepFrom)
-	}
-	if effectiveKeepFrom == "" || len(prefix) == 0 {
+	_, prefix := e.resolveSyncSplit(req.Records, req.KeepFrom, effWindow, false)
+	if len(prefix) == 0 {
 		return req.Records, nil, nil
 	}
-	cState, err := e.buildCompactState(ctx, req, prefix, true)
-	if err != nil {
-		return req.Records, nil, err
+
+	var totalUsage runtime.Usage
+	if e.trigger != nil {
+		cState, err := e.buildCompactState(ctx, req, prefix, true)
+		if err != nil {
+			return req.Records, nil, err
+		}
+		ok, reason := e.trigger.ShouldCompact(ctx, cState)
+		if ok {
+			// 1. Adopt an already-staged async compaction in 0ms.
+			if adopted, done, u, aerr := e.tryAdoptAsyncAtWatermark(ctx, &req, effWindow); aerr != nil || done {
+				if u != nil {
+					totalUsage.Add(*u)
+				}
+				return adopted, usagePtrOrNil(totalUsage), aerr
+			} else if u != nil {
+				totalUsage.Add(*u)
+			}
+
+			// 2. Join an in-flight async compaction rather than starting a duplicate LLM call.
+			if e.async.waitInFlight(ctx, req.SessionID) {
+				if adopted, done, u, aerr := e.tryAdoptAsyncAtWatermark(ctx, &req, effWindow); aerr != nil || done {
+					if u != nil {
+						totalUsage.Add(*u)
+					}
+					return adopted, usagePtrOrNil(totalUsage), aerr
+				} else if u != nil {
+					totalUsage.Add(*u)
+				}
+			}
+
+			// 3. Still above synchronous threshold: run fast single-pass sync compaction.
+			recs, usage, err := e.runSyncCompact(ctx, req, syncCompactOpts{
+				reason:            reason,
+				allowCacheWarm:    true,
+				allowFullWindow:   false,
+				allowRuleFallback: false,
+			})
+			if usage != nil {
+				totalUsage.Add(*usage)
+			}
+			return recs, usagePtrOrNil(totalUsage), err
+		}
 	}
-	ok, reason := e.trigger.ShouldCompact(ctx, cState)
-	if !ok {
-		return req.Records, nil, nil
+
+	// Below synchronous threshold: kick off parallel episode-aware background compaction.
+	if req.AllowAsync && e.getAsync() && req.Store != nil {
+		asyncReq := req
+		asyncReq.KeepFrom = ""
+		e.ScheduleAsync(ctx, asyncReq)
 	}
-	recs, _, usage, err := e.executeCompact(ctx, req, cState, effectiveKeepFrom, reason, false, false, false)
-	return recs, usage, err
+	return req.Records, nil, nil
 }
 
 func (e *CompactionEngine) ForceCompact(ctx context.Context, req CompactRequest, reason string) ([]runtime.Record, *runtime.Usage, error) {
+	return e.runSyncCompact(ctx, req, syncCompactOpts{
+		reason:            reason,
+		allowCacheWarm:    false,
+		allowFullWindow:   true,
+		allowRuleFallback: true,
+	})
+}
+
+func (e *CompactionEngine) runSyncCompact(ctx context.Context, req CompactRequest, opts syncCompactOpts) ([]runtime.Record, *runtime.Usage, error) {
 	if len(req.Records) == 0 {
 		return req.Records, nil, nil
 	}
@@ -116,48 +191,76 @@ func (e *CompactionEngine) ForceCompact(ctx context.Context, req CompactRequest,
 		return req.Records, nil, nil
 	}
 	effWindow := effectiveContextWindow(req.ContextWindow, req.MaxTokens)
+
 	if e.compactor != nil {
-		effectiveKeepFrom := e.selectCompactTail(req.Records, req.KeepFrom, effWindow)
-		prefix := compactPrefixRecords(req.Records, effectiveKeepFrom)
-		if (effectiveKeepFrom == "" || len(prefix) == 0) && req.KeepFrom != "" {
-			effectiveKeepFrom = e.selectCompactTail(req.Records, "", effWindow)
-			prefix = compactPrefixRecords(req.Records, effectiveKeepFrom)
+		keepFrom, prefix := e.resolveSyncSplit(req.Records, req.KeepFrom, effWindow, opts.allowFullWindow)
+		if len(prefix) > 0 {
+			cState, err := e.buildCompactState(ctx, req, prefix, opts.allowCacheWarm)
+			if err != nil {
+				return req.Records, nil, err
+			}
+			cState.KeepFrom = keepFrom
+			cState.KeepFromRole, cState.KeepFromPreview = recordRoleAndPreview(active, keepFrom, 80)
+
+			recs, _, usage, err := e.executeCompact(ctx, req, cState, keepFrom, opts.reason, opts.allowRuleFallback)
+			if err != nil || len(recs) > len(req.Records) {
+				return recs, usage, err
+			}
+			if opts.allowRuleFallback {
+				fbRecs, fbErr := e.fallbackRuleCompact(ctx, req, opts.reason, true)
+				return fbRecs, usage, fbErr
+			}
+			return recs, usage, nil
 		}
-		if effectiveKeepFrom == "" || len(prefix) == 0 {
-			prefix = active
-			effectiveKeepFrom = ""
-		}
-		cState, err := e.buildCompactState(ctx, req, prefix, false)
-		if err != nil {
-			return req.Records, nil, err
-		}
-		recs, _, usage, err := e.executeCompact(ctx, req, cState, effectiveKeepFrom, reason, false, true, false)
-		if err != nil || len(recs) > len(req.Records) {
-			return recs, usage, err
-		}
-		fbRecs, fbErr := e.fallbackRuleCompact(ctx, req, reason, true)
-		return fbRecs, usage, fbErr
 	}
-	fbRecs, fbErr := e.fallbackRuleCompact(ctx, req, reason, false)
-	return fbRecs, nil, fbErr
+
+	if opts.allowRuleFallback {
+		fbRecs, fbErr := e.fallbackRuleCompact(ctx, req, opts.reason, false)
+		return fbRecs, nil, fbErr
+	}
+	return req.Records, nil, nil
 }
 
-func (e *CompactionEngine) ManualCompact(ctx context.Context, req CompactRequest) (string, error) {
-	if e.compactor == nil {
-		return "", errors.New("session: compactor is not configured")
+func (e *CompactionEngine) resolveSyncSplit(records []runtime.Record, explicitKeepFrom string, effWindow int, allowFullWindow bool) (string, []runtime.Record) {
+	keepFrom := e.selectCompactTail(records, explicitKeepFrom, effWindow)
+	prefix := compactPrefixRecords(records, keepFrom)
+	if (keepFrom == "" || len(prefix) == 0) && explicitKeepFrom != "" {
+		keepFrom = e.selectCompactTail(records, "", effWindow)
+		prefix = compactPrefixRecords(records, keepFrom)
 	}
-	effWindow := effectiveContextWindow(req.ContextWindow, req.MaxTokens)
-	keepFrom := e.selectCompactTail(req.Records, "", effWindow)
-	prefix := compactPrefixRecords(req.Records, keepFrom)
+	if (keepFrom == "" || len(prefix) == 0) && allowFullWindow {
+		return "", store.ActiveWindowRecords(records)
+	}
 	if keepFrom == "" || len(prefix) == 0 {
-		return "", errors.New("session: not enough conversation history to compact")
+		return "", nil
 	}
-	cState, err := e.buildCompactState(ctx, req, prefix, req.SameModel)
+	return keepFrom, prefix
+}
+
+func (e *CompactionEngine) tryAdoptAsyncAtWatermark(ctx context.Context, req *CompactRequest, effWindow int) ([]runtime.Record, bool, *runtime.Usage, error) {
+	if !e.async.hasStaged(req.SessionID) {
+		return req.Records, false, nil, nil
+	}
+	adopted, u, err := e.FlushStaged(ctx, *req)
 	if err != nil {
-		return "", err
+		return req.Records, true, u, err
 	}
-	_, summary, _, err := e.executeCompact(ctx, req, cState, keepFrom, "manual", true, false, req.AcquireLock != nil)
-	return summary, err
+	if len(adopted) <= len(req.Records) {
+		return req.Records, false, u, nil
+	}
+	req.Records = adopted
+	req.LastUsage = runtime.Usage{}
+
+	_, prefix := e.resolveSyncSplit(req.Records, req.KeepFrom, effWindow, false)
+	if len(prefix) == 0 {
+		return adopted, true, u, nil
+	}
+	cState, err := e.buildCompactState(ctx, *req, prefix, true)
+	if err != nil {
+		return adopted, true, u, err
+	}
+	ok, _ := e.trigger.ShouldCompact(ctx, cState)
+	return adopted, !ok, u, nil
 }
 
 func (e *CompactionEngine) SetAsync(enabled bool) {
@@ -168,7 +271,7 @@ func (e *CompactionEngine) SetAsync(enabled bool) {
 
 func (e *CompactionEngine) CancelAsync(sessionID string) {
 	if e != nil {
-		e.async.cancel(sessionID)
+		e.async.invalidate(sessionID)
 	}
 }
 
@@ -186,6 +289,16 @@ func (e *CompactionEngine) getAsync() bool {
 	return e != nil && e.asyncEnabled.Load()
 }
 
+func (e *CompactionEngine) effectiveAsyncTrigger() Trigger {
+	if e == nil {
+		return nil
+	}
+	if e.asyncTrigger != nil {
+		return e.asyncTrigger
+	}
+	return e.trigger
+}
+
 func (e *CompactionEngine) buildCompactState(ctx context.Context, req CompactRequest, prefix []runtime.Record, includeCachePrefix bool) (CompactState, error) {
 	msgs, err := e.historyView.Messages(ctx, req.Records)
 	if err != nil {
@@ -197,8 +310,8 @@ func (e *CompactionEngine) buildCompactState(ctx context.Context, req CompactReq
 	}
 	state := CompactState{
 		SessionID:             req.SessionID,
-		Model:                 req.ModelName,
-		ModelClient:           req.Model,
+		Model:                 req.Model,
+		ModelClient:           req.ModelClient,
 		ContextWindow:         req.ContextWindow,
 		ReservedOutput:        effectiveOutputReserve(req.ContextWindow, req.MaxTokens),
 		EstimatedTokens:       est,
@@ -222,16 +335,8 @@ func (e *CompactionEngine) executeCompact(
 	cState CompactState,
 	keepFrom string,
 	reason string,
-	propagateErrors bool,
 	deferFailedEnd bool,
-	commitWithCAS bool,
 ) ([]runtime.Record, string, *runtime.Usage, error) {
-	snapshotLen := len(req.Records)
-	tailRecID := ""
-	if snapshotLen > 0 {
-		tailRecID = req.Records[snapshotLen-1].ID
-	}
-
 	runtime.Emit(ctx, runtime.Event{Type: runtime.EventCompactStart, SessionID: req.SessionID, Step: req.Step, Status: reason})
 	out, cerr := e.compactor.Compact(ctx, cState)
 	if cerr != nil {
@@ -239,9 +344,6 @@ func (e *CompactionEngine) executeCompact(
 		runtime.Emit(ctx, runtime.Event{Type: runtime.EventError, SessionID: req.SessionID, Step: req.Step, Error: "compact failed: " + cerr.Error(), ErrorKind: kind, Retryable: retryable})
 		if !deferFailedEnd {
 			runtime.Emit(ctx, runtime.Event{Type: runtime.EventCompactEnd, SessionID: req.SessionID, Step: req.Step, Status: "failed"})
-		}
-		if propagateErrors {
-			return req.Records, "", nil, cerr
 		}
 		return req.Records, "", nil, nil
 	}
@@ -252,9 +354,6 @@ func (e *CompactionEngine) executeCompact(
 	if strings.TrimSpace(out.Summary) == "" {
 		if !deferFailedEnd {
 			runtime.Emit(ctx, runtime.Event{Type: runtime.EventCompactEnd, SessionID: req.SessionID, Step: req.Step, Status: "skipped"})
-		}
-		if propagateErrors {
-			return req.Records, "", out.Usage, errors.New("session: compactor returned empty summary")
 		}
 		return req.Records, "", out.Usage, nil
 	}
@@ -267,38 +366,14 @@ func (e *CompactionEngine) executeCompact(
 		CreatedAt: time.Now(),
 		Meta:      out.Meta,
 	}
-
-	var (
-		records []runtime.Record
-		err     error
-	)
-	if commitWithCAS && req.AcquireLock != nil {
-		unlock, lerr := req.AcquireLock(ctx, req.SessionID)
-		if lerr != nil {
-			err = lerr
-		} else {
-			curRecords, loadErr := req.Store.Load(ctx, req.SessionID)
-			switch {
-			case loadErr != nil:
-				err = loadErr
-			case store.HasActiveSuspension(curRecords):
-				err = runtime.ErrSessionSuspended
-			case len(curRecords) != snapshotLen || (snapshotLen > 0 && curRecords[snapshotLen-1].ID != tailRecID):
-				err = errors.New("session: conversation changed during compaction")
-			default:
-				records, err = store.AppendRecord(ctx, req.Store, req.SessionID, curRecords, rec)
-			}
-			unlock()
-		}
-	} else {
-		records, err = store.AppendRecord(ctx, req.Store, req.SessionID, req.Records, rec)
-	}
+	records, err := store.AppendRecord(ctx, req.Store, req.SessionID, req.Records, rec)
 
 	endStatus := "compacted"
 	var compactInfo *runtime.CompactInfo
 	if err != nil {
 		endStatus = "failed"
 	} else {
+		e.async.invalidate(req.SessionID)
 		afterTokens := 0
 		if afterMsgs, perr := e.historyView.Messages(ctx, records); perr == nil {
 			afterTokens = e.tokenEstimator.Estimate(req.System, afterMsgs, runtime.Usage{})
@@ -395,6 +470,27 @@ func compactPrefixRecords(records []runtime.Record, keepFrom string) []runtime.R
 		return nil
 	}
 	return prefix
+}
+
+func lastCompactRecordID(records []runtime.Record) string {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Kind == runtime.RecordCompact {
+			return records[i].ID
+		}
+	}
+	return ""
+}
+
+func recordIndexByID(records []runtime.Record, id string) int {
+	if id == "" {
+		return -1
+	}
+	for i, r := range records {
+		if r.ID == id {
+			return i
+		}
+	}
+	return -1
 }
 
 func stepsSinceCompact(records []runtime.Record) int {

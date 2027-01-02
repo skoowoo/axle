@@ -296,9 +296,9 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 		}
 	})
 
-	t.Run("next_run_cancels_stale_background_compaction_without_blocking", func(t *testing.T) {
-		store := store.NewMemoryStore()
-		sid, err := store.OpenOrCreate(ctx, "async-cancel", runtime.SessionMeta{})
+	t.Run("next_run_executes_in_parallel_and_commits_staged_compaction_on_end", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		sid, err := st.OpenOrCreate(ctx, "async-parallel", runtime.SessionMeta{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -309,46 +309,53 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			{ID: "u2", Seq: 3, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock(chunk)}}},
 			{ID: "a2", Seq: 4, Kind: runtime.RecordMessage, Message: &runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("ack 2")}}},
 		} {
-			if err := store.Append(ctx, sid, r); err != nil {
+			if err := st.Append(ctx, sid, r); err != nil {
 				t.Fatal(err)
 			}
 		}
 
 		bgStarted := make(chan struct{})
-		bgCancelled := make(chan struct{})
+		releaseBg := make(chan struct{})
+		bgFinished := make(chan struct{})
+		turn4InModel := make(chan struct{})
+		releaseTurn4 := make(chan struct{})
 		var compCalls atomic.Int32
 
-		prov := &scriptProvider{
-			turns: [][]runtime.ModelEvent{
-				{
-					{Type: runtime.ModelEventTextDelta, Delta: "turn 3"},
-					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 7_000, OutputTokens: 20}},
-					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-				},
-				{
+		prov := &dynamicStreamProvider{
+			fn: func(call int, _ runtime.ModelRequest) ([]runtime.ModelEvent, error) {
+				if call == 1 {
+					return []runtime.ModelEvent{
+						{Type: runtime.ModelEventTextDelta, Delta: "turn 3"},
+						{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 7_000, OutputTokens: 20}},
+						{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+					}, nil
+				}
+				close(turn4InModel)
+				<-releaseTurn4
+				return []runtime.ModelEvent{
 					{Type: runtime.ModelEventTextDelta, Delta: "turn 4"},
 					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 1_000, OutputTokens: 20}},
 					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-				},
+				}, nil
 			},
 		}
 		ag, err := openCompactHarness(axle.Config{
 			Model:     axle.ModelConfig{LLMProvider: prov},
 			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
-			Session: axle.SessionConfig{Store: store, Engine: session.NewCompactionEngine(
+			Session: axle.SessionConfig{Store: st, Engine: session.NewCompactionEngine(
 				session.WithTrigger(session.ThresholdTrigger(0.80)),
 				session.WithAsync(true),
 				session.WithCompactor(session.CompactorFunc(func(bgCtx context.Context, _ session.CompactState) (session.CompactOutput, error) {
 					if compCalls.Add(1) == 1 {
 						close(bgStarted)
 					}
-					<-bgCtx.Done()
 					select {
-					case <-bgCancelled:
-					default:
-						close(bgCancelled)
+					case <-releaseBg:
+						defer close(bgFinished)
+						return session.CompactOutput{Summary: "parallel async summary"}, nil
+					case <-bgCtx.Done():
+						return session.CompactOutput{}, bgCtx.Err()
 					}
-					return session.CompactOutput{}, bgCtx.Err()
 				})),
 			)},
 		}, 10_000, nil)
@@ -369,21 +376,65 @@ func TestAsyncPreCompactionCacheWarmAndOptimisticCAS(t *testing.T) {
 			t.Fatal("background compaction never started")
 		}
 
-		// Turn 4 starts immediately while Turn 3's background compaction is still blocked.
-		res4, err := ag.Run(ctx, axle.RunInput{
-			SessionID: sid,
-			Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 4 input")},
-		})
-		if err != nil {
+		// Start Turn 4 immediately while Turn 3's background compaction is running.
+		turn4Done := make(chan *runtime.RunResult, 1)
+		turn4Err := make(chan error, 1)
+		go func() {
+			res, rerr := ag.Run(ctx, axle.RunInput{
+				SessionID: sid,
+				Blocks:    []runtime.ContentBlock{runtime.TextBlock("turn 4 input")},
+			})
+			turn4Done <- res
+			turn4Err <- rerr
+		}()
+
+		select {
+		case <-turn4InModel:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Turn 4 did not run in parallel with background compaction")
+		}
+
+		// Let background compaction finish while Turn 4 is still running (it must stage, not block).
+		close(releaseBg)
+		select {
+		case <-bgFinished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("background compaction did not finish")
+		}
+		// Give the goroutine a brief moment to stage its result while Turn 4 holds the lock.
+		time.Sleep(30 * time.Millisecond)
+
+		// Now let Turn 4 finish; it should flush the staged compaction without losing Turn 4's messages.
+		close(releaseTurn4)
+		res4 := <-turn4Done
+		if err := <-turn4Err; err != nil {
 			t.Fatalf("Turn 4 failed: %v", err)
 		}
 		if res4.Message.Text() != "turn 4" {
 			t.Fatalf("unexpected Turn 4 reply: %q", res4.Message.Text())
 		}
-		select {
-		case <-bgCancelled:
-		case <-time.After(2 * time.Second):
-			t.Fatal("expected Turn 4 to cancel stale background compaction")
+
+		recs, _ := st.Load(ctx, sid)
+		last := recs[len(recs)-1]
+		if last.Kind != runtime.RecordCompact || last.Summary != "parallel async summary" || last.KeepFrom == "" {
+			t.Fatalf("expected staged async RecordCompact committed at tail, got %+v", last)
+		}
+		msgs := store.ProjectRecords(recs)
+		var sawSummary, sawTurn4Input, sawTurn4Reply bool
+		for _, m := range msgs {
+			txt := m.Text()
+			if strings.Contains(txt, "parallel async summary") {
+				sawSummary = true
+			}
+			if strings.Contains(txt, "turn 4 input") {
+				sawTurn4Input = true
+			}
+			if strings.Contains(txt, "turn 4") && m.Role == runtime.RoleAssistant {
+				sawTurn4Reply = true
+			}
+		}
+		if !sawSummary || !sawTurn4Input || !sawTurn4Reply {
+			t.Fatalf("expected projected window to include checkpoint AND parallel turn 4 messages, got %+v", msgs)
 		}
 	})
 
@@ -908,8 +959,10 @@ func TestManualCompactDoesNotHoldSessionLockDuringCompactorOrEmit(t *testing.T) 
 		t.Fatalf("expected lock-free compactor (%v) and sink (%v)", compactorEnteredLock.Load(), sinkEnteredLock.Load())
 	}
 
-	// Seed another user turn so manual compaction has new history to compact, then
-	// verify optimistic CAS aborts cleanly if a concurrent turn appends while summarizing.
+	// Seed another user turn so manual compaction has new history to compact:
+	// 1. A non-conflicting concurrent message append (u3) must commit cleanly while
+	//    preserving u3 verbatim in the active window (prefix-valid CAS).
+	// 2. An intervening RecordCompact must be rejected so the window never regresses.
 	if err := st.Append(ctx, sid, runtime.Record{
 		ID:      "u2b",
 		Kind:    runtime.RecordMessage,
@@ -917,13 +970,52 @@ func TestManualCompactDoesNotHoldSessionLockDuringCompactorOrEmit(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	casEng := session.NewCompactionEngine(
+	parallelEng := session.NewCompactionEngine(
 		session.WithCompactor(session.CompactorFunc(func(cctx context.Context, _ session.CompactState) (session.CompactOutput, error) {
-			// Simulate concurrent turn mutating the session while LLM summary runs.
 			if err := st.Append(cctx, sid, runtime.Record{
 				ID:      "u3",
 				Kind:    runtime.RecordMessage,
 				Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("concurrent turn")}},
+			}); err != nil {
+				return session.CompactOutput{}, err
+			}
+			return session.CompactOutput{Summary: "parallel-safe manual summary"}, nil
+		})),
+	)
+	sum2, err := session.Compact(ctx, session.CompactOptions{
+		Service:   svc,
+		Engine:    parallelEng,
+		SessionID: sid,
+	})
+	if err != nil || sum2 != "parallel-safe manual summary" {
+		t.Fatalf("expected non-conflicting concurrent append to succeed, got (%q, %v)", sum2, err)
+	}
+	recsAfter, _ := st.Load(ctx, sid)
+	var sawConcurrentTurn bool
+	for _, m := range store.ProjectRecords(recsAfter) {
+		if strings.Contains(m.Text(), "concurrent turn") {
+			sawConcurrentTurn = true
+		}
+	}
+	if !sawConcurrentTurn {
+		t.Fatalf("expected concurrent turn u3 preserved verbatim after parallel manual compact")
+	}
+
+	if err := st.Append(ctx, sid, runtime.Record{
+		ID:      "u4",
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 4")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	casEng := session.NewCompactionEngine(
+		session.WithCompactor(session.CompactorFunc(func(cctx context.Context, _ session.CompactState) (session.CompactOutput, error) {
+			// Simulate an intervening compaction landing before commit.
+			if err := st.Append(cctx, sid, runtime.Record{
+				ID:       "cp-intervening",
+				Kind:     runtime.RecordCompact,
+				Summary:  "newer compaction",
+				KeepFrom: "u4",
 			}); err != nil {
 				return session.CompactOutput{}, err
 			}
@@ -936,6 +1028,6 @@ func TestManualCompactDoesNotHoldSessionLockDuringCompactorOrEmit(t *testing.T) 
 		SessionID: sid,
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed during compaction") {
-		t.Fatalf("expected optimistic CAS conflict error, got %v", err)
+		t.Fatalf("expected prefix CAS conflict error on intervening RecordCompact, got %v", err)
 	}
 }

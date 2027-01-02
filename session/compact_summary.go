@@ -14,6 +14,8 @@ const defaultCompactPrompt = `Produce a concise, structured rolling conversation
 
 Rolling update & pruning rules:
 - If a [Previous checkpoint] is provided, merge and update it incrementally rather than rewriting from scratch.
+- Do NOT copy or restate standing instructions, project rules (e.g. AGENTS.md/CLAUDE.md), environment details, or tool/skill catalogs already present in the system prompt; record only preferences, constraints, and facts introduced during the conversation.
+- Never record compaction meta-instructions (such as pausing execution, disabling tools, or formatting a checkpoint) as user preferences, constraints, goals, or state.
 - Keep "User Preferences & Standing Constraints" intact across topic shifts unless explicitly superseded by the user.
 - Keep "Active Goal & Current State" focused on what is actively in progress now; demote completed or parked goals to a one-line pointer under "Earlier Topics (Recall Pointers)".
 - Remove resolved pitfalls/questions from "Open Items & Pitfalls"; keep only lessons or blockers that still matter.
@@ -21,7 +23,7 @@ Rolling update & pruning rules:
 
 Use this exact Markdown structure:
 ## User Preferences & Standing Constraints
-- User-stated preferences, formatting/tone rules, boundaries, and do-not-do rules that stay active across topic shifts.
+- User-stated preferences, formatting/tone rules, boundaries, and do-not-do rules introduced in conversation (omit anything already covered by the system prompt).
 
 ## Active Goal & Current State
 - Current user objective, latest progress, verification status (e.g. builds/tests or external confirmations), and immediate next steps.
@@ -164,7 +166,7 @@ func (cacheWarmStrategy) BuildRequest(state CompactState, p summaryParams) runti
 	copy(warmMsgs, state.ProjectedMessages)
 	warmMsgs[len(state.ProjectedMessages)] = runtime.Message{
 		Role:      runtime.RoleUser,
-		Blocks:    []runtime.ContentBlock{runtime.TextBlock(buildCacheWarmPrompt(p.prompt))},
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock(buildCacheWarmPrompt(p.prompt, state))},
 		Ephemeral: true,
 	}
 	return runtime.ModelRequest{
@@ -177,10 +179,43 @@ func (cacheWarmStrategy) BuildRequest(state CompactState, p summaryParams) runti
 	}
 }
 
-func buildCacheWarmPrompt(base string) string {
-	return "Pause execution and do NOT call any tools. Respond with plain text only.\n\n" +
-		base +
-		"\n\nNote: Recent user turns may remain verbatim after this checkpoint; focus on preserving standing constraints, active goal/state, settled decisions, exact facts/paths, open items, and recall pointers for earlier topics."
+func buildCacheWarmPrompt(base string, state CompactState) string {
+	var sb strings.Builder
+	sb.WriteString("<compaction-request>\n")
+	sb.WriteString("[Internal runtime maintenance task — NOT a user message from the conversation.]\n")
+	sb.WriteString("Context: You are performing context compaction on the preceding conversation history above so the session can continue cleanly within a smaller context window.\n")
+	sb.WriteString("Rules for this response only:\n")
+	sb.WriteString("- Summarize ONLY the conversation history strictly BEFORE this <compaction-request>. Ignore this request message itself and never record it (such as pausing execution, not calling tools, or writing a checkpoint) as a user preference, constraint, or active goal.\n")
+	sb.WriteString("- Do NOT call any tools. Respond with plain-text Markdown only.\n\n")
+	sb.WriteString(base)
+
+	if len(state.CompactedEpisodes) > 0 || state.KeepFromPreview != "" {
+		sb.WriteString("\n\nScope & verbatim tail boundary:")
+		if len(state.CompactedEpisodes) > 0 {
+			sb.WriteString("\n- Fold these completed/earlier episodes into the checkpoint:")
+			for _, ep := range state.CompactedEpisodes {
+				fmt.Fprintf(&sb, "\n  - %s (%s)", ep.Title, ep.Status)
+			}
+		}
+		if len(state.PreservedEpisodes) > 0 {
+			sb.WriteString("\n- These recent/active episodes will remain verbatim after this checkpoint (do NOT duplicate their verbatim details):")
+			for _, ep := range state.PreservedEpisodes {
+				fmt.Fprintf(&sb, "\n  - %s (%s)", ep.Title, ep.Status)
+			}
+		}
+		if state.KeepFromPreview != "" {
+			roleLabel := "message"
+			if state.KeepFromRole != "" {
+				roleLabel = string(state.KeepFromRole) + " message"
+			}
+			fmt.Fprintf(&sb, "\n- Verbatim retention begins at the %s starting with %q; summarize strictly what came BEFORE it and do NOT repeat detailed lists, findings, or conclusions that remain verbatim in that preserved tail.", roleLabel, state.KeepFromPreview)
+		}
+		sb.WriteString("\n</compaction-request>")
+		return sb.String()
+	}
+
+	sb.WriteString("\n\nNote: Recent turns may remain verbatim after this checkpoint; focus on preserving standing constraints, active goal/state, settled decisions, exact facts/paths, open items, and recall pointers for earlier topics.\n</compaction-request>")
+	return sb.String()
 }
 
 type transcriptStrategy struct {

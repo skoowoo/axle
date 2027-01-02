@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 // History returns the complete chronological record timeline for sessionID
@@ -34,10 +35,5 @@ func Exists(ctx context.Context, st runtime.SessionStore, sessionID string) (boo
 
 // HasCompactedHistory reports whether records contain a non-empty compaction checkpoint.
 func HasCompactedHistory(records []runtime.Record) bool {
-	for _, r := range records {
-		if r.Kind == runtime.RecordCompact && strings.TrimSpace(r.Summary) != "" {
-			return true
-		}
-	}
-	return false
+	return store.HasCompactedRecords(records)
 }

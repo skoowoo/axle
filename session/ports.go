@@ -42,11 +42,19 @@ type Engine interface {
 	ForceCompact(ctx context.Context, req CompactRequest, reason string) ([]runtime.Record, *runtime.Usage, error)
 }
 
-// AsyncEngine is an optional Engine capability for post-run background pre-compaction.
+// AsyncEngine is an optional Engine capability for background pre-compaction.
 type AsyncEngine interface {
 	ScheduleAsync(ctx context.Context, req CompactRequest)
 	CancelAsync(sessionID string)
 	SetAsync(enabled bool)
+}
+
+// StagedAsyncEngine is an optional AsyncEngine extension supporting parallel
+// background compaction with deferred commit when a session turn completes.
+type StagedAsyncEngine interface {
+	AsyncEngine
+	FlushStaged(ctx context.Context, req CompactRequest) ([]runtime.Record, *runtime.Usage, error)
+	TryFlushStaged(ctx context.Context, req CompactRequest) bool
 }
 
 // ManualCompactor is an optional Engine extension supporting explicit manual compaction.

@@ -59,29 +59,69 @@ func (f CompactorFunc) Compact(ctx context.Context, state CompactState) (Compact
 	return f(ctx, state)
 }
 
-// --- Request & State ---
+// EpisodeStatus describes whether a conversation episode is still active or finished.
+type EpisodeStatus string
 
-// Request carries session compaction context from session.Service to compact.Engine.
-type CompactRequest struct {
-	Store         runtime.SessionStore
-	SessionID     string
-	Step          int
-	ModelName     string
-	Model         runtime.Model
-	ContextWindow int
-	MaxTokens     int
-	System        runtime.SystemPrompt
-	Tools         []runtime.ToolSpec
-	Records       []runtime.Record
-	LastUsage     runtime.Usage
-	Meta          map[string]any
-	KeepFrom      string
-	SameModel     bool
-	AcquireLock   func(ctx context.Context, sessionID string) (func(), error)
+const (
+	EpisodeActive    EpisodeStatus = "active"
+	EpisodeCompleted EpisodeStatus = "completed"
+	EpisodeParked    EpisodeStatus = "parked"
+)
+
+// Episode describes one contiguous user-turn-aligned segment of the active
+// conversation window along with deterministic metrics computed over its records.
+type Episode struct {
+	Title         string        `json:"title"`
+	Status        EpisodeStatus `json:"status"`
+	StartRecordID string        `json:"startRecordId"`
+	EndRecordID   string        `json:"endRecordId"`
+	StartSeq      int64         `json:"startSeq,omitempty"`
+	EndSeq        int64         `json:"endSeq,omitempty"`
+	Tokens        int           `json:"tokens"`
+	MessageCount  int           `json:"messageCount"`
+	UserTurns     int           `json:"userTurns"`
+	ToolCalls     int           `json:"toolCalls"`
+	StartedAt     time.Time     `json:"startedAt,omitempty"`
+	EndedAt       time.Time     `json:"endedAt,omitempty"`
 }
 
-// State carries context window, token estimates, idle duration, and live prefix
-// information to compaction Triggers and Compactors.
+// EpisodeSegmenter analyzes active conversation history into contiguous episodes.
+type EpisodeSegmenter interface {
+	Segment(ctx context.Context, state CompactState) ([]Episode, *runtime.Usage, error)
+}
+
+type EpisodeSegmenterFunc func(ctx context.Context, state CompactState) ([]Episode, *runtime.Usage, error)
+
+func (f EpisodeSegmenterFunc) Segment(ctx context.Context, state CompactState) ([]Episode, *runtime.Usage, error) {
+	return f(ctx, state)
+}
+
+// --- Request & State ---
+
+// CompactRequest carries session compaction context from Service to Engine.
+type CompactRequest struct {
+	Store          runtime.SessionStore
+	SessionID      string
+	Step           int
+	Model          string
+	ModelClient    runtime.Model
+	ContextWindow  int
+	MaxTokens      int
+	System         runtime.SystemPrompt
+	Tools          []runtime.ToolSpec
+	Records        []runtime.Record
+	LastUsage      runtime.Usage
+	Meta           map[string]any
+	KeepFrom       string
+	SameModel      bool
+	AllowAsync     bool
+	AcquireLock    func(ctx context.Context, sessionID string) (func(), error)
+	TryAcquireLock func(sessionID string) (func(), bool)
+}
+
+// CompactState carries context window, token estimates, idle duration, live
+// prefix, and optional episode boundary details to Triggers, Segmenters, and
+// Compactors.
 type CompactState struct {
 	SessionID             string
 	Model                 string
@@ -97,6 +137,11 @@ type CompactState struct {
 	System                runtime.SystemPrompt
 	Tools                 []runtime.ToolSpec
 	ProjectedMessages     []runtime.Message
+	KeepFrom              string
+	KeepFromRole          runtime.Role
+	KeepFromPreview       string
+	CompactedEpisodes     []Episode
+	PreservedEpisodes     []Episode
 }
 
 // EffectiveWindow returns the usable input context window after subtracting
@@ -114,7 +159,7 @@ func (s CompactState) EffectiveWindow() int {
 	return s.ContextWindow - s.ReservedOutput
 }
 
-// Output is the result returned by a Compactor.
+// CompactOutput is the result returned by a Compactor.
 type CompactOutput struct {
 	Summary string
 	Usage   *runtime.Usage
