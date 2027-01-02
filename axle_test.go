@@ -19,10 +19,8 @@ import (
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/session/compact"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
-	"github.com/skoowoo/axle/tool/dispatch"
 	"github.com/skoowoo/axle/workspace"
 )
 
@@ -119,7 +117,7 @@ func TestRootBackboneWithDirectSubsystemPackages(t *testing.T) {
 	}
 	defer h.Close()
 
-	out, err := RunTyped[Report](context.Background(), h, runtime.RunInput{
+	out, err := RunTyped[Report](context.Background(), h, RunInput{
 		SessionID: "facade-1",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("lookup alpha")},
 	})
@@ -207,7 +205,7 @@ func TestOpenUsesHostSkillSource(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
@@ -246,7 +244,7 @@ func TestOpenDoesNotScanHomeSkillsByDefault(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hi")},
 		NoPersist: true,
 	}); err != nil {
@@ -289,7 +287,7 @@ func TestOpenAllowsSkillSourcePathsOutsideCwd(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read skill")},
 		NoPersist: true,
 	}); err != nil {
@@ -359,7 +357,7 @@ func TestOpenPolicyDenyReadBlocksBothReadAndBash(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("read secret and outside note")},
 		NoPersist: true,
 	}); err != nil {
@@ -419,7 +417,7 @@ func TestOpenSkillDirIsReadOnlyAndProjectContextCanBeDisabled(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("try overwrite skill")},
 		NoPersist: true,
 	}); err != nil {
@@ -529,7 +527,7 @@ func TestOpenUsesAgshShellBackendByDefault(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check shell")},
 		NoPersist: true,
 	}); err != nil {
@@ -577,7 +575,7 @@ func TestOpenDelegatesPostExpansionApprovalToAgsh(t *testing.T) {
 	}
 	defer rt.Close()
 
-	if _, err := rt.Agent.Run(context.Background(), runtime.RunInput{
+	if _, err := rt.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create file")},
 		NoPersist: true,
 	}); err != nil {
@@ -635,7 +633,7 @@ func TestOpenDefaultBaselineAllowsWorkspaceWriteAndPromptsOnceOnDestructive(t *t
 	}
 	defer h.Close()
 
-	if _, err := h.Run(context.Background(), runtime.RunInput{
+	if _, err := h.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("create and remove")},
 		NoPersist: true,
 	}); err != nil {
@@ -835,7 +833,7 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 	defer h.Close()
 
 	// 1. Unattended Pulse overrides Approver with runtime.DenyApprover() -> keep.txt survives!
-	res1, err := h.Run(context.Background(), runtime.RunInput{
+	res1, err := h.Run(context.Background(), RunInput{
 		SessionID: "pulse-1",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("cleanup")},
 		Approver:  runtime.DenyApprover(),
@@ -848,7 +846,7 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 	}
 
 	// 2. Async IM turn on the SAME Harness overrides Approver with runtime.SuspendApprover() -> suspends & resumes cleanly!
-	res2, err := h.Run(context.Background(), runtime.RunInput{
+	res2, err := h.Run(context.Background(), RunInput{
 		SessionID: "im-1",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("remove del.txt")},
 		Approver:  runtime.SuspendApprover(),
@@ -861,7 +859,7 @@ func TestLongLivedHarnessPerRunApproverAndToollessInvariant(t *testing.T) {
 	}
 	var resumeEvents []runtime.Event
 	approved := true
-	res3, err := h.Agent.ResumeSuspended(context.Background(), runtime.ResumeInput{
+	res3, err := h.ResumeSuspended(context.Background(), ResumeInput{
 		SessionID: "im-1",
 		Token:     res2.PendingAction.Token,
 		Approved:  &approved,
@@ -923,8 +921,8 @@ func TestOpenSharedRouterInheritsDefaultModel(t *testing.T) {
 	if h.Router != r {
 		t.Fatal("expected h.Router to preserve shared *llmprovider.Router")
 	}
-	if h.Agent.ContextWindow() != 1_000_000 {
-		t.Fatalf("expected context window inferred from router DefaultModel (deepseek-flash = 1M), got %d", h.Agent.ContextWindow())
+	if h.ContextWindow() != 1_000_000 {
+		t.Fatalf("expected context window inferred from router DefaultModel (deepseek-flash = 1M), got %d", h.ContextWindow())
 	}
 }
 
@@ -1062,7 +1060,7 @@ func TestHarnessBashBackgroundJobsAcrossTurns(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	res, err := h.Run(context.Background(), runtime.RunInput{
+	res, err := h.Run(context.Background(), RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("start server and check jobs")},
 	})
 	if err != nil || res.StopReason != runtime.StopEndTurn {
@@ -1234,12 +1232,12 @@ func TestOpenResourceGroupedConfigHooksAndShellBuiltins(t *testing.T) {
 		Model: ModelConfig{
 			LLMProvider: prov,
 			Model:       "mock/test",
-			Interceptors: []runtime.ModelInterceptor{
-				func(next runtime.StreamFunc) runtime.StreamFunc {
-					return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+			Middlewares: []runtime.ModelMiddleware{
+				func(next runtime.Model) runtime.Model {
+					return runtime.ModelFunc(func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 						sawModelMW.Store(true)
-						return next(ctx, req)
-					}
+						return next.Generate(ctx, req)
+					})
 				},
 			},
 		},
@@ -1571,7 +1569,7 @@ func TestOpenExclusiveStopConditionsCanOmitRepeatFailLimit(t *testing.T) {
 	}
 	defer h.Close()
 
-	res, err := h.Run(context.Background(), runtime.RunInput{
+	res, err := h.Run(context.Background(), RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("retry")},
 		NoPersist: true,
 	})
@@ -1607,10 +1605,10 @@ func TestOpenCustomDispatcherInjection(t *testing.T) {
 		Workspace: WorkspaceConfig{DisableWorkspace: true},
 		Tools: ToolsConfig{
 			Static: []runtime.Tool{echoTool},
-			Dispatcher: dispatch.New(dispatch.WithTruncator(dispatch.OutputTruncatorFunc(func(name, out string) string {
+			Truncator: tool.OutputTruncatorFunc(func(name, out string) string {
 				truncatorCalled.Store(true)
 				return "truncated:" + name + ":" + out
-			}))),
+			}),
 		},
 	})
 	if err != nil {
@@ -1705,8 +1703,8 @@ func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
 			},
 		},
 		Session: SessionConfig{
-			Engine: compact.NewEngine(compact.WithCompactor(compact.CompactorFunc(func(_ context.Context, _ compact.State) (compact.Output, error) {
-				return compact.Output{Summary: "## Compacted\nSummary text"}, nil
+			Engine: session.NewCompactionEngine(session.WithCompactor(session.CompactorFunc(func(_ context.Context, _ session.CompactState) (session.CompactOutput, error) {
+				return session.CompactOutput{Summary: "## Compacted\nSummary text"}, nil
 			}))),
 		},
 	})
@@ -1715,7 +1713,7 @@ func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
 	}
 	defer h.Close()
 
-	// 1. Run via promoted *runtime.Agent methods, inspect/compact/fork via session subsystem.
+	// 1. Run via *Harness, inspect/compact/fork via session subsystem.
 	r1, err := h.RunText(ctx, "chat-1", "hello")
 	if err != nil || r1.SessionID != "chat-1" || r1.Message.Text() != "reply-1" {
 		t.Fatalf("RunText: res=%+v err=%v", r1, err)
@@ -1728,11 +1726,11 @@ func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
 	if err != nil || len(recs) < 2 {
 		t.Fatalf("session.History: %d recs err=%v", len(recs), err)
 	}
-	summary, err := session.Compact(ctx, session.CompactOptions{Agent: h.Agent, SessionID: "chat-1"})
+	summary, err := session.Compact(ctx, session.CompactOptions{Service: h.SessionService(), SessionID: "chat-1"})
 	if err != nil || !strings.Contains(summary, "Summary text") {
 		t.Fatalf("session.Compact: summary=%q err=%v", summary, err)
 	}
-	forkID, err := session.Fork(ctx, session.ForkOptions{Agent: h.Agent, SourceSessionID: "chat-1", NewSessionID: "chat-1-fork"})
+	forkID, err := session.Fork(ctx, session.ForkOptions{Service: h.SessionService(), SourceSessionID: "chat-1", NewSessionID: "chat-1-fork"})
 	if err != nil || forkID != "chat-1-fork" {
 		t.Fatalf("session.Fork: id=%q err=%v", forkID, err)
 	}
@@ -1770,7 +1768,7 @@ func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
 	}
 
 	// 3. Pending / CancelPending promoted directly on *Harness.
-	resSusp, err := h.Run(ctx, runtime.RunInput{
+	resSusp, err := h.Run(ctx, RunInput{
 		SessionID: "susp-1",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("run gated")},
 		Approver:  runtime.SuspendApprover(),
@@ -1792,13 +1790,13 @@ func TestHarnessEmbeddedAgentLifecycleAndSessionSubsystem(t *testing.T) {
 }
 
 type spyAsyncEngine struct {
-	runtime.SessionEngine
+	session.Engine
 	asyncEnabled bool
 	setCalls     int
 }
 
-func (e *spyAsyncEngine) ScheduleAsync(context.Context, runtime.SessionCompactRequest) {}
-func (e *spyAsyncEngine) CancelAsync(string)                                           {}
+func (e *spyAsyncEngine) ScheduleAsync(context.Context, session.CompactRequest) {}
+func (e *spyAsyncEngine) CancelAsync(string)                                    {}
 func (e *spyAsyncEngine) SetAsync(enabled bool) {
 	e.setCalls++
 	e.asyncEnabled = enabled
@@ -1808,7 +1806,7 @@ func TestSessionConfigAsyncCompaction(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("declarative true enables async compaction on Engine", func(t *testing.T) {
-		spy := &spyAsyncEngine{SessionEngine: compact.NewEngine()}
+		spy := &spyAsyncEngine{Engine: session.NewCompactionEngine()}
 		h, err := Open(ctx, Config{
 			Model:     ModelConfig{LLMProvider: &stubProvider{}, Model: "stub/m"},
 			Workspace: WorkspaceConfig{DisableWorkspace: true},
@@ -1824,7 +1822,7 @@ func TestSessionConfigAsyncCompaction(t *testing.T) {
 	})
 
 	t.Run("zero-value false preserves preconfigured async Engine", func(t *testing.T) {
-		spy := &spyAsyncEngine{SessionEngine: compact.NewEngine(), asyncEnabled: true}
+		spy := &spyAsyncEngine{Engine: session.NewCompactionEngine(), asyncEnabled: true}
 		h, err := Open(ctx, Config{
 			Model:     ModelConfig{LLMProvider: &stubProvider{}, Model: "stub/m"},
 			Workspace: WorkspaceConfig{DisableWorkspace: true},

@@ -3,6 +3,7 @@ package llmprovider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -23,7 +24,7 @@ func (f AuthFunc) Apply(ctx context.Context, req *http.Request) error { return f
 func BearerAuth(providerID, key string) Auth {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
-			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
+			return &APIError{Provider: providerID, Kind: runtime.ErrKindAuth, Message: "API key is not configured"}
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		return nil
@@ -42,7 +43,7 @@ func OptionalBearerAuth(key string) Auth {
 func HeaderAuth(providerID, header, key string) Auth {
 	return AuthFunc(func(_ context.Context, req *http.Request) error {
 		if key == "" {
-			return &APIError{Provider: providerID, Kind: ErrKindAuth, Message: "API key is not configured"}
+			return &APIError{Provider: providerID, Kind: runtime.ErrKindAuth, Message: "API key is not configured"}
 		}
 		req.Header.Set(header, key)
 		return nil
@@ -137,41 +138,20 @@ func (p *HTTPProvider) FetchModels(ctx context.Context) ([]runtime.ModelInfo, er
 	defer cancel()
 
 	enc := lister.EncodeListModels()
-	method := enc.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	url := p.cfg.BaseURL + enc.Path
-	if enc.Query != "" {
-		url += "?" + enc.Query
-	}
-	httpReq, err := http.NewRequestWithContext(listCtx, method, url, nil)
+	resp, err := p.doRequest(listCtx, enc, http.MethodGet, "")
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range p.cfg.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	for k, v := range enc.Headers {
-		httpReq.Header.Set(k, v)
-	}
-	if p.cfg.Auth != nil {
-		if err := p.cfg.Auth.Apply(listCtx, httpReq); err != nil {
-			return nil, err
-		}
-	}
-
-	resp, err := p.cfg.HTTPClient.Do(httpReq)
-	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
-	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, classifyHTTPError(p.cfg.ID, resp.StatusCode, readErrorBody(resp.Body))
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		if errors.Is(listCtx.Err(), context.Canceled) {
+			return nil, listCtx.Err()
+		}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: runtime.ErrKindNetwork, Message: err.Error(), Cause: err}
 	}
 	live, err := lister.DecodeListModels(body)
 	if err != nil {
@@ -223,20 +203,33 @@ func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (ru
 	if err != nil {
 		return nil, err
 	}
+	resp, err := p.doRequest(ctx, enc, http.MethodPost, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	return p.cfg.Codec.DecodeStream(resp.Body), nil
+}
+
+func (p *HTTPProvider) doRequest(ctx context.Context, enc EncodedRequest, defaultMethod, contentType string) (*http.Response, error) {
 	method := enc.Method
 	if method == "" {
-		method = http.MethodPost
+		method = defaultMethod
 	}
 	url := p.cfg.BaseURL + enc.Path
 	if enc.Query != "" {
 		url += "?" + enc.Query
 	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(enc.Body))
+	var body io.Reader
+	if len(enc.Body) > 0 {
+		body = bytes.NewReader(enc.Body)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		httpReq.Header.Set("Content-Type", contentType)
+	}
 	for k, v := range p.cfg.Headers {
 		httpReq.Header.Set(k, v)
 	}
@@ -248,14 +241,19 @@ func (p *HTTPProvider) Stream(ctx context.Context, req runtime.ModelRequest) (ru
 			return nil, err
 		}
 	}
-
 	resp, err := p.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return nil, &APIError{Provider: p.cfg.ID, Kind: ErrKindNetwork, Message: err.Error()}
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ctx.Err()
+		}
+		return nil, &APIError{Provider: p.cfg.ID, Kind: runtime.ErrKindNetwork, Message: err.Error(), Cause: err}
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		return nil, classifyHTTPError(p.cfg.ID, resp.StatusCode, readErrorBody(resp.Body))
 	}
-	return p.cfg.Codec.DecodeStream(resp.Body), nil
+	return resp, nil
 }

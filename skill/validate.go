@@ -106,7 +106,7 @@ func (s *DirSource) Validate(_ context.Context) []ValidationResult {
 	return results
 }
 
-// Validate checks a SkillMeta against the Agent Skills open specification (agentskills.io).
+// Validate checks a Meta against the Agent Skills open specification (agentskills.io).
 func Validate(meta Meta) []ValidationIssue {
 	var issues []ValidationIssue
 

@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -20,22 +20,16 @@ var emptyObjectSchema = json.RawMessage(`{"type":"object","properties":{}}`)
 
 // Tools implements runtime.ToolSource, returning every discovered MCP tool
 // across connected servers.
-func (m *Manager) Tools(_ context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
-	return m.remoteTools(), nil
-}
-
-// --- Internal Tool Discovery & Execution ---
-
-func (m *Manager) remoteTools() []runtime.Tool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+func (c *Client) Tools(_ context.Context, _ runtime.ToolSourceState) ([]runtime.Tool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	var all []runtime.Tool
-	for _, name := range m.order {
-		if entry, ok := m.servers[name]; ok && entry.status.Connected {
+	for _, name := range c.order {
+		if entry, ok := c.servers[name]; ok && entry.status.Connected {
 			all = append(all, entry.tools...)
 		}
 	}
-	return all
+	return all, nil
 }
 
 func normalizeToolSchema(schema any) json.RawMessage {
@@ -49,7 +43,7 @@ func normalizeToolSchema(schema any) json.RawMessage {
 func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig, sendProgressToken bool) ([]runtime.Tool, error) {
 	cursor := ""
 	var discovered []runtime.Tool
-	seenExposed := map[string]int{}
+	seenBase := map[string]int{} // sanitized base -> first index (-1 once disambiguated)
 	callTimeout := cfg.effectiveTimeout(defaultCallTimeout)
 
 	for {
@@ -62,17 +56,21 @@ func discoverTools(ctx context.Context, cs *mcp.ClientSession, cfg ServerConfig,
 				continue
 			}
 			schemaBytes := normalizeToolSchema(t.InputSchema)
-			exposedName := sanitizeToolName(cfg.Name, t.Name)
-			if prevIdx, dup := seenExposed[exposedName]; dup {
-				// Disambiguate colliding sanitized names (e.g. get.user vs get/user)
-				// deterministically via short hash suffix.
-				if prev, ok := discovered[prevIdx].(*remoteTool); ok {
-					prev.exposedName = disambiguateToolName(cfg.Name, prev.remoteName, prev.exposedName)
-					seenExposed[prev.exposedName] = prevIdx
+			baseName := sanitizeToolName(cfg.Name, t.Name)
+			exposedName := baseName
+			if prevIdx, dup := seenBase[baseName]; dup {
+				// Disambiguate colliding sanitized names (e.g. get.user vs get/user vs get:user)
+				// deterministically via short hash suffix without double-suffixing earlier entries.
+				if prevIdx >= 0 {
+					if prev, ok := discovered[prevIdx].(*remoteTool); ok {
+						prev.exposedName = disambiguateToolName(cfg.Name, prev.remoteName, baseName)
+					}
+					seenBase[baseName] = -1
 				}
-				exposedName = disambiguateToolName(cfg.Name, t.Name, exposedName)
+				exposedName = disambiguateToolName(cfg.Name, t.Name, baseName)
+			} else {
+				seenBase[baseName] = len(discovered)
 			}
-			seenExposed[exposedName] = len(discovered)
 
 			// Per MCP specification, destructiveHint defaults to true whenever a tool
 			// is not explicitly annotated readOnlyHint=true and destructiveHint=false.
@@ -176,7 +174,7 @@ func matchToolPattern(pattern, name string) bool {
 	if pattern == name || pattern == "*" {
 		return true
 	}
-	ok, _ := filepath.Match(pattern, name)
+	ok, _ := path.Match(pattern, name)
 	return ok
 }
 

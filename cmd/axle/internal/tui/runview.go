@@ -175,8 +175,8 @@ func (r *runView) FlushPendingReadOnly(th Theme, width int) string {
 	return th.Success.Render("  ✓ ") + th.Muted.Render(calmHeader)
 }
 
-// ApplyEvent updates live state and optionally returns completed lines to print above the view.
-func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) string {
+// ApplyEvent updates live state and optionally returns completed transcript entries.
+func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) []transcriptEntry {
 	switch ev.Type {
 	case runtime.EventStepStart:
 		r.statusText = "Thinking…"
@@ -184,28 +184,30 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 		r.thoughtBuf.WriteString(ev.Delta)
 		r.statusText = "Thinking…"
 	case runtime.EventTextDelta:
-		var flushed string
+		var flushed []transcriptEntry
 		if ev.Delta != "" {
-			flushed = r.FlushPendingReadOnly(th, width)
+			if line := r.FlushPendingReadOnly(th, width); line != "" {
+				flushed = append(flushed, plainEntry(line))
+			}
 		}
 		r.textBuf.WriteString(ev.Delta)
 		r.statusText = ""
 		return flushed
 	case runtime.EventToolStart:
-		var lines []string
+		var entries []transcriptEntry
 		// Flush intermediate narration chronologically before tools begin executing.
 		if r.textBuf.Len() > 0 {
 			if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
-				lines = append(lines, roLine)
+				entries = append(entries, plainEntry(roLine))
 			}
-			lines = append(lines, "\n"+RenderMarkdown(r.textBuf.String(), th, width)+"\n")
+			entries = append(entries, markdownEntry(r.textBuf.String()))
 			r.textBuf.Reset()
 		}
 		if ev.ToolCall != nil {
 			isRO := ev.ToolCall.ReadOnly
 			if !isRO {
 				if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
-					lines = append(lines, roLine)
+					entries = append(entries, plainEntry(roLine))
 				}
 			}
 			summary := FormatToolSummary(ev.ToolCall.Name, ev.ToolCall.Input, cwd)
@@ -217,10 +219,10 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 			r.activeOrder = append(r.activeOrder, ev.ToolCall.ID)
 			r.statusText = ""
 		}
-		return strings.Join(lines, "\n")
+		return entries
 	case runtime.EventToolEnd:
 		if ev.ToolResult == nil {
-			return ""
+			return nil
 		}
 		at, ok := r.activeTools[ev.ToolResult.ToolCallID]
 		delete(r.activeTools, ev.ToolResult.ToolCallID)
@@ -237,13 +239,13 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 
 		// ask_user already prints a clean Q&A (or cancelled) summary in HandleQuestionKey.
 		if name == "ask_user" && (!ev.ToolResult.IsError || strings.Contains(ev.ToolResult.Content, "User cancelled")) {
-			return ""
+			return nil
 		}
 
 		if ev.ToolResult.IsError {
-			var lines []string
+			var entries []transcriptEntry
 			if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
-				lines = append(lines, roLine)
+				entries = append(entries, plainEntry(roLine))
 			}
 			errPreview := truncateDisplay(ev.ToolResult.Content, max(width-10, 32))
 			errLabel := display
@@ -253,11 +255,11 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 			} else {
 				errLabel = calmDone
 			}
-			lines = append(lines, th.Danger.Render("  ✗ ")+
+			entries = append(entries, plainEntry(th.Danger.Render("  ✗ ")+
 				th.Bold.Render(errLabel)+
 				timing+"\n"+
-				th.Danger.Render("    "+errPreview))
-			return strings.Join(lines, "\n")
+				th.Danger.Render("    "+errPreview)))
+			return entries
 		}
 
 		var line string
@@ -282,18 +284,18 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 				}
 			}
 			r.ro.Add(line, lbl, ev.DurationMs)
-			return ""
+			return nil
 		}
 
-		var lines []string
+		var entries []transcriptEntry
 		if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
-			lines = append(lines, roLine)
+			entries = append(entries, plainEntry(roLine))
 		}
-		lines = append(lines, line)
-		return strings.Join(lines, "\n")
+		entries = append(entries, plainEntry(line))
+		return entries
 	case runtime.EventSubAgent:
 		if ev.SubAgent == nil {
-			return ""
+			return nil
 		}
 		sub := ev.SubAgent
 		switch sub.Event.Type {
@@ -320,17 +322,17 @@ func (r *runView) ApplyEvent(ev runtime.Event, cwd string, th Theme, width int) 
 		}
 	case runtime.EventCompactStart:
 		r.statusText = "Compacting context…"
-		return th.Warning.Render("  ✦ compacting context: " + ev.Status)
+		return []transcriptEntry{plainEntry(th.Warning.Render("  ✦ compacting context: " + ev.Status))}
 	case runtime.EventStatus:
 		if st := strings.TrimSpace(ev.Status); st != "" {
 			r.statusText = st
 		}
 	}
-	return ""
+	return nil
 }
 
-// Finish finalizes the run and returns the formatted transcript block to print above the view.
-func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int) string {
+// Finish finalizes the run and returns transcript entries for the completed turn.
+func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int) []transcriptEntry {
 	r.running = false
 	r.cancel = nil
 	r.statusText = ""
@@ -340,41 +342,38 @@ func (r *runView) Finish(res *runtime.RunResult, err error, th Theme, width int)
 	r.rejecting = false
 	r.rejectBuf = ""
 
-	var blocks []string
+	var entries []transcriptEntry
 	if roLine := r.FlushPendingReadOnly(th, width); roLine != "" {
-		blocks = append(blocks, roLine)
+		entries = append(entries, plainEntry(roLine))
 	}
 	if r.details && r.thoughtBuf.Len() > 0 {
 		elapsed := time.Since(r.started).Seconds()
-		blocks = append(blocks, th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars)", elapsed, r.thoughtBuf.Len())))
+		entries = append(entries, plainEntry(th.Muted.Render(fmt.Sprintf("▸ Thinking (%.1fs · %d chars)", elapsed, r.thoughtBuf.Len()))))
 	}
 	if r.textBuf.Len() > 0 {
-		blocks = append(blocks, RenderMarkdown(r.textBuf.String(), th, width))
+		entries = append(entries, markdownEntry(r.textBuf.String()))
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			blocks = append(blocks, th.Muted.Render("· stopped"))
+			entries = append(entries, plainEntry(th.Muted.Render("· stopped")))
 		} else {
-			blocks = append(blocks, th.Danger.Render("✗ "+err.Error()))
+			entries = append(entries, plainEntry(th.Danger.Render("✗ "+err.Error())))
 		}
 	} else if res != nil {
 		if res.StopReason == "max_tokens" {
-			blocks = append(blocks, th.Warning.Render("⚠ output truncated (hit max_tokens limit)"))
+			entries = append(entries, plainEntry(th.Warning.Render("⚠ output truncated (hit max_tokens limit)")))
 		}
 		if r.details {
 			if res.TotalUsage.Total() > 0 {
-				blocks = append(blocks, th.Muted.Render(formatRunUsage(res)))
+				entries = append(entries, plainEntry(th.Muted.Render(formatRunUsage(res))))
 			}
 		} else if res.Duration >= 500*time.Millisecond {
-			blocks = append(blocks, th.Muted.Render(fmt.Sprintf("· %.1fs", res.Duration.Seconds())))
+			entries = append(entries, plainEntry(th.Muted.Render(fmt.Sprintf("· %.1fs", res.Duration.Seconds()))))
 		}
 	}
 	r.thoughtBuf.Reset()
 	r.textBuf.Reset()
-	if len(blocks) == 0 {
-		return ""
-	}
-	return "\n" + strings.Join(blocks, "\n\n") + "\n"
+	return entries
 }
 
 // HandleApprovalKey processes keys while an approval card is active and returns
@@ -596,10 +595,13 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 	if !r.running {
 		return "", nil
 	}
-	maxW := max(width-1, 20)
+	maxW := contentWidth(width)
+	if maxW < 1 {
+		maxW = 1
+	}
 	if r.textBuf.Len() > 0 {
-		rendered := RenderMarkdown(r.textBuf.String(), th, width)
-		lines := wrapVisualLines(rendered, maxW)
+		// Markdown is already fitted to contentWidth. Do not wrap it again.
+		lines := strings.Split(RenderMarkdown(r.textBuf.String(), th, width), "\n")
 		if height > 0 {
 			maxLines := max(height-8, 6)
 			if len(lines) > maxLines {
@@ -619,7 +621,7 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 			if !ok {
 				return ansi.Truncate(fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render("Working…")), maxW, "…"), nil
 			}
-			activeLbl, _ := humanToolActivity(first.Name, truncateDisplay(first.Summary, max(maxW-20, 20)))
+			activeLbl, _ := humanToolActivity(first.Name, truncateDisplay(first.Summary, max(maxW-20, 1)))
 			var meta []string
 			if extra := len(r.activeOrder) - 1; extra > 0 {
 				meta = append(meta, fmt.Sprintf("+%d active", extra))
@@ -637,7 +639,7 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 
 		// Details mode: show up to 4 active tools cleanly, each clamped to a single row.
 		var rows []string
-		maxSum := max(maxW-16, 20)
+		maxSum := max(maxW-16, 1)
 		limit := min(len(r.activeOrder), 4)
 		for _, id := range r.activeOrder[:limit] {
 			at, ok := r.activeTools[id]
@@ -685,37 +687,18 @@ func (r *runView) View(spin spinner.Model, cwd string, th Theme, width, height i
 	}
 	line := ansi.Truncate(fmt.Sprintf("  %s %s", th.Accent.Render(spin.View()), th.Muted.Render(r.statusText)), maxW, "…")
 	if r.details && r.thoughtBuf.Len() > 0 {
-		if preview := lastLinePreview(r.thoughtBuf.String(), max(maxW-6, 20)); preview != "" {
+		if preview := lastLinePreview(r.thoughtBuf.String(), max(maxW-6, 1)); preview != "" {
 			line += "\n" + ansi.Truncate("    "+th.Thought.Render(preview), maxW, "…")
 		}
 	}
 	return line, nil
 }
 
-// wrapVisualLines guarantees every output line fits within maxWidth terminal cells
-// while preserving ANSI styling and keeping already-fitted lines (like code boxes) verbatim.
-func wrapVisualLines(rendered string, maxWidth int) []string {
-	raw := strings.Split(rendered, "\n")
-	if maxWidth <= 8 {
-		return raw
-	}
-	out := make([]string, 0, len(raw))
-	for _, line := range raw {
-		if ansi.StringWidth(line) <= maxWidth {
-			out = append(out, line)
-			continue
-		}
-		wrapped := ansi.Hardwrap(ansi.Wordwrap(line, maxWidth, ""), maxWidth, true)
-		out = append(out, strings.Split(wrapped, "\n")...)
-	}
-	return out
-}
-
 func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *tea.Cursor) {
 	req := r.pending
 	summary := FormatToolSummary(req.Call.Name, req.Call.Input, cwd)
-	boxW := min(max(width-2, 48), 96)
-	innerW := max(boxW-6, 32)
+	boxW := cappedBoxWidth(width, 96)
+	innerW := max(boxW-6, 1)
 
 	headline := humanApprovalHeadline(req.Call.Name, summary)
 	var body strings.Builder
@@ -730,7 +713,7 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 		if req.Call.Name == "bash" {
 			prefix = "  $ "
 		}
-		lines := wrapLines(summary, innerW-len(prefix), 8)
+		lines := wrapLines(summary, max(innerW-ansi.StringWidth(prefix), 1), 8)
 		for i, ln := range lines {
 			if i == 0 {
 				body.WriteString(th.Bold.Render(prefix+ln) + "\n")
@@ -744,7 +727,7 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 		body.WriteString(th.Muted.Render(fmt.Sprintf("  Operations requiring approval (%d):", len(req.SubItems))) + "\n")
 		limit := min(len(req.SubItems), 6)
 		for i := 0; i < limit; i++ {
-			body.WriteString(th.Muted.Render("    • "+truncateDisplay(req.SubItems[i], innerW-6)) + "\n")
+			body.WriteString(th.Muted.Render("    • "+truncateDisplay(req.SubItems[i], max(innerW-6, 1))) + "\n")
 		}
 		if len(req.SubItems) > limit {
 			body.WriteString(th.Muted.Render(fmt.Sprintf("    … (+%d more)", len(req.SubItems)-limit)) + "\n")
@@ -756,7 +739,7 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 		if req.Dangerous {
 			reasonStyle = th.Danger
 		}
-		body.WriteString(reasonStyle.Render("  "+truncateDisplay(req.Reason, innerW-2)) + "\n")
+		body.WriteString(reasonStyle.Render("  "+truncateDisplay(req.Reason, max(innerW-2, 1))) + "\n")
 	}
 
 	var cur *tea.Cursor
@@ -784,7 +767,7 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 		}
 		actions = append(actions, th.Accent.Render("[r]")+" reject+reason")
 		actions = append(actions, th.Muted.Render("[n/Esc]")+" deny")
-		body.WriteString("\n" + th.Muted.Render(strings.Join(actions, "   ")))
+		body.WriteString("\n" + th.Muted.Render(ansi.Truncate(strings.Join(actions, "   "), innerW, "…")))
 	}
 
 	if req.Dangerous {
@@ -795,12 +778,12 @@ func (r *runView) renderApprovalCard(cwd string, th Theme, width int) (string, *
 
 func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) {
 	q := r.question
-	boxW := min(max(width-2, 48), 96)
-	innerW := max(boxW-6, 32)
+	boxW := cappedBoxWidth(width, 96)
+	innerW := max(boxW-6, 1)
 
 	var body strings.Builder
 	body.WriteString(th.Heading.Render("? Question") + "\n")
-	for _, ln := range wrapLines(q.Req.Question, innerW-2, 6) {
+	for _, ln := range wrapLines(q.Req.Question, max(innerW-2, 1), 6) {
 		body.WriteString("  " + th.Bold.Render(ln) + "\n")
 	}
 
@@ -816,7 +799,7 @@ func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) 
 		if len(q.Req.Options) > 0 {
 			hint = "  Enter submit · Esc back to options"
 		}
-		body.WriteString(th.Muted.Render(hint))
+		body.WriteString(th.Muted.Render(ansi.Truncate(hint, innerW, "…")))
 		return th.QuestionBox.Width(boxW).Render(body.String()), cur
 	}
 
@@ -830,9 +813,9 @@ func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) 
 		}
 		line := prefix + label
 		if opt.Description != "" {
-			line += " " + th.Muted.Render("— "+truncateDisplay(opt.Description, max(innerW-ansi.StringWidth(opt.Label)-10, 16)))
+			line += " " + th.Muted.Render("— "+truncateDisplay(opt.Description, max(innerW-ansi.StringWidth(opt.Label)-10, 1)))
 		}
-		body.WriteString(line + "\n")
+		body.WriteString(ansi.Truncate(line, innerW, "…") + "\n")
 	}
 	if q.Req.AllowFreeform {
 		idx := len(q.Req.Options)
@@ -844,7 +827,7 @@ func (r *runView) renderQuestionCard(th Theme, width int) (string, *tea.Cursor) 
 		}
 		body.WriteString(prefix + label + "\n")
 	}
-	body.WriteString("\n" + th.Muted.Render("  ↑/↓ move · 1-9 quick select · Enter confirm · Esc cancel"))
+	body.WriteString("\n" + th.Muted.Render(ansi.Truncate("  ↑/↓ move · 1-9 quick select · Enter confirm · Esc cancel", innerW, "…")))
 	return th.QuestionBox.Width(boxW).Render(body.String()), nil
 }
 

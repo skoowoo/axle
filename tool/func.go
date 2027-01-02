@@ -1,8 +1,7 @@
-// Package tool provides Axle's tool constructors and adapters (NewFunc,
-// NewResultFunc, Option, WrapAgent) and organizes the tool subsystem into
-// focused subpackages:
-//   - tool/dispatch: pure two-phase wave scheduling, admission, truncation, and Suspend/Resume
-//   - tool/builtin:  built-in workspace and ask_user tools
+// Package tool provides Axle's tool constructors (NewFunc, NewResultFunc),
+// dynamic tool registry (Registry, NewRegistry), and two-phase wave runner
+// (Runner, NewRunner, OutputTruncator, DefaultPermissionChecker). Built-in
+// workspace and interactive tools live in subpackage tool/builtin.
 package tool
 
 import (
@@ -82,7 +81,7 @@ func WithDestructive() Option {
 	return func(c *funcToolCfg) { c.destructive = true }
 }
 
-// WithConcurrency overrides how the tool dispatcher schedules this tool relative
+// WithConcurrency overrides how the tool Runner schedules this tool relative
 // to neighboring tool calls in the same turn (ToolConcurrencyParallel or
 // ToolConcurrencyExclusive).
 func WithConcurrency(mode runtime.ToolConcurrency) Option {

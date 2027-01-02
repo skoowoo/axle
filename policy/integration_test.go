@@ -9,11 +9,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/policy"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/tool"
-	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 type policyScriptStream struct {
@@ -48,12 +48,16 @@ func (p *policyScriptProvider) Stream(_ context.Context, req runtime.ModelReques
 	return &policyScriptStream{evs: evs}, nil
 }
 
-func newPolicyTestAgent(opts ...runtime.Option) (*runtime.Agent, error) {
-	return runtime.New(append([]runtime.Option{
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithLoopPolicies(policy.DefaultPolicies()...),
-	}, opts...)...)
+func openPolicyHarness(cfg axle.Config, checker runtime.PermissionChecker) (*axle.Harness, error) {
+	h, err := axle.Open(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	if checker == nil {
+		checker = runtime.PermissionCheckerFunc(tool.DefaultPermissionChecker)
+	}
+	h.SetPermissionChecker(checker)
+	return h, nil
 }
 
 func TestPolicyRepeatFailAndTokenBudgetGuardrails(t *testing.T) {
@@ -70,15 +74,16 @@ func TestPolicyRepeatFailAndTokenBudgetGuardrails(t *testing.T) {
 	prov := &policyScriptProvider{
 		turns: [][]runtime.ModelEvent{makeCall("c1"), makeCall("c2"), makeCall("c3")},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(2))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(2))},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("retry")},
 	})
 	if err != nil {
@@ -99,12 +104,13 @@ func TestPolicyRepeatFailAndTokenBudgetGuardrails(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "should not reach"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag2, _ := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov2),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(64), policy.MaxTotalTokens(1000))...),
-	)
-	res2, err := ag2.Run(context.Background(), runtime.RunInput{
+	ag2, _ := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov2},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(64), policy.MaxTotalTokens(1000))},
+	}, nil)
+	res2, err := ag2.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("budget")},
 	})
 	if err != nil {
@@ -118,15 +124,16 @@ func TestPolicyRepeatFailAndTokenBudgetGuardrails(t *testing.T) {
 	prov3 := &policyScriptProvider{
 		turns: [][]runtime.ModelEvent{makeCall("z1"), makeCall("z2"), makeCall("z3")},
 	}
-	ag3, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov3),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.DefaultPolicies()...),
-	)
+	ag3, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov3},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.DefaultPolicies()},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res3, err := ag3.Run(context.Background(), runtime.RunInput{
+	res3, err := ag3.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("retry")},
 	})
 	if err != nil {
@@ -149,15 +156,16 @@ func TestMaxStepsWrapUpReminder(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "Final wrapped-up review."}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(noopTool),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(4), policy.RepeatFail(3))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{noopTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(4), policy.RepeatFail(3))},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("review")},
 	})
 	if err != nil {
@@ -212,22 +220,23 @@ func TestLoopStateReminderIgnoresPreviousTurnTools(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "second"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(peek),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{peek}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const sid = "loop-state-turn"
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	if _, err := ag.Run(context.Background(), axle.RunInput{
 		SessionID: sid,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("first turn")},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	if _, err := ag.Run(context.Background(), axle.RunInput{
 		SessionID: sid,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("second turn")},
 	}); err != nil {
@@ -261,15 +270,16 @@ func TestLoopStateReminderReportsParallelBudget(t *testing.T) {
 				{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 			},
 		}
-		ag, err := newPolicyTestAgent(
-			runtime.WithLLMProvider(prov),
-			runtime.WithTools(readTool),
-			runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
-		)
+		ag, err := openPolicyHarness(axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: prov},
+			Tools:     axle.ToolsConfig{Static: []runtime.Tool{readTool}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))},
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ag.Run(context.Background(), runtime.RunInput{
+		if _, err := ag.Run(context.Background(), axle.RunInput{
 			Blocks: []runtime.ContentBlock{runtime.TextBlock("peek twice")},
 		}); err != nil {
 			t.Fatal(err)
@@ -294,16 +304,16 @@ func TestLoopStateReminderReportsParallelBudget(t *testing.T) {
 				{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 			},
 		}
-		ag, err := newPolicyTestAgent(
-			runtime.WithLLMProvider(prov),
-			runtime.WithTools(writeTool),
-			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
-			runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
-		)
+		ag, err := openPolicyHarness(axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: prov},
+			Tools:     axle.ToolsConfig{Static: []runtime.Tool{writeTool}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))},
+		}, permission.NewModeChecker(permission.ModePermissive))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ag.Run(context.Background(), runtime.RunInput{
+		if _, err := ag.Run(context.Background(), axle.RunInput{
 			Blocks: []runtime.ContentBlock{runtime.TextBlock("poke twice")},
 		}); err != nil {
 			t.Fatal(err)
@@ -328,15 +338,16 @@ func TestPolicyGuardsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.
 	prov := &policyScriptProvider{
 		turns: [][]runtime.ModelEvent{makeCall("c1"), makeCall("c2"), makeCall("c3")},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.WithGuards(append(policy.DefaultGuards(), policy.MaxTotalTokens(100_000))...)...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(append(policy.DefaultGuards(), policy.MaxTotalTokens(100_000))...)},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("run")},
 	})
 	if err != nil {
@@ -353,7 +364,7 @@ func TestPolicyGuardsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.
 		t.Fatalf("expected repeat-fail warning reminder before 3rd attempt, got: %q", thirdTail)
 	}
 
-	// MaxTotalTokens guard enforces live sub-agent token budget via BudgetReporter.
+	// MaxTotalTokens guard enforces live sub-agent token budget via SharedBudget.
 	ping := tool.NewFunc("ping", "ping", func(context.Context, struct{}) (string, error) {
 		return "pong", nil
 	}, tool.WithReadOnly())
@@ -370,14 +381,13 @@ func TestPolicyGuardsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.
 			},
 		},
 	}
-	subAg, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(subProv),
-		runtime.WithTools(ping),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	subTool, err := tool.WrapAgent("worker", "work", subAg, true)
+	subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
+		Name:             "worker",
+		Description:      "work",
+		LLMProvider:      subProv,
+		Tools:            []runtime.Tool{ping},
+		DisableWorkspace: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,18 +404,19 @@ func TestPolicyGuardsPreserveRepeatFailWarningAndSubAgentTokenBudget(t *testing.
 			},
 		},
 	}
-	parentAg, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(parentProv),
-		runtime.WithTools(subTool),
-		runtime.WithLoopPolicies(policy.WithGuards(
+	parentAg, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: parentProv},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{subTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies: axle.PolicyConfig{Chain: policy.WithGuards(
 			policy.MaxSteps(10),
 			policy.MaxTotalTokens(500),
-		)...),
-	)
+		)},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pRes, err := parentAg.Run(context.Background(), runtime.RunInput{
+	pRes, err := parentAg.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("delegate")},
 	})
 	if err != nil {
@@ -424,7 +435,7 @@ func TestLoopStateReminderClearsLastStepAfterNoToolFollowUp(t *testing.T) {
 		return "ok", nil
 	}, tool.WithReadOnly())
 
-	var ag *runtime.Agent
+	var ag *axle.Harness
 	const sid = "followup-clears-last-step"
 	step2Seen := false
 	prov := &policyScriptProvider{
@@ -438,22 +449,23 @@ func TestLoopStateReminderClearsLastStepAfterNoToolFollowUp(t *testing.T) {
 		},
 	}
 	var err error
-	ag, err = newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(peek),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
-		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+	ag, err = openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{peek}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventStepStart && ev.Step == 2 && !step2Seen {
 				step2Seen = true
 				ag.FollowUp(sid, runtime.TextBlock("one more thing"))
 			}
-		})),
-	)
+		})},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), axle.RunInput{
 		SessionID: sid,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("start")},
 	})
@@ -498,16 +510,16 @@ func TestLoopStateReminderReportsActualAdmittedParallelism(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "done"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(peek),
-		runtime.WithPermissionChecker(checker),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{peek}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(8), policy.RepeatFail(3))},
+	}, checker)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	if _, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("peek three")},
 	}); err != nil {
 		t.Fatal(err)
@@ -540,21 +552,21 @@ func TestSubAgentWrapUpSkipsStepRemindersAndRetryNotices(t *testing.T) {
 			},
 		},
 	}
-	subAg, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(subProv),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(2), policy.RepeatFail(3))...),
-		runtime.WithStepReminders(runtime.ReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
+	subAg, err := openPolicyHarness(axle.Config{
+		Model: axle.ModelConfig{LLMProvider: subProv},
+		Prompt: axle.PromptConfig{StepReminders: []runtime.Reminder{runtime.ReminderFunc(func(_ context.Context, st runtime.ReminderState) (string, error) {
 			stepReminderCalls.Add(1)
 			return "host-step-notice", nil
-		})),
-	)
+		})}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: []runtime.Policy{policy.MaxSteps(2), policy.RepeatFail(3), policy.WrapUp(), policy.Notices()}},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	subCtx := runtime.WithSubAgentContext(context.Background(), "worker", "call-1")
-	res, err := subAg.Run(subCtx, runtime.RunInput{
+	res, err := subAg.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("try broken")},
 	})
 	if err != nil {
@@ -596,14 +608,15 @@ func TestPolicyBudgetsPickTightestMaxSteps(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
 		},
 	}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(10), policy.MaxSteps(4))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(10), policy.MaxSteps(4))},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	if _, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
 	}); err != nil {
 		t.Fatal(err)
@@ -642,16 +655,17 @@ func TestSubAgentWrapUpPropagatesContextCancellation(t *testing.T) {
 	defer cancel()
 
 	prov := &cancelOnSecondCallProvider{cancel: cancel}
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithTools(peek),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(1), policy.RepeatFail(3))...),
-	)
+	ag, err := openPolicyHarness(axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{peek}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: []runtime.Policy{policy.MaxSteps(1), policy.RepeatFail(3), policy.WrapUp(), policy.Notices()}},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := ag.Run(runtime.WithSubAgentContext(ctx, "worker", "sub-1"), runtime.RunInput{
+	res, err := ag.Run(ctx, axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("work")},
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -687,23 +701,22 @@ func TestPolicyRepeatFailLimitWarningReminder(t *testing.T) {
 	}
 
 	var capturedReqs []runtime.ModelRequest
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithModel("mock/test"),
-		runtime.WithTools(failTool),
-		runtime.WithLoopPolicies(policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(3))...),
-		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {
-			return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	ag, err := openPolicyHarness(axle.Config{
+		Model: axle.ModelConfig{LLMProvider: prov, Model: "mock/test", Middlewares: []runtime.ModelMiddleware{func(next runtime.Model) runtime.Model {
+			return runtime.ModelFunc(func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 				capturedReqs = append(capturedReqs, req)
-				return next(ctx, req)
-			}
-		}),
-	)
+				return next.Generate(ctx, req)
+			})
+		}}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.WithGuards(policy.MaxSteps(64), policy.RepeatFail(3))},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := ag.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("try")},
 	})
 	if err != nil {
@@ -740,22 +753,22 @@ func TestPolicyConsecutiveToolErrorsGentleReminder(t *testing.T) {
 	}
 
 	var capturedReqs []runtime.ModelRequest
-	ag, err := newPolicyTestAgent(
-		runtime.WithLLMProvider(prov),
-		runtime.WithModel("mock/test"),
-		runtime.WithTools(failTool),
-		runtime.WithModelInterceptors(func(next runtime.StreamFunc) runtime.StreamFunc {
-			return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	ag, err := openPolicyHarness(axle.Config{
+		Model: axle.ModelConfig{LLMProvider: prov, Model: "mock/test", Middlewares: []runtime.ModelMiddleware{func(next runtime.Model) runtime.Model {
+			return runtime.ModelFunc(func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 				capturedReqs = append(capturedReqs, req)
-				return next(ctx, req)
-			}
-		}),
-	)
+				return next.Generate(ctx, req)
+			})
+		}}},
+		Tools:     axle.ToolsConfig{Static: []runtime.Tool{failTool}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Policies:  axle.PolicyConfig{Chain: policy.DefaultPolicies()},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := ag.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("fix")}})
+	res, err := ag.Run(context.Background(), axle.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("fix")}})
 	if err != nil || res.StopReason != runtime.StopEndTurn {
 		t.Fatalf("expected clean end_turn, got res=%+v err=%v", res, err)
 	}

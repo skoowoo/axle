@@ -205,8 +205,14 @@ func (s *Server) newEventSink(sessionID string) runtime.EventSink {
 			if ev.Usage != nil {
 				used := ev.Usage.PromptTokens()
 				size := 0
-				if sess := s.getSession(sessionID); sess != nil && sess.ag != nil {
-					size = sess.ag.ContextWindow()
+				if sess := s.getSession(sessionID); sess != nil {
+					sess.mu.Lock()
+					size = sess.runContextWindow
+					ag := sess.ag
+					sess.mu.Unlock()
+					if size <= 0 && ag != nil {
+						size = ag.ContextWindow()
+					}
 				}
 				if size <= 0 {
 					size = used

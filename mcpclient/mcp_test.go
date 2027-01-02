@@ -71,10 +71,10 @@ func TestMCPMultimodalAndStructuredTools(t *testing.T) {
 	ctx := context.Background()
 	_, ct := startMockMCPServer(t)
 
-	mgr := mcpclient.NewManager()
+	mgr := mcpclient.NewClient()
 	defer mgr.Close()
 
-	if err := mgr.ConnectTransport(ctx, "test", "demo", ct); err != nil {
+	if err := mgr.ConnectTransport(ctx, "demo", ct); err != nil {
 		t.Fatalf("ConnectTransport: %v", err)
 	}
 
@@ -123,7 +123,7 @@ func TestMCPMultimodalAndStructuredTools(t *testing.T) {
 }
 
 func TestMCPBestEffortIsolatesFailedServer(t *testing.T) {
-	mgr, err := mcpclient.Connect(context.Background(), "test", []mcpclient.ServerConfig{
+	mgr, err := mcpclient.Connect(context.Background(), []mcpclient.ServerConfig{
 		{Name: "broken", Command: "/nonexistent-binary-axle-test"},
 	}, mcpclient.ConnectOptions{BestEffort: true})
 	if err != nil {
@@ -168,7 +168,7 @@ func TestMCPProgressTokenAndSanitization(t *testing.T) {
 	go func() { _, _ = srv.Connect(runCtx, st, nil) }()
 
 	progressCh := make(chan struct{}, 1)
-	mgr := mcpclient.NewManager(mcpclient.ConnectOptions{
+	mgr := mcpclient.NewClient(mcpclient.ConnectOptions{
 		OnProgress: func(serverName string, progress, total float64, message string) {
 			if serverName == "my.docs" && progress == 1 && total == 2 && message == "halfway" {
 				select {
@@ -180,7 +180,7 @@ func TestMCPProgressTokenAndSanitization(t *testing.T) {
 	})
 	defer mgr.Close()
 
-	if err := mgr.ConnectTransport(ctx, "test", "my.docs", ct); err != nil {
+	if err := mgr.ConnectTransport(ctx, "my.docs", ct); err != nil {
 		t.Fatalf("ConnectTransport: %v", err)
 	}
 
@@ -218,7 +218,7 @@ func TestMCPProgressTokenAndSanitization(t *testing.T) {
 }
 
 func TestMCPStdioFailureCapturesStderr(t *testing.T) {
-	mgr, err := mcpclient.Connect(context.Background(), "test", []mcpclient.ServerConfig{
+	mgr, err := mcpclient.Connect(context.Background(), []mcpclient.ServerConfig{
 		{
 			Name:    "failing-stdio",
 			Type:    "stdio",
@@ -242,7 +242,7 @@ func TestMCPDuplicateServerDedupAndUTF8Stderr(t *testing.T) {
 
 	// Duplicate server names in Connect must be deduplicated cleanly (last wins) and UTF-8 stderr stays valid.
 	cjkMsg := strings.Repeat("中文错误信息", 60)
-	mgr, err := mcpclient.Connect(ctx, "test", []mcpclient.ServerConfig{
+	mgr, err := mcpclient.Connect(ctx, []mcpclient.ServerConfig{
 		{Name: "dup", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "echo 'first' >&2; exit 1"}},
 		{Name: "dup", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "echo '" + cjkMsg + "' >&2; exit 1"}},
 	}, mcpclient.ConnectOptions{BestEffort: true})
@@ -265,12 +265,12 @@ func TestMCPDuplicateServerDedupAndUTF8Stderr(t *testing.T) {
 
 func TestWithServersOption(t *testing.T) {
 	ctx := context.Background()
-	var captured *mcpclient.Manager
+	var captured *mcpclient.Client
 	h, err := axle.Open(ctx, axle.Config{
 		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
 	}, mcpclient.WithServers([]mcpclient.ServerConfig{
 		{Name: "offline", Type: "stdio", Command: "/bin/sh", Args: []string{"-c", "exit 1"}},
-	}, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Manager) {
+	}, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Client) {
 		captured = m
 	}))
 	if err != nil {
@@ -279,7 +279,7 @@ func TestWithServersOption(t *testing.T) {
 	defer h.Close()
 
 	if captured == nil {
-		t.Fatal("expected onReady callback to receive *mcpclient.Manager")
+		t.Fatal("expected onReady callback to receive *mcpclient.Client")
 	}
 	if failed := captured.FailedStatuses(); len(failed) != 1 || failed[0].Name != "offline" {
 		t.Fatalf("expected 1 failed offline status, got %+v", failed)
@@ -313,9 +313,9 @@ func TestMCPFailSafeDestructiveDefaultAndCollisionDisambiguation(t *testing.T) {
 	defer cancel()
 	go func() { _, _ = srv.Connect(runCtx, st, nil) }()
 
-	mgr := mcpclient.NewManager()
+	mgr := mcpclient.NewClient()
 	defer mgr.Close()
-	if err := mgr.ConnectTransport(ctx, "test", "gh", ct); err != nil {
+	if err := mgr.ConnectTransport(ctx, "gh", ct); err != nil {
 		t.Fatalf("ConnectTransport: %v", err)
 	}
 

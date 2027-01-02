@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skoowoo/axle"
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/session/compact"
 	"github.com/skoowoo/axle/session/store"
 )
 
@@ -51,7 +52,7 @@ func (s *stubStream) Close() error { return nil }
 
 func TestStandaloneHistoryExistsForkAndCompact(t *testing.T) {
 	ctx := context.Background()
-	st := runtime.NewEphemeralStore()
+	st := store.NewMemoryStore()
 
 	ok, err := session.Exists(ctx, st, "missing")
 	if err != nil || ok {
@@ -120,10 +121,10 @@ func TestStandaloneHistoryExistsForkAndCompact(t *testing.T) {
 		},
 	}
 	summary, err := session.Compact(ctx, session.CompactOptions{
-		Store:     st,
-		SessionID: sid,
-		Provider:  prov,
-		Model:     "mock/cheap",
+		Store:       st,
+		SessionID:   sid,
+		ModelClient: llmprovider.NewModel(prov, nil),
+		Model:       "mock/cheap",
 	})
 	if err != nil || !strings.Contains(summary, "Offline compacted") {
 		t.Fatalf("Compact = (%q, %v)", summary, err)
@@ -135,7 +136,7 @@ func TestStandaloneHistoryExistsForkAndCompact(t *testing.T) {
 
 func TestCompactWithAgentReusesCacheWarmPrefixAndRejectsSuspended(t *testing.T) {
 	ctx := context.Background()
-	st := runtime.NewEphemeralStore()
+	st := store.NewMemoryStore()
 	sid, err := st.OpenOrCreate(ctx, "manual-warm", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -157,21 +158,30 @@ func TestCompactWithAgentReusesCacheWarmPrefixAndRejectsSuspended(t *testing.T) 
 			}, nil
 		},
 	}
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithModel("mock/main"),
-		runtime.WithPromptComposer(prompt.Static("MANUAL_STATIC_PREFIX")),
-		runtime.WithSessionStore(st),
-		runtime.WithSessionEngine(compact.NewEngine(
-			compact.WithCompactor(&compact.SummaryCompactor{}),
-		)),
-	)
+	h, err := axle.Open(ctx, axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov, Model: "mock/main"},
+		Prompt:    axle.PromptConfig{Composer: prompt.Static("MANUAL_STATIC_PREFIX")},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session: axle.SessionConfig{
+			Store:  st,
+			Engine: session.NewCompactionEngine(session.WithCompactor(&session.SummaryCompactor{})),
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Close()
+
+	// Seed cached prefix on the service by simulating one turn's observed prefix (or opening & running).
+	conv, rel, err := h.SessionService().Open(ctx, sid, session.OpenOptions{Model: "mock/main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv.ObserveStep(runtime.SystemPrompt{StaticPrefix: "MANUAL_STATIC_PREFIX"}, nil, runtime.Usage{})
+	rel()
 
 	// 1. Same model (empty override) must reuse warm prefix (System + ProjectedMessages + Ephemeral tail).
-	if _, err := session.Compact(ctx, session.CompactOptions{Agent: ag, SessionID: sid}); err != nil {
+	if _, err := session.Compact(ctx, session.CompactOptions{Service: h.SessionService(), SessionID: sid}); err != nil {
 		t.Fatalf("Compact same model: %v", err)
 	}
 	if len(prov.reqs) != 1 {
@@ -186,7 +196,15 @@ func TestCompactWithAgentReusesCacheWarmPrefixAndRejectsSuspended(t *testing.T) 
 	}
 
 	// 2. Explicit different model override must skip cache-warm and use standalone transcript mode.
-	if _, err := session.Compact(ctx, session.CompactOptions{Agent: ag, SessionID: sid, Model: "mock/cheap"}); err != nil {
+	if err := st.Append(ctx, sid, runtime.Record{
+		ID:      "u3",
+		Seq:     10,
+		Kind:    runtime.RecordMessage,
+		Message: &runtime.Message{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("turn 3")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Compact(ctx, session.CompactOptions{Service: h.SessionService(), SessionID: sid, Model: "mock/cheap"}); err != nil {
 		t.Fatalf("Compact different model: %v", err)
 	}
 	if len(prov.reqs) != 2 {
@@ -205,11 +223,11 @@ func TestCompactWithAgentReusesCacheWarmPrefixAndRejectsSuspended(t *testing.T) 
 		ID:      "susp-1",
 		Seq:     99,
 		Kind:    runtime.RecordSuspend,
-		Suspend: &runtime.SuspendCheckpoint{Action: runtime.PendingAction{Token: "tok-1"}},
+		Pending: &runtime.PendingBatch{Action: runtime.PendingAction{Token: "tok-1"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.Compact(ctx, session.CompactOptions{Agent: ag, SessionID: sid}); !errors.Is(err, runtime.ErrSessionSuspended) {
+	if _, err := session.Compact(ctx, session.CompactOptions{Service: h.SessionService(), SessionID: sid}); !errors.Is(err, runtime.ErrSessionSuspended) {
 		t.Fatalf("expected ErrSessionSuspended, got %v", err)
 	}
 }
@@ -219,16 +237,16 @@ type noManualEngine struct{}
 func (noManualEngine) Project(context.Context, []runtime.Record) ([]runtime.Message, error) {
 	return nil, nil
 }
-func (noManualEngine) MaybeCompact(_ context.Context, req runtime.SessionCompactRequest) ([]runtime.Record, *runtime.Usage, error) {
+func (noManualEngine) MaybeCompact(_ context.Context, req session.CompactRequest) ([]runtime.Record, *runtime.Usage, error) {
 	return req.Records, nil, nil
 }
-func (noManualEngine) ForceCompact(_ context.Context, req runtime.SessionCompactRequest, _ string) ([]runtime.Record, *runtime.Usage, error) {
+func (noManualEngine) ForceCompact(_ context.Context, req session.CompactRequest, _ string) ([]runtime.Record, *runtime.Usage, error) {
 	return req.Records, nil, nil
 }
 
 func TestCompactRejectsEngineWithoutManualCompactor(t *testing.T) {
 	ctx := context.Background()
-	st := runtime.NewEphemeralStore()
+	st := store.NewMemoryStore()
 	sid, err := st.OpenOrCreate(ctx, "no-manual", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -254,8 +272,8 @@ func (readOnlyStore) Load(context.Context, string) ([]runtime.Record, error) { r
 func TestDeleteStandaloneAndWithAgent(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Standalone delete on runtime.EphemeralStore.
-	mem := runtime.NewEphemeralStore()
+	// 1. Standalone delete on store.MemoryStore.
+	mem := store.NewMemoryStore()
 	sid, err := mem.OpenOrCreate(ctx, "mem-1", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -287,21 +305,17 @@ func TestDeleteStandaloneAndWithAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(&stubProvider{}),
-		runtime.WithSessionStore(jsonl),
-		runtime.WithSessionEngine(compact.NewEngine()),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Delete(ctx, session.DeleteOptions{Agent: ag, SessionID: persistedID}); err != nil {
-		t.Fatalf("session.Delete(agent+jsonl): %v", err)
+	svc := session.NewService(session.ServiceConfig{
+		Store:  jsonl,
+		Engine: session.NewCompactionEngine(),
+	})
+	if err := session.Delete(ctx, session.DeleteOptions{Service: svc, SessionID: persistedID}); err != nil {
+		t.Fatalf("session.Delete(service+jsonl): %v", err)
 	}
 	if ok, err := session.Exists(ctx, jsonl, persistedID); err != nil || ok {
 		t.Fatalf("Exists after jsonl delete = (%v, %v), want (false, nil)", ok, err)
 	}
-	if err := session.Delete(ctx, session.DeleteOptions{Agent: ag, SessionID: persistedID}); !errors.Is(err, fs.ErrNotExist) || !os.IsNotExist(err) {
+	if err := session.Delete(ctx, session.DeleteOptions{Service: svc, SessionID: persistedID}); !errors.Is(err, fs.ErrNotExist) || !os.IsNotExist(err) {
 		t.Fatalf("delete missing from jsonl = %v, want fs.ErrNotExist", err)
 	}
 
@@ -315,4 +329,43 @@ func TestDeleteStandaloneAndWithAgent(t *testing.T) {
 	if err := session.Delete(ctx, session.DeleteOptions{Store: readOnlyStore{}, SessionID: "x"}); err == nil || !strings.Contains(err.Error(), "does not support delete") {
 		t.Fatalf("expected unsupported delete error, got %v", err)
 	}
+}
+
+func TestServiceOpenMustExistRejectsMissingAndTrimsSessionID(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.NewJSONLStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := session.NewService(session.ServiceConfig{
+		Store:  st,
+		Engine: session.NewCompactionEngine(),
+	})
+
+	if _, _, err := svc.Open(ctx, "does-not-exist", session.OpenOptions{MustExist: true}); !errors.Is(err, store.ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound for missing MustExist session, got %v", err)
+	}
+	if ok, err := session.Exists(ctx, st, "does-not-exist"); err != nil || ok {
+		t.Fatalf("MustExist failure must not create session file: exists=%v err=%v", ok, err)
+	}
+
+	conv, release, err := svc.Open(ctx, "  trimmed-id  ", session.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.SessionID() != "trimmed-id" {
+		release()
+		t.Fatalf("expected trimmed session ID, got %q", conv.SessionID())
+	}
+	release()
+
+	conv2, release2, err := svc.Open(ctx, "  trimmed-id  ", session.OpenOptions{MustExist: true})
+	if err != nil {
+		t.Fatalf("expected MustExist to open existing trimmed session: %v", err)
+	}
+	if conv2.SessionID() != "trimmed-id" {
+		release2()
+		t.Fatalf("expected trimmed session ID on MustExist, got %q", conv2.SessionID())
+	}
+	release2()
 }

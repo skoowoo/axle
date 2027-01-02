@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/permission"
@@ -21,69 +22,60 @@ import (
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
-	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
-	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 const (
 	// DefaultSubAgentMaxSteps caps sub-agent reasoning loops more tightly than the main agent.
 	DefaultSubAgentMaxSteps = 16
 
-	// DefaultSubAgentInstructions aliases prompt.DefaultSubAgentInstructions as the
-	// canonical system identity and behavioral contract for isolated sub-agents.
-	DefaultSubAgentInstructions = prompt.DefaultSubAgentInstructions
+	// DefaultSubAgentInstructions is the canonical system identity and behavioral
+	// contract for isolated autonomous sub-agents. Custom SubAgentConfig.Instructions
+	// are appended after this prefix so core sub-agent boundaries remain intact.
+	DefaultSubAgentInstructions = `You are an autonomous sub-agent delegated a focused auxiliary subtask by a parent agent.
+
+Role & audience:
+- Your sole audience is the parent agent, not an end user. Do not greet, ask questions, narrate intermediate progress, or wait for confirmation.
+- Isolate noisy exploration from the parent's context: return only a concise, conclusion-first final answer with key evidence (file paths, line numbers, symbols, or concrete results). Do not paste raw bulky logs unless explicitly requested; state uncertainties or gaps plainly instead of guessing.
+
+Workspace & boundaries:
+- Your current working directory (.) is an isolated temporary writable scratch workspace that is deleted as soon as you finish.
+- You may write or run scratch scripts only inside this temporary workspace. Parent workspace files and other host paths are strictly read-only—never attempt to modify them.
+- Include every deliverable or finding directly in your final response; files left in the temporary workspace are discarded on exit.
+
+Execution discipline:
+- You run non-interactively with zero approval and cannot spawn nested sub-agents.
+- Batch independent read-only lookups in parallel to stay within your step budget.
+- If a tool call or path is denied by policy, do not retry or work around it—switch to an allowed approach or report the limitation concisely.`
 )
 
-// --- SubAgent Config & Tool ---
-
 // SubAgentConfig configures an autonomous, isolated sub-agent exposed as a runtime.Tool.
-//
-// Sub-agents are positioned as parallel-safe auxiliary tools that isolate noisy
-// exploration from the parent's context window and return only a distilled result:
-//   - Zero interactive approval: Ask verdicts fail closed (Deny); ask_user and suspend are disabled.
-//   - No nesting: sub-agents are structurally forbidden from invoking other sub-agents.
-//   - Isolated ephemeral workspace: each invocation gets a fresh temporary directory cleaned up
-//     automatically on return. Writes are strictly confined to the temp dir; reads default to
-//     broad non-sensitive host access plus auto-inherited parent workspace read-only paths
-//     (customize via Rules or PathRules using the same permission model as the main agent).
-//   - Automatic observability & accounting: child events forward to the parent's EventSink as
-//     runtime.EventSubAgent, and token usage rolls up into the parent's TotalUsage and MaxTotalTokens.
 type SubAgentConfig struct {
-	Name        string // tool name exposed to parent (default: "subagent")
-	Description string // tool description shown to parent model
+	Name        string
+	Description string
 
-	// Model & LLMProvider (pass a shared *Router or custom LLMProvider)
-	Model       string                  // e.g. "deepseek/deepseek-flash"
-	LLMProvider runtime.LLMProvider     // custom LLMProvider or shared *Router
-	Reasoning   runtime.ReasoningEffort // reasoning depth: ReasoningNone | ReasoningLow | ReasoningMedium (default) | ReasoningHigh | ReasoningMax
+	Model       string
+	LLMProvider runtime.LLMProvider
+	Reasoning   runtime.ReasoningEffort
 
-	// Instructions & Capabilities
-	Instructions string         // optional role/domain specialization appended after DefaultSubAgentInstructions
-	Tools        []runtime.Tool // extra tools (sub-agent and interactive tools are stripped structurally)
-	Skills       []skill.Source // lazy-loaded Agent Skills
+	Instructions string
+	Tools        []runtime.Tool
+	Skills       []skill.Source
 
-	// Ephemeral Workspace (fresh temp dir per invocation, cleaned up automatically on return)
-	//   - DisableWorkspace: true disables workspace tools, bash, and temp dir creation.
-	//   - ReadOnlyDirs: additional host directories or files mounted read-only (zero copy).
-	//   - CopyPaths: host directories or files copied into each invocation's temp workspace.
-	//   - Files: in-memory files (relative path -> content) seeded into each invocation's temp workspace.
 	DisableWorkspace bool
 	ReadOnlyDirs     []string
 	CopyPaths        []string
 	Files            map[string][]byte
 
-	// Permissions (tighter defaults than the main agent; zero interactive approval)
-	Rules          *permission.Rules // optional declarative rules override (Ask rules upgraded to Deny; defaults to permission.SubAgentPreset)
-	MaxSteps       int               // default: DefaultSubAgentMaxSteps (16)
-	MaxTotalTokens int               // optional per-invocation token cap (in addition to parent's MaxTotalTokens)
-	MaxDuration    time.Duration     // optional per-invocation wall-clock cap
+	Rules          *permission.Rules
+	MaxSteps       int
+	MaxTotalTokens int
+	MaxDuration    time.Duration
 }
 
 // SubAgentTool is an autonomous, workspace-isolated sub-agent implementing runtime.Tool.
-// Callers may attach additional read-only paths, copied host paths, or seeded in-memory
-// files at any time via AddReadOnlyDirs, AddCopyPaths, and AddFile.
 type SubAgentTool struct {
 	cfg           SubAgentConfig
 	spec          runtime.ToolSpec
@@ -99,26 +91,30 @@ type SubAgentTool struct {
 	files     map[string][]byte
 }
 
-// NewSubAgentTool validates cfg and returns an autonomous sub-agent tool ready to pass
-// into Config.Tools or runtime.WithTools.
+// NewSubAgentTool validates cfg and returns an autonomous sub-agent tool.
 func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
+	if cfg.LLMProvider == nil {
+		return nil, errors.New("axle: subagent LLMProvider is required")
+	}
 	prov, _, model, contextWindow := resolveLLMProviderAndModel(cfg.LLMProvider, llmprovider.RouterConfig{}, cfg.Model)
 
 	if cfg.Rules != nil {
+		if _, err := cfg.Rules.EffectiveMode(); err != nil {
+			return nil, fmt.Errorf("axle: invalid subagent permission rules: %w", err)
+		}
 		if rawNet := strings.TrimSpace(cfg.Rules.Sandbox.Network); rawNet != "" {
 			if _, ok := agsh.ParseNetworkMode(rawNet); !ok {
 				return nil, fmt.Errorf("axle: invalid subagent sandbox.network %q (want all or none)", rawNet)
 			}
 		}
 	}
+	if cfg.DisableWorkspace && (len(cfg.ReadOnlyDirs) > 0 || len(cfg.CopyPaths) > 0 || len(cfg.Files) > 0) {
+		return nil, errors.New("axle: subagent ReadOnlyDirs, CopyPaths, and Files cannot be used with DisableWorkspace")
+	}
 
-	reasoning := runtime.DefaultReasoning
-	if cfg.Reasoning != "" {
-		parsed, ok := runtime.ParseReasoningEffort(string(cfg.Reasoning))
-		if !ok {
-			return nil, fmt.Errorf("axle: invalid subagent reasoning effort %q (want none|low|medium|high|max)", cfg.Reasoning)
-		}
-		reasoning = parsed
+	reasoning, err := validateReasoningEffort("axle: subagent", cfg.Reasoning)
+	if err != nil {
+		return nil, err
 	}
 	cfg.Reasoning = reasoning
 
@@ -131,29 +127,21 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		desc = "Delegate a focused, low-harm subtask to an isolated autonomous sub-agent and return only its concise final result."
 	}
 
-	var skills []skill.Source
-	for _, s := range cfg.Skills {
-		if s != nil {
-			skills = append(skills, s)
-		}
-	}
+	skills := filterSkills(cfg.Skills)
 
-	// Filter out nested sub-agents and interactive tools upfront (runtime also enforces structurally).
-	var extraTools []runtime.Tool
-	// Outbound network access with bash enables external side effects, so only
-	// mark the sub-agent tool as ReadOnly when network is disabled (default "none")
-	// or workspace/bash is disabled, and all extra tools are read-only.
 	effectiveNet := ""
 	if cfg.Rules != nil {
 		effectiveNet = strings.TrimSpace(cfg.Rules.Sandbox.Network)
 	}
 	readOnly := cfg.DisableWorkspace || effectiveNet == "" || effectiveNet == "none"
+
+	var extraTools []runtime.Tool
 	for _, t := range cfg.Tools {
 		if t == nil {
 			continue
 		}
 		sp := t.Spec()
-		if sp.Annotations.SubAgent || sp.Annotations.Interactive {
+		if !allowSubAgentTool(sp) {
 			continue
 		}
 		if !sp.ReadOnly {
@@ -194,11 +182,15 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 		},
 	}
 
-	if err := st.AddReadOnlyDirs(cfg.ReadOnlyDirs...); err != nil {
-		return nil, err
+	if len(cfg.ReadOnlyDirs) > 0 {
+		if err := st.AddReadOnlyDirs(cfg.ReadOnlyDirs...); err != nil {
+			return nil, err
+		}
 	}
-	if err := st.AddCopyPaths(cfg.CopyPaths...); err != nil {
-		return nil, err
+	if len(cfg.CopyPaths) > 0 {
+		if err := st.AddCopyPaths(cfg.CopyPaths...); err != nil {
+			return nil, err
+		}
 	}
 	for rel, data := range cfg.Files {
 		if err := st.AddFile(rel, data); err != nil {
@@ -211,7 +203,7 @@ func NewSubAgentTool(cfg SubAgentConfig) (*SubAgentTool, error) {
 func (t *SubAgentTool) Spec() runtime.ToolSpec { return t.spec }
 
 func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
-	if runtime.InSubAgent(ctx) {
+	if isSubAgentExecution(ctx) {
 		return runtime.ToolResult{
 			ToolCallID: call.ID,
 			Name:       t.spec.Name,
@@ -220,14 +212,15 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		}, nil
 	}
 
-	// Validate arguments before creating any temporary workspace on disk.
 	var in struct {
-		Task string `json:"task"`
+		Task    string `json:"task"`
+		Context string `json:"context"`
 	}
 	if err := json.Unmarshal(call.Input, &in); err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "invalid arguments: " + err.Error(), IsError: true}, nil
 	}
-	if strings.TrimSpace(in.Task) == "" {
+	task := strings.TrimSpace(in.Task)
+	if task == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "task is required", IsError: true}, nil
 	}
 
@@ -240,27 +233,26 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	}
 	t.mu.RUnlock()
 
-	// Automatically inherit the enclosing parent agent's workspace directories as
-	// read-only reference paths so sub-agents know where the project lives and can
-	// read it even when Path.DefaultRead is "deny" (writes remain strictly confined to tmpDir).
 	var parentCwd string
-	if pw, ok := parentWorkspaceFromContext(ctx); ok {
-		if c := strings.TrimSpace(pw.cwd); c != "" {
-			if abs, err := normalizeHostPath(c); err == nil {
-				parentCwd = abs
-				if !slices.Contains(roPaths, abs) {
-					roPaths = append(roPaths, abs)
+	if !t.cfg.DisableWorkspace {
+		if pw, ok := parentWorkspaceFromContext(ctx); ok {
+			if c := strings.TrimSpace(pw.cwd); c != "" {
+				if abs, err := normalizeHostPath(c); err == nil {
+					parentCwd = abs
+					if !slices.Contains(roPaths, abs) {
+						roPaths = append(roPaths, abs)
+					}
 				}
 			}
-		}
-		for _, extra := range append(append([]string(nil), pw.extraWritableDirs...), pw.readOnlyDirs...) {
-			extra = strings.TrimSpace(extra)
-			if extra == "" {
-				continue
-			}
-			if abs, err := normalizeHostPath(extra); err == nil {
-				if !slices.Contains(roPaths, abs) {
-					roPaths = append(roPaths, abs)
+			for _, extra := range append(append([]string(nil), pw.extraWritableDirs...), pw.readOnlyDirs...) {
+				extra = strings.TrimSpace(extra)
+				if extra == "" {
+					continue
+				}
+				if abs, err := normalizeHostPath(extra); err == nil {
+					if !slices.Contains(roPaths, abs) {
+						roPaths = append(roPaths, abs)
+					}
 				}
 			}
 		}
@@ -281,15 +273,12 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	var copiedNames []string
 	var seededNames []string
 	var checker runtime.PermissionChecker
-
 	var defaultReadDeny bool
+
 	if !t.cfg.DisableWorkspace {
-		dir, err := os.MkdirTemp("", "axle-sub-*")
+		dir, err := newResolvedTempDir("axle-sub-*")
 		if err != nil {
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "create temp workspace: " + err.Error(), IsError: true}, nil
-		}
-		if resolved, rerr := filepath.EvalSymlinks(dir); rerr == nil {
-			dir = filepath.Clean(resolved)
 		}
 		tmpDir = dir
 
@@ -302,11 +291,9 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "populate workspace files: " + err.Error(), IsError: true}, nil
 		}
 
-		subFC := normalizeSubAgentRules(t.cfg.Rules, roPaths)
-		defaultReadDeny = strings.EqualFold(strings.TrimSpace(subFC.Path.DefaultRead), string(runtime.PermissionDeny))
+		subRules := normalizeSubAgentRules(t.cfg.Rules, roPaths)
+		defaultReadDeny = strings.EqualFold(strings.TrimSpace(subRules.Path.DefaultRead), string(runtime.PermissionDeny))
 
-		// Confine temporary files and toolchain caches inside the ephemeral workspace
-		// so IsolateWrites=true works cleanly without touching host /tmp or ~/.cache.
 		subTmpDir := filepath.Join(tmpDir, ".tmp")
 		subCacheDir := filepath.Join(tmpDir, ".cache")
 		subGoCacheDir := filepath.Join(subCacheDir, "go-build")
@@ -324,7 +311,7 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 			},
 			skills: t.skills,
 			permission: PermissionConfig{
-				Rules:    &subFC,
+				Rules:    &subRules,
 				Approver: runtime.DenyApprover(),
 			},
 			toolTimeout: runtime.DefaultToolTimeout,
@@ -336,9 +323,18 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		tools = wsAsm.tools
 		checker = subAgentChecker(wsAsm.checker)
 	} else {
-		checker = subAgentChecker(runtime.PermissionCheckerFunc(func(_ context.Context, _ runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
-			return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
-		}))
+		subRules := normalizeSubAgentRules(t.cfg.Rules, nil)
+		wsAsm, err := assembleWorkspace(ctx, workspaceAssemblyParams{
+			disableWorkspace: true,
+			permission: PermissionConfig{
+				Rules:    &subRules,
+				Approver: runtime.DenyApprover(),
+			},
+		})
+		if err != nil {
+			return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent permission: " + err.Error(), IsError: true}, nil
+		}
+		checker = subAgentChecker(wsAsm.checker)
 	}
 
 	if len(t.extraTools) > 0 {
@@ -349,7 +345,6 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 	if custom := strings.TrimSpace(t.cfg.Instructions); custom != "" {
 		instructions += "\n\n" + custom
 	}
-
 	wsNote := formatSubAgentWorkspaceNote(tmpDir, parentCwd, copiedNames, seededNames, roPaths, defaultReadDeny)
 
 	maxSteps := t.cfg.MaxSteps
@@ -357,76 +352,167 @@ func (t *SubAgentTool) Execute(ctx context.Context, call runtime.ToolCall) (runt
 		maxSteps = DefaultSubAgentMaxSteps
 	}
 
-	guards := []runtime.LoopPolicy{
+	childBudget := policy.NewSharedBudget(t.cfg.MaxTotalTokens)
+	guards := []runtime.Policy{
+		policy.BudgetGuard(childBudget),
 		policy.MaxSteps(maxSteps),
 		policy.RepeatFail(policy.DefaultRepeatFailLimit),
-	}
-	if t.cfg.MaxTotalTokens > 0 {
-		guards = append(guards, policy.MaxTotalTokens(t.cfg.MaxTotalTokens))
 	}
 	if t.cfg.MaxDuration > 0 {
 		guards = append(guards, policy.MaxDuration(t.cfg.MaxDuration))
 	}
+	// WrapUp is attached directly on sub-agent policy chains without any kernel SubAgent flag.
+	pols := append(guards, policy.WrapUp(), policy.Notices())
 
-	sessionStore := runtime.NewEphemeralStore()
-	opts := []runtime.Option{
-		runtime.WithLLMProvider(t.prov),
-		runtime.WithModel(t.model),
-		runtime.WithContextWindow(t.contextWindow),
-		runtime.WithReasoning(t.cfg.Reasoning),
-		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: tmpDir, Model: t.model}),
-		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
-			Instructions:       instructions,
-			Cwd:                tmpDir,
-			Skills:             t.skills,
-			MaxToolConcurrency: runtime.DefaultMaxToolConcurrency,
-			SubAgent:           true,
-		})),
-		runtime.WithSessionEngine(compact.DefaultEngine()),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithLoopPolicies(policy.WithGuards(guards...)...),
-		runtime.WithTools(tools...),
-		runtime.WithPermissionChecker(checker),
-		runtime.WithSessionStore(sessionStore),
-		runtime.WithToolSources(session.NewRecallToolSource(sessionStore)),
-		runtime.WithRunReminders(session.NewRecallCueReminder()),
-	}
+	memStore := store.NewMemoryStore()
+	rawModel := llmprovider.NewModel(t.prov, nil)
+	trackedBase := llmprovider.Chain(rawModel, policy.BudgetMiddleware(childBudget))
+
+	composer := prompt.NewComposer(prompt.Config{
+		Instructions:       instructions,
+		Cwd:                tmpDir,
+		Skills:             skill.PromptSectionSource(t.skills...),
+		MaxToolConcurrency: runtime.DefaultMaxToolConcurrency,
+		OmitWorkspacePaths: true,
+	})
+	runReminders := []runtime.Reminder{session.NewRecallCueReminder(memStore)}
 	if wsNote != "" {
-		opts = append(opts, runtime.WithRunReminders(runtime.ReminderFunc(func(_ context.Context, _ runtime.ReminderState) (string, error) {
+		runReminders = append(runReminders, runtime.ReminderFunc(func(context.Context, runtime.ReminderState) (string, error) {
 			return wsNote, nil
-		})))
+		}))
 	}
+	modelPipe := llmprovider.Chain(trackedBase, prompt.Middleware(composer, runReminders, nil))
+
+	var toolSources []runtime.ToolSource
+	toolSources = append(toolSources, session.NewRecallToolSource(memStore))
 	if len(t.skills) > 0 {
-		opts = append(opts, runtime.WithToolSources(skill.NewToolSource(t.skills...)))
+		toolSources = append(toolSources, skill.NewToolSource(t.skills...))
+	}
+	reg := tool.NewRegistry(tools, toolSources, tool.WithFilter(allowSubAgentTool))
+	toolRunner := tool.NewRunner(tool.RunnerConfig{
+		Resolve:         reg.Resolve,
+		Permission:      func() runtime.PermissionChecker { return checker },
+		Approver:        runtime.DenyApprover(),
+		MaxConcurrency:  runtime.DefaultMaxToolConcurrency,
+		Timeout:         runtime.DefaultToolTimeout,
+		DisallowSuspend: true,
+	})
+
+	svc := session.NewService(session.ServiceConfig{
+		Store:         memStore,
+		Engine:        session.DefaultCompactionEngine(),
+		DefaultMeta:   runtime.SessionMeta{Cwd: tmpDir, Model: t.model},
+		DefaultModel:  t.model,
+		Model:         trackedBase,
+		ContextWindow: func() int { return t.contextWindow },
+	})
+	defer svc.Close()
+
+	// Forward child events as runtime.EventSubAgent onto parent's sink without kernel involvement.
+	parentInfo, _ := runtime.RunInfoFromContext(ctx)
+	parentSink := runtime.EventSinkFromContext(ctx)
+	var childSink runtime.EventSink
+	if parentSink != nil {
+		subName := t.spec.Name
+		callID := call.ID
+		parentSessionID := parentInfo.SessionID
+		childSink = runtime.EventSinkFunc(func(ev runtime.Event) {
+			parentSink.Emit(runtime.Event{
+				Type:      runtime.EventSubAgent,
+				SessionID: parentSessionID,
+				SubAgent: &runtime.SubAgentEvent{
+					Name:       subName,
+					ToolCallID: callID,
+					Event:      ev,
+				},
+			})
+		})
 	}
 
-	ag, err := runtime.New(opts...)
-	if err != nil {
-		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: "init subagent: " + err.Error(), IsError: true}, nil
-	}
+	childSessionID := uuid.NewString()
+	childRunID := uuid.NewString()
+	childCtx := withSubAgentExecution(ctx)
+	// Strip inherited parent approval and tool-call execution state so resumed
+	// parent approvals can never bypass sub-agent shell or tool guardrails.
+	childCtx = runtime.ClearApprovedCall(childCtx)
+	childCtx = runtime.WithToolCallID(childCtx, "")
+	childCtx = runtime.WithRunContext(childCtx, runtime.RunInfo{
+		RunID:     childRunID,
+		SessionID: childSessionID,
+	}, childSink)
+	// Strip any parent per-run approver override so sub-agents remain strictly fail-closed.
+	childCtx = runtime.WithRunApprover(childCtx, runtime.DenyApprover())
 
-	delegate, err := tool.WrapAgent(t.spec.Name, t.spec.Description, ag, t.spec.ReadOnly)
+	conv, release, err := svc.Open(childCtx, childSessionID, session.OpenOptions{Model: t.model})
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
 	}
-	return delegate.Execute(ctx, call)
+	defer release()
+
+	userPrompt := task
+	if c := strings.TrimSpace(in.Context); c != "" {
+		userPrompt = fmt.Sprintf("Context:\n%s\n\nTask:\n%s", c, task)
+	}
+
+	res, err := runtime.Run(childCtx, runtime.Deps{
+		Model:        modelPipe,
+		Conversation: conv,
+		Tools:        toolRunner,
+		Policy:       policy.NewRunPolicy(policy.Chain(pols...), runtime.DefaultMaxToolConcurrency),
+	}, runtime.RunInput{
+		RunID:     childRunID,
+		SessionID: childSessionID,
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock(userPrompt)},
+		Model:     t.model,
+		Reasoning: t.cfg.Reasoning,
+	})
+	if err != nil {
+		return runtime.ToolResult{ToolCallID: call.ID, Name: t.spec.Name, Content: err.Error(), IsError: true}, nil
+	}
+	content := strings.TrimSpace(res.Message.Text())
+	if content == "" {
+		content = fmt.Sprintf("(sub-agent finished with stop_reason=%s)", res.StopReason)
+	} else if res.StopReason != "" && res.StopReason != runtime.StopEndTurn {
+		content = fmt.Sprintf("[partial result: stop_reason=%s]\n\n%s", res.StopReason, content)
+	}
+	subUsage := res.TotalUsage
+	return runtime.ToolResult{
+		ToolCallID: call.ID,
+		Name:       t.spec.Name,
+		Content:    content,
+		Usage:      &subUsage,
+		Meta: map[string]any{
+			"steps":      res.Steps,
+			"usage":      res.TotalUsage,
+			"stopReason": res.StopReason,
+		},
+	}, nil
 }
 
-// AddReadOnlyDirs mounts additional host directories or files read-only into
-// future invocations of this sub-agent (zero copy; writes are denied).
 func (t *SubAgentTool) AddReadOnlyDirs(paths ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if t.cfg.DisableWorkspace {
+		return errors.New("axle: subagent workspace is disabled")
+	}
 	return t.addNormalizedPaths(&t.roPaths, "read-only", paths...)
 }
 
-// AddCopyPaths schedules additional host directories or files to be copied into
-// each invocation's ephemeral temporary workspace.
 func (t *SubAgentTool) AddCopyPaths(paths ...string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if t.cfg.DisableWorkspace {
+		return errors.New("axle: subagent workspace is disabled")
+	}
 	return t.addNormalizedPaths(&t.copyPaths, "copy", paths...)
 }
 
-// AddFile seeds an in-memory file at relPath inside each invocation's ephemeral
-// temporary workspace. relPath must be a clean relative path that does not escape the workspace.
 func (t *SubAgentTool) AddFile(relPath string, data []byte) error {
+	if t.cfg.DisableWorkspace {
+		return errors.New("axle: subagent workspace is disabled")
+	}
 	clean, err := validateSubAgentRelPath(relPath)
 	if err != nil {
 		return fmt.Errorf("axle: subagent file %q: %w", relPath, err)
@@ -439,6 +525,24 @@ func (t *SubAgentTool) AddFile(relPath string, data []byte) error {
 }
 
 // --- Internal Workspace & Isolation Helpers ---
+
+type subAgentExecKey struct{}
+
+func withSubAgentExecution(ctx context.Context) context.Context {
+	return context.WithValue(ctx, subAgentExecKey{}, true)
+}
+
+func isSubAgentExecution(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(subAgentExecKey{}).(bool)
+	return v
+}
+
+func allowSubAgentTool(sp runtime.ToolSpec) bool {
+	return !sp.Annotations.SubAgent && !sp.Annotations.Interactive && !sp.Annotations.Destructive
+}
 
 func (t *SubAgentTool) addNormalizedPaths(dst *[]string, kind string, paths ...string) error {
 	var normalized []string
@@ -672,7 +776,6 @@ func copyDirInto(srcRoot, dstRoot string) error {
 		if d.IsDir() && d.Name() == ".git" {
 			return filepath.SkipDir
 		}
-		// Skip symlinks inside copied trees to prevent escaping srcRoot.
 		if d.Type()&fs.ModeSymlink != 0 {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -705,7 +808,7 @@ func copyFileInto(src, dst string, mode fs.FileMode) error {
 	}
 	defer in.Close()
 
-	perm := mode.Perm() | 0o600 // ensure sub-agent can edit its own scratch copy
+	perm := mode.Perm() | 0o600
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
 		return err

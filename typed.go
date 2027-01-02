@@ -9,14 +9,13 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
-// --- Structured Output API ---
-
 // Runner is the minimal execution contract accepted by RunTyped and RunTypedText.
-// Both *axle.Harness and *runtime.Agent satisfy Runner directly.
+// *axle.Harness satisfies Runner directly.
 type Runner interface {
-	Run(ctx context.Context, in runtime.RunInput) (*runtime.RunResult, error)
+	Run(ctx context.Context, in RunInput) (*runtime.RunResult, error)
 }
 
 // TypedResult holds the parsed structured output alongside the underlying runtime.RunResult.
@@ -29,7 +28,7 @@ type TypedResult[T any] struct {
 // RunTypedText is a convenience wrapper for running a single text prompt on
 // sessionID constrained to the JSON Schema of T.
 func RunTypedText[T any](ctx context.Context, r Runner, sessionID, text string, opts ...TypedOption[T]) (*TypedResult[T], error) {
-	return RunTyped[T](ctx, r, runtime.RunInput{
+	return RunTyped[T](ctx, r, RunInput{
 		SessionID: sessionID,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock(text)},
 	}, opts...)
@@ -38,7 +37,7 @@ func RunTypedText[T any](ctx context.Context, r Runner, sessionID, text string, 
 // RunTyped executes an agent run and decodes the final response into T using a JSON Schema
 // derived automatically from T. If the model returns invalid JSON or fails validation,
 // RunTyped feeds the error back to the model and retries up to the configured repair limit.
-func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ...TypedOption[T]) (*TypedResult[T], error) {
+func RunTyped[T any](ctx context.Context, r Runner, in RunInput, opts ...TypedOption[T]) (*TypedResult[T], error) {
 	if r == nil {
 		return nil, errors.New("axle: runner is required")
 	}
@@ -52,19 +51,36 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 		}
 	}
 
-	var schemaBytes json.RawMessage
+	var (
+		schemaBytes json.RawMessage
+		resolved    *jsonschema.Resolved
+	)
 	if in.ResponseFormat != nil && len(in.ResponseFormat.Schema) > 0 {
 		schemaBytes = in.ResponseFormat.Schema
+		var customSch jsonschema.Schema
+		if err := json.Unmarshal(schemaBytes, &customSch); err != nil {
+			return nil, fmt.Errorf("axle: invalid structured output schema: %w", err)
+		}
+		resSch, err := customSch.Resolve(nil)
+		if err != nil {
+			return nil, fmt.Errorf("axle: resolve structured output schema: %w", err)
+		}
+		resolved = resSch
 	} else {
 		sch, err := jsonschema.For[T](nil)
 		if err != nil {
 			return nil, fmt.Errorf("axle: derive schema for structured output: %w", err)
+		}
+		resSch, err := sch.Resolve(nil)
+		if err != nil {
+			return nil, fmt.Errorf("axle: resolve structured output schema: %w", err)
 		}
 		b, err := json.Marshal(sch)
 		if err != nil {
 			return nil, fmt.Errorf("axle: marshal structured output schema: %w", err)
 		}
 		schemaBytes = b
+		resolved = resSch
 	}
 
 	rf := &runtime.ResponseFormat{
@@ -95,10 +111,9 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 		runIn.Reminder = schemaGuidance
 	}
 
-	// When NoPersist is requested, share one ephemeral in-memory store across repair
-	// attempts so repair turns keep full prompt and tool history without writing to ag's store.
+	// Share one ephemeral in-memory store across repair attempts when NoPersist is requested.
 	if in.NoPersist && runIn.SessionStore == nil {
-		runIn.SessionStore = runtime.NewEphemeralStore()
+		runIn.SessionStore = store.NewMemoryStore()
 	}
 
 	var totalUsage runtime.Usage
@@ -132,8 +147,25 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 		}
 
 		raw := extractJSONPayload(res.Message.Text())
+		var doc any
 		var val T
-		if uerr := json.Unmarshal([]byte(raw), &val); uerr != nil {
+		if uerr := json.Unmarshal([]byte(raw), &doc); uerr != nil {
+			lastErr = fmt.Errorf("invalid JSON output: %w", uerr)
+		} else if resolved != nil {
+			if verr := resolved.Validate(doc); verr != nil {
+				lastErr = fmt.Errorf("schema validation failed: %w", verr)
+			} else if uerr := json.Unmarshal([]byte(raw), &val); uerr != nil {
+				lastErr = fmt.Errorf("decode structured output: %w", uerr)
+			} else if cfg.validator != nil {
+				if verr := cfg.validator(val); verr != nil {
+					lastErr = fmt.Errorf("validation failed: %w", verr)
+				} else {
+					lastErr = nil
+				}
+			} else {
+				lastErr = nil
+			}
+		} else if uerr := json.Unmarshal([]byte(raw), &val); uerr != nil {
 			lastErr = fmt.Errorf("invalid JSON output: %w", uerr)
 		} else if cfg.validator != nil {
 			if verr := cfg.validator(val); verr != nil {
@@ -160,7 +192,6 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 			break
 		}
 
-		// Feed the exact parse/validation error back for self-repair.
 		repairMsg := fmt.Sprintf(
 			"Your previous output could not be parsed (%v).\nPrevious output:\n%s\n\nPlease output ONLY valid JSON strictly matching the required schema.",
 			lastErr, res.Message.Text(),
@@ -178,12 +209,8 @@ func RunTyped[T any](ctx context.Context, r Runner, in runtime.RunInput, opts ..
 	}, fmt.Errorf("axle: structured output failed after %d repair attempt(s): %w", cfg.retries, lastErr)
 }
 
-// --- Options ---
-
-// TypedOption configures RunTyped and RunTypedText behavior.
 type TypedOption[T any] func(*typedCfg[T])
 
-// WithTypedRetries sets how many repair turns are allowed if JSON decoding or validation fails (default 2).
 func WithTypedRetries[T any](n int) TypedOption[T] {
 	return func(c *typedCfg[T]) {
 		if n >= 0 {
@@ -192,7 +219,6 @@ func WithTypedRetries[T any](n int) TypedOption[T] {
 	}
 }
 
-// WithTypedName sets the JSON schema name sent to providers that require one (default "output").
 func WithTypedName[T any](name string) TypedOption[T] {
 	return func(c *typedCfg[T]) {
 		if strings.TrimSpace(name) != "" {
@@ -201,12 +227,9 @@ func WithTypedName[T any](name string) TypedOption[T] {
 	}
 }
 
-// WithTypedValidator attaches a domain validation hook; validation failures trigger automatic repair retries.
 func WithTypedValidator[T any](fn func(T) error) TypedOption[T] {
 	return func(c *typedCfg[T]) { c.validator = fn }
 }
-
-// --- Internal Helpers ---
 
 type typedCfg[T any] struct {
 	name      string
@@ -227,7 +250,6 @@ func extractJSONPayload(s string) string {
 	if json.Valid([]byte(s)) {
 		return s
 	}
-	// Fallback: locate outermost JSON object or array.
 	objStart, objEnd := strings.IndexByte(s, '{'), strings.LastIndexByte(s, '}')
 	arrStart, arrEnd := strings.IndexByte(s, '['), strings.LastIndexByte(s, ']')
 	if objStart >= 0 && objEnd > objStart && (arrStart < 0 || objStart < arrStart) {

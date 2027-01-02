@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skoowoo/axle"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/cmd/axle/internal/tui"
@@ -251,7 +252,7 @@ func NewRootCmd() *cobra.Command {
 			var textSink *headlessTextSink
 			var streamSink *headlessStreamJSONSink
 			var ctxRecorder *observe.ContextRecorder
-			var modelInterceptors []runtime.ModelInterceptor
+			var modelInterceptors []runtime.ModelMiddleware
 
 			dumpTarget := strings.TrimSpace(dumpContext)
 			if dumpTarget == "" {
@@ -271,7 +272,7 @@ func NewRootCmd() *cobra.Command {
 				prompter = bridge.Prompter()
 				approver = bridge.Approver()
 				ctxRecorder = observe.NewContextRecorder()
-				modelInterceptors = append(modelInterceptors, ctxRecorder.Interceptor())
+				modelInterceptors = append(modelInterceptors, ctxRecorder.Middleware())
 			} else {
 				switch outFormat {
 				case FormatStreamJSON:
@@ -336,7 +337,7 @@ func NewRootCmd() *cobra.Command {
 				Approver:          approver,
 				QuestionPrompter:  prompter,
 				Sink:              sink,
-				ModelInterceptors: modelInterceptors,
+				ModelMiddlewares:  modelInterceptors,
 				MaxSteps:          maxSteps,
 				MaxTotalTokens:    maxTotalTokens,
 				Timeout:           timeout,
@@ -392,7 +393,6 @@ func NewRootCmd() *cobra.Command {
 
 			if !isOneShot {
 				return tui.Run(tui.Config{
-					Agent:                  h.Agent,
 					Harness:                h.Harness,
 					Models:                 h.ModelCatalog(),
 					Sessions:               h.SessionCatalog(),
@@ -440,7 +440,7 @@ func NewRootCmd() *cobra.Command {
 				runCtx, cancelRun = context.WithTimeout(runCtx, timeout)
 				defer cancelRun()
 			}
-			runIn := runtime.RunInput{
+			runIn := axle.RunInput{
 				SessionID: sessionID,
 				Blocks:    blocks,
 				Model:     model,
@@ -449,7 +449,7 @@ func NewRootCmd() *cobra.Command {
 			}
 
 			if len(schemaBytes) > 0 {
-				typedRes, runErr := runHeadlessWithSchema(runCtx, h.Agent, runIn, schemaBytes, resolvedSchema)
+				typedRes, runErr := runHeadlessWithSchema(runCtx, h.Harness, runIn, schemaBytes, resolvedSchema)
 				if flush != nil {
 					flush()
 				}
@@ -556,11 +556,11 @@ func NewRootCmd() *cobra.Command {
 	return cmd
 }
 
-func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.ModelInterceptor, error) {
+func buildDumpContextInterceptor(target string, allowStderr bool) (runtime.ModelMiddleware, error) {
 	return buildDumpContextInterceptorTo(target, allowStderr, os.Stderr)
 }
 
-func buildDumpContextInterceptorTo(target string, allowStderr bool, stderr io.Writer) (runtime.ModelInterceptor, error) {
+func buildDumpContextInterceptorTo(target string, allowStderr bool, stderr io.Writer) (runtime.ModelMiddleware, error) {
 	target = strings.TrimSpace(target)
 	if target == "-" {
 		if !allowStderr {

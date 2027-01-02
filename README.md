@@ -2,51 +2,61 @@
 
 **Axle** is a lightweight, embeddable, code-extensible Go AI Agent Harness built for application integration:
 
-- **Go SDK** (`github.com/skoowoo/axle` / `runtime.New`) — single-import, minimal-dependency Go SDK isolated from CLI/TUI libraries
+- **Go SDK** (`github.com/skoowoo/axle` / `runtime.Run`) — single-import, minimal-dependency Go SDK isolated from CLI and TUI libraries
 - **CLI Headless** (`axle -p`) — invoke as a clean subprocess from Python, Node.js, CI/CD, cron, or shell pipelines
 - **ACP** (`axle acp`) — JSON-RPC 2.0 stdio server for editors and non-Go clients (plus an interactive TUI via `axle`)
 
 ## Why Axle
 
-- **Embed-first & minimal deps**: Single-import `axle.Open` — zero implicit `~/.config/axle` reads, zero home-directory scans, zero startup network calls. CLI/TUI/TOML live in the separate `cmd/axle` module, and MCP attaches opt-in via `mcpclient.WithServers`.
+- **Embed-first & minimal dependencies**: `axle.Open` never reads `~/.config/axle`, never scans home directories, and makes zero network calls on startup. CLI, TUI, ACP, and TOML config live in the separate `cmd/axle` module; MCP attaches opt-in only when enabled.
 - **Minimal & fast**: Single Go binary, zero third-party LLM SDK bloat, fast cold starts.
-- **Pluggable in Go**: Swap prompts, tools, permissions, compaction, session stores, or wire protocols via small interfaces.
-- **Open protocols**: Native MCP (HTTP / SSE / Stdio), on-demand Agent Skills, and ACP v1 (JSON-RPC 2.0).
-- **Safe by default**: Unified workspace & shell guardrails powered by [`agsh`](./docs/agsh.md) (PathGuard + shell AST + OS sandbox).
-- **Long-horizon sessions**: Append-only JSONL + content-addressed `blobs/`, independent `Fork`, cache-warm rolling compaction, and on-demand `recall_history` with lexical cues.
+- **Pluggable in Go**: Swap prompts, tools, permissions, policies, compaction, session stores, or LLM protocols through small, typed interfaces.
+- **Open protocols**: Native MCP tools (HTTP / SSE / Stdio), on-demand Agent Skills, and ACP v1 (JSON-RPC 2.0).
+- **Safe by default**: Unified workspace and shell guardrails powered by [`agsh`](./docs/agsh.md) (path boundaries, shell AST inspection, and OS kernel sandboxing).
+- **Long-horizon sessions**: Append-only JSONL logs with automatic rotation, content-addressed blob storage, independent session forking, cache-warm rolling compaction, and on-demand history recall.
 
 ## Architecture
+
+Axle is structured as a **zero-dependency microkernel** surrounded by **autonomous domain subsystems** and assembled by a **single SDK facade**:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
 │ Surfaces                                                        │
-│   CLI · TUI · ACP · Go SDK (axle.Open)                          │
-└────────────────────────────────┬────────────────────────────────┘
-                                 │
-                                 ▼
+│   CLI · TUI · ACP (cmd/axle)    │    Go SDK (axle.Open/Harness) │
+└─────────────────────────────────┴───────────────┬───────────────┘
+                                                  │
+                                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│ Microkernel (runtime/)                                          │
-│   Explicit State Machine · Subsystem Ports · Events · Steering  │
+│ Microkernel & Shared ABI (runtime/)                             │
+│   Stateless Loop · 4 Narrow Ports (Model / Conversation /       │
+│   Tools / Policy) + Optional Inbox · Go Standard Library Only   │
 └──────────┬─────────────────────┬─────────────────────┬──────────┘
            │                     │                     │
            ▼                     ▼                     ▼
 ┌────────────────────┐ ┌────────────────────┐ ┌────────────────────┐
-│ Core Subsystems    │ │ Tool & Execution   │ │ Guardrails         │
-│   policy/          │ │   tool/            │ │   permission/      │
-│   prompt/          │ │    ├─ dispatch/    │ │   workspace/       │
-│   session/         │ │    └─ builtin/     │ │   agsh/            │
-│    ├─ store/       │ │   llmprovider/     │ │                    │
-│    └─ compact/     │ │   mcpclient · skill│ │                    │
+│ State & Governance │ │ Model & Tooling    │ │ Guardrails         │
+│   session/         │ │   llmprovider/     │ │   permission/      │
+│   policy/          │ │   prompt/          │ │   workspace/       │
+│   observe/         │ │   tool/            │ │   agsh/            │
+│                    │ │   skill · mcpclient│ │                    │
 └────────────────────┘ └────────────────────┘ └────────────────────┘
 ```
 
-- `runtime/` is a lean orchestration microkernel with zero UI, CLI, JSON-schema, or OS dependencies—owning the explicit loop state machine, streaming, steering, suspend/resume, and narrow subsystem ports (`LLMProvider`, `SessionEngine`, `ToolDispatcher`, `PromptComposer`, `LoopPolicy`).
-- Domain subsystems plug into `runtime/` cleanly: `session/` (`session/store`, `session/compact`), `tool/` (`tool/dispatch`, `tool/builtin`), `policy/`, `prompt/`, `llmprovider/`, `permission/`, `workspace/`, `agsh/`, `skill/`, `mcpclient/`, and `observe/`.
-- `axle` (root package `github.com/skoowoo/axle`) is the Go SDK assembly backbone (`Open`, `Config`, `Harness`, `RunTyped[T]`, `NewSubAgentTool`), composing subsystem packages directly with zero alias wrappers (`Model`, `Prompt`, `Tools`, `Skills`, `Workspace`, `Permission`, `Policies`, `Session`, `Sinks`).
-- `cmd/axle/` is a separate Go module isolating `internal/{config,host,cli,tui,acp}` and all CLI/TUI dependencies from SDK consumers.
-- File tools (`read`/`edit`/`write`) run on `workspace.FS` and `bash` runs in `workspace.AgshExec` (`agsh/`), governed by a single `permission.Engine` + `agsh.PathGuard` boundary.
+- **Microkernel (`runtime/`)**: Runs the stateless dialogue loop (`history → model → optional tool batch → history`) and defines the shared contracts (messages, events, session records, tool specs, policy decisions). It imports only the Go standard library—no filesystem, no network, no external dependencies.
+- **Autonomous Subsystems**: Each domain package owns one responsibility and depends only on `runtime/`—never on root `axle` and never on sibling subsystems:
+  - `llmprovider/` handles multi-provider HTTP/SSE streaming, routing, retries, and unified stream assembly.
+  - `prompt/` composes cache-stable system prompts and ephemeral tail reminders as a model middleware.
+  - `session/` owns per-session serialization locks, append-only persistence, automatic compaction, history recall, and suspend checkpoints.
+  - `tool/` owns the tool registry, built-in workspace tools, and two-phase parallel/exclusive wave execution.
+  - `policy/` governs step caps, shared token budgets across main and sub-agents, timeouts, failure cutoffs, and wrap-up notices.
+  - `permission/`, `workspace/`, and `agsh/` enforce security boundaries cleanly split between permission rules and OS/shell mechanics.
+  - `skill/`, `mcpclient/`, and `observe/` add on-demand Agent Skills, opt-in MCP tools, and model-call context recording/dumping.
+- **Single SDK Facade (`axle`)**: Root package `github.com/skoowoo/axle` assembles subsystems into `*axle.Harness` with safe defaults, typed structured output, live steering, and isolated sub-agents.
+- **Host Module (`cmd/axle/`)**: A separate Go module hosting the CLI, interactive TUI, and ACP server on top of `*axle.Harness`.
 
-## Go SDK Quickstart
+## Quickstart
+
+### Go SDK
 
 ```sh
 go get github.com/skoowoo/axle
@@ -89,47 +99,38 @@ func main() {
 }
 ```
 
-See the [Go SDK Embedding Guide](./docs/embed.md) for full SDK integration, or call `runtime.New` directly to assemble from scratch.
+See the [Go SDK Embedding Guide](./docs/embed.md) for full SDK usage and runnable files in [`examples/`](./examples/).
 
-## CLI Headless Quickstart
+### CLI & Headless Mode
 
 ```sh
 # Install directly (or build from source: go build -o axle ./cmd/axle)
 go install github.com/skoowoo/axle/cmd/axle@latest
 
-# Open the interactive AI workbench (auto-runs setup wizard on first launch; Shift+Tab switches permission mode, Ctrl+O toggles details)
+# Open the interactive TUI workbench (runs setup wizard on first launch)
 axle
-axle setup                         # Configure or update an AI provider anytime
-axle models                        # List live available models
 
-# Single-shot headless (final answer to stdout; progress/errors to stderr via -v / -vv / -vvv)
+# Single-shot headless prompt (final answer to stdout; diagnostics to stderr via -v / -vv / -vvv)
 axle -p "Summarize the documents in this folder" --permission-mode readonly
 
-# Unix pipes + structured JSON output validated against a JSON Schema
-cat meeting-notes.md | axle -p "Extract action items and owners" --output-schema '{"type":"object","properties":{"summary":{"type":"string"},"actions":{"type":"array","items":{"type":"string"}}},"required":["summary","actions"]}'
+# Pipe input + enforce structured JSON output
+cat meeting-notes.md | axle -p "Extract action items and owners" \
+  --output-schema '{"type":"object","properties":{"summary":{"type":"string"},"actions":{"type":"array","items":{"type":"string"}}},"required":["summary","actions"]}'
 
-# Single JSON summary or real-time NDJSON event stream for subprocess integration
-axle -p "Inventory the files here and group by topic" --format json --max-steps 8 --max-duration 2m
-axle -p "Inventory the files here and group by topic" --format stream-json --max-steps 8 --max-duration 2m
-
-# Multi-turn session continuity or stateless tool-less runs
-axle -p "Analyze Q4-report.csv and highlight anomalies" --session-id q4-review
-axle -p "Draft an executive summary from those findings" --session-id q4-review
-axle -p "Draft a concise status update" --no-workspace --no-session
+# Machine-readable JSON summary or real-time NDJSON event stream
+axle -p "Inventory the files here" --format json --max-steps 8 --max-duration 2m
+axle -p "Inventory the files here" --format stream-json --max-steps 8 --max-duration 2m
 ```
 
 > Local config (`~/.config/axle/config.toml`, overridable via `AXLE_CONFIG`) and default skill-directory scanning exist only in the CLI, never in `axle.Open`.
 
-## ACP Quickstart
+### ACP Server
 
-`axle acp` exposes Axle over **ACP v1** (newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`, diagnostics on `stderr`) — the recommended integration protocol for IDEs and non-Go applications (Python, TypeScript, Rust, etc.).
+`axle acp` exposes Axle over **ACP v1** (newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`, diagnostics on `stderr`) for editors and non-Go applications.
 
 ```sh
-# Start the stdio ACP server
 axle acp
 ```
-
-Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/prompt`):
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
@@ -137,19 +138,18 @@ Minimal JSON-RPC 2.0 exchange (`initialize` → `session/new` → `session/promp
 {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"<from session/new>","prompt":[{"type":"text","text":"Summarize this repo"}]}}
 ```
 
-- Streams incremental `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `usage_update`) and interactive `session/request_permission` prompts.
-- See the [ACP Integration Guide](./docs/acp.md) for the full wire contract, host architecture, and `_local.axle/*` extensions, or inspect the end-to-end reference stdio client in [cmd/axle/acp_client_test.go](./cmd/axle/acp_client_test.go).
+See the [ACP Integration Guide](./docs/acp.md) for the full wire contract and reference client.
 
 ## Documentation
 
 | Guide | Topics |
 | :--- | :--- |
-| [Go SDK Embedding Guide](./docs/embed.md) | Resource-grouped `axle.Open` (`Model`, `Prompt`, `Tools`, `Skills`, `Workspace`, `Permission`, `Policies`, `Session`, `Sinks`), customization hooks, sub-agents, steering, suspend/resume |
-| [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSONL, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
-| [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host client architecture, standard methods, streaming updates, error codes, and `_local.axle/*` extensions |
-| [Permissions & Security](./docs/permissions.md) | Permission modes, custom rules, sync vs. async approvals, `agsh` sandboxing, sub-agent isolation |
-| [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context debugging |
-| [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, `tool.NewFunc` / `tool.NewResultFunc`, overrides, dynamic `ToolSource`, MCP, interceptors |
-| [Sessions & Compaction](./docs/sessions.md) | JSONL + `blobs/` storage, `Fork`, cache-warm rolling compaction, `recall_history`, blob GC, custom stores |
-| [LLM Providers & Routing](./docs/llmprovider.md) | Built-in LLM providers, aliases, `Router.Reload`, capability normalization, dynamic auth, custom `WireCodec` |
-| [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with Command/Path/Env guardrails and OS sandboxing |
+| [Go SDK Embedding Guide](./docs/embed.md) | `axle.Open` & `*axle.Harness`, server lifecycle pattern, events, structured output, sub-agents, steering, suspend/resume, bare-metal `runtime.Run` |
+| [CLI & Headless Integration Guide](./docs/cli.md) | Headless `-p` contract (pipes, JSON/NDJSON, `--output-schema`, exit codes, guardrails), TUI, subcommands, `config.toml` |
+| [ACP Integration](./docs/acp.md) | ACP v1 stdio server, host architecture, standard methods, streaming updates, error codes, `_local.axle/*` extensions |
+| [Permissions & Security](./docs/permissions.md) | Two-layer security model, four permission modes, custom rules & checkers, sync vs. async approvals, sub-agent isolation |
+| [Prompt Management](./docs/prompts.md) | Cache-stable static prefix, ephemeral `<system-reminder>` context, Agent Skills, context inspection & dumping |
+| [Tools & Extensions](./docs/tools.md) | Built-in workspace tools, two-phase wave scheduling, custom Go tools, overrides, dynamic `ToolSource`, MCP tools, interceptors |
+| [Sessions & Compaction](./docs/sessions.md) | Append-only JSONL + `archive/` + `blobs/`, forking, rolling cache-warm compaction, `recall_history`, custom stores |
+| [LLM Providers & Routing](./docs/llmprovider.md) | Built-in providers, routing & aliases, hot reload, capability normalization, error classification, custom gateways |
+| [`agsh` Agent Shell](./docs/agsh.md) | Sandboxed POSIX/Bash shell for AI agents (Go SDK + CLI) with path/command/env guardrails and OS sandboxing |

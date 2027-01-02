@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
@@ -81,27 +82,27 @@ func TestDefaultSectionsAreIndependentAndCustomizable(t *testing.T) {
 	// Long skill descriptions are truncated cleanly to keep StaticPrefix compact.
 	longDesc := strings.Repeat("详细描述说明", 80)
 	secSkill := prompt.DefaultSections(prompt.SectionInput{
-		Skills: []skill.Meta{{Name: "verbose-skill", Description: longDesc}},
+		Skills: skill.FormatPromptSection([]skill.Meta{{Name: "verbose-skill", Description: longDesc}}),
 	})
 	if !strings.Contains(secSkill.Skills, "…") || len([]rune(secSkill.Skills)) >= len([]rune(longDesc)) {
 		t.Fatalf("expected long skill description truncated cleanly: %q", secSkill.Skills)
 	}
 }
 
-func TestSubAgentComposerKeepsHostAndOmitsRandomTempDir(t *testing.T) {
+func TestOmitWorkspacePathsKeepsHostAndOmitsRandomTempDir(t *testing.T) {
 	comp1 := prompt.NewComposer(prompt.Config{
-		Cwd:          "/tmp/axle-sub-111111",
-		Instructions: prompt.DefaultSubAgentInstructions,
-		SubAgent:     true,
+		Cwd:                "/tmp/axle-sub-111111",
+		Instructions:       "Isolated worker instructions.",
+		OmitWorkspacePaths: true,
 	})
 	sp1, err := comp1.Compose(t.Context(), runtime.PromptState{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	comp2 := prompt.NewComposer(prompt.Config{
-		Cwd:          "/tmp/axle-sub-222222",
-		Instructions: prompt.DefaultSubAgentInstructions,
-		SubAgent:     true,
+		Cwd:                "/tmp/axle-sub-222222",
+		Instructions:       "Isolated worker instructions.",
+		OmitWorkspacePaths: true,
 	})
 	sp2, err := comp2.Compose(t.Context(), runtime.PromptState{})
 	if err != nil {
@@ -119,8 +120,8 @@ func TestSubAgentComposerKeepsHostAndOmitsRandomTempDir(t *testing.T) {
 
 	// Without workspace, <environment> is omitted.
 	compNoWS := prompt.NewComposer(prompt.Config{
-		Instructions: prompt.DefaultSubAgentInstructions,
-		SubAgent:     true,
+		Instructions:       "Isolated worker instructions.",
+		OmitWorkspacePaths: true,
 	})
 	spNoWS, err := compNoWS.Compose(t.Context(), runtime.PromptState{})
 	if err != nil {
@@ -164,40 +165,29 @@ func TestProjectContextLoadsAGENTS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("always use tabs"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Core runtime.New performs no implicit disk reads unless a ProjectContextSource is supplied.
+	// Bare runtime.Run performs no implicit disk reads unless a ProjectContextSource is supplied.
 	provNoDisk := &promptCaptureProvider{}
-	agPure, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(provNoDisk),
-		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: dir}),
-	)
-	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
-	}
-	if _, err := agPure.Run(context.Background(), runtime.RunInput{
+	if _, err := runtime.Run(context.Background(), runtime.Deps{
+		Model: llmprovider.NewModel(provNoDisk, nil),
+	}, runtime.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if len(provNoDisk.reqs) != 1 || strings.Contains(provNoDisk.reqs[0].System.StaticPrefix, "always use tabs") {
-		t.Fatalf("expected runtime.New without ProjectContextSource not to read AGENTS.md, got %+v", provNoDisk.reqs)
+		t.Fatalf("expected bare runtime.Run without ProjectContextSource not to read AGENTS.md, got %+v", provNoDisk.reqs)
 	}
 
-	// Explicit DefaultProjectContextSource loads AGENTS.md.
+	// Explicit DefaultProjectContextSource loads AGENTS.md via prompt.Middleware.
 	prov := &promptCaptureProvider{}
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(prov),
-		runtime.WithSessionMeta(runtime.SessionMeta{Cwd: dir}),
-		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
-			Cwd:            dir,
-			ProjectContext: prompt.DefaultProjectContextSource(),
-		})),
-	)
-	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
-	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	composer := prompt.NewComposer(prompt.Config{
+		Cwd:            dir,
+		ProjectContext: prompt.DefaultProjectContextSource(),
+	})
+	model := llmprovider.Chain(llmprovider.NewModel(prov, nil), prompt.Middleware(composer, nil, nil))
+	if _, err := runtime.Run(context.Background(), runtime.Deps{
+		Model: model,
+	}, runtime.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)

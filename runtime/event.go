@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"maps"
+	"sync"
 )
 
 type EventType string
@@ -71,41 +72,102 @@ type EventSinkFunc func(ev Event)
 
 func (f EventSinkFunc) Emit(ev Event) { f(ev) }
 
-// eventBus fans each Event out to Agent-level sinks, the per-run sink, and the
-// enclosing sub-agent forwarder, serializing emission within a single run.
-type eventBus struct {
-	sinks []EventSink
+// --- Run Context Propagation ---
+
+// RunInfo exposes immutable per-invocation metadata via RunInfoFromContext.
+type RunInfo struct {
+	RunID     string
+	SessionID string
+	Meta      map[string]any
 }
 
-func (b *eventBus) emit(ctx context.Context, ev Event) {
-	rc := runContextFrom(ctx)
-	if ev.RunID == "" && rc != nil {
-		ev.RunID = rc.runID
+type runCtxKey struct{}
+
+type runCtxState struct {
+	info   RunInfo
+	sink   EventSink
+	emitMu sync.Mutex
+}
+
+// WithRunContext attaches RunInfo and an ordered per-run EventSink onto ctx.
+// All runtime.Emit calls sharing this context serialize through one mutex so
+// concurrent tool waves never interleave events out of order.
+func WithRunContext(ctx context.Context, info RunInfo, sink EventSink) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var metaCopy map[string]any
+	if len(info.Meta) > 0 {
+		metaCopy = make(map[string]any, len(info.Meta))
+		maps.Copy(metaCopy, info.Meta)
+	}
+	return context.WithValue(ctx, runCtxKey{}, &runCtxState{
+		info: RunInfo{
+			RunID:     info.RunID,
+			SessionID: info.SessionID,
+			Meta:      metaCopy,
+		},
+		sink: sink,
+	})
+}
+
+// RunInfoFromContext returns the active RunInfo when running inside a run context.
+func RunInfoFromContext(ctx context.Context) (RunInfo, bool) {
+	st := runStateFrom(ctx)
+	if st == nil {
+		return RunInfo{}, false
+	}
+	var metaCopy map[string]any
+	if len(st.info.Meta) > 0 {
+		metaCopy = make(map[string]any, len(st.info.Meta))
+		maps.Copy(metaCopy, st.info.Meta)
+	}
+	return RunInfo{
+		RunID:     st.info.RunID,
+		SessionID: st.info.SessionID,
+		Meta:      metaCopy,
+	}, true
+}
+
+// EventSinkFromContext returns the active serialized EventSink on ctx (or nil).
+func EventSinkFromContext(ctx context.Context) EventSink {
+	st := runStateFrom(ctx)
+	if st == nil || st.sink == nil {
+		return nil
+	}
+	return EventSinkFunc(func(ev Event) {
+		Emit(ctx, ev)
+	})
+}
+
+// Emit delivers ev to the active EventSink bound to ctx, automatically filling
+// RunID and SessionID when unset and cloning Meta.
+func Emit(ctx context.Context, ev Event) {
+	st := runStateFrom(ctx)
+	if st == nil || st.sink == nil {
+		return
+	}
+	if ev.RunID == "" {
+		ev.RunID = st.info.RunID
+	}
+	if ev.SessionID == "" {
+		ev.SessionID = st.info.SessionID
 	}
 	if len(ev.Meta) > 0 {
 		cp := make(map[string]any, len(ev.Meta))
 		maps.Copy(cp, ev.Meta)
 		ev.Meta = cp
 	}
+	// Serialize event delivery per run; sinks must not re-enter runtime.Emit on the same ctx.
+	st.emitMu.Lock()
+	defer st.emitMu.Unlock()
+	st.sink.Emit(ev)
+}
 
-	if rc != nil {
-		// Serialize events within the same Run (e.g. concurrent read-only tools)
-		// without blocking other concurrent sessions on the same Agent.
-		rc.emitMu.Lock()
+func runStateFrom(ctx context.Context) *runCtxState {
+	if ctx == nil {
+		return nil
 	}
-	for _, s := range b.sinks {
-		if s != nil {
-			s.Emit(ev)
-		}
-	}
-	if rc != nil && rc.sink != nil {
-		rc.sink.Emit(ev)
-	}
-	if rc != nil {
-		rc.emitMu.Unlock()
-	}
-
-	if scope := subAgentScopeFromContext(ctx); scope != nil && scope.forwardEvent != nil {
-		scope.forwardEvent(ev)
-	}
+	st, _ := ctx.Value(runCtxKey{}).(*runCtxState)
+	return st
 }

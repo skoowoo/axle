@@ -68,6 +68,9 @@ func (t *EditTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if err := ctx.Err(); err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil
 	}
+	if t == nil || t.FS == nil {
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: "workspace filesystem is not configured", IsError: true}, nil
+	}
 	resolved, err := workspace.ResolveWrite(t.FS, in.Path)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "edit", Content: err.Error(), IsError: true}, nil

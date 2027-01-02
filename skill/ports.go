@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// ErrSkillNotFound is returned by Reader / ResourceLister when a skill does not
+// ErrSkillNotFound is returned by Source / ResourceLister when a skill does not
 // exist in that source.
 var ErrSkillNotFound = errors.New("skill not found")
 
@@ -16,12 +16,6 @@ var ErrSkillNotFound = errors.New("skill not found")
 // List-only catalogs cannot enter the prompt: load_skill requires ReadSkill.
 type Source interface {
 	List(ctx context.Context) ([]Meta, error)
-	ReadSkill(ctx context.Context, name, relPath string) (string, error)
-}
-
-// Reader serves SKILL.md and companion resources without requiring a local disk
-// read tool.
-type Reader interface {
 	ReadSkill(ctx context.Context, name, relPath string) (string, error)
 }
 

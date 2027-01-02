@@ -6,26 +6,23 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session/store"
 )
 
 // CompactOptions configures session.Compact.
-//
-// Provide Agent to coordinate safely with a live runtime.Agent (cancelling
-// background async compaction, acquiring the per-session lock, and reusing
-// live SystemPrompt/Tools/Stream for cache-warm compaction), or provide Store
-// + Provider/Stream (+ optional Engine) for standalone offline compaction.
+// Provide Service to coordinate with a live session.Service (cancelling async
+// compaction, snapshotting and committing under brief per-session locks via
+// optimistic tail CAS while running summarization and event emission unlocked),
+// or provide Store + Model (+ optional Engine) for standalone offline compaction.
 type CompactOptions struct {
 	Store         runtime.SessionStore
-	Engine        runtime.SessionEngine
-	Agent         *runtime.Agent
+	Engine        Engine
+	Service       *Service
 	SessionID     string
-	Provider      runtime.LLMProvider
-	Stream        runtime.StreamFunc
+	ModelClient   runtime.Model
 	Model         string
 	ContextWindow int
 	MaxTokens     int
-	Emit          func(runtime.Event)
 }
 
 // Compact manually triggers rolling compaction on opts.SessionID and returns
@@ -37,87 +34,78 @@ func Compact(ctx context.Context, opts CompactOptions) (string, error) {
 	}
 
 	st := opts.Store
-	if st == nil && opts.Agent != nil {
-		st = opts.Agent.SessionStore()
+	if st == nil && opts.Service != nil {
+		st = opts.Service.Store()
 	}
 	if st == nil {
 		return "", errors.New("session: store is required")
 	}
 
 	eng := opts.Engine
-	if eng == nil && opts.Agent != nil {
-		eng = opts.Agent.SessionEngine()
+	if eng == nil && opts.Service != nil {
+		eng = opts.Service.Engine()
 	}
 	if eng == nil {
-		eng = compact.NewEngine(compact.WithCompactor(&compact.SummaryCompactor{}))
+		eng = NewCompactionEngine(WithCompactor(&SummaryCompactor{}))
 	}
 	mc, ok := eng.(ManualCompactor)
 	if !ok {
 		return "", errors.New("session: engine does not support manual compaction")
 	}
 
-	var summary string
-	run := func() error {
+	var req CompactRequest
+	snapshot := func() error {
 		records, err := st.Load(ctx, sid)
 		if err != nil {
 			return err
 		}
-		if runtime.HasActiveSuspension(records) {
+		if store.HasActiveSuspension(records) {
 			return runtime.ErrSessionSuspended
 		}
 
-		var req runtime.SessionCompactRequest
-		if opts.Agent != nil {
-			req, err = opts.Agent.BuildCompactRequest(ctx, sid, opts.Model, records)
-			if err != nil {
-				return err
-			}
-			if opts.Store != nil {
-				req.Store = opts.Store
-			}
-			if opts.Stream != nil {
-				req.Stream = opts.Stream
-			} else if opts.Provider != nil {
-				req.Stream = opts.Provider.Stream
-			}
-			if opts.ContextWindow > 0 {
-				req.ContextWindow = opts.ContextWindow
-			}
-			if opts.MaxTokens > 0 {
-				req.MaxTokens = opts.MaxTokens
-			}
-			if opts.Emit != nil {
-				req.Emit = opts.Emit
-			}
-		} else {
-			stream := opts.Stream
-			if stream == nil && opts.Provider != nil {
-				stream = opts.Provider.Stream
-			}
-			req = runtime.SessionCompactRequest{
-				Store:         st,
-				SessionID:     sid,
-				Model:         strings.TrimSpace(opts.Model),
-				ContextWindow: opts.ContextWindow,
-				MaxTokens:     opts.MaxTokens,
-				Records:       records,
-				Stream:        stream,
-				Emit:          opts.Emit,
-			}
+		req = CompactRequest{
+			Store:         st,
+			SessionID:     sid,
+			ModelName:     strings.TrimSpace(opts.Model),
+			Model:         opts.ModelClient,
+			ContextWindow: opts.ContextWindow,
+			MaxTokens:     opts.MaxTokens,
+			Records:       records,
 		}
-
-		summary, err = mc.ManualCompact(ctx, req)
-		return err
+		if opts.Service != nil {
+			if req.ModelName == "" {
+				req.ModelName = opts.Service.defaultModel
+			}
+			if req.Model == nil {
+				req.Model = opts.Service.model
+			}
+			if req.ContextWindow <= 0 {
+				req.ContextWindow = opts.Service.getContextWindow()
+			}
+			if req.MaxTokens <= 0 {
+				req.MaxTokens = opts.Service.maxTokens
+			}
+			sameModel := req.ModelName == opts.Service.defaultModel
+			req.SameModel = sameModel
+			if sameModel {
+				pref := opts.Service.getPrefix(sid)
+				req.System = pref.system
+				req.Tools = pref.tools
+			}
+			req.AcquireLock = opts.Service.locks.acquire
+		}
+		return nil
 	}
 
-	if opts.Agent != nil {
-		if err := opts.Agent.WithSessionLock(ctx, sid, run); err != nil {
+	if opts.Service != nil {
+		if err := opts.Service.WithLock(ctx, sid, snapshot); err != nil {
 			return "", err
 		}
-		return summary, nil
-	}
-	if err := run(); err != nil {
+	} else if err := snapshot(); err != nil {
 		return "", err
 	}
-	return summary, nil
+
+	// Execute LLM summarization and event emission outside the per-session lock;
+	// CompactionEngine re-acquires AcquireLock briefly for optimistic tail CAS + append.
+	return mc.ManualCompact(ctx, req)
 }

@@ -22,18 +22,6 @@ type ImageFileOptions struct {
 	SkipInvalid   bool   // skip unreadable or disallowed files instead of returning an error
 }
 
-// ImageFileBlock reads one local image and returns a base64 image block.
-func ImageFileBlock(path string, opts ImageFileOptions) (runtime.ContentBlock, error) {
-	blocks, err := ImageFileBlocks([]string{path}, opts)
-	if err != nil {
-		return runtime.ContentBlock{}, err
-	}
-	if len(blocks) == 0 {
-		return runtime.ContentBlock{}, fmt.Errorf("image %s was skipped", path)
-	}
-	return blocks[0], nil
-}
-
 // ImageFileBlocks reads local image files into base64 content blocks.
 func ImageFileBlocks(paths []string, opts ImageFileOptions) ([]runtime.ContentBlock, error) {
 	maxFile := opts.MaxFileBytes
@@ -91,9 +79,16 @@ func readImageFile(path, root string, maxFile int64) (runtime.ContentBlock, int6
 	if path == "" {
 		return runtime.ContentBlock{}, 0, fmt.Errorf("empty image path")
 	}
-	real, err := filepath.EvalSymlinks(path)
+	candidate := path
+	if root != "" && !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	real, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		real = path
+		real, err = filepath.Abs(candidate)
+		if err != nil {
+			real = candidate
+		}
 	}
 	st, err := os.Stat(real)
 	if err != nil {
@@ -125,16 +120,21 @@ func readImageFile(path, root string, maxFile int64) (runtime.ContentBlock, int6
 }
 
 func ensureInsideRoot(path, root string) error {
-	realRoot, err := filepath.EvalSymlinks(root)
+	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		realRoot, err = filepath.Abs(root)
-		if err != nil {
-			return err
-		}
+		return err
 	}
-	realPath, err := filepath.EvalSymlinks(path)
+	realRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
-		realPath = path
+		realRoot = absRoot
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		realPath = absPath
 	}
 	rel, err := filepath.Rel(realRoot, realPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

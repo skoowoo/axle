@@ -8,51 +8,54 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// RepeatFail returns a LoopPolicy that tracks consecutive all-error tool batches
-// and triggers StopRepeatFail once the exact same failing call repeats limit times.
-func RepeatFail(limit int) runtime.LoopPolicy {
-	return repeatFailPolicy{limit: limit}
+// RepeatFail returns a stateful Policy that tracks consecutive all-error tool
+// batches and triggers StopRepeatFail once the exact same failing call repeats
+// limit times. It implements runtime.PolicyCloner so concurrent runs stay isolated.
+func RepeatFail(limit int) runtime.Policy {
+	return &repeatFailPolicy{limit: limit}
 }
 
 type repeatFailPolicy struct {
 	BasePolicy
-	limit int
+	limit             int
+	consecutiveErrors int
+	lastSig           string
+	repeatCount       int
 }
 
-func (p repeatFailPolicy) ReportBudget(b *runtime.RunBudgets) {
-	if p.limit > 0 && (b.RepeatFailLimit == 0 || p.limit < b.RepeatFailLimit) {
-		b.RepeatFailLimit = p.limit
-	}
+func (p *repeatFailPolicy) ClonePolicy() runtime.Policy {
+	return &repeatFailPolicy{limit: p.limit}
 }
 
-func (p repeatFailPolicy) AfterToolBatch(_ context.Context, snap runtime.LoopSnapshot, ctrl runtime.LoopControl, out runtime.ToolBatchOutcome) (runtime.StopReason, bool) {
-	if ctrl.Progress == nil {
-		return "", false
-	}
-	allFailed, failSig := toolBatchErrorSignature(out.Calls, out.Blocks)
+func (p *repeatFailPolicy) OnInput(context.Context) {
+	p.consecutiveErrors = 0
+	p.lastSig = ""
+	p.repeatCount = 0
+}
+
+func (p *repeatFailPolicy) AfterTools(ctx context.Context, st runtime.StepState, calls []runtime.ToolCall, blocks []runtime.ContentBlock) runtime.Decision {
+	allFailed, failSig := toolBatchErrorSignature(calls, blocks)
 	if !allFailed {
-		ctrl.Progress.ResetErrorCounters()
-		return "", false
+		p.OnInput(ctx)
+		return runtime.Decision{Action: runtime.DecisionContinue}
 	}
-	ctrl.Progress.ConsecutiveToolErrors++
-	if failSig == ctrl.Progress.LastFailSig {
-		ctrl.Progress.RepeatFailCount++
+	p.consecutiveErrors++
+	if failSig == p.lastSig {
+		p.repeatCount++
 	} else {
-		ctrl.Progress.LastFailSig = failSig
-		ctrl.Progress.RepeatFailCount = 1
+		p.lastSig = failSig
+		p.repeatCount = 1
 	}
-	if p.limit > 0 && ctrl.Progress.RepeatFailCount >= p.limit {
-		if ctrl.Emit != nil {
-			ctrl.Emit(runtime.Event{
-				Type:      runtime.EventStatus,
-				SessionID: snap.SessionID,
-				Step:      ctrl.Progress.Steps,
-				Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", ctrl.Progress.RepeatFailCount),
-			})
-		}
-		return runtime.StopRepeatFail, true
+	if p.limit > 0 && p.repeatCount >= p.limit {
+		runtime.Emit(ctx, runtime.Event{
+			Type:      runtime.EventStatus,
+			SessionID: st.SessionID,
+			Step:      st.Step,
+			Status:    fmt.Sprintf("stopped: repeated failing tool call (%d times)", p.repeatCount),
+		})
+		return runtime.Decision{Action: runtime.DecisionStop, StopReason: runtime.StopRepeatFail}
 	}
-	return "", false
+	return runtime.Decision{Action: runtime.DecisionContinue}
 }
 
 func toolBatchErrorSignature(calls []runtime.ToolCall, blocks []runtime.ContentBlock) (bool, string) {

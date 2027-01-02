@@ -27,7 +27,7 @@ const (
 // --- DirSource ---
 
 // DirSource discovers Agent Skills (SKILL.md) across one or more local directories,
-// following symlinked skill directories safely and supporting Reader and ResourceLister.
+// following symlinked skill directories safely and supporting ResourceLister.
 type DirSource struct {
 	Dirs []string
 
@@ -37,7 +37,6 @@ type DirSource struct {
 
 var (
 	_ Source         = (*DirSource)(nil)
-	_ Reader         = (*DirSource)(nil)
 	_ ResourceLister = (*DirSource)(nil)
 	_ MetaLookup     = (*DirSource)(nil)
 )
@@ -95,7 +94,7 @@ func (s *DirSource) LookupSkill(name string) (Meta, bool) {
 	return meta, ok
 }
 
-// ReadSkill implements Reader so skills and their companion files
+// ReadSkill implements Source so skills and their companion files
 // (references/, scripts/, assets/) can be loaded without a workspace read tool.
 func (s *DirSource) ReadSkill(ctx context.Context, name, relPath string) (string, error) {
 	target, ok, err := s.lookup(ctx, name)
@@ -164,12 +163,11 @@ type FSSource struct {
 
 var (
 	_ Source         = (*FSSource)(nil)
-	_ Reader         = (*FSSource)(nil)
 	_ ResourceLister = (*FSSource)(nil)
 	_ MetaLookup     = (*FSSource)(nil)
 )
 
-// NewFSSource creates a Source + Reader + ResourceLister backed by fs.FS (such as //go:embed).
+// NewFSSource creates a Source + ResourceLister backed by fs.FS (such as //go:embed).
 // Pass root "." to scan from the root of fsys.
 func NewFSSource(fsys fs.FS, root string) *FSSource {
 	if strings.TrimSpace(root) == "" {
@@ -179,7 +177,7 @@ func NewFSSource(fsys fs.FS, root string) *FSSource {
 }
 
 func (s *FSSource) List(_ context.Context) ([]Meta, error) {
-	entries, err := s.scan()
+	entries, err := s.cachedEntries()
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +186,15 @@ func (s *FSSource) List(_ context.Context) ([]Meta, error) {
 		out[i] = e.meta
 	}
 	return out, nil
+}
+
+func (s *FSSource) hasCachedSkills() (has bool, known bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.scanned {
+		return false, false
+	}
+	return len(s.entries) > 0, true
 }
 
 // LookupSkill implements MetaLookup for FSSource.
@@ -340,14 +347,13 @@ type StaticSkill struct {
 	Resources     map[string]string // relative path -> content
 }
 
-// StaticSource serves in-memory skills via Source + Reader + ResourceLister.
+// StaticSource serves in-memory skills via Source + ResourceLister.
 type StaticSource struct {
 	skills []StaticSkill
 }
 
 var (
 	_ Source         = (*StaticSource)(nil)
-	_ Reader         = (*StaticSource)(nil)
 	_ ResourceLister = (*StaticSource)(nil)
 	_ MetaLookup     = (*StaticSource)(nil)
 )

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,9 +12,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/observe"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool/builtin"
 )
@@ -197,7 +200,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 		t.Fatalf("live view should hide thinking once the answer starts, got %q", live)
 	}
 
-	calmOut := ansi.Strip(rv.Finish(&runtime.RunResult{
+	calmOut := ansi.Strip(renderTranscript(rv.Finish(&runtime.RunResult{
 		Steps:    1,
 		Duration: 900 * time.Millisecond,
 		TotalUsage: runtime.Usage{
@@ -205,7 +208,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 			CacheReadTokens: 6144,
 			OutputTokens:    33,
 		},
-	}, nil, th, 80))
+	}, nil, th, 80), th, 80))
 	if !strings.Contains(calmOut, "Hello! What can I help you with?") || !strings.Contains(calmOut, "0.9s") {
 		t.Fatalf("calm transcript missing answer or duration: %q", calmOut)
 	}
@@ -220,7 +223,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 	rvDetail.ApplyEvent(runtime.Event{Type: runtime.EventThoughtDelta, Delta: "The user said hello."}, "", th, 80)
 	rvDetail.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: "Hello! What can I help you with?"}, "", th, 80)
 
-	out := rvDetail.Finish(&runtime.RunResult{
+	out := renderTranscript(rvDetail.Finish(&runtime.RunResult{
 		Steps:    1,
 		Duration: 900 * time.Millisecond,
 		TotalUsage: runtime.Usage{
@@ -228,7 +231,7 @@ func TestRunViewFinishCollapsesThinking(t *testing.T) {
 			CacheReadTokens: 6144,
 			OutputTokens:    33,
 		},
-	}, nil, th, 80)
+	}, nil, th, 80), th, 80)
 	if strings.Contains(out, "The user said hello.") {
 		t.Fatalf("finished transcript should collapse thinking, got %q", out)
 	}
@@ -246,21 +249,16 @@ func TestHardwareCursorForIME(t *testing.T) {
 	if v1.Cursor == nil {
 		t.Fatalf("expected hardware cursor to be set for IME anchoring")
 	}
-	// On a fresh session, Welcome Card sits above the composer so cursor Y > 1.
-	welcomeRows := strings.Count(app.renderWelcomeCard(app.width), "\n") + 1
-	if v1.Cursor.Position.Y != welcomeRows+1 || v1.Cursor.Position.X < 4 {
-		t.Fatalf("unexpected welcome-state cursor pos: %+v (welcomeRows=%d)", v1.Cursor.Position, welcomeRows)
+	if !v1.AltScreen {
+		t.Fatal("expected fullscreen alt screen")
 	}
-	m, _ := app.Update(cursorSyncMsg{})
-	v2 := m.(*App).View()
-	if v1.Content == v2.Content {
-		t.Fatalf("expected cursorSyncMsg to break viewEquals short-circuit")
+	if v1.Cursor.Position.X < 4 || v1.Cursor.Position.Y < 1 {
+		t.Fatalf("unexpected welcome-state cursor pos: %+v", v1.Cursor.Position)
 	}
 
-	// Once conversation starts, Welcome Card hides and composer sits at top (Y == 1).
 	app.hasActivity = true
 	v3 := app.View()
-	if v3.Cursor == nil || v3.Cursor.Position.Y != 1 || v3.Cursor.Position.X < 4 {
+	if v3.Cursor == nil || v3.Cursor.Position.X < 4 || v3.Cursor.Position.Y < 1 {
 		t.Fatalf("unexpected active-session cursor pos: %+v", v3.Cursor)
 	}
 }
@@ -295,9 +293,10 @@ func TestLoadSkillSummaryAndSlashSkillsPicker(t *testing.T) {
 		Title:   "deploy-app",
 		Payload: skill.Meta{Name: "deploy-app", Description: "Deploy services", Path: "/tmp/deploy-app/SKILL.md"},
 	})
-	if cmd == nil {
-		t.Fatal("expected announcement cmd on skill choice")
+	if len(app.transcript) == 0 {
+		t.Fatal("expected skill choice to append a transcript hint")
 	}
+	_ = cmd
 	if got := app.composer.Value(); got != "Use the deploy-app skill to " {
 		t.Fatalf("composer value = %q, want prefilled skill prompt", got)
 	}
@@ -356,9 +355,10 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	app = m.(*App)
 	m, cmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
-	if cmd == nil {
-		t.Fatalf("expected audit line println cmd on rejection")
+	if len(app.transcript) == 0 {
+		t.Fatalf("expected audit line in transcript on rejection")
 	}
+	_ = cmd
 	dec := <-replyCh
 	if dec.Allowed || dec.RejectReason != "single commit please" {
 		t.Fatalf("expected rejection with reason, got %+v", dec)
@@ -377,9 +377,10 @@ func TestApprovalCardDangerousWrapRejectWithReasonAndPersist(t *testing.T) {
 	app = m.(*App)
 	m, cmd = app.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	app = m.(*App)
-	if cmd == nil {
-		t.Fatalf("expected audit line println cmd on global allow")
+	if len(app.transcript) == 0 {
+		t.Fatalf("expected audit line in transcript on global allow")
 	}
+	_ = cmd
 	dec2 := <-replyCh2
 	if !dec2.Allowed || !dec2.AllowAlways {
 		t.Fatalf("expected AllowAlways decision, got %+v", dec2)
@@ -433,9 +434,10 @@ func TestAskUserInteractiveCard(t *testing.T) {
 	}
 	m, cmd := app.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
 	app = m.(*App)
-	if app.run.question != nil || cmd == nil {
+	if app.run.question != nil || len(app.transcript) == 0 {
 		t.Fatalf("expected question resolved with audit line")
 	}
+	_ = cmd
 	ans := <-replyCh
 	if ans.Selected != "Single commit" || ans.Cancelled {
 		t.Fatalf("unexpected answer: %+v", ans)
@@ -452,16 +454,16 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "t1", Name: "bash", Input: []byte(`{"command":"git status --short"}`), ReadOnly: true},
 	}, "/repo", th, 100)
-	if !strings.Contains(flushed, "Checking staged diff first.") {
-		t.Fatalf("expected intermediate narration flushed on tool start, got %q", flushed)
+	if !strings.Contains(renderTranscript(flushed, th, 100), "Checking staged diff first.") {
+		t.Fatalf("expected intermediate narration flushed on tool start, got %q", renderTranscript(flushed, th, 100))
 	}
 
 	if out := rv.ApplyEvent(runtime.Event{
 		Type:       runtime.EventToolEnd,
 		DurationMs: 15,
 		ToolResult: &runtime.ToolResult{ToolCallID: "t1", Name: "bash", Content: "M a.go"},
-	}, "/repo", th, 100); out != "" {
-		t.Fatalf("expected read-only tool buffered, got %q", out)
+	}, "/repo", th, 100); len(out) != 0 {
+		t.Fatalf("expected read-only tool buffered, got %q", renderTranscript(out, th, 100))
 	}
 
 	rv.ApplyEvent(runtime.Event{
@@ -472,14 +474,14 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 		Type:       runtime.EventToolEnd,
 		DurationMs: 10,
 		ToolResult: &runtime.ToolResult{ToolCallID: "t2", Name: "read", Content: "package main"},
-	}, "/repo", th, 100); out != "" {
-		t.Fatalf("expected second read-only tool buffered, got %q", out)
+	}, "/repo", th, 100); len(out) != 0 {
+		t.Fatalf("expected second read-only tool buffered, got %q", renderTranscript(out, th, 100))
 	}
 
-	summary := ansi.Strip(rv.ApplyEvent(runtime.Event{
+	summary := ansi.Strip(renderTranscript(rv.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "t3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
-	}, "/repo", th, 100))
+	}, "/repo", th, 100), th, 100))
 	if !strings.Contains(summary, "Reviewed 2 items") {
 		t.Fatalf("expected calm grouped read-only summary, got %q", summary)
 	}
@@ -506,10 +508,10 @@ func TestRunViewIntermediateNarrationAndReadOnlyGrouping(t *testing.T) {
 		DurationMs: 10,
 		ToolResult: &runtime.ToolResult{ToolCallID: "d2", Name: "read", Content: "package main"},
 	}, "/repo", th, 100)
-	detailSummary := ansi.Strip(rvDetail.ApplyEvent(runtime.Event{
+	detailSummary := ansi.Strip(renderTranscript(rvDetail.ApplyEvent(runtime.Event{
 		Type:     runtime.EventToolStart,
 		ToolCall: &runtime.ToolCall{ID: "d3", Name: "bash", Input: []byte(`{"command":"git commit -m hi"}`)},
-	}, "/repo", th, 100))
+	}, "/repo", th, 100), th, 100))
 	if !strings.Contains(detailSummary, "explored 2 items") || !strings.Contains(detailSummary, "25ms") {
 		t.Fatalf("expected detailed grouped read-only summary, got %q", detailSummary)
 	}
@@ -532,9 +534,10 @@ func TestComposerStaysVisibleForMidRunSteer(t *testing.T) {
 	app.composer.ta.SetValue("/session-new")
 	m, cmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
-	if cmd == nil {
-		t.Fatalf("expected warning println cmd when running /session-new mid-run")
+	if len(app.transcript) == 0 {
+		t.Fatalf("expected warning in transcript when running /session-new mid-run")
 	}
+	_ = cmd
 }
 
 func TestConcurrentQuestionAndApprovalQueue(t *testing.T) {
@@ -652,8 +655,8 @@ func TestCancelledAskUserDoesNotDuplicateErrorLine(t *testing.T) {
 			IsError:    true,
 		},
 	}, "/repo", th, 80)
-	if out != "" {
-		t.Fatalf("expected cancelled ask_user tool end to suppress duplicate error line, got %q", out)
+	if len(out) != 0 {
+		t.Fatalf("expected cancelled ask_user tool end to suppress duplicate error line, got %q", renderTranscript(out, th, 80))
 	}
 }
 
@@ -666,17 +669,19 @@ func (noopProvider) Stream(context.Context, runtime.ModelRequest) (runtime.Model
 func (noopProvider) ListModels(context.Context) ([]runtime.ModelInfo, error) { return nil, nil }
 
 func TestModelsLoadedSyncsActiveAgentContextWindow(t *testing.T) {
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(noopProvider{}),
-		runtime.WithContextWindow(200_000),
-	)
+	ag, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: noopProvider{}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: store.NewMemoryStore()},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer ag.Close()
+	ag.SetContextWindow(200_000)
 	app := NewApp(Config{
-		Agent: ag,
-		Model: "compat/deepseek-flash",
+		Harness: ag,
+		Model:   "compat/deepseek-flash",
 	})
 	app.Update(modelsLoadedMsg{
 		Models: []runtime.ModelInfo{
@@ -796,7 +801,7 @@ func TestStatusBarWidthAndUsageLifecycle(t *testing.T) {
 	th := DefaultTheme()
 	rv := newRunView()
 	rv.Start(nil)
-	out := ansi.Strip(rv.Finish(nil, context.Canceled, th, 80))
+	out := ansi.Strip(renderTranscript(rv.Finish(nil, context.Canceled, th, 80), th, 80))
 	if !strings.Contains(out, "stopped") || strings.Contains(out, "context canceled") {
 		t.Fatalf("expected gentle stopped notice on Ctrl+C cancel, got %q", out)
 	}
@@ -850,37 +855,35 @@ func (s *replyStream) Close() error { return nil }
 
 func TestSlashContextInspectAndDump(t *testing.T) {
 	rec := observe.NewContextRecorder()
-	wrapped := rec.Interceptor()(func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
-		return &replyStream{}, nil
-	})
-	stream, err := wrapped(context.Background(), runtime.ModelRequest{
+	wrapped := rec.Middleware()(runtime.ModelFunc(func(context.Context, runtime.ModelRequest) (runtime.ModelResponse, error) {
+		return runtime.ModelResponse{
+			Message:    runtime.Message{Role: runtime.RoleAssistant, Blocks: []runtime.ContentBlock{runtime.TextBlock("Final assistant answer.")}},
+			StopReason: runtime.StopEndTurn,
+		}, nil
+	}))
+	if _, err := wrapped.Generate(context.Background(), runtime.ModelRequest{
 		SessionID: "sess-ctx-test",
 		Model:     "deepseek/deepseek-flash",
 		System:    runtime.SystemPrompt{StaticPrefix: "Static rules."},
 		Tools:     []runtime.ToolSpec{{Name: "read", Description: "Read file", ReadOnly: true}},
 		Messages:  []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	for {
-		if _, err := stream.Next(); err == io.EOF {
-			break
-		}
-	}
-	_ = stream.Close()
 
 	app := NewApp(Config{
 		Model:           "deepseek/deepseek-flash",
 		ContextRecorder: rec,
 	})
-	if cmd := app.handleSlash("/context-inspect"); cmd == nil {
-		t.Fatal("expected /context-inspect to return println cmd")
+	app.handleSlash("/context-inspect")
+	if len(app.transcript) == 0 {
+		t.Fatal("expected /context-inspect to append transcript")
 	}
 
 	outFile := filepath.Join(t.TempDir(), "dump.md")
-	if cmd := app.handleSlash("/context-dump " + outFile); cmd == nil {
-		t.Fatal("expected /context-dump to return println cmd")
+	app.handleSlash("/context-dump " + outFile)
+	if len(app.transcript) < 2 {
+		t.Fatal("expected /context-dump to append transcript")
 	}
 	data, err := os.ReadFile(outFile)
 	if err != nil {
@@ -944,16 +947,18 @@ func TestPermissionModeShiftTabAndSlashCommand(t *testing.T) {
 }
 
 func TestCtrlODetailsToggleAndStatusBar(t *testing.T) {
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(noopProvider{}),
-		runtime.WithContextWindow(100_000),
-	)
+	ag, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: noopProvider{}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: store.NewMemoryStore()},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer ag.Close()
+	ag.SetContextWindow(100_000)
 	app := NewApp(Config{
-		Agent:          ag,
+		Harness:        ag,
 		Model:          "deepseek/deepseek-flash",
 		PermissionMode: "readonly",
 		Reasoning:      runtime.ReasoningHigh,
@@ -1037,8 +1042,8 @@ func TestSlashMenuFitsTerminalHeightAndHidesWelcomeCard(t *testing.T) {
 	app = m.(*App)
 	view := ansi.Strip(app.View().Content)
 	lines := strings.Split(view, "\n")
-	if len(lines) > app.height {
-		t.Fatalf("slash menu overflowed 24-row terminal (%d lines):\n%s", len(lines), view)
+	if len(lines) != app.height {
+		t.Fatalf("fullscreen frame should fill 24 rows, got %d:\n%s", len(lines), view)
 	}
 	if strings.Contains(view, "AI Workbench") {
 		t.Fatalf("Welcome Card should yield while slash menu is open:\n%s", view)
@@ -1184,5 +1189,330 @@ func TestRunViewAntiJitterHeightAndWidthInvariants(t *testing.T) {
 	_, cmd := app.Update(app.spin.Tick())
 	if cmd != nil {
 		t.Fatal("idle spinner tick should not reschedule itself")
+	}
+}
+
+func TestPrintedTranscriptLinesFitTerminalWidth(t *testing.T) {
+	th := DefaultTheme()
+	cjk := "这个改动量很大（160 个文件，重构级别）。我先查看整体架构和设计文档，再分层细看。"
+	mixed := "核心 runtime 只有 ~2000 行，我先自己读。同时并行派子代理去审各子系统。子代理会分别检查 SDK facade、session store、tool runner 和 ACP。"
+	earlyWrap := strings.Repeat("a", 39) + "界" + strings.Repeat("a", 39)
+
+	for _, width := range []int{40, 67, 80, 100} {
+		limit := contentWidth(width)
+		md := RenderMarkdown(cjk+"\n"+mixed, th, width)
+		for i, line := range strings.Split(md, "\n") {
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("markdown line %d exceeded content width %d (%d): %q", i, limit, w, ansi.Strip(line))
+			}
+		}
+
+		fitted := fitPrintBlock(cjk+"\n"+mixed+"\n"+earlyWrap, width)
+		if fitted == "" {
+			t.Fatal("expected wrapped print block")
+		}
+		for i, line := range strings.Split(fitted, "\n") {
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("printed line %d exceeded content width %d (%d): %q", i, limit, w, ansi.Strip(line))
+			}
+		}
+		if width == 40 && strings.Contains(fitted, earlyWrap) {
+			t.Fatalf("early-wrap CJK line should be split before println, got %q", fitted)
+		}
+		if fitPrintBlock(md, width) != md {
+			t.Fatalf("fitted markdown was recut at width %d", width)
+		}
+	}
+
+	app := NewApp(Config{Model: "deepseek/deepseek-v4.1-flash", PermissionMode: "standard"})
+	app.width = 80
+	app.hasActivity = true
+	app.run.Start(nil)
+	app.composer.SetRunning(true)
+	app.composer.SetPlaceholder("Type to steer mid-run… (Enter sends immediately)")
+	view := app.View().Content
+	for i, line := range strings.Split(view, "\n") {
+		if w := ansi.StringWidth(line); w > contentWidth(app.width) {
+			t.Fatalf("live view line %d exceeded content width (%d): %q", i, w, ansi.Strip(line))
+		}
+	}
+}
+
+func TestMarkdownFitsOnceWithHangingIndent(t *testing.T) {
+	th := DefaultTheme()
+	list := "- 很长的条目：同时并行派子代理去审各子系统，子代理会分别检查 SDK facade、session store、tool runner 和 ACP 协议边界。"
+	prose := "核心 runtime 只有 ~2000 行，我先自己读。同时并行派子代理去审各子系统。子代理会分别检查 SDK facade、session store、tool runner 和 ACP。"
+	body := prose + "\n" + list
+
+	for _, width := range []int{28, 40, 80} {
+		rendered := RenderMarkdown(body, th, width)
+		limit := contentWidth(width)
+		plain := ansi.Strip(rendered)
+		for i, line := range strings.Split(plain, "\n") {
+			if strings.TrimSpace(line) == "•" {
+				t.Fatalf("width %d split a list marker onto its own line:\n%s", width, plain)
+			}
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("width %d line %d is %d cells:\n%s", width, i, w, plain)
+			}
+		}
+
+		rv := newRunView()
+		rv.Start(nil)
+		rv.ApplyEvent(runtime.Event{Type: runtime.EventTextDelta, Delta: body}, "", th, width)
+		live, _ := rv.View(NewApp(Config{}).spin, "", th, width, 40)
+		if ansi.Strip(live) != plain {
+			t.Fatalf("streaming view rewrapped markdown at width %d:\nmarkdown:\n%s\nlive:\n%s", width, plain, ansi.Strip(live))
+		}
+	}
+
+	listPlain := ansi.Strip(RenderMarkdown(list, th, 40))
+	lines := strings.Split(listPlain, "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "• ") {
+		t.Fatalf("expected a wrapped list, got:\n%s", listPlain)
+	}
+	for _, line := range lines[1:] {
+		if !strings.HasPrefix(line, "  ") {
+			t.Fatalf("list continuation lost hanging indent:\n%s", listPlain)
+		}
+	}
+
+	code := ansi.Strip(RenderMarkdown("```go\nconst longIdentifier = \"prefix-middle-end-sentinel-token-1234567890\"\n```", th, 28))
+	for _, line := range strings.Split(code, "\n") {
+		if ansi.StringWidth(line) > contentWidth(28) {
+			t.Fatalf("code box exceeded content width at 28 columns:\n%s", code)
+		}
+		if strings.HasPrefix(line, "───") || strings.HasPrefix(line, "───╮") || strings.HasPrefix(line, "───╯") {
+			t.Fatalf("code box border was split:\n%s", code)
+		}
+	}
+	if !strings.Contains(code, "1234567890") {
+		t.Fatalf("narrow code block dropped the tail token:\n%s", code)
+	}
+
+	path := ansi.Strip(fitPrintBlock("  path: /Users/skoowu/hardhacker/axle/cmd/axle/internal/tui/format.go", 40))
+	pathLines := strings.Split(path, "\n")
+	if len(pathLines) < 2 {
+		t.Fatalf("expected the path to wrap, got %q", path)
+	}
+	for _, line := range pathLines[1:] {
+		if !strings.HasPrefix(line, "  ") {
+			t.Fatalf("path continuation lost its indent:\n%s", path)
+		}
+	}
+	if strings.Contains(path, "i\nnternal") || strings.Contains(path, "i\nternal") {
+		t.Fatalf("path broke inside a segment:\n%s", path)
+	}
+}
+
+func TestLiveViewFitsContentWidth(t *testing.T) {
+	app := NewApp(Config{Model: "deepseek/deepseek-v4.1-flash", PermissionMode: "standard", Cwd: "/Users/skoowu/hardhacker/axle"})
+	assertFits := func(label, view string, width, height int) {
+		t.Helper()
+		limit := contentWidth(width)
+		lines := strings.Split(view, "\n")
+		if height > 0 && len(lines) != height {
+			t.Fatalf("%s width %d frame rows=%d, want %d", label, width, len(lines), height)
+		}
+		for i, line := range lines {
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("%s width %d line %d is %d cells: %q", label, width, i, w, ansi.Strip(line))
+			}
+		}
+	}
+
+	for _, width := range []int{32, 48, 80, 120} {
+		app.width = width
+		app.height = 24
+		app.composer.SetWidth(width)
+		app.picker = nil
+		app.composer.SetValue("")
+		for _, active := range []bool{false, true} {
+			app.hasActivity = active
+			assertFits(fmt.Sprintf("live active=%v", active), app.View().Content, width, app.height)
+		}
+
+		app.hasActivity = false
+		app.composer.SetValue("/")
+		assertFits("slash", app.View().Content, width, app.height)
+		app.composer.SetValue("")
+
+		app.picker = NewPicker(PickerModel, "Select Model", []PickerItem{
+			{ID: "deepseek/deepseek-v4.1-flash", Title: "deepseek/deepseek-v4.1-flash", Meta: "default model with a long description", Current: true},
+		})
+		assertFits("picker", app.View().Content, width, app.height)
+		app.picker = nil
+
+		welcome := app.renderWelcomeCard(width)
+		for i, line := range strings.Split(welcome, "\n") {
+			if w := ansi.StringWidth(line); w > cappedBoxWidth(width, 88) {
+				t.Fatalf("welcome width %d line %d is %d cells: %q", width, i, w, ansi.Strip(line))
+			}
+		}
+
+		setup := newSetupModel(SetupConfig{})
+		setup.width = width
+		setup.height = 24
+		assertFits("setup", setup.View().Content, width, setup.height)
+	}
+}
+
+func TestWrapAndTruncateRespectNarrowWidth(t *testing.T) {
+	for _, width := range []int{1, 4, 8, 16} {
+		for _, line := range wrapLines("路径/very-long-segment 和中文内容", width, 6) {
+			if w := ansi.StringWidth(line); w > width && width >= 2 {
+				t.Fatalf("wrapLines width %d produced %d cells: %q", width, w, line)
+			}
+		}
+		got := truncateDisplay("需要截断的很长说明文字", width)
+		if w := ansi.StringWidth(got); w > width {
+			t.Fatalf("truncateDisplay width %d produced %d cells: %q", width, w, got)
+		}
+	}
+}
+
+func TestResizeWidthChangeKeepsComposerFitted(t *testing.T) {
+	app := NewApp(Config{Model: "deepseek/deepseek-v4.1-flash", PermissionMode: "standard"})
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	app = m.(*App)
+
+	app.hasActivity = true
+	app.appendTranscript(markdownEntry("```go\nfmt.Println(\"hello world from a reasonably long code line\")\n```"))
+	if len(app.transcript) != 1 || app.transcript[0].kind != transcriptMarkdown {
+		t.Fatalf("transcript = %#v", app.transcript)
+	}
+
+	m, _ = app.Update(tea.WindowSizeMsg{Width: 64, Height: 30})
+	app = m.(*App)
+	if app.width != 64 {
+		t.Fatalf("width = %d, want 64", app.width)
+	}
+
+	plain := ansi.Strip(app.View().Content)
+	limit := contentWidth(app.width)
+	var boxLines int
+	for i, line := range strings.Split(plain, "\n") {
+		if w := ansi.StringWidth(line); w > limit {
+			t.Fatalf("resized view line %d exceeded content width %d (%d): %q", i, limit, w, line)
+		}
+		if strings.Contains(line, "╭") || strings.Contains(line, "╰") || strings.Contains(line, "│") {
+			boxLines++
+		}
+	}
+	if boxLines < 3 {
+		t.Fatalf("expected composer and code box after resize:\n%s", plain)
+	}
+	if strings.Contains(plain, "╭──") && strings.Count(plain, "╮") < 2 {
+		t.Fatalf("code box border broke after resize:\n%s", plain)
+	}
+
+	m, _ = app.Update(tea.WindowSizeMsg{Width: 40, Height: 16})
+	app = m.(*App)
+	narrow := ansi.Strip(app.View().Content)
+	if strings.Count(narrow, "\n")+1 != 16 {
+		t.Fatalf("resized frame height = %d, want 16:\n%s", strings.Count(narrow, "\n")+1, narrow)
+	}
+	for i, line := range strings.Split(narrow, "\n") {
+		if w := ansi.StringWidth(line); w > contentWidth(40) {
+			t.Fatalf("narrow frame line %d is %d cells: %q", i, w, line)
+		}
+	}
+	if !strings.Contains(narrow, "hello world") {
+		t.Fatalf("resized markdown lost code content:\n%s", narrow)
+	}
+
+	app.handleSlash("/clear")
+	if len(app.transcript) != 0 {
+		t.Fatalf("/clear should drop transcript, got %#v", app.transcript)
+	}
+}
+
+func TestTranscriptScrollAndFollow(t *testing.T) {
+	app := NewApp(Config{Model: "deepseek/deepseek-v4.1-flash", PermissionMode: "standard"})
+	app.width, app.height = 80, 12
+	app.hasActivity = true
+	for i := 0; i < 30; i++ {
+		app.appendTranscript(plainEntry(fmt.Sprintf("transcript line %02d", i)))
+	}
+	bottom := ansi.Strip(app.View().Content)
+	if !strings.Contains(bottom, "transcript line 29") {
+		t.Fatalf("follow mode should show the latest line:\n%s", bottom)
+	}
+	app.scrollTranscript(-20)
+	scrolled := ansi.Strip(app.View().Content)
+	if strings.Contains(scrolled, "transcript line 29") {
+		t.Fatalf("scroll up should leave the tail:\n%s", scrolled)
+	}
+	if strings.Contains(scrolled, "transcript line 29") || !strings.Contains(scrolled, "transcript line") {
+		t.Fatalf("scroll up should reveal earlier lines:\n%s", scrolled)
+	}
+}
+
+func TestMarkdownTableRendering(t *testing.T) {
+	th := DefaultTheme()
+	md := strings.Join([]string{
+		"| 模块 | 状态 | 说明 |",
+		"| :--- | :---: | ---: |",
+		"| runtime | 通过 | 循环保持单向依赖 |",
+		"| tui | 需修 | 表格要按终端宽度排版 |",
+		"",
+		"普通句子里的 a | b 不应被当成表格。",
+	}, "\n")
+
+	for _, width := range []int{40, 80} {
+		rendered := RenderMarkdown(md, th, width)
+		plain := ansi.Strip(rendered)
+		limit := contentWidth(width)
+		for i, line := range strings.Split(plain, "\n") {
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("table line %d exceeded content width %d (%d):\n%s", i, limit, w, plain)
+			}
+		}
+		for _, want := range []string{"┌", "│", "模块", "runtime", "需修", "普通句子里的 a | b"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("width %d missing %q:\n%s", width, want, plain)
+			}
+		}
+		if strings.Contains(plain, "| :---") || strings.Contains(plain, "| 模块 |") {
+			t.Fatalf("width %d left raw table syntax:\n%s", width, plain)
+		}
+		if fitPrintBlock(rendered, width) != rendered {
+			t.Fatalf("fitted table was recut at width %d", width)
+		}
+	}
+
+	escaped := ansi.Strip(RenderMarkdown("| name | note |\n| --- | --- |\n| a\\|b | keep |", th, 40))
+	if !strings.Contains(escaped, "a|b") {
+		t.Fatalf("escaped pipe was not preserved:\n%s", escaped)
+	}
+
+	code := ansi.Strip(RenderMarkdown("```\n| a | b |\n| --- | --- |\n```", th, 40))
+	if !strings.Contains(code, "| a | b |") {
+		t.Fatalf("table inside a code fence should stay literal:\n%s", code)
+	}
+
+	plainTable := ansi.Strip(RenderMarkdown("模块 | 状态\n--- | ---\nruntime | 通过", th, 40))
+	if !strings.Contains(plainTable, "┌") || !strings.Contains(plainTable, "runtime") {
+		t.Fatalf("table without outer pipes was not rendered:\n%s", plainTable)
+	}
+
+	wide := "| a | b | c | d | e | f | g | h |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| 模块 | 状态 | 说明 | 备注 | 路径 | 结果 | 耗时 | 负责人 |"
+	for _, width := range []int{28, 40} {
+		rendered := RenderMarkdown(wide, th, width)
+		plain := ansi.Strip(rendered)
+		limit := contentWidth(width)
+		for i, line := range strings.Split(plain, "\n") {
+			if w := ansi.StringWidth(line); w > limit {
+				t.Fatalf("wide table line %d exceeded content width %d (%d):\n%s", i, limit, w, plain)
+			}
+		}
+		for _, want := range []string{"模块", "状态", "负责人"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("width %d dropped %q from a wide table:\n%s", width, want, plain)
+			}
+		}
+		if fitPrintBlock(rendered, width) != rendered {
+			t.Fatalf("wide table was recut at width %d", width)
+		}
 	}
 }

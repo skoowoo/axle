@@ -41,6 +41,9 @@ func (t *WriteTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime
 	if err := ctx.Err(); err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: err.Error(), IsError: true}, nil
 	}
+	if t == nil || t.FS == nil {
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: "workspace filesystem is not configured", IsError: true}, nil
+	}
 	if len(in.Content) > maxWriteBytes {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "write", Content: "content too large to write", IsError: true}, nil
 	}

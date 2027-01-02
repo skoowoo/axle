@@ -5,11 +5,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/llmprovider"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
-	"github.com/skoowoo/axle/tool/builtin"
-	"github.com/skoowoo/axle/tool/dispatch"
+	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/workspace"
 )
 
@@ -21,31 +20,39 @@ func main() {
 		llmprovider.NewAnthropic(llmprovider.AnthropicConfig{APIKey: os.Getenv("ANTHROPIC_API_KEY")}),
 	)
 
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(router),
-		runtime.WithModel("anthropic/claude-sonnet-4-5"),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-		runtime.WithSessionEngine(compact.NewEngine(
-			compact.WithTrigger(compact.TriggerFunc(func(_ context.Context, s compact.State) (bool, string) {
-				return s.StepsSinceLastCompact >= 12, "custom_step_budget"
-			})),
-			compact.WithCompactor(compact.CompactorFunc(func(_ context.Context, s compact.State) (compact.Output, error) {
-				return compact.Output{
-					Summary: fmt.Sprintf("Compacted %d records for session %s.", len(s.Records), s.SessionID),
-				}, nil
-			})),
-		)),
-		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model: axle.ModelConfig{
+			LLMProvider: router,
+			Model:       "anthropic/claude-sonnet-4-5",
+		},
+		Workspace: axle.WorkspaceConfig{
+			Cwd: "/",
+			FS:  memFS,
+		},
+		Session: axle.SessionConfig{
+			Engine: session.NewCompactionEngine(
+				session.WithTrigger(session.TriggerFunc(func(_ context.Context, s session.CompactState) (bool, string) {
+					return s.StepsSinceLastCompact >= 12, "custom_step_budget"
+				})),
+				session.WithCompactor(session.CompactorFunc(func(_ context.Context, s session.CompactState) (session.CompactOutput, error) {
+					return session.CompactOutput{
+						Summary: fmt.Sprintf("Compacted %d records for session %s.", len(s.Records), s.SessionID),
+					}, nil
+				})),
+			),
+		},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventTextDelta {
 				fmt.Print(ev.Delta)
 			}
-		})),
-	)
+		})},
+	})
 	if err != nil {
 		panic(err)
 	}
-	_, _ = ag.Run(context.Background(), runtime.RunInput{
+	defer h.Close()
+
+	_, _ = h.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("Read /README.md and summarize it.")},
 	})
 }

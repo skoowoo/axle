@@ -1,7 +1,9 @@
 package llmprovider
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,25 +13,21 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type ErrorKind = runtime.ErrorKind
-
-const (
-	ErrKindAuth            ErrorKind = runtime.ErrKindAuth
-	ErrKindRateLimit       ErrorKind = runtime.ErrKindRateLimit
-	ErrKindContextOverflow ErrorKind = runtime.ErrKindContextOverflow
-	ErrKindBadRequest      ErrorKind = runtime.ErrKindBadRequest
-	ErrKindServer          ErrorKind = runtime.ErrKindServer
-	ErrKindNetwork         ErrorKind = runtime.ErrKindNetwork
-	ErrKindUnknown         ErrorKind = runtime.ErrKindUnknown
-)
-
 // APIError normalizes provider-specific HTTP and stream failures for retry/fallback policies.
 type APIError struct {
 	Provider   string
 	StatusCode int
-	Kind       ErrorKind
+	Kind       runtime.ErrorKind
 	Message    string
 	RawBody    string
+	Cause      error
+}
+
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func (e *APIError) Error() string {
@@ -47,16 +45,14 @@ func (e *APIError) ErrorKind() runtime.ErrorKind {
 }
 
 func (e *APIError) Retryable() bool {
-	return e.Kind == ErrKindRateLimit || e.Kind == ErrKindServer || e.Kind == ErrKindNetwork
+	if e == nil || errors.Is(e.Cause, context.Canceled) {
+		return false
+	}
+	return e.Kind == runtime.ErrKindRateLimit || e.Kind == runtime.ErrKindServer || e.Kind == runtime.ErrKindNetwork
 }
 
 func (e *APIError) IsContextOverflow() bool {
-	return e.Kind == ErrKindContextOverflow
-}
-
-func IsErrorKind(err error, kind ErrorKind) bool {
-	var ae *APIError
-	return errors.As(err, &ae) && ae.Kind == kind
+	return e.Kind == runtime.ErrKindContextOverflow
 }
 
 func isContextOverflowMessage(lower string) bool {
@@ -81,22 +77,20 @@ func truncateErrorMessage(s string, maxBytes int) string {
 
 func classifyHTTPError(providerID string, status int, body string) *APIError {
 	lower := strings.ToLower(body)
-	kind := ErrKindUnknown
+	kind := runtime.ErrKindUnknown
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		kind = ErrKindAuth
+		kind = runtime.ErrKindAuth
 	case status == http.StatusRequestTimeout:
-		kind = ErrKindNetwork
+		kind = runtime.ErrKindNetwork
 	case status == http.StatusTooManyRequests:
-		kind = ErrKindRateLimit
+		kind = runtime.ErrKindRateLimit
+	case isContextOverflowMessage(lower) && (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity || status >= 500):
+		kind = runtime.ErrKindContextOverflow
 	case status >= 500:
-		kind = ErrKindServer
-	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
-		if isContextOverflowMessage(lower) {
-			kind = ErrKindContextOverflow
-		} else {
-			kind = ErrKindBadRequest
-		}
+		kind = runtime.ErrKindServer
+	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity || status == http.StatusRequestEntityTooLarge:
+		kind = runtime.ErrKindBadRequest
 	}
 	return &APIError{
 		Provider:   providerID,
@@ -111,25 +105,25 @@ func classifyHTTPError(providerID string, status int, body string) *APIError {
 // into a structured *APIError so retry and context-overflow policies work uniformly.
 func classifyStreamError(providerID string, status int, errType, msg string) *APIError {
 	combined := strings.ToLower(errType + " " + msg)
-	kind := ErrKindUnknown
+	kind := runtime.ErrKindUnknown
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden ||
 		strings.Contains(combined, "authentication") || strings.Contains(combined, "permission_denied") || strings.Contains(combined, "unauthenticated"):
-		kind = ErrKindAuth
+		kind = runtime.ErrKindAuth
 	case status == http.StatusTooManyRequests ||
 		strings.Contains(combined, "rate_limit") || strings.Contains(combined, "resource_exhausted") || strings.Contains(combined, "too many requests"):
-		kind = ErrKindRateLimit
+		kind = runtime.ErrKindRateLimit
 	case status == http.StatusRequestTimeout || strings.Contains(combined, "timeout"):
-		kind = ErrKindNetwork
+		kind = runtime.ErrKindNetwork
 	case isContextOverflowMessage(combined):
-		kind = ErrKindContextOverflow
+		kind = runtime.ErrKindContextOverflow
 	case status >= 500 ||
 		strings.Contains(combined, "overloaded") || strings.Contains(combined, "server_error") ||
 		strings.Contains(combined, "internal") || strings.Contains(combined, "unavailable"):
-		kind = ErrKindServer
+		kind = runtime.ErrKindServer
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity ||
 		strings.Contains(combined, "invalid_request") || strings.Contains(combined, "invalid_argument"):
-		kind = ErrKindBadRequest
+		kind = runtime.ErrKindBadRequest
 	}
 	text := strings.TrimSpace(msg)
 	if text == "" {
@@ -143,6 +137,29 @@ func classifyStreamError(providerID string, status int, errType, msg string) *AP
 		StatusCode: status,
 		Kind:       kind,
 		Message:    truncateErrorMessage(text, 512),
+	}
+}
+
+// classifyStreamReadError wraps mid-stream transport read failures into
+// structured *APIError values while preserving io.EOF, context.Canceled, and
+// underlying error chains via Unwrap.
+func classifyStreamReadError(providerID string, err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if errors.Is(err, bufio.ErrTooLong) {
+		return &APIError{
+			Provider: providerID,
+			Kind:     runtime.ErrKindUnknown,
+			Message:  truncateErrorMessage(err.Error(), 512),
+			Cause:    err,
+		}
+	}
+	return &APIError{
+		Provider: providerID,
+		Kind:     runtime.ErrKindNetwork,
+		Message:  truncateErrorMessage(err.Error(), 512),
+		Cause:    err,
 	}
 }
 

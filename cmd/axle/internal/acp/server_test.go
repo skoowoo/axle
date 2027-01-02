@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -12,13 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
 	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tool/builtin"
-	"github.com/skoowoo/axle/tool/dispatch"
 	"github.com/skoowoo/axle/workspace"
 )
 
@@ -63,6 +62,20 @@ func lastPersistedMessageText(req runtime.ModelRequest) string {
 	return ""
 }
 
+func openACPHarness(cfg axle.Config, contextWindow int, checker runtime.PermissionChecker) (*axle.Harness, error) {
+	h, err := axle.Open(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	if contextWindow > 0 {
+		h.SetContextWindow(contextWindow)
+	}
+	if checker != nil {
+		h.SetPermissionChecker(checker)
+	}
+	return h, nil
+}
+
 func TestACPInitializeNewPrompt(t *testing.T) {
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
@@ -71,13 +84,13 @@ func TestACPInitializeNewPrompt(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 
@@ -111,13 +124,13 @@ func TestACPLoadReplaysHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -153,10 +166,13 @@ func TestACPCancelRepliesWhenIDPresent(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -187,10 +203,13 @@ func (p blockProvider) Stream(ctx context.Context, _ runtime.ModelRequest) (runt
 
 func TestACPRejectsConcurrentPrompt(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: blockProvider{started: started}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -259,15 +278,14 @@ func TestACPSetModeUpdatesLivePermissionChecker(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(writeProvider{}),
-			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: writeProvider{}},
+			Tools:     axle.ToolsConfig{Static: builtin.DefaultWorkspaceTools(memFS, nil)},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(cfg.PermissionMode))
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -281,10 +299,13 @@ func TestACPSetModeUpdatesLivePermissionChecker(t *testing.T) {
 func TestACPInitializeAdvertisesV1Capabilities(t *testing.T) {
 	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{},"notices":{}}}}}` + "\n"
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -303,13 +324,13 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -338,10 +359,13 @@ func TestACPResumeDoesNotReplay(t *testing.T) {
 
 func TestACPSteerDuringRun(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: blockProvider{started: started}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -385,15 +409,18 @@ func TestACPResourceLinkAndMCPHeaderList(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+	srv := acp.NewServer("0.1.0-test", func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
 		if len(cfg.MCPServers) != 1 {
 			t.Errorf("expected mcp server, got %+v", cfg.MCPServers)
 		} else {
 			gotHeaders = cfg.MCPServers[0].Headers
 		}
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}, strings.NewReader(input), &out)
 	if err := srv.Serve(context.Background()); err != nil {
@@ -435,20 +462,19 @@ func TestACPSuspendAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(deployProvider{}),
-			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model: axle.ModelConfig{LLMProvider: deployProvider{}},
+			Tools: axle.ToolsConfig{Static: []runtime.Tool{tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
-			})),
-			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
-			runtime.WithApprover(cfg.Approver),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			})}},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Approver: cfg.Approver},
+			Session:    axle.SessionConfig{Store: store},
+			Sinks:      []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(permission.ModeSupervised))
 		return ag, nil, err
 	}
 
@@ -497,22 +523,15 @@ func TestACPSuspendAndResume(t *testing.T) {
 }
 
 func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *testing.T) {
-	var createdAgent *runtime.Agent
-	modeSetCalls := 0
-	factory := func(_ context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithContextWindow(200_000),
-		)
+	var createdAgent *axle.Harness
+	factory := func(_ context.Context, sc acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:      axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: sc.PermissionMode}},
+			Session:    axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+		}, 200_000, nil)
 		createdAgent = ag
-		if sc.RegisterModeSetter != nil {
-			sc.RegisterModeSetter(func(m permission.Mode) error {
-				modeSetCalls++
-				return nil
-			})
-		}
 		return ag, nil, err
 	}
 
@@ -541,8 +560,8 @@ func TestACPSetModelSyncsContextWindowAndConfigOptionModeOnlyWhenChanged(t *test
 	if createdAgent == nil || createdAgent.ContextWindow() != 1_000_000 {
 		t.Fatalf("expected session/set_model to sync ContextWindow=1000000, got %v", createdAgent)
 	}
-	if modeSetCalls != 1 {
-		t.Fatalf("expected modeSetter called once (only when mode changed), got %d", modeSetCalls)
+	if createdAgent.PermissionEngine().Mode() != permission.ModeReadOnly {
+		t.Fatalf("expected permission mode updated to readonly, got %s", createdAgent.PermissionEngine().Mode())
 	}
 	if !strings.Contains(raw, `"sessionUpdate":"current_mode_update"`) || !strings.Contains(raw, `"modeId":"readonly"`) {
 		t.Fatalf("expected current_mode_update notification on mode config change, got:\n%s", raw)
@@ -569,16 +588,15 @@ func TestACPSequentialPromptsDoNotCancelNextRun(t *testing.T) {
 
 func TestACPEOFDuringPermissionWaitDoesNotDeadlock(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(writeProvider{}),
-			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
-			runtime.WithApprover(cfg.Approver),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:      axle.ModelConfig{LLMProvider: writeProvider{}},
+			Tools:      axle.ToolsConfig{Static: builtin.DefaultWorkspaceTools(memFS, nil)},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Approver: cfg.Approver},
+			Session:    axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:      []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(cfg.PermissionMode))
 		return ag, nil, err
 	}
 	c := startACP(t, factory, nil)
@@ -605,19 +623,19 @@ func TestACPCloseDuringRunningPromptDefersCleanup(t *testing.T) {
 	runFinished := atomic.Bool{}
 	cleanupCalled := make(chan bool, 1)
 
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
 				close(started)
 				<-ctx.Done()
 				time.Sleep(30 * time.Millisecond)
 				runFinished.Store(true)
 				return nil, ctx.Err()
-			})),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			})},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		cleanup := func() {
 			cleanupCalled <- runFinished.Load()
 		}
@@ -662,13 +680,13 @@ func TestACPLoadAndResumeNonExistentReturn32002AndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cleanups atomic.Int32
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, func() { cleanups.Add(1) }, err
 	}
 	raw := serveACP(t, factory,
@@ -686,16 +704,15 @@ func TestACPLoadAndResumeNonExistentReturn32002AndCleanup(t *testing.T) {
 
 func TestACPPermissionCancelledStopsRun(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(writeProvider{}),
-			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
-			runtime.WithApprover(cfg.Approver),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:      axle.ModelConfig{LLMProvider: writeProvider{}},
+			Tools:      axle.ToolsConfig{Static: builtin.DefaultWorkspaceTools(memFS, nil)},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Approver: cfg.Approver},
+			Session:    axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:      []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(cfg.PermissionMode))
 		return ag, nil, err
 	}
 	c := startACP(t, factory, nil)
@@ -725,15 +742,14 @@ func TestACPPermissionCancelledStopsRun(t *testing.T) {
 
 func TestACPAxleEventsOptInAndLocationsFormat(t *testing.T) {
 	memFS := workspace.NewMemFS(nil)
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(writeProvider{}),
-			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: writeProvider{}},
+			Tools:     axle.ToolsConfig{Static: builtin.DefaultWorkspaceTools(memFS, nil)},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(permission.ModePermissive))
 		return ag, nil, err
 	}
 
@@ -763,29 +779,23 @@ func TestACPAxleEventsOptInAndLocationsFormat(t *testing.T) {
 
 func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) {
 	var seenModel string
-	var failNext atomic.Bool
-	factory := func(_ context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, sc acp.SessionParams) (*axle.Harness, func(), error) {
 		seenModel = sc.Model
-		if sc.RegisterModeSetter != nil {
-			sc.RegisterModeSetter(func(m permission.Mode) error {
-				if failNext.Load() {
-					return errors.New("mode rejected")
-				}
-				return nil
-			})
-		}
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(sc.Sink))
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:      axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: sc.PermissionMode}},
+			Session:    axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:      []runtime.EventSink{sc.Sink},
+		})
 		return ag, nil, err
 	}
 
-	failNext.Store(true)
 	var out bytes.Buffer
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-def","permissionMode":"supervised"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"sess-def","modeId":"readonly"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"sess-def","modeId":"invalid-mode"}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"sess-def","configId":"reasoning","value":"high"}}`,
 	}, "\n") + "\n"
 	srv := acp.NewServer("0.1.0-test", factory, strings.NewReader(input), &out)
@@ -797,8 +807,8 @@ func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) 
 		t.Fatalf("expected default model openai/gpt-5 passed to factory, got %q", seenModel)
 	}
 	raw := out.String()
-	if !strings.Contains(raw, "mode rejected") {
-		t.Fatalf("expected mode rejected error, got:\n%s", raw)
+	if !strings.Contains(raw, "unknown mode") {
+		t.Fatalf("expected unknown mode error, got:\n%s", raw)
 	}
 	// After rejected set_mode, subsequent set_config_option response must still report mode=supervised.
 	var id4Line string
@@ -810,4 +820,114 @@ func TestACPSetModeFailurePreservesStateAndDefaultModelPropagates(t *testing.T) 
 	if !strings.Contains(id4Line, `"id":"mode"`) || !strings.Contains(id4Line, `"currentValue":"supervised"`) {
 		t.Fatalf("expected failed set_mode to preserve supervised mode, id=4 line:\n%s", id4Line)
 	}
+}
+
+type mockSessionAdmin struct {
+	onDelete func(sessionID string) error
+}
+
+func (m *mockSessionAdmin) ListByCwd(context.Context, string) ([]acp.SessionInfo, error) {
+	return nil, nil
+}
+func (m *mockSessionAdmin) Delete(_ context.Context, sessionID string) error {
+	if m.onDelete != nil {
+		return m.onDelete(sessionID)
+	}
+	return nil
+}
+
+func TestACPDeleteWaitsForRunningPromptBeforeAdminDelete(t *testing.T) {
+	started := make(chan struct{})
+	runFinished := atomic.Bool{}
+	cleanupDone := atomic.Bool{}
+	deleteObservedReady := make(chan bool, 1)
+
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: funcProvider(func(ctx context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+				close(started)
+				<-ctx.Done()
+				time.Sleep(40 * time.Millisecond)
+				runFinished.Store(true)
+				return nil, ctx.Err()
+			})},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
+		return ag, func() { cleanupDone.Store(true) }, err
+	}
+
+	admin := &mockSessionAdmin{
+		onDelete: func(_ string) error {
+			deleteObservedReady <- (runFinished.Load() && cleanupDone.Load())
+			return nil
+		},
+	}
+	c := startACP(t, factory, func(srv *acp.Server) {
+		srv.SetSessionAdmin(admin)
+	})
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-del-busy"}}}`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-del-busy","prompt":[{"type":"text","text":"block"}]}}`)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt did not start")
+	}
+	c.write(`{"jsonrpc":"2.0","id":4,"method":"session/delete","params":{"sessionId":"sess-del-busy"}}`)
+	c.waitContains(`"id":4`)
+
+	select {
+	case ready := <-deleteObservedReady:
+		if !ready {
+			t.Fatal("admin.Delete ran before the cancelled prompt and its cleanup completed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("admin.Delete was never called")
+	}
+}
+
+func TestACPPromptMetaModelUpdatesUsageWindowSize(t *testing.T) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: funcProvider(func(_ context.Context, _ runtime.ModelRequest) (runtime.ModelStream, error) {
+				return &oneShotStream{evs: []runtime.ModelEvent{
+					{Type: runtime.ModelEventTextDelta, Delta: "ok"},
+					{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 1200, OutputTokens: 50}},
+					{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+				}}, nil
+			})},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
+		if err == nil {
+			ag.SetContextWindow(128_000)
+		}
+		return ag, nil, err
+	}
+
+	c := startACP(t, factory, func(srv *acp.Server) {
+		srv.SetModelLister(func(context.Context) ([]runtime.ModelInfo, error) {
+			return []runtime.ModelInfo{
+				{ID: "default/128k", ContextWindow: 128_000},
+				{ID: "big/1m", ContextWindow: 1_000_000},
+			}, nil
+		})
+	})
+	defer c.close()
+
+	c.write(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	c.waitContains(`"id":1`)
+	c.write(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","_meta":{"sessionId":"sess-cw"}}}`)
+	c.waitContains(`"id":2`)
+	c.write(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-cw","prompt":[{"type":"text","text":"big model"}],"_meta":{"model":"big/1m"}}}`)
+	c.waitContains(`"size":1000000`)
+	c.waitContains(`"id":3`)
+	c.write(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-cw","prompt":[{"type":"text","text":"default model"}]}}`)
+	c.waitContains(`"size":128000`)
+	c.waitContains(`"id":4`)
 }

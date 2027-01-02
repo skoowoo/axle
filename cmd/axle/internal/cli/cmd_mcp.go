@@ -239,7 +239,7 @@ func newMCPStatusCmd() *cobra.Command {
 				fmt.Fprintln(stderr, "No MCP servers configured.")
 				return nil
 			}
-			mgr, err := mcpclient.Connect(cmd.Context(), Version, servers, mcpclient.ConnectOptions{BestEffort: true})
+			mgr, err := mcpclient.Connect(cmd.Context(), servers, mcpclient.ConnectOptions{BestEffort: true, ClientVersion: Version})
 			if err != nil {
 				return err
 			}

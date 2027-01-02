@@ -34,7 +34,7 @@ func (e *Engine) Evaluate(ctx context.Context, call runtime.ToolCall, spec runti
 		return runtime.PermissionDecision{Action: runtime.PermissionAllow}, nil
 	}
 	if spec.Annotations.Shell {
-		if e.preflightShell || isRunSuspendApprover(ctx) {
+		if e.preflightShell.Load() || isRunSuspendApprover(ctx) {
 			return e.evaluateBashPreFlight(call.Input), nil
 		}
 		// Hooks enforce the real command after expansion; admission only lets the call start.

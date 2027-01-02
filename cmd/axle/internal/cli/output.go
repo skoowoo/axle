@@ -87,7 +87,7 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Cause }
 
 // ErrorKind implements runtime.ClassifiedError so CLI errors returned from
-// hooks like Approver flow through runtime.Agent with structured classification.
+// hooks like Approver flow through axle.Harness with structured classification.
 func (e *Error) ErrorKind() runtime.ErrorKind {
 	if e.Kind != "" {
 		return e.Kind

@@ -367,3 +367,81 @@ func TestJSONLStoreReadBlobBoundsRead(t *testing.T) {
 		t.Fatalf("expected full ReadBlob(maxBytes=0) unchanged, len=%d err=%v", len(full), err)
 	}
 }
+
+func TestJSONLStoreCrashTailRecoveryAppendRecordMetadataAndMissingBlob(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewJSONLStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sid, err := st.OpenOrCreate(ctx, "durability-1", runtime.SessionMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AppendRecord populates ID, CreatedAt, and Seq in the returned slice.
+	recs, err := st.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs, err = AppendRecord(ctx, st, sid, recs, runtime.Record{
+		Kind: runtime.RecordMessage,
+		Message: &runtime.Message{
+			Role:   runtime.RoleUser,
+			Blocks: []runtime.ContentBlock{runtime.ImageBase64Block("image/png", "ZmFrZS1pbWFnZS1kYXRh")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := recs[len(recs)-1]
+	if last.ID == "" || last.CreatedAt.IsZero() || last.Seq <= 1 {
+		t.Fatalf("expected AppendRecord to populate ID/CreatedAt/Seq, got %+v", last)
+	}
+
+	// 2. Truncated trailing fragment without newline is cleaned automatically on Load.
+	p := filepath.Join(dir, sid+".jsonl")
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"id":"half-written","kind":"msg"`); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	loaded, err := st.Load(ctx, sid)
+	if err != nil {
+		t.Fatalf("Load after incomplete crash tail failed: %v", err)
+	}
+	if len(loaded) != 2 {
+		t.Fatalf("expected 2 valid records after truncating crash tail, got %d", len(loaded))
+	}
+
+	// 3. Missing image blob degrades visibly to a text placeholder instead of empty image block.
+	blobRef := loaded[1].Message.Blocks[0].BlobRef
+	if err := os.Remove(filepath.Join(dir, "blobs", blobRef)); err != nil {
+		t.Fatal(err)
+	}
+	loadedMissing, err := st.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := loadedMissing[1].Message.Blocks[0]
+	if b.Type != runtime.BlockText || !strings.Contains(b.Text, "missing image blob") {
+		t.Fatalf("expected missing image blob to degrade to text placeholder, got %+v", b)
+	}
+
+	// 4. Delete preserves .locks/<id>.lock inode stability.
+	lockPath := filepath.Join(dir, ".locks", sid+".lock")
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected lockfile before Delete: %v", err)
+	}
+	if err := st.Delete(sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("expected Delete to preserve lockfile inode, stat err=%v", err)
+	}
+}

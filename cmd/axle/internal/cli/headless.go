@@ -159,8 +159,8 @@ func bytesTrimSpace(b []byte) []byte {
 
 func runHeadlessWithSchema(
 	ctx context.Context,
-	ag *runtime.Agent,
-	in runtime.RunInput,
+	ag *axle.Harness,
+	in axle.RunInput,
 	schemaBytes json.RawMessage,
 	resolved *jsonschema.Resolved,
 ) (*axle.TypedResult[json.RawMessage], error) {
@@ -217,10 +217,6 @@ type headlessTextSink struct {
 	flushedFinal    bool
 	suppressStdout  bool
 	pendingErrors   []string
-}
-
-func newHeadlessTextSink(verbosity int, cwd string) *headlessTextSink {
-	return newHeadlessTextSinkTo(os.Stdout, os.Stderr, verbosity, cwd)
 }
 
 func newHeadlessTextSinkTo(stdout, stderr io.Writer, verbosity int, cwd string) *headlessTextSink {

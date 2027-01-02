@@ -17,8 +17,6 @@ import (
 const deltaFlushInterval = 30 * time.Millisecond
 
 type (
-	cursorSyncMsg struct{}
-
 	agentEventMsg struct {
 		Event runtime.Event
 	}

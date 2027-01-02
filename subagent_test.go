@@ -12,6 +12,7 @@ import (
 	"github.com/skoowoo/axle/agsh"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/tool"
 )
 
 func extractSubAgentTmpDir(req runtime.ModelRequest) string {
@@ -656,7 +657,7 @@ func TestSubAgentValidationAndDenyOnAsk(t *testing.T) {
 		t.Fatalf("Open default reasoning: %v", err)
 	}
 	defer h.Close()
-	if _, err := h.Run(context.Background(), runtime.RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}); err != nil {
+	if _, err := h.Run(context.Background(), RunInput{Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if gotDefaultReasoning != runtime.ReasoningMedium {
@@ -695,7 +696,7 @@ func TestSubAgentExecuteRejectsNestedContextEarly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSubAgentTool: %v", err)
 	}
-	nestedCtx := runtime.WithSubAgentContext(context.Background(), "parent", "c1")
+	nestedCtx := withSubAgentExecution(context.Background())
 	res, err := sub.Execute(nestedCtx, runtime.ToolCall{
 		ID:    "c2",
 		Name:  "nested_guard",
@@ -709,5 +710,60 @@ func TestSubAgentExecuteRejectsNestedContextEarly(t *testing.T) {
 	}
 	if called {
 		t.Fatal("nested sub-agent must reject before invoking provider")
+	}
+}
+
+func TestSubAgentDisableWorkspaceHonorsRulesAndRejectsWorkspaceMounts(t *testing.T) {
+	prov := &concurrentMockProvider{fn: func(int, runtime.ModelRequest) []runtime.ModelEvent {
+		return []runtime.ModelEvent{{Type: runtime.ModelEventTextDelta, Delta: "ok"}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}}
+	}}
+
+	// ReadOnlyDirs / CopyPaths / Files must fail fast when DisableWorkspace is true.
+	if _, err := NewSubAgentTool(SubAgentConfig{
+		LLMProvider:      prov,
+		DisableWorkspace: true,
+		ReadOnlyDirs:     []string{t.TempDir()},
+	}); err == nil {
+		t.Fatal("expected error when ReadOnlyDirs is set with DisableWorkspace")
+	}
+
+	// Custom Rules.Mode = ModeReadOnly must deny non-read-only custom tools even with DisableWorkspace.
+	var writeCalled bool
+	mutTool := tool.NewFunc("mutate", "mutating tool", func(_ context.Context, _ struct{}) (string, error) {
+		writeCalled = true
+		return "mutated", nil
+	})
+	subProv := &concurrentMockProvider{fn: func(call int, _ runtime.ModelRequest) []runtime.ModelEvent {
+		if call == 0 {
+			return []runtime.ModelEvent{
+				{Type: runtime.ModelEventToolCall, ToolCall: &runtime.ToolCall{ID: "m1", Name: "mutate", Input: json.RawMessage(`{}`)}},
+				{Type: runtime.ModelEventDone, StopReason: "tool_use"},
+			}
+		}
+		return []runtime.ModelEvent{
+			{Type: runtime.ModelEventTextDelta, Delta: "blocked"},
+			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
+		}
+	}}
+	sub, err := NewSubAgentTool(SubAgentConfig{
+		Name:             "ro_sub",
+		LLMProvider:      subProv,
+		DisableWorkspace: true,
+		Tools:            []runtime.Tool{mutTool},
+		Rules:            &permission.Rules{Mode: permission.ModeReadOnly},
+	})
+	if err != nil {
+		t.Fatalf("NewSubAgentTool: %v", err)
+	}
+	res, err := sub.Execute(context.Background(), runtime.ToolCall{
+		ID:    "s1",
+		Name:  "ro_sub",
+		Input: json.RawMessage(`{"task":"try mutate"}`),
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("Execute: res=%+v err=%v", res, err)
+	}
+	if writeCalled {
+		t.Fatal("expected ModeReadOnly Rules to deny mutating custom tool under DisableWorkspace")
 	}
 }

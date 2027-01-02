@@ -7,12 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	axlecfg "github.com/skoowoo/axle/cmd/axle/internal/config"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/mcpclient"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/skill"
 	"github.com/spf13/cobra"
 )
 
@@ -26,7 +26,7 @@ func newACPCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var acpInterceptors []runtime.ModelInterceptor
+			var acpInterceptors []runtime.ModelMiddleware
 			dumpTarget := strings.TrimSpace(dumpContext)
 			if dumpTarget == "" {
 				dumpTarget = strings.TrimSpace(os.Getenv("AXLE_DUMP_CONTEXT"))
@@ -38,7 +38,7 @@ func newACPCmd() *cobra.Command {
 				}
 				acpInterceptors = append(acpInterceptors, ic)
 			}
-			factory := func(ctx context.Context, sc acp.SessionParams) (*runtime.Agent, func(), error) {
+			factory := func(ctx context.Context, sc acp.SessionParams) (*axle.Harness, func(), error) {
 				mcpList := make([]mcpclient.ServerConfig, 0, len(sc.MCPServers))
 				for _, ms := range sc.MCPServers {
 					envMap := map[string]string{}
@@ -57,10 +57,6 @@ func newACPCmd() *cobra.Command {
 						EnableNotifications: ms.EnableNotifications,
 						Timeout:             time.Duration(ms.TimeoutSeconds) * time.Second,
 					})
-				}
-				approver := sc.Approver
-				if sc.ApprovalMode == "suspend" {
-					approver = runtime.SuspendApprover()
 				}
 				rules, serr := host.LoadRules("", sc.Cwd, sc.PermissionMode)
 				if serr != nil {
@@ -81,33 +77,21 @@ func newACPCmd() *cobra.Command {
 					Rules:             rules,
 					Instructions:      sc.Instructions,
 					MCPServers:        mcpList,
-					Approver:          approver,
+					Approver:          sc.Approver,
 					Sink:              sc.Sink,
-					ModelInterceptors: acpInterceptors,
+					ModelMiddlewares:  acpInterceptors,
 					AsyncCompaction:   true,
 				})
 				if err != nil {
 					return nil, nil, err
 				}
 				if sc.RegisterMCP != nil && h.MCP != nil {
-					mgr := h.MCP
+					client := h.MCP
 					sc.RegisterMCP(func() []acp.MCPServerInfo {
-						return host.SnapshotMCP(mgr)
+						return host.SnapshotMCP(client)
 					})
 				}
-				if sc.RegisterModeSetter != nil {
-					sc.RegisterModeSetter(h.SetPermissionMode)
-				}
-				if sc.RegisterSkillLister != nil {
-					sc.RegisterSkillLister(func(ctx context.Context) []skill.Meta {
-						list, err := h.Skills(ctx)
-						if err != nil {
-							return nil
-						}
-						return list
-					})
-				}
-				return h.Agent, func() { _ = h.Close() }, nil
+				return h.Harness, func() { _ = h.Close() }, nil
 			}
 			srv := acp.NewServer(Version, factory, os.Stdin, os.Stdout)
 			srv.SetDefaultModel(cfg.DefaultModel)

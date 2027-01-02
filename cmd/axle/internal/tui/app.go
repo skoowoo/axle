@@ -25,7 +25,6 @@ import (
 )
 
 type Config struct {
-	Agent                  *runtime.Agent
 	Harness                *axle.Harness
 	Models                 host.ModelCatalog
 	Sessions               host.SessionCatalog
@@ -64,14 +63,15 @@ type App struct {
 	mcpConnected   int
 	welcomeNotices []string
 
-	cachedModels      []runtime.ModelInfo
-	lastInputTokens   int
-	lastCacheRead     int
-	lastTotalIn       int
-	lastCtrlC         time.Time
-	cursorNonce       bool
-	cursorSyncPending bool
-	spinnerActive     bool
+	cachedModels     []runtime.ModelInfo
+	lastInputTokens  int
+	lastCacheRead    int
+	lastTotalIn      int
+	lastCtrlC        time.Time
+	spinnerActive    bool
+	transcript       []transcriptEntry
+	transcriptOffset int
+	transcriptFollow bool
 }
 
 func NewApp(cfg Config) *App {
@@ -110,18 +110,19 @@ func NewApp(cfg Config) *App {
 	}
 
 	return &App{
-		cfg:            cfg,
-		theme:          th,
-		width:          80,
-		height:         24,
-		composer:       newComposer(th),
-		run:            newRunView(),
-		spin:           sp,
-		glance:         inspectWorkspace(cfg.Cwd, cfg.NoWorkspace, cfg.IsTempWorkspace),
-		suggestionIdx:  -1,
-		skillCount:     skillCount,
-		mcpConnected:   mcpConnected,
-		welcomeNotices: notices,
+		cfg:              cfg,
+		theme:            th,
+		width:            80,
+		height:           24,
+		composer:         newComposer(th),
+		run:              newRunView(),
+		spin:             sp,
+		glance:           inspectWorkspace(cfg.Cwd, cfg.NoWorkspace, cfg.IsTempWorkspace),
+		suggestionIdx:    -1,
+		skillCount:       skillCount,
+		mcpConnected:     mcpConnected,
+		welcomeNotices:   notices,
+		transcriptFollow: true,
 	}
 }
 
@@ -165,27 +166,42 @@ func (a *App) banner() string {
 	)
 }
 
-// println prints above the inline view and schedules a single coalesced follow-up frame
-// so Bubble Tea v2 restores the hardware cursor from (0,0) back into the focused input box.
+// println appends a plain transcript block. The fullscreen frame redraws it
+// at the current width, so callers never print into terminal scrollback.
 func (a *App) println(s string) tea.Cmd {
-	if a.cursorSyncPending {
-		return tea.Println(s)
+	a.appendTranscript(plainEntry(s))
+	return nil
+}
+
+func (a *App) appendTranscript(entries ...transcriptEntry) {
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.text) == "" {
+			continue
+		}
+		a.transcript = append(a.transcript, entry)
 	}
-	a.cursorSyncPending = true
-	return tea.Sequence(
-		tea.Println(s),
-		tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg { return cursorSyncMsg{} }),
-	)
+	if a.transcriptFollow {
+		a.transcriptOffset = 0
+	}
+}
+
+func (a *App) scrollTranscript(delta int) {
+	live := ""
+	if a.run.pending == nil && a.run.question == nil {
+		live, _ = a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, a.height)
+	}
+	lines := transcriptLines(a.transcript, live, a.theme, a.width)
+	bodyHeight := max(a.height-5, 1)
+	_, offset, _ := viewportSlice(lines, bodyHeight, a.transcriptOffset, a.transcriptFollow)
+	a.transcriptFollow = false
+	a.transcriptOffset = offset + delta
+	if a.transcriptOffset < 0 {
+		a.transcriptOffset = 0
+	}
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case cursorSyncMsg:
-		// Break Bubble Tea v2's viewEquals fast-path so flushLocked runs MoveTo after insertAbove.
-		a.cursorSyncPending = false
-		a.cursorNonce = !a.cursorNonce
-		return a, nil
-
 	case tea.BackgroundColorMsg:
 		a.theme = NewTheme(msg.IsDark())
 		a.composer.SetTheme(a.theme)
@@ -194,6 +210,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = msg.Width, msg.Height
 		a.composer.SetWidth(msg.Width)
+		return a, nil
+
+	case tea.MouseWheelMsg:
+		switch msg.Button {
+		case tea.MouseWheelUp:
+			a.scrollTranscript(-3)
+		case tea.MouseWheelDown:
+			a.scrollTranscript(3)
+		}
 		return a, nil
 
 	case spinner.TickMsg:
@@ -208,10 +233,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modelsLoadedMsg:
 		if msg.Err == nil && len(msg.Models) > 0 {
 			a.cachedModels = msg.Models
-			if a.cfg.Agent != nil && a.cfg.Model != "" {
+			if a.cfg.Harness != nil && a.cfg.Model != "" {
 				for _, m := range msg.Models {
 					if m.ID == a.cfg.Model && m.ContextWindow > 0 {
-						a.cfg.Agent.SetContextWindow(m.ContextWindow)
+						a.cfg.Harness.SetContextWindow(m.ContextWindow)
 						break
 					}
 				}
@@ -238,30 +263,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if lastIn := latestHistoryInputTokens(msg.Records); lastIn > 0 {
 			a.lastInputTokens = lastIn
 		}
-		out := formatHistory(msg.Records, a.theme, a.width)
-		if out != "" {
+		entries := formatHistory(msg.Records, a.theme)
+		if len(entries) > 0 {
 			if !a.hasActivity && msg.Announce == "" {
-				var header []string
-				header = append(header, a.banner())
+				a.appendTranscript(plainEntry(a.banner()))
 				for _, note := range a.welcomeNotices {
-					header = append(header, a.theme.Warning.Render("· "+note))
+					a.appendTranscript(plainEntry(a.theme.Warning.Render("· " + note)))
 				}
-				out = strings.Join(header, "\n") + "\n\n" + out
 			}
 			a.hasActivity = true
 		}
 		if msg.Announce != "" {
 			a.hasActivity = true
-			if out != "" {
-				out = msg.Announce + "\n" + out
-			} else {
-				out = msg.Announce
-			}
+			a.appendTranscript(plainEntry(msg.Announce))
 		}
-		if out == "" {
-			return a, nil
-		}
-		return a, a.println(out)
+		a.appendTranscript(entries...)
+		return a, nil
 
 	case compactDoneMsg:
 		if msg.Err != nil {
@@ -270,21 +287,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.println(a.theme.Muted.Render("· context compacted"))
 
 	case approvalReqMsg:
-		flushed := a.run.FlushPendingReadOnly(a.theme, a.width)
+		if flushed := a.run.FlushPendingReadOnly(a.theme, a.width); flushed != "" {
+			a.appendTranscript(plainEntry(flushed))
+		}
 		a.run.EnqueueApproval(msg)
 		a.composer.Blur()
-		if flushed != "" {
-			return a, a.println(flushed)
-		}
 		return a, nil
 
 	case questionReqMsg:
-		flushed := a.run.FlushPendingReadOnly(a.theme, a.width)
+		if flushed := a.run.FlushPendingReadOnly(a.theme, a.width); flushed != "" {
+			a.appendTranscript(plainEntry(flushed))
+		}
 		a.run.StartQuestion(msg)
 		a.composer.Blur()
-		if flushed != "" {
-			return a, a.println(flushed)
-		}
 		return a, nil
 
 	case noticeMsg:
@@ -303,14 +318,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.lastCacheRead = msg.Event.Usage.CacheReadTokens
 			}
 		}
-		var cmds []tea.Cmd
-		if line := a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width); line != "" {
-			cmds = append(cmds, a.println(line))
-		}
-		if sc := a.ensureSpinner(); sc != nil {
-			cmds = append(cmds, sc)
-		}
-		return a, tea.Batch(cmds...)
+		a.appendTranscript(a.run.ApplyEvent(msg.Event, a.cfg.Cwd, a.theme, a.width)...)
+		return a, a.ensureSpinner()
 
 	case runDoneMsg:
 		a.spinnerActive = false
@@ -319,16 +328,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.lastCacheRead = msg.Result.TotalUsage.CacheReadTokens
 			a.lastTotalIn = msg.Result.TotalUsage.InputTokens
 		}
-		out := a.run.Finish(msg.Result, msg.Err, a.theme, a.width)
+		a.appendTranscript(a.run.Finish(msg.Result, msg.Err, a.theme, a.width)...)
 		a.composer.SetRunning(false)
 		a.composer.SetPlaceholder(idlePlaceholderForWidth(a.width))
 		if a.picker == nil {
 			a.composer.Focus()
 		}
-		if out == "" {
-			return a, nil
-		}
-		return a, a.println(out)
+		return a, nil
 
 	case tea.PasteMsg:
 		if a.picker != nil {
@@ -351,6 +357,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if a.picker == nil && a.run.pending == nil && a.run.question == nil && len(a.composer.matchingSlash()) == 0 {
+		switch msg.String() {
+		case "pgup":
+			a.scrollTranscript(-max(a.height/2, 1))
+			return a, nil
+		case "pgdown":
+			a.scrollTranscript(max(a.height/2, 1))
+			return a, nil
+		}
+	}
+
 	if handled, audit := a.run.HandleApprovalKey(msg, a.cfg.Cwd, a.theme, a.width); handled {
 		var cmds []tea.Cmd
 		if a.run.pending == nil && a.run.question == nil {
@@ -472,7 +489,10 @@ func (a *App) handleSlash(raw string) tea.Cmd {
 	case "/exit":
 		return tea.Quit
 	case "/clear":
-		return tea.ClearScreen
+		a.transcript = nil
+		a.transcriptOffset = 0
+		a.transcriptFollow = true
+		return nil
 	case "/help":
 		var sb strings.Builder
 		sb.WriteString(a.theme.Bold.Render("Commands") + "\n")
@@ -575,7 +595,7 @@ func (a *App) handleSkillsSlash(args []string) tea.Cmd {
 func (a *App) renderSkillCard(sk skill.Meta) string {
 	var sb strings.Builder
 	sb.WriteString(a.theme.Accent.Bold(true).Render(sk.Name) + "\n")
-	for _, line := range wrapLines(strings.Join(strings.Fields(sk.Description), " "), min(max(a.width-6, 40), 84), 4) {
+	for _, line := range wrapLines(strings.Join(strings.Fields(sk.Description), " "), min(max(contentWidth(a.width)-4, 1), 84), 4) {
 		sb.WriteString("  " + line + "\n")
 	}
 	if sk.Path != "" {
@@ -798,8 +818,8 @@ func (a *App) handleContextInspectSlash(args []string) tea.Cmd {
 	}
 
 	cw := 0
-	if a.cfg.Agent != nil {
-		cw = a.cfg.Agent.ContextWindow()
+	if a.cfg.Harness != nil {
+		cw = a.cfg.Harness.ContextWindow()
 	}
 	tokenLine := fmt.Sprintf("~%s", formatTokens(stats.TotalTokens))
 	if cw > 0 {
@@ -848,13 +868,15 @@ func (a *App) startRun(prompt string) tea.Cmd {
 	if firstTurn {
 		echoParts = append(echoParts, a.banner())
 	}
-	echoParts = append(echoParts, renderUserBar(prompt, a.theme, a.width))
-	userEcho := "\n" + strings.Join(echoParts, "\n\n") + "\n"
+	for _, part := range echoParts {
+		a.appendTranscript(plainEntry(part))
+	}
+	a.appendTranscript(userEntry(prompt))
 	runCmd := func() tea.Msg {
 		res, err := a.runPrompt(runCtx, prompt)
 		return runDoneMsg{Result: res, Err: err}
 	}
-	return tea.Batch(a.println(userEcho), a.ensureSpinner(), runCmd)
+	return tea.Batch(a.ensureSpinner(), runCmd)
 }
 
 func (a *App) toggleDetails() tea.Cmd {
@@ -1045,8 +1067,8 @@ func (a *App) switchModel(id string, contextWindow int) tea.Cmd {
 			contextWindow = info.ContextWindow
 		}
 	}
-	if contextWindow > 0 && a.cfg.Agent != nil {
-		a.cfg.Agent.SetContextWindow(contextWindow)
+	if contextWindow > 0 && a.cfg.Harness != nil {
+		a.cfg.Harness.SetContextWindow(contextWindow)
 	}
 	if a.cfg.OnModelChange != nil {
 		if err := a.cfg.OnModelChange(id); err != nil {
@@ -1093,11 +1115,11 @@ func (a *App) compactCmd() tea.Cmd {
 	}
 }
 
-func formatHistory(records []runtime.Record, th Theme, width int) string {
-	var blocks []string
+func formatHistory(records []runtime.Record, th Theme) []transcriptEntry {
+	var entries []transcriptEntry
 	for _, rec := range records {
 		if rec.Kind == runtime.RecordCompact && rec.Summary != "" {
-			blocks = append(blocks, th.Muted.Render("✦ "+rec.Summary))
+			entries = append(entries, plainEntry(th.Muted.Render("✦ "+rec.Summary)))
 			continue
 		}
 		if rec.Kind != runtime.RecordMessage || rec.Message == nil {
@@ -1106,11 +1128,11 @@ func formatHistory(records []runtime.Record, th Theme, width int) string {
 		switch rec.Message.Role {
 		case runtime.RoleUser:
 			if text := rec.Message.Text(); text != "" {
-				blocks = append(blocks, renderUserBar(text, th, width))
+				entries = append(entries, userEntry(text))
 			}
 		case runtime.RoleAssistant:
 			if text := rec.Message.Text(); text != "" {
-				blocks = append(blocks, RenderMarkdown(text, th, width))
+				entries = append(entries, markdownEntry(text))
 			}
 		case runtime.RoleTool:
 			for _, b := range rec.Message.Blocks {
@@ -1121,11 +1143,11 @@ func formatHistory(records []runtime.Record, th Theme, width int) string {
 				if b.ToolResult.IsError {
 					mark = th.Danger.Render("  ✗ ")
 				}
-				blocks = append(blocks, mark+b.ToolResult.Name)
+				entries = append(entries, plainEntry(mark+b.ToolResult.Name))
 			}
 		}
 	}
-	return strings.Join(blocks, "\n\n")
+	return entries
 }
 
 func latestHistoryInputTokens(records []runtime.Record) int {
@@ -1146,50 +1168,83 @@ func latestHistoryInputTokens(records []runtime.Record) int {
 }
 
 func (a *App) View() tea.View {
-	var sections []string
 	var cursor *tea.Cursor
+	status := a.statusBar()
+	bottom := status
+	bodyHeight := max(a.height-1, 1)
 
-	prefixRows := func() int {
-		rows := 0
-		for _, s := range sections {
-			rows += strings.Count(s, "\n") + 1
-		}
-		return rows
-	}
+	showWelcome := !a.hasActivity && !a.run.running && a.picker == nil && a.run.pending == nil && a.run.question == nil && len(a.composer.matchingSlash()) == 0 && len(a.transcript) == 0
 
-	if !a.hasActivity && !a.run.running && a.picker == nil && a.run.pending == nil && a.run.question == nil && len(a.composer.matchingSlash()) == 0 {
-		sections = append(sections, a.renderWelcomeCard(a.width))
-	}
-
-	if live, liveCur := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, a.height); live != "" {
-		top := prefixRows()
-		sections = append(sections, live)
+	switch {
+	case a.run.pending != nil || a.run.question != nil:
+		live, liveCur := a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, a.height)
+		bottom = live + "\n" + status
+		bodyHeight = max(a.height-strings.Count(bottom, "\n")-1, 0)
 		if liveCur != nil {
-			liveCur.Position.Y += top
+			liveCur.Position.Y += bodyHeight
 			cursor = liveCur
 		}
-	}
-
-	if a.picker != nil {
-		top := prefixRows()
-		sections = append(sections, a.picker.View(a.theme, a.width, a.height))
+	case a.picker != nil:
+		picker := a.picker.View(a.theme, a.width, a.height)
+		bottom = picker + "\n" + status
+		bodyHeight = max(a.height-strings.Count(bottom, "\n")-1, 0)
 		if c := a.picker.CursorPos(); c != nil {
 			c.Position.X += 2
-			c.Position.Y += top + 1
+			c.Position.Y += bodyHeight + 1
 			cursor = c
 		}
-	} else if a.run.pending == nil && a.run.question == nil {
-		top := prefixRows()
-		viewStr, c := a.composer.View(a.theme, a.width, a.height)
-		sections = append(sections, viewStr)
+	default:
+		composerView, c := a.composer.View(a.theme, a.width, a.height)
+		bottom = composerView + "\n" + status
+		bodyHeight = max(a.height-strings.Count(bottom, "\n")-1, 0)
 		if c != nil {
-			c.Position.Y += top
+			c.Position.Y += bodyHeight
 			cursor = c
 		}
 	}
 
-	sections = append(sections, a.statusBar())
-	v := tea.NewView(strings.Join(sections, "\n"))
+	var body string
+	if showWelcome {
+		body = a.renderWelcomeCard(a.width)
+		if bodyHeight > 0 && strings.Count(body, "\n")+1 > bodyHeight {
+			body = a.renderWelcomeCardCompact(a.width)
+		}
+	} else {
+		live := ""
+		if a.run.pending == nil && a.run.question == nil {
+			live, _ = a.run.View(a.spin, a.cfg.Cwd, a.theme, a.width, bodyHeight)
+		}
+		lines := transcriptLines(a.transcript, live, a.theme, a.width)
+		visible, offset, follow := viewportSlice(lines, bodyHeight, a.transcriptOffset, a.transcriptFollow)
+		a.transcriptOffset = offset
+		a.transcriptFollow = follow
+		body = strings.Join(visible, "\n")
+	}
+
+	bodyLines := []string{}
+	if body != "" {
+		bodyLines = strings.Split(body, "\n")
+	}
+	if bodyHeight > 0 {
+		if len(bodyLines) > bodyHeight {
+			bodyLines = bodyLines[len(bodyLines)-bodyHeight:]
+		}
+		for len(bodyLines) < bodyHeight {
+			bodyLines = append(bodyLines, "")
+		}
+	} else {
+		bodyLines = nil
+	}
+
+	frame := strings.Join(bodyLines, "\n")
+	if frame != "" {
+		frame += "\n"
+	}
+	frame += bottom
+
+	v := tea.NewView(fitFrame(frame, a.width, a.height))
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	v.Cursor = cursor
 	return v
 }
@@ -1210,8 +1265,8 @@ func (a *App) statusBar() string {
 	}
 
 	cw := 0
-	if a.cfg.Agent != nil {
-		cw = a.cfg.Agent.ContextWindow()
+	if a.cfg.Harness != nil {
+		cw = a.cfg.Harness.ContextWindow()
 	}
 	var ctxWarn string
 	var ctxFull string
@@ -1262,8 +1317,7 @@ func (a *App) statusBar() string {
 		}
 	}
 
-	// Keep the status bar strictly single-line with 1-cell margin for cursorNonce so it never wraps.
-	maxW := max(a.width-2, 24)
+	maxW := contentWidth(a.width)
 	joined := strings.Join(parts, " · ")
 	for _, extra := range optional {
 		candidate := joined + " · " + extra
@@ -1274,26 +1328,15 @@ func (a *App) statusBar() string {
 	if ansi.StringWidth(joined) > maxW {
 		joined = ansi.Truncate(joined, maxW, "…")
 	}
-	bar := a.theme.StatusBar.Render(joined)
-	if a.cursorNonce {
-		bar += " "
-	}
-	return bar
-}
-
-func (a *App) activeAgent() *runtime.Agent {
-	if a.cfg.Harness != nil && a.cfg.Harness.Agent != nil {
-		return a.cfg.Harness.Agent
-	}
-	return a.cfg.Agent
+	return a.theme.StatusBar.Render(joined)
 }
 
 func (a *App) runPrompt(ctx context.Context, prompt string) (*runtime.RunResult, error) {
-	ag := a.activeAgent()
-	if ag == nil {
+	h := a.cfg.Harness
+	if h == nil {
 		return nil, fmt.Errorf("agent is not configured")
 	}
-	return ag.Run(ctx, runtime.RunInput{
+	return h.Run(ctx, axle.RunInput{
 		SessionID: a.cfg.SessionID,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock(prompt)},
 		Model:     a.cfg.Model,
@@ -1302,36 +1345,36 @@ func (a *App) runPrompt(ctx context.Context, prompt string) (*runtime.RunResult,
 }
 
 func (a *App) steerRun(text string) bool {
-	ag := a.activeAgent()
-	return ag != nil && ag.Steer(a.cfg.SessionID, runtime.TextBlock(text))
+	h := a.cfg.Harness
+	return h != nil && h.Steer(a.cfg.SessionID, runtime.TextBlock(text))
 }
 
 func (a *App) forkSession() (string, error) {
-	ag := a.activeAgent()
-	if ag == nil {
+	h := a.cfg.Harness
+	if h == nil {
 		return "", fmt.Errorf("agent is not configured")
 	}
 	return session.Fork(context.Background(), session.ForkOptions{
-		Agent:           ag,
+		Service:         h.SessionService(),
 		SourceSessionID: a.cfg.SessionID,
 	})
 }
 
 func (a *App) loadHistory(sessionID string) ([]runtime.Record, error) {
-	ag := a.activeAgent()
-	if ag == nil {
+	h := a.cfg.Harness
+	if h == nil {
 		return nil, fmt.Errorf("agent is not configured")
 	}
-	return session.History(context.Background(), ag.SessionStore(), sessionID)
+	return session.History(context.Background(), h.SessionStore(), sessionID)
 }
 
 func (a *App) compactSession() (string, error) {
-	ag := a.activeAgent()
-	if ag == nil {
+	h := a.cfg.Harness
+	if h == nil {
 		return "", fmt.Errorf("agent is not configured")
 	}
 	return session.Compact(context.Background(), session.CompactOptions{
-		Agent:     ag,
+		Service:   h.SessionService(),
 		SessionID: a.cfg.SessionID,
 		Model:     a.cfg.Model,
 	})

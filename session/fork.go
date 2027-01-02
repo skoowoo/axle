@@ -9,16 +9,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 // ForkOptions configures session.Fork.
-//
-// Provide Store for standalone offline forking, or Agent to coordinate safely
-// with a live runtime.Agent (cancelling background async compaction, acquiring
-// the per-session execution lock, and inheriting Store and SessionMeta).
+// Provide Service to coordinate with a live session.Service (sharing its lock,
+// store, and default metadata), or Store for standalone offline forking.
 type ForkOptions struct {
 	Store           runtime.SessionStore
-	Agent           *runtime.Agent
+	Service         *Service
 	SourceSessionID string
 	AtRecordID      string
 	NewSessionID    string
@@ -33,15 +32,16 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 		return "", errors.New("session: source session id is required")
 	}
 	st := opts.Store
-	if st == nil && opts.Agent != nil {
-		st = opts.Agent.SessionStore()
+	if st == nil && opts.Service != nil {
+		st = opts.Service.Store()
 	}
 	if st == nil {
 		return "", errors.New("session: store is required")
 	}
+	explicitMeta := opts.Meta.Cwd != "" || opts.Meta.Model != "" || len(opts.Meta.Meta) > 0
 	meta := opts.Meta
-	if opts.Agent != nil && meta.Cwd == "" && meta.Model == "" && len(meta.Meta) == 0 {
-		meta = opts.Agent.SessionMeta()
+	if !explicitMeta && opts.Service != nil {
+		meta = opts.Service.DefaultMeta()
 	}
 
 	var newID string
@@ -52,7 +52,11 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 			if err != nil {
 				return err
 			}
-			return applyForkMeta(ctx, st, newID, meta)
+			// Native Forkers preserve source session metadata; only overlay explicit caller Meta.
+			if explicitMeta {
+				return applyForkMeta(ctx, st, newID, opts.Meta)
+			}
+			return nil
 		}
 
 		srcRecs, err := History(ctx, st, srcID)
@@ -71,7 +75,7 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 		cut := len(srcRecs)
 		actualAt := ""
 		if strings.TrimSpace(opts.AtRecordID) != "" {
-			idx, rerr := runtime.ResolveRecordID(srcRecs, opts.AtRecordID)
+			idx, rerr := store.ResolveRecordID(srcRecs, opts.AtRecordID)
 			if rerr != nil {
 				return fmt.Errorf("session: %q: %w", srcID, rerr)
 			}
@@ -86,7 +90,7 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 			return err
 		}
 		newRecs, _ := st.Load(ctx, id)
-		newRecs, err = runtime.AppendRecord(ctx, st, id, newRecs, runtime.Record{
+		newRecs, err = store.AppendRecord(ctx, st, id, newRecs, runtime.Record{
 			ID:         uuid.NewString(),
 			Kind:       runtime.RecordMeta,
 			ForkedFrom: &runtime.ForkOrigin{SessionID: srcID, RecordID: actualAt},
@@ -101,7 +105,7 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 			}
 			cp := r
 			cp.Seq = 0
-			newRecs, err = runtime.AppendRecord(ctx, st, id, newRecs, cp)
+			newRecs, err = store.AppendRecord(ctx, st, id, newRecs, cp)
 			if err != nil {
 				return err
 			}
@@ -110,8 +114,8 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 		return nil
 	}
 
-	if opts.Agent != nil {
-		if err := opts.Agent.WithSessionLock(ctx, srcID, run); err != nil {
+	if opts.Service != nil {
+		if err := opts.Service.WithLock(ctx, srcID, run); err != nil {
 			return "", err
 		}
 		return newID, nil
@@ -123,31 +127,28 @@ func Fork(ctx context.Context, opts ForkOptions) (string, error) {
 }
 
 func applyForkMeta(ctx context.Context, st runtime.SessionStore, sessionID string, meta runtime.SessionMeta) error {
-	if strings.TrimSpace(sessionID) == "" {
-		return nil
-	}
 	if meta.Cwd == "" && meta.Model == "" && len(meta.Meta) == 0 {
 		return nil
 	}
-	header := make(map[string]any, len(meta.Meta)+2)
-	for k, v := range meta.Meta {
-		header[k] = v
-	}
+	m := map[string]any{}
 	if meta.Cwd != "" {
-		header["cwd"] = meta.Cwd
+		m[store.MetaKeyCwd] = meta.Cwd
 	}
 	if meta.Model != "" {
-		header["model"] = meta.Model
+		m[store.MetaKeyModel] = meta.Model
+	}
+	for k, v := range meta.Meta {
+		m[k] = v
 	}
 	recs, err := st.Load(ctx, sessionID)
 	if err != nil {
 		return err
 	}
-	_, err = runtime.AppendRecord(ctx, st, sessionID, recs, runtime.Record{
+	_, err = store.AppendRecord(ctx, st, sessionID, recs, runtime.Record{
 		ID:        uuid.NewString(),
 		Kind:      runtime.RecordMeta,
 		CreatedAt: time.Now(),
-		Meta:      header,
+		Meta:      m,
 	})
 	return err
 }

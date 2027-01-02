@@ -365,7 +365,7 @@ func (s *anthropicStream) Next() (runtime.ModelEvent, error) {
 	for {
 		raw, err := s.sse.Next()
 		if err != nil {
-			return runtime.ModelEvent{}, err
+			return runtime.ModelEvent{}, classifyStreamReadError("anthropic", err)
 		}
 		if raw.Data == "" || raw.Data == "[DONE]" {
 			continue

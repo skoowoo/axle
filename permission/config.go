@@ -108,11 +108,71 @@ func (fc Rules) BuildEngineWithDirs(dir string, extraReadable, extraWritable []s
 	}
 
 	return NewEngine(EngineConfig{
-		Cwd:          dir,
-		Mode:         mode,
-		CommandRules: userRules,
-		PathGuard:    pg,
+		Cwd:           dir,
+		Mode:          mode,
+		CommandRules:  userRules,
+		PathGuard:     pg,
+		IsolateWrites: fc.Sandbox.IsolateWrites,
 	}), nil
+}
+
+// BuildShellConfig compiles Rules' Sandbox and Env posture into an agsh.Config
+// bound to dir and eng.
+func (fc Rules) BuildShellConfig(dir string, eng *Engine) (agsh.Config, error) {
+	readOnly := false
+	if eng != nil {
+		readOnly = eng.IsReadOnly()
+	} else {
+		mode, err := fc.EffectiveMode()
+		if err != nil {
+			return agsh.Config{}, err
+		}
+		readOnly = mode == ModeReadOnly
+	}
+	backendName := strings.TrimSpace(fc.Sandbox.Backend)
+	if backendName == "" {
+		backendName = "auto"
+	}
+	sb, err := agsh.ResolveSandbox(backendName)
+	if err != nil {
+		return agsh.Config{}, err
+	}
+
+	netMode := agsh.NetworkAll
+	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
+		nm, ok := agsh.ParseNetworkMode(rawNet)
+		if !ok {
+			return agsh.Config{}, fmt.Errorf("invalid sandbox.network %q (want all or none)", rawNet)
+		}
+		netMode = nm
+	}
+	if readOnly {
+		netMode = agsh.NetworkNone
+	}
+	if strings.EqualFold(backendName, "strict") && netMode == agsh.NetworkNone && !sb.Capabilities().NetworkLimit {
+		return agsh.Config{}, fmt.Errorf("strict sandbox with network=none requires kernel network isolation (%s)", sb.Capabilities().Detail)
+	}
+
+	cfg := agsh.Config{
+		Dir:      dir,
+		ReadOnly: readOnly,
+		Env: agsh.EnvConfig{
+			NonInteractive: true,
+			DenySensitive:  true,
+			Allow:          fc.Env.Allow,
+			Deny:           fc.Env.Deny,
+		},
+		Sandbox: agsh.SandboxConfig{
+			Backend:       sb,
+			Network:       netMode,
+			IsolateWrites: fc.Sandbox.IsolateWrites,
+		},
+	}
+	if eng != nil {
+		cfg.PathGuard = eng.PathGuard()
+		cfg.Classifier = eng.Classifier()
+	}
+	return cfg, nil
 }
 
 // ParseRules strictly decodes JSON bytes into a Rules (rejecting unknown fields).

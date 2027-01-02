@@ -2,281 +2,53 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
 )
 
-type modelCallOutcome struct {
-	Message    Message
-	Usage      Usage
-	StopReason StopReason
-	TTFTMs     int64
+// --- Errors & Stop Reasons ---
+
+// ErrorKind classifies provider and runtime failures into stable, product-usable categories.
+type ErrorKind string
+
+const (
+	ErrKindAuth            ErrorKind = "auth"
+	ErrKindRateLimit       ErrorKind = "rate_limit"
+	ErrKindContextOverflow ErrorKind = "context_overflow"
+	ErrKindBadRequest      ErrorKind = "bad_request"
+	ErrKindServer          ErrorKind = "server"
+	ErrKindNetwork         ErrorKind = "network"
+	ErrKindUnknown         ErrorKind = "unknown"
+)
+
+// ClassifiedError is implemented by provider or tool errors to expose structured
+// error classification and retryability to callers and EventSinks.
+type ClassifiedError interface {
+	error
+	ErrorKind() ErrorKind
+	Retryable() bool
 }
 
-// modelClient owns the model-call pipeline: interceptor wrapping, retry with
-// status notices, stream consumption, and assistant Message assembly. Callers
-// pass the live Agent configuration and event bus so SetLLMProvider hot-swaps
-// apply without modelClient holding sibling pointers.
-type modelClient struct {
-	interceptors []ModelInterceptor
-	retry        RetryPolicy
+// ClassifyError extracts structured ErrorKind and retryability from err.
+func ClassifyError(err error) (ErrorKind, bool) {
+	if err == nil {
+		return "", false
+	}
+	var ce ClassifiedError
+	if errors.As(err, &ce) {
+		return ce.ErrorKind(), ce.Retryable()
+	}
+	var r interface{ Retryable() bool }
+	if errors.As(err, &r) {
+		return ErrKindUnknown, r.Retryable()
+	}
+	return ErrKindUnknown, false
 }
 
-// call streams one model step, retrying transient failures until any output has
-// been emitted to the caller.
-func (m *modelClient) call(ctx context.Context, live *agentLive, events *eventBus, sessionID string, step int, stepStarted time.Time, req ModelRequest) (modelCallOutcome, error) {
-	prov := live.getLLMProvider()
-
-	effectiveModel := req.Model
-	streamFn := m.wrap(func(ctx context.Context, r ModelRequest) (ModelStream, error) {
-		effectiveModel = r.Model
-		return prov.Stream(ctx, r)
-	})
-
-	for attempt := 0; ; attempt++ {
-		effectiveModel = req.Model
-		stream, err := streamFn(ctx, req)
-		if err != nil {
-			if !m.waitRetry(ctx, events, sessionID, step, attempt, err) {
-				return modelCallOutcome{}, err
-			}
-			continue
-		}
-
-		sigProvider := resolveLLMProviderID(prov, effectiveModel)
-		out, emittedAny, serr := m.consume(ctx, events, stream, sessionID, step, stepStarted, effectiveModel, sigProvider)
-		_ = stream.Close()
-		if serr == nil {
-			return out, nil
-		}
-		// Only retry mid-stream failures if nothing was emitted to the caller yet.
-		if !emittedAny && m.waitRetry(ctx, events, sessionID, step, attempt, serr) {
-			continue
-		}
-		return out, serr
-	}
-}
-
-// compactionStream returns a raw StreamFunc (interceptors + retry on open, no
-// event emission of deltas) handed to SessionEngine for summary compaction.
-func (m *modelClient) compactionStream(live *agentLive, events *eventBus, sessionID string, step int) StreamFunc {
-	return func(ctx context.Context, req ModelRequest) (ModelStream, error) {
-		prov := live.getLLMProvider()
-		if prov == nil {
-			return nil, errors.New("axle: provider is not configured")
-		}
-		streamFn := m.wrap(prov.Stream)
-		for attempt := 0; ; attempt++ {
-			stream, err := streamFn(ctx, req)
-			if err == nil {
-				return stream, nil
-			}
-			if !m.waitRetry(ctx, events, sessionID, step, attempt, err) {
-				return nil, err
-			}
-		}
-	}
-}
-
-func (m *modelClient) wrap(base StreamFunc) StreamFunc {
-	fn := base
-	for i := len(m.interceptors) - 1; i >= 0; i-- {
-		fn = m.interceptors[i](fn)
-	}
-	return fn
-}
-
-func (m *modelClient) waitRetry(ctx context.Context, events *eventBus, sessionID string, step, attempt int, err error) bool {
-	if m.retry == nil || ctx.Err() != nil {
-		return false
-	}
-	dec := m.retry.Decide(attempt, err)
-	if !dec.Retry {
-		return false
-	}
-	status := fmt.Sprintf("retrying model call (attempt %d, waiting %s): %s",
-		attempt+1, dec.Delay.Round(time.Millisecond), strings.TrimSpace(err.Error()))
-	events.emit(ctx, Event{
-		Type:      EventStatus,
-		SessionID: sessionID,
-		Step:      step,
-		Status:    status,
-	})
-	if dec.Delay <= 0 {
-		return true
-	}
-	timer := time.NewTimer(dec.Delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func (m *modelClient) consume(
-	ctx context.Context,
-	events *eventBus,
-	stream ModelStream,
-	sessionID string,
-	step int,
-	stepStarted time.Time,
-	model, sigProvider string,
-) (modelCallOutcome, bool, error) {
-	var textBuf, thoughtBuf strings.Builder
-	var thoughtSig string
-	var calls []ToolCall
-	var usage Usage
-	var stopReason StopReason
-	var ttftMs int64
-	gotFirstToken := false
-	emittedAny := false
-
-	for {
-		ev, err := stream.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return modelCallOutcome{Usage: usage, TTFTMs: ttftMs}, emittedAny, err
-		}
-		switch ev.Type {
-		case ModelEventTextDelta:
-			if ev.Delta != "" {
-				emittedAny = true
-				if !gotFirstToken {
-					gotFirstToken = true
-					ttftMs = time.Since(stepStarted).Milliseconds()
-				}
-				textBuf.WriteString(ev.Delta)
-				events.emit(ctx, Event{Type: EventTextDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
-			}
-			if ev.Signature != "" {
-				thoughtSig = ev.Signature
-			}
-		case ModelEventThoughtDelta:
-			if ev.Delta != "" {
-				emittedAny = true
-				if !gotFirstToken {
-					gotFirstToken = true
-					ttftMs = time.Since(stepStarted).Milliseconds()
-				}
-				thoughtBuf.WriteString(ev.Delta)
-				events.emit(ctx, Event{Type: EventThoughtDelta, SessionID: sessionID, Step: step, Delta: ev.Delta})
-			}
-			if ev.Signature != "" {
-				thoughtSig = ev.Signature
-			}
-		case ModelEventToolCall:
-			if ev.ToolCall != nil {
-				emittedAny = true
-				c := *ev.ToolCall
-				if ev.Signature != "" {
-					c.Signature = ev.Signature
-					if sigProvider != "" {
-						c.SignatureProvider = sigProvider
-					}
-				}
-				calls = append(calls, c)
-			}
-		case ModelEventUsage:
-			if ev.Usage != nil {
-				usage.Add(*ev.Usage)
-			}
-		case ModelEventDone:
-			if ev.StopReason != "" {
-				stopReason = normalizeModelStopReason(ev.StopReason)
-			}
-		}
-	}
-
-	if usage.Total() > 0 {
-		events.emit(ctx, Event{
-			Type:       EventUsage,
-			SessionID:  sessionID,
-			Step:       step,
-			Usage:      &usage,
-			DurationMs: time.Since(stepStarted).Milliseconds(),
-			TTFTMs:     ttftMs,
-		})
-	}
-
-	var blocks []ContentBlock
-	if thoughtBuf.Len() > 0 {
-		blocks = append(blocks, ContentBlock{
-			Type:              BlockThought,
-			Thought:           thoughtBuf.String(),
-			Signature:         thoughtSig,
-			SignatureProvider: sigProvider,
-		})
-	}
-	if textBuf.Len() > 0 {
-		tb := TextBlock(textBuf.String())
-		if thoughtBuf.Len() == 0 && thoughtSig != "" {
-			tb.Signature = thoughtSig
-			tb.SignatureProvider = sigProvider
-		}
-		blocks = append(blocks, tb)
-	}
-	for i := range calls {
-		c := calls[i]
-		sig := c.Signature
-		sp := c.SignatureProvider
-		if sig != "" && sp == "" {
-			sp = sigProvider
-		}
-		blocks = append(blocks, ContentBlock{
-			Type:              BlockToolCall,
-			ToolCall:          &c,
-			Signature:         sig,
-			SignatureProvider: sp,
-		})
-	}
-
-	msg := Message{
-		ID:        uuid.NewString(),
-		Role:      RoleAssistant,
-		Blocks:    blocks,
-		Model:     model,
-		Usage:     &usage,
-		CreatedAt: time.Now(),
-	}
-	return modelCallOutcome{
-		Message:    msg,
-		Usage:      usage,
-		StopReason: stopReason,
-		TTFTMs:     ttftMs,
-	}, emittedAny, nil
-}
-
-type providerIDResolver interface {
-	ResolveLLMProviderID(modelSpec string) string
-}
-
-func resolveLLMProviderID(prov LLMProvider, modelSpec string) string {
-	if r, ok := prov.(providerIDResolver); ok {
-		if id := r.ResolveLLMProviderID(modelSpec); id != "" {
-			return id
-		}
-	}
-	if prefix, _, ok := strings.Cut(modelSpec, "/"); ok && prefix != "" {
-		return prefix
-	}
-	if prov != nil {
-		if id := prov.ID(); id != "" && id != "router" {
-			return id
-		}
-	}
-	return ""
-}
-
-func isContextOverflow(err error) bool {
+// IsContextOverflow reports whether err indicates the prompt exceeded the model's context window.
+func IsContextOverflow(err error) bool {
 	if kind, _ := ClassifyError(err); kind == ErrKindContextOverflow {
 		return true
 	}
@@ -284,19 +56,172 @@ func isContextOverflow(err error) bool {
 	return errors.As(err, &ov) && ov.IsContextOverflow()
 }
 
-// normalizeModelStopReason maps provider-native finish reasons (OpenAI "stop"/"length",
-// Gemini "stop"/"safety", Anthropic "end_turn"/"max_tokens") onto runtime.Stop* constants.
-func normalizeModelStopReason(raw string) StopReason {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "end_turn", "stop", "stop_sequence":
-		return StopEndTurn
-	case "max_tokens", "length":
-		return StopMaxTokens
-	case "tool_use", "tool_calls":
-		return StopReason("tool_use")
-	case "refusal", "content_filter", "safety", "recitation", "prohibited_content":
-		return StopRefusal
-	default:
-		return StopReason(strings.TrimSpace(raw))
+// StopReason identifies why a run terminated.
+type StopReason string
+
+const (
+	StopEndTurn     StopReason = "end_turn"
+	StopMaxSteps    StopReason = "max_steps"
+	StopMaxTokens   StopReason = "max_tokens"
+	StopTokenBudget StopReason = "token_budget"
+	StopMaxDuration StopReason = "max_duration"
+	StopRepeatFail  StopReason = "repeat_fail"
+	StopRefusal     StopReason = "refusal"
+	StopSuspended   StopReason = "suspended"
+	StopCancelled   StopReason = "cancelled"
+	StopError       StopReason = "error"
+)
+
+// --- Model Parameters ---
+
+type ReasoningEffort string
+
+const (
+	ReasoningNone   ReasoningEffort = "none"
+	ReasoningLow    ReasoningEffort = "low"
+	ReasoningMedium ReasoningEffort = "medium"
+	ReasoningHigh   ReasoningEffort = "high"
+	ReasoningMax    ReasoningEffort = "max"
+
+	DefaultReasoning = ReasoningMedium
+)
+
+func ReasoningEfforts() []ReasoningEffort {
+	return []ReasoningEffort{
+		ReasoningNone,
+		ReasoningLow,
+		ReasoningMedium,
+		ReasoningHigh,
+		ReasoningMax,
 	}
+}
+
+func ParseReasoningEffort(s string) (ReasoningEffort, bool) {
+	switch ReasoningEffort(strings.ToLower(strings.TrimSpace(s))) {
+	case ReasoningNone:
+		return ReasoningNone, true
+	case ReasoningLow:
+		return ReasoningLow, true
+	case ReasoningMedium:
+		return ReasoningMedium, true
+	case ReasoningHigh:
+		return ReasoningHigh, true
+	case ReasoningMax:
+		return ReasoningMax, true
+	default:
+		return "", false
+	}
+}
+
+func NormalizeReasoningEffort(r ReasoningEffort) ReasoningEffort {
+	if parsed, ok := ParseReasoningEffort(string(r)); ok {
+		return parsed
+	}
+	return DefaultReasoning
+}
+
+// ResponseFormat constrains the model's output to a JSON Schema.
+type ResponseFormat struct {
+	Name   string          `json:"name,omitempty"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+	Strict bool            `json:"strict,omitempty"`
+}
+
+// SystemPrompt is the cache-stable system prefix. Per-run and per-step dynamic
+// context is attached separately as an ephemeral tail reminder, never here.
+type SystemPrompt struct {
+	StaticPrefix string
+}
+
+type ModelInfo struct {
+	ID            string `json:"id"`
+	Provider      string `json:"provider"`
+	Label         string `json:"label"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+	Vision        bool   `json:"vision,omitempty"`
+	Reasoning     bool   `json:"reasoning,omitempty"`
+}
+
+// --- Model Contracts ---
+
+// Model is the message-level generation port consumed by the runtime microkernel
+// and wrapped by composable ModelMiddleware (prompt, reminders, budget, observe, retry).
+type Model interface {
+	Generate(ctx context.Context, req ModelRequest) (ModelResponse, error)
+}
+
+type ModelFunc func(ctx context.Context, req ModelRequest) (ModelResponse, error)
+
+func (f ModelFunc) Generate(ctx context.Context, req ModelRequest) (ModelResponse, error) {
+	return f(ctx, req)
+}
+
+// ModelMiddleware decorates a Model around message-level Generate calls.
+type ModelMiddleware func(next Model) Model
+
+// LLMProvider is the wire-level streaming provider contract implemented by llmprovider.
+type LLMProvider interface {
+	ID() string
+	Stream(ctx context.Context, req ModelRequest) (ModelStream, error)
+}
+
+type ModelStream interface {
+	Next() (ModelEvent, error) // io.EOF when finished
+	Close() error
+}
+
+type RetryPolicy interface {
+	Decide(attempt int, err error) RetryDecision
+}
+
+type RetryPolicyFunc func(attempt int, err error) RetryDecision
+
+func (f RetryPolicyFunc) Decide(attempt int, err error) RetryDecision { return f(attempt, err) }
+
+type RetryDecision struct {
+	Retry bool
+	Delay time.Duration
+}
+
+type ModelRequest struct {
+	SessionID         string
+	Step              int
+	Model             string
+	System            SystemPrompt
+	Messages          []Message
+	Tools             []ToolSpec
+	Reasoning         ReasoningEffort
+	MaxTokens         int
+	ResponseFormat    *ResponseFormat
+	Reminder          string // optional ephemeral <system-reminder> tail content
+	SkipStepReminders bool   // set during terminal wrap-up turns
+	Silent            bool   // suppress delta/usage event emission (e.g. background compaction)
+	Meta              map[string]any
+}
+
+type ModelResponse struct {
+	Message    Message
+	Usage      Usage
+	StopReason StopReason
+	TTFTMs     int64
+	System     SystemPrompt // resolved StaticPrefix actually sent to the provider
+}
+
+type ModelEventType string
+
+const (
+	ModelEventTextDelta    ModelEventType = "text_delta"
+	ModelEventThoughtDelta ModelEventType = "thought_delta"
+	ModelEventToolCall     ModelEventType = "tool_call"
+	ModelEventUsage        ModelEventType = "usage"
+	ModelEventDone         ModelEventType = "done"
+)
+
+type ModelEvent struct {
+	Type       ModelEventType
+	Delta      string
+	Signature  string
+	ToolCall   *ToolCall
+	Usage      *Usage
+	StopReason string
 }

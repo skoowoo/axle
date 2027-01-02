@@ -139,45 +139,56 @@ func (s *JSONLStore) PruneArchives() (ArchivePruneReport, error) {
 		return report, nil
 	}
 
-	var pruneErr error
-	now := time.Now()
-	s.withIndexLockUnlocked(func() {
-		entries, err := os.ReadDir(s.archiveRootDir())
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				pruneErr = err
-			}
-			return
+	entries, err := os.ReadDir(s.archiveRootDir())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return report, nil
 		}
-		doc := s.loadIndexUnlocked()
-		dirty := false
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			id := e.Name()
-			if _, verr := validateSessionID(id); verr != nil {
-				continue
-			}
-			rep, perr := s.pruneSessionArchivesUnlocked(id, now)
-			if perr != nil {
-				pruneErr = perr
-				return
-			}
-			report.RemovedFiles += rep.RemovedFiles
-			report.ReclaimedBytes += rep.ReclaimedBytes
-			if rep.RemovedFiles > 0 {
+		return report, err
+	}
+
+	now := time.Now()
+	var prunedIDs []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		id := e.Name()
+		if _, verr := validateSessionID(id); verr != nil {
+			continue
+		}
+		var rep ArchivePruneReport
+		perr := s.withSessionLockUnlocked(id, func() error {
+			var rerr error
+			rep, rerr = s.pruneSessionArchivesUnlocked(id, now)
+			return rerr
+		})
+		if perr != nil {
+			return report, perr
+		}
+		report.RemovedFiles += rep.RemovedFiles
+		report.ReclaimedBytes += rep.ReclaimedBytes
+		if rep.RemovedFiles > 0 {
+			prunedIDs = append(prunedIDs, id)
+		}
+	}
+
+	if len(prunedIDs) > 0 {
+		s.withIndexLockUnlocked(func() {
+			doc := s.loadIndexUnlocked()
+			dirty := false
+			for _, id := range prunedIDs {
 				if _, ok := doc.Sessions[id]; ok {
 					doc.Sessions[id] = s.rebuildSummaryUnlocked(id)
 					dirty = true
 				}
 			}
-		}
-		if dirty {
-			s.saveIndexUnlocked(doc)
-		}
-	})
-	return report, pruneErr
+			if dirty {
+				s.saveIndexUnlocked(doc)
+			}
+		})
+	}
+	return report, nil
 }
 
 // --- Internal Rotation, Archive & Lock Helpers ---
@@ -235,9 +246,41 @@ func (s *JSONLStore) locksDir() string {
 	return filepath.Join(s.dir, ".locks")
 }
 
+// withStoreLockUnlocked acquires the store-wide advisory lock (.locks/.store.lock)
+// in shared (exclusive=false) or exclusive (exclusive=true) mode. Writers that create
+// blobs or session logs (Append, Fork, WriteBlob) hold it shared so they run concurrently
+// across sessions; GCBlobs holds it exclusive to get an atomic cross-process snapshot.
+// Lock order: withStoreLockUnlocked (outer) -> withSessionLockUnlocked (inner).
+// Never nest either lock with withIndexLockUnlocked.
+func (s *JSONLStore) withStoreLockUnlocked(exclusive bool, fn func() error) error {
+	dir := s.locksDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(dir, ".store.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if exclusive {
+		if err := lockFile(f); err != nil {
+			return err
+		}
+	} else {
+		if err := lockFileShared(f); err != nil {
+			return err
+		}
+	}
+	defer unlockFile(f)
+	return fn()
+}
+
 // withSessionLockUnlocked acquires a cross-process advisory lock on a dedicated
-// stable lockfile (.locks/<session-id>.lock) that is never renamed or replaced,
-// preventing Unix flock inode drift across atomic os.Rename rotations and repairs.
+// stable lockfile (.locks/<session-id>.lock) that is never renamed or deleted,
+// preventing Unix flock inode drift across atomic os.Rename rotations, repairs,
+// and delete/recreate cycles.
+// Lock order: withStoreLockUnlocked (outer) -> withSessionLockUnlocked (inner).
 // Never nest withSessionLockUnlocked with withIndexLockUnlocked.
 func (s *JSONLStore) withSessionLockUnlocked(sessionID string, fn func() error) error {
 	id, err := validateSessionID(sessionID)
@@ -259,6 +302,72 @@ func (s *JSONLStore) withSessionLockUnlocked(sessionID string, fn func() error) 
 	}
 	defer unlockFile(f)
 	return fn()
+}
+
+// truncateIncompleteTail removes an unterminated, unparseable trailing fragment
+// left at EOF by a mid-write crash. Newline-terminated corrupt lines are left
+// intact so corruption inside the log is still reported to callers.
+// Caller must hold withSessionLockUnlocked for the file's session.
+func truncateIncompleteTail(path string, ensureNewline bool) error {
+	rf, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	info, err := rf.Stat()
+	if err != nil {
+		_ = rf.Close()
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		_ = rf.Close()
+		return nil
+	}
+	var last [1]byte
+	if _, err := rf.ReadAt(last[:], size-1); err != nil {
+		_ = rf.Close()
+		return err
+	}
+	if last[0] == '\n' {
+		_ = rf.Close()
+		return nil
+	}
+	data, err := io.ReadAll(rf)
+	_ = rf.Close()
+	if err != nil {
+		return err
+	}
+	lastNL := bytes.LastIndexByte(data, '\n')
+	tailStart := int64(lastNL + 1)
+	tail := bytes.TrimSpace(data[tailStart:])
+	var rec runtime.Record
+	if len(tail) > 0 && json.Unmarshal(tail, &rec) == nil {
+		// Trailing line is valid JSON without a final newline.
+		if !ensureNewline {
+			return nil
+		}
+		wf, werr := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+		if werr != nil {
+			return werr
+		}
+		defer wf.Close()
+		if _, werr := wf.Write([]byte{'\n'}); werr != nil {
+			return werr
+		}
+		return wf.Sync()
+	}
+	wf, werr := os.OpenFile(path, os.O_WRONLY, 0o600)
+	if werr != nil {
+		return werr
+	}
+	defer wf.Close()
+	if werr := wf.Truncate(tailStart); werr != nil {
+		return werr
+	}
+	return wf.Sync()
 }
 
 func (s *JSONLStore) archiveRootDir() string {
@@ -623,7 +732,7 @@ func (s *JSONLStore) rotateIfNeededUnlocked(sessionID string) (bool, error) {
 	if err != nil || len(recs) == 0 {
 		return false, err
 	}
-	if runtime.HasActiveSuspension(recs) {
+	if HasActiveSuspension(recs) {
 		return false, nil
 	}
 	cutIdx, shouldRotate := selectRotationCut(recs, info.Size(), s.rotation)

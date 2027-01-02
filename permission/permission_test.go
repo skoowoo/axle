@@ -497,3 +497,52 @@ func TestEngineSetCheckersConcurrentAndPreservedAcrossApplyMode(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestBuildShellConfigNilEngineHonorsReadOnlyMode(t *testing.T) {
+	rules := permission.Rules{Mode: permission.ModeReadOnly}
+	cfg, err := rules.BuildShellConfig(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("BuildShellConfig(readonly, nil): %v", err)
+	}
+	if !cfg.ReadOnly {
+		t.Fatal("expected cfg.ReadOnly=true when Rules.Mode is readonly and eng is nil")
+	}
+	if cfg.Sandbox.Network != agsh.NetworkNone {
+		t.Fatalf("expected cfg.Sandbox.Network=none in readonly mode, got %v", cfg.Sandbox.Network)
+	}
+	invalid := permission.Rules{Mode: "bogus"}
+	if _, err := invalid.BuildShellConfig(t.TempDir(), nil); err == nil {
+		t.Fatal("expected error for invalid Mode when eng is nil")
+	}
+}
+
+func TestShellHooksApprovedCallDoesNotBypassDynamicAskCommand(t *testing.T) {
+	dir := t.TempDir()
+	rules := permission.Rules{
+		Mode:    permission.ModeSupervised,
+		Sandbox: permission.SandboxRules{Backend: "off"},
+	}
+	eng, err := rules.BuildEngine(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtCfg, err := rules.BuildShellConfig(dir, eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtCfg.Hooks = permission.NewShellHooks(eng, runtime.DenyApprover(), nil)
+	sh, err := agsh.New(rtCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+
+	// Under WithApprovedCall, a dynamic command that resolves at runtime to an
+	// Ask command (touch foo) must NOT be silently bypassed because it was not
+	// statically visible in the pre-approved script plan.
+	ctx := runtime.WithApprovedCall(context.Background())
+	res := sh.Run(ctx, `cmd=touch; $cmd sneaky.txt`)
+	if res.ExitCode == 0 {
+		t.Fatalf("expected dynamic Ask command to be denied under DenyApprover even with ApprovedCall, got res=%+v", res)
+	}
+}

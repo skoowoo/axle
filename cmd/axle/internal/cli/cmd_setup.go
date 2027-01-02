@@ -110,9 +110,9 @@ func probeSetupProvider(ctx context.Context, setup tui.ProviderSetup) ([]runtime
 		return nil, fmt.Errorf("unknown provider %q", setup.ProviderID)
 	}
 	router := host.BuildRouter(probeCfg, Version)
-	models, err := router.ListModels(ctx)
-	if err != nil {
-		return nil, err
+	models, fetchErrs := router.ListModelsReport(ctx)
+	if perr := fetchErrs[setup.ProviderID]; perr != nil {
+		return nil, perr
 	}
 	prefix := setup.ProviderID + "/"
 	filtered := make([]runtime.ModelInfo, 0, len(models))

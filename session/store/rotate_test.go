@@ -504,7 +504,7 @@ func TestJSONLStoreRotationSkipsSuspendedAndDisabled(t *testing.T) {
 	_ = storeSusp.Append(ctx, sidSusp, runtime.Record{
 		ID:      "s1",
 		Kind:    runtime.RecordSuspend,
-		Suspend: &runtime.SuspendCheckpoint{Action: runtime.PendingAction{Token: "tok-1", Kind: runtime.SuspendKindApproval}},
+		Pending: &runtime.PendingBatch{Action: runtime.PendingAction{Token: "tok-1", Kind: runtime.SuspendKindApproval}},
 	})
 	_ = storeSusp.Append(ctx, sidSusp, runtime.Record{ID: "cp2", Kind: runtime.RecordCompact, Summary: "sum 2", KeepFrom: "u3"})
 	if storeSusp.hasArchivesUnlocked(sidSusp) {
@@ -559,7 +559,7 @@ func TestJSONLStoreForkOnRotatedSession(t *testing.T) {
 	}
 }
 
-func TestJSONLStoreRotationErrorIsPropagated(t *testing.T) {
+func TestJSONLStoreRotationErrorKeepsAppendedRecordDurable(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewJSONLStore(dir, WithRotation(RotationConfig{
 		KeepCheckpoints: 1,
@@ -577,12 +577,32 @@ func TestJSONLStoreRotationErrorIsPropagated(t *testing.T) {
 	_ = store.Append(ctx, sid, userRecord("u3", "turn 3"))
 
 	// Place a regular file at archive/ so MkdirAll(archive/<id>) fails when rotation runs.
-	if err := os.WriteFile(filepath.Join(dir, "archive"), []byte("blocker"), 0o600); err != nil {
+	blocker := filepath.Join(dir, "archive")
+	if err := os.WriteFile(blocker, []byte("blocker"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err = store.Append(ctx, sid, runtime.Record{ID: "cp2", Kind: runtime.RecordCompact, Summary: "s2", KeepFrom: "u3"})
-	if err == nil || !strings.Contains(err.Error(), "rotate session") {
-		t.Fatalf("expected rotation error to be surfaced by Append, got %v", err)
+	// Append must succeed because cp2 is durably written to disk; failing after commit
+	// would cause callers to desync in-memory state and duplicate cp2 on retry.
+	if err := store.Append(ctx, sid, runtime.Record{ID: "cp2", Kind: runtime.RecordCompact, Summary: "s2", KeepFrom: "u3"}); err != nil {
+		t.Fatalf("expected Append to succeed after durable write despite rotation failure, got %v", err)
+	}
+	recs, err := store.Load(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) == 0 || recs[len(recs)-1].ID != "cp2" {
+		t.Fatalf("expected cp2 to be durably persisted, got %+v", recs)
+	}
+	// Removing the blocker allows subsequent compaction rotation to succeed cleanly.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Append(ctx, sid, userRecord("u4", "turn 4"))
+	if err := store.Append(ctx, sid, runtime.Record{ID: "cp3", Kind: runtime.RecordCompact, Summary: "s3", KeepFrom: "u4"}); err != nil {
+		t.Fatalf("expected subsequent compact append to succeed and rotate, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "archive", sid, "000001.jsonl")); err != nil {
+		t.Fatalf("expected rotation to recover once archive blocker is removed: %v", err)
 	}
 }
 

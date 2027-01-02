@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type PickerKind string
@@ -155,22 +156,19 @@ func (p *Picker) Update(msg tea.KeyPressMsg) (selected *PickerItem, closed bool)
 
 func (p *Picker) View(th Theme, width int, height ...int) string {
 	var sb strings.Builder
+	boxW := cappedBoxWidth(width, 88)
+	innerWidth := max(boxW-4, 1)
 	countLabel := fmt.Sprintf("%d", len(p.Filtered))
 	if len(p.Filtered) > 0 {
 		countLabel = fmt.Sprintf("%d/%d", p.Cursor+1, len(p.Filtered))
 	}
-	fmt.Fprintf(&sb, "%s %s\n", th.Bold.Render(p.Title), th.Muted.Render("("+countLabel+")"))
+	title := ansi.Truncate(th.Bold.Render(p.Title)+" "+th.Muted.Render("("+countLabel+")"), innerWidth, "…")
+	sb.WriteString(title + "\n")
 	if p.Query == "" {
-		fmt.Fprintf(&sb, "%s %s\n", th.Accent.Render("⌕"), th.Muted.Render("type to filter…"))
+		sb.WriteString(ansi.Truncate(th.Accent.Render("⌕")+" "+th.Muted.Render("type to filter…"), innerWidth, "…") + "\n")
 	} else {
-		fmt.Fprintf(&sb, "%s %s\n", th.Accent.Render("⌕"), p.Query)
+		sb.WriteString(ansi.Truncate(th.Accent.Render("⌕")+" "+p.Query, innerWidth, "…") + "\n")
 	}
-
-	boxWidth := min(max(width-2, 42), 88)
-	if width > 0 && boxWidth > width {
-		boxWidth = width
-	}
-	innerWidth := max(boxWidth-4, 24)
 	maxRows := p.MaxRows
 	if maxRows <= 0 {
 		maxRows = 10
@@ -221,11 +219,11 @@ func (p *Picker) View(th Theme, width int, height ...int) string {
 					meta = "  " + th.Muted.Render(truncateDisplay(it.Meta, avail))
 				}
 			}
-			fmt.Fprintf(&sb, "%s%s%s%s\n", prefix, title, meta, mark)
+			sb.WriteString(ansi.Truncate(prefix+title+meta+mark, innerWidth, "…") + "\n")
 		}
 	}
-	sb.WriteString(th.Muted.Render("↑/↓/Tab move · Enter select · Esc cancel"))
-	return th.PickerBox.Width(boxWidth).Render(sb.String())
+	sb.WriteString(th.Muted.Render(ansi.Truncate("↑/↓/Tab move · Enter select · Esc cancel", innerWidth, "…")))
+	return th.PickerBox.Width(boxW).Render(sb.String())
 }
 
 // CursorPos returns the hardware cursor position inside the picker filter line (for IME anchoring).

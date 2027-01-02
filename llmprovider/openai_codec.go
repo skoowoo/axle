@@ -573,7 +573,7 @@ func (s *openaiStream) Next() (runtime.ModelEvent, error) {
 			return runtime.ModelEvent{}, io.EOF
 		}
 		if err != nil {
-			return runtime.ModelEvent{}, err
+			return runtime.ModelEvent{}, classifyStreamReadError(s.providerID, err)
 		}
 		if raw.Data == "" {
 			continue

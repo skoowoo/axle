@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,10 +12,11 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-type noopStream struct{}
-
-func (noopStream) Next() (runtime.ModelEvent, error) { return runtime.ModelEvent{}, io.EOF }
-func (noopStream) Close() error                      { return nil }
+func noopModel() runtime.Model {
+	return runtime.ModelFunc(func(context.Context, runtime.ModelRequest) (runtime.ModelResponse, error) {
+		return runtime.ModelResponse{}, nil
+	})
+}
 
 func sampleModelRequest() runtime.ModelRequest {
 	return runtime.ModelRequest{
@@ -93,21 +93,18 @@ func TestAnalyzeAndFormatRequest(t *testing.T) {
 
 func TestDumpToWriterFoldsUnchangedPrefixAndFlagsDrift(t *testing.T) {
 	var buf bytes.Buffer
-	next := func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
-		return noopStream{}, nil
-	}
-	fn := DumpToWriter(&buf, FormatOptions{})(next)
+	m := DumpToWriter(&buf, FormatOptions{})(noopModel())
 
 	req := sampleModelRequest()
-	if _, err := fn(context.Background(), req); err != nil {
+	if _, err := m.Generate(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fn(context.Background(), req); err != nil {
+	if _, err := m.Generate(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 	reqChanged := req
 	reqChanged.System.StaticPrefix += "\nmutated"
-	if _, err := fn(context.Background(), reqChanged); err != nil {
+	if _, err := m.Generate(context.Background(), reqChanged); err != nil {
 		t.Fatal(err)
 	}
 
@@ -123,16 +120,13 @@ func TestDumpToWriterFoldsUnchangedPrefixAndFlagsDrift(t *testing.T) {
 func TestDumpToDirAndContextRecorder(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ctx-dumps")
 	rec := NewContextRecorder()
-	next := func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
-		return noopStream{}, nil
-	}
-	fn := DumpToDir(dir, FormatOptions{})(rec.Interceptor()(next))
+	m := DumpToDir(dir, FormatOptions{})(rec.Middleware()(noopModel()))
 
 	req := sampleModelRequest()
-	if _, err := fn(context.Background(), req); err != nil {
+	if _, err := m.Generate(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fn(context.Background(), req); err != nil {
+	if _, err := m.Generate(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
 
@@ -161,55 +155,36 @@ func TestDumpToDirAndContextRecorder(t *testing.T) {
 	}
 }
 
-type scriptedStream struct {
-	events []runtime.ModelEvent
-	idx    int
-}
-
-func (s *scriptedStream) Next() (runtime.ModelEvent, error) {
-	if s.idx >= len(s.events) {
-		return runtime.ModelEvent{}, io.EOF
-	}
-	ev := s.events[s.idx]
-	s.idx++
-	return ev, nil
-}
-func (s *scriptedStream) Close() error { return nil }
-
 func TestRecorderAndDumpToDirCaptureAssistantResponse(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ctx-dumps")
 	rec := NewContextRecorder()
-	next := func(context.Context, runtime.ModelRequest) (runtime.ModelStream, error) {
-		return &scriptedStream{
-			events: []runtime.ModelEvent{
-				{Type: runtime.ModelEventThoughtDelta, Delta: "Plan the final summary."},
-				{Type: runtime.ModelEventTextDelta, Delta: "Here is the final assistant reply."},
-				{Type: runtime.ModelEventDone, StopReason: "end_turn"},
-				{Type: runtime.ModelEventUsage, Usage: &runtime.Usage{InputTokens: 120, OutputTokens: 34}},
+	usage := runtime.Usage{InputTokens: 120, OutputTokens: 34}
+	base := runtime.ModelFunc(func(context.Context, runtime.ModelRequest) (runtime.ModelResponse, error) {
+		return runtime.ModelResponse{
+			Message: runtime.Message{
+				Role: runtime.RoleAssistant,
+				Blocks: []runtime.ContentBlock{
+					runtime.ThoughtBlock("Plan the final summary."),
+					runtime.TextBlock("Here is the final assistant reply."),
+				},
+				Usage: &usage,
 			},
+			Usage:      usage,
+			StopReason: runtime.StopEndTurn,
 		}, nil
-	}
-	fn := DumpToDir(dir, FormatOptions{})(rec.Interceptor()(next))
+	})
+	m := DumpToDir(dir, FormatOptions{})(rec.Middleware()(base))
 
-	stream, err := fn(context.Background(), sampleModelRequest())
-	if err != nil {
+	if _, err := m.Generate(context.Background(), sampleModelRequest()); err != nil {
 		t.Fatal(err)
 	}
-	for {
-		if _, err := stream.Next(); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-	}
-	_ = stream.Close()
 
 	snap, ok := rec.LastSnapshot()
 	if !ok || snap.Response == nil || snap.Response.Role != runtime.RoleAssistant || snap.Response.Text() != "Here is the final assistant reply." {
 		t.Fatalf("unexpected LastSnapshot: ok=%v snap=%+v", ok, snap)
 	}
 	if snap.Response.Usage == nil || snap.Response.Usage.InputTokens != 120 || snap.Response.Usage.OutputTokens != 34 {
-		t.Fatalf("expected trailing usage after Done captured, got %+v", snap.Response.Usage)
+		t.Fatalf("expected usage captured, got %+v", snap.Response.Usage)
 	}
 
 	md := FormatRequest(snap.Request, FormatOptions{Step: snap.Step, PrevPrefixHash: snap.PrevPrefixHash, Full: true, Response: snap.Response})
@@ -271,5 +246,74 @@ func TestAnalyzeAndFormatRequestSeparatesThoughtTokens(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("formatted output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestContextRecorderDeepCopiesToolCallInputAndUsage(t *testing.T) {
+	rec := NewContextRecorder()
+	inputBuf := json.RawMessage(`{"path":"a.go"}`)
+	usage := &runtime.Usage{InputTokens: 100, OutputTokens: 20}
+	req := runtime.ModelRequest{
+		SessionID: "deep-copy",
+		Model:     "test/m",
+		Meta:      map[string]any{"k": "v1"},
+		Messages: []runtime.Message{{
+			Role:  runtime.RoleAssistant,
+			Usage: usage,
+			Meta:  map[string]any{"mk": "mv1"},
+			Blocks: []runtime.ContentBlock{
+				{
+					Type: runtime.BlockToolCall,
+					ToolCall: &runtime.ToolCall{
+						ID:    "tc1",
+						Name:  "read",
+						Input: inputBuf,
+						Meta:  map[string]any{"tk": "tv1"},
+					},
+				},
+				{
+					Type: runtime.BlockToolResult,
+					ToolResult: &runtime.ToolResult{
+						ToolCallID: "tc1",
+						Content:    "orig",
+						Usage:      &runtime.Usage{InputTokens: 5},
+					},
+				},
+			},
+		}},
+	}
+	gen := rec.record(req)
+	respMsg := runtime.Message{
+		Role:  runtime.RoleAssistant,
+		Usage: &runtime.Usage{InputTokens: 50, OutputTokens: 10},
+		Blocks: []runtime.ContentBlock{
+			{Type: runtime.BlockToolCall, ToolCall: &runtime.ToolCall{ID: "tc2", Name: "write", Input: json.RawMessage(`{"a":1}`)}},
+		},
+	}
+	rec.setResponse(gen, &respMsg)
+
+	// Mutate originals after recording.
+	inputBuf[2] = 'X'
+	usage.InputTokens = 999
+	req.Meta["k"] = "mutated"
+	req.Messages[0].Blocks[1].ToolResult.Content = "mutated"
+	respMsg.Usage.OutputTokens = 888
+	respMsg.Blocks[0].ToolCall.Input[2] = 'Z'
+
+	snap, ok := rec.LastSnapshot()
+	if !ok {
+		t.Fatal("expected snapshot")
+	}
+	if string(snap.Request.Messages[0].Blocks[0].ToolCall.Input) != `{"path":"a.go"}` {
+		t.Fatalf("ToolCall.Input aliased original slice: %s", snap.Request.Messages[0].Blocks[0].ToolCall.Input)
+	}
+	if snap.Request.Messages[0].Usage.InputTokens != 100 {
+		t.Fatalf("Message.Usage aliased original pointer: %+v", snap.Request.Messages[0].Usage)
+	}
+	if snap.Request.Meta["k"] != "v1" || snap.Request.Messages[0].Blocks[1].ToolResult.Content != "orig" {
+		t.Fatalf("Request Meta or ToolResult aliased original: meta=%v tr=%+v", snap.Request.Meta, snap.Request.Messages[0].Blocks[1].ToolResult)
+	}
+	if snap.Response.Usage.OutputTokens != 10 || string(snap.Response.Blocks[0].ToolCall.Input) != `{"a":1}` {
+		t.Fatalf("Response aliased original: usage=%+v input=%s", snap.Response.Usage, snap.Response.Blocks[0].ToolCall.Input)
 	}
 }

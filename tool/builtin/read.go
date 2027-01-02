@@ -54,6 +54,9 @@ func (t *ReadTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if err := ctx.Err(); err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil
 	}
+	if t == nil || t.FS == nil {
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: "workspace filesystem is not configured", IsError: true}, nil
+	}
 	resolved, err := t.FS.Resolve(in.Path)
 	if err != nil {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "read", Content: err.Error(), IsError: true}, nil

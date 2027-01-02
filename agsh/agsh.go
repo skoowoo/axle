@@ -148,6 +148,8 @@ type (
 	AuditFunc  = audit.FuncSink
 )
 
+const AuditKindApproval = audit.KindApproval
+
 func OpenAuditFile(path string) (*audit.JSONLSink, error) { return audit.OpenJSONLFile(path) }
 func MultiAuditSink(sinks ...AuditSink) AuditSink         { return audit.MultiSink(sinks...) }
 

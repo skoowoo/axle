@@ -190,19 +190,31 @@ func chooseGlanceSuggestions(files, folders, docs, data, images int) []string {
 }
 
 func (a *App) renderWelcomeCard(width int) string {
-	boxW := min(max(width-2, 46), 88)
-	innerW := max(boxW-4, 34)
+	return a.renderWelcomeCardSized(width, true)
+}
+
+func (a *App) renderWelcomeCardCompact(width int) string {
+	return a.renderWelcomeCardSized(width, false)
+}
+
+func (a *App) renderWelcomeCardSized(width int, suggestions bool) string {
+	boxW := cappedBoxWidth(width, 88)
+	innerW := max(boxW-4, 1)
 
 	var sb strings.Builder
 
 	// Title row: brand on left, live permission mode badge on right.
 	leftTitle := a.theme.Bold.Render("axle") + " " + a.theme.Muted.Render("· AI Workbench")
 	badge := renderPermissionModeBadge(a.cfg.PermissionMode, a.theme)
-	pad := max(innerW-ansi.StringWidth(leftTitle)-ansi.StringWidth(badge), 2)
-	sb.WriteString(leftTitle + strings.Repeat(" ", pad) + badge + "\n\n")
+	titleWidth := ansi.StringWidth(leftTitle) + ansi.StringWidth(badge)
+	if titleWidth+2 <= innerW {
+		sb.WriteString(leftTitle + strings.Repeat(" ", innerW-titleWidth) + badge + "\n\n")
+	} else {
+		sb.WriteString(ansi.Truncate(leftTitle, innerW, "…") + "\n\n")
+	}
 
 	// Workspace row: preserve the trailing folder name and file glance summary when paths are long.
-	availWS := max(innerW-11, 20)
+	availWS := max(innerW-11, 1)
 	wsText := formatWorkspaceLine(a.glance.Location, a.glance.Summary, availWS, a.theme)
 	sb.WriteString(a.theme.Muted.Render("Workspace  ") + wsText + "\n")
 
@@ -224,23 +236,23 @@ func (a *App) renderWelcomeCard(width int) string {
 		readyParts = append(readyParts, fmt.Sprintf("%d MCP", a.mcpConnected))
 	}
 	readyLine := strings.Join(readyParts, " · ")
-	sb.WriteString(a.theme.Muted.Render("Ready      ") + ansi.Truncate(readyLine, max(innerW-11, 20), "…") + "\n")
+	sb.WriteString(a.theme.Muted.Render("Ready      ") + ansi.Truncate(readyLine, max(innerW-11, 1), "…") + "\n")
 
 	// Optional startup warnings (kept subtle and scannable inside the card).
 	for _, note := range a.welcomeNotices {
-		sb.WriteString(a.theme.Warning.Render("Note       "+truncateDisplay(note, max(innerW-11, 20))) + "\n")
+		sb.WriteString(a.theme.Warning.Render("Note       "+truncateDisplay(note, max(innerW-11, 1))) + "\n")
 	}
 
 	// Contextual starter ideas
-	if len(a.glance.Suggestions) > 0 {
+	if suggestions && len(a.glance.Suggestions) > 0 {
 		sb.WriteByte('\n')
 		sb.WriteString(a.theme.Bold.Render("Try asking") + " " + a.theme.Muted.Render("(Tab to fill · Shift+Tab permission mode)") + "\n")
 		for i, s := range a.glance.Suggestions {
 			bullet := a.theme.Muted.Render("· ")
-			text := a.theme.Muted.Render(truncateDisplay(s, max(innerW-4, 24)))
+			text := a.theme.Muted.Render(truncateDisplay(s, max(innerW-4, 1)))
 			if a.suggestionIdx == i {
 				bullet = a.theme.Accent.Render("▸ ")
-				text = a.theme.PickerActive.Render(truncateDisplay(s, max(innerW-4, 24)))
+				text = a.theme.PickerActive.Render(truncateDisplay(s, max(innerW-4, 1)))
 			}
 			sb.WriteString(" " + bullet + text + "\n")
 		}

@@ -3,6 +3,7 @@ package skill
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -13,12 +14,11 @@ type MetaSource struct {
 
 var (
 	_ Source         = (*MetaSource)(nil)
-	_ Reader         = (*MetaSource)(nil)
 	_ ResourceLister = (*MetaSource)(nil)
 	_ MetaLookup     = (*MetaSource)(nil)
 )
 
-// NewMetaSource creates a Source + Reader + ResourceLister for already discovered skills.
+// NewMetaSource creates a Source + ResourceLister for already discovered skills.
 // Each Meta.Path should point at that skill's SKILL.md file.
 func NewMetaSource(metas ...Meta) *MetaSource {
 	out := make([]Meta, 0, len(metas))
@@ -40,7 +40,17 @@ func NewMetaSource(metas ...Meta) *MetaSource {
 
 func (s *MetaSource) List(_ context.Context) ([]Meta, error) {
 	out := make([]Meta, len(s.skills))
-	copy(out, s.skills)
+	for i, sk := range s.skills {
+		cp := sk
+		if len(sk.AllowedTools) > 0 {
+			cp.AllowedTools = append([]string(nil), sk.AllowedTools...)
+		}
+		if len(sk.Metadata) > 0 {
+			cp.Metadata = make(map[string]string, len(sk.Metadata))
+			maps.Copy(cp.Metadata, sk.Metadata)
+		}
+		out[i] = cp
+	}
 	return out, nil
 }
 

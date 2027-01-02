@@ -83,7 +83,7 @@ func newComposer(th Theme) composer {
 
 func (c *composer) SetTheme(th Theme) { c.ta.SetStyles(th.TextAreaStyles()) }
 func (c *composer) SetWidth(w int) {
-	c.ta.SetWidth(max(w-6, 24))
+	c.ta.SetWidth(max(boxWidth(w)-4, 1))
 	if !c.running {
 		c.ta.Placeholder = idlePlaceholderForWidth(w)
 	}
@@ -259,7 +259,7 @@ func (c *composer) View(th Theme, width, height int) (string, *tea.Cursor) {
 		sections = append(sections, menu)
 		prefixRows += strings.Count(menu, "\n") + 1
 	}
-	boxW := max(width-2, 30)
+	boxW := boxWidth(width)
 	sections = append(sections, th.InputFocused.Width(boxW).Render(c.ta.View()))
 
 	var cur *tea.Cursor
@@ -273,12 +273,9 @@ func (c *composer) View(th Theme, width, height int) (string, *tea.Cursor) {
 
 func (c *composer) renderSlashMenu(matches []slashCmd, th Theme, width, height int) string {
 	cur := min(c.slashCursor, len(matches)-1)
-	boxW := min(max(width-2, 46), 84)
-	if width > 0 && boxW > width {
-		boxW = width
-	}
-	innerW := max(boxW-4, 24)
-	descMax := max(innerW-22, 10)
+	boxW := cappedBoxWidth(width, 84)
+	innerW := max(boxW-4, 1)
+	descMax := max(innerW-22, 1)
 
 	maxRows := 12
 	if height > 0 {

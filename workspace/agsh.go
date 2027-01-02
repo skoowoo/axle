@@ -198,7 +198,6 @@ func (a *AgshExec) Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 		overrideCfg.Dir = dir
 		overrideCfg.ReadOnly = !sh.AllowWrite()
 		overrideCfg.Sandbox.Network = sh.NetworkMode()
-		overrideCfg.Timeout = timeout
 		if len(req.Env) > 0 {
 			merged := make(map[string]string, len(overrideCfg.Env.Set)+len(req.Env))
 			for k, v := range overrideCfg.Env.Set {

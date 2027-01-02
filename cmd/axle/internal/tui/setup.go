@@ -100,7 +100,7 @@ func newSetupModel(cfg SetupConfig) *setupModel {
 	}
 }
 
-// RunSetup launches the interactive inline provider onboarding wizard.
+// RunSetup launches the interactive fullscreen provider onboarding wizard.
 func RunSetup(cfg SetupConfig) (SetupResult, error) {
 	m := newSetupModel(cfg)
 	p := tea.NewProgram(m)
@@ -504,8 +504,8 @@ func (m *setupModel) clearActiveField() {
 }
 
 func (m *setupModel) View() tea.View {
-	boxW := min(max(m.width-2, 46), 78)
-	innerW := max(boxW-4, 34)
+	boxW := cappedBoxWidth(m.width, 78)
+	innerW := max(boxW-4, 1)
 
 	var body strings.Builder
 	var cursor *tea.Cursor
@@ -520,8 +520,12 @@ func (m *setupModel) View() tea.View {
 
 	headerLeft := m.theme.Bold.Render("axle") + " " + m.theme.Muted.Render("· Setup")
 	headerRight := m.theme.Muted.Render(fmt.Sprintf("Step %d of 3", stepNum))
-	pad := max(innerW-ansi.StringWidth(headerLeft)-ansi.StringWidth(headerRight), 2)
-	body.WriteString(headerLeft + strings.Repeat(" ", pad) + headerRight + "\n\n")
+	headerWidth := ansi.StringWidth(headerLeft) + ansi.StringWidth(headerRight)
+	if headerWidth+2 <= innerW {
+		body.WriteString(headerLeft + strings.Repeat(" ", innerW-headerWidth) + headerRight + "\n\n")
+	} else {
+		body.WriteString(ansi.Truncate(headerLeft, innerW, "…") + "\n\n")
+	}
 
 	switch m.step {
 	case setupStepProvider:
@@ -648,7 +652,7 @@ func (m *setupModel) View() tea.View {
 	case setupStepError:
 		bp := m.selectedProvider()
 		body.WriteString(m.theme.Danger.Render("✗ Could not connect to "+bp.Label) + "\n")
-		for _, ln := range wrapLines(m.probeErr, innerW-2, 3) {
+		for _, ln := range wrapLines(m.probeErr, max(innerW-2, 1), 3) {
 			body.WriteString("  " + m.theme.Muted.Render(ln) + "\n")
 		}
 		body.WriteByte('\n')
@@ -669,7 +673,8 @@ func (m *setupModel) View() tea.View {
 		body.WriteString("\n" + m.theme.Muted.Render("↑/↓ or 1-3 select · Enter confirm · Esc back"))
 	}
 
-	v := tea.NewView(m.theme.PickerBox.Width(boxW).Render(body.String()))
+	v := tea.NewView(fitFrame(m.theme.PickerBox.Width(boxW).Render(body.String()), m.width, m.height))
+	v.AltScreen = true
 	v.Cursor = cursor
 	return v
 }

@@ -15,7 +15,7 @@ import (
 
 func TestRecallHistorySurroundingWindow(t *testing.T) {
 	ctx := context.Background()
-	store := runtime.NewEphemeralStore()
+	store := store.NewMemoryStore()
 	sid, err := store.OpenOrCreate(ctx, "s-window", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestRecallHistorySurroundingWindow(t *testing.T) {
 
 func TestRecallHistoryRecordWideByteCapAcrossMultipleBlocks(t *testing.T) {
 	ctx := context.Background()
-	store := runtime.NewEphemeralStore()
+	store := store.NewMemoryStore()
 	sid, err := store.OpenOrCreate(ctx, "s-cap", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func (s *boundedBlobStore) ReadBlob(_ string, maxBytes int) ([]byte, error) {
 
 func TestRecallToolUsesBoundedBlobReaderWithoutFullRead(t *testing.T) {
 	ctx := context.Background()
-	mem := runtime.NewEphemeralStore()
+	mem := store.NewMemoryStore()
 	sid, err := mem.OpenOrCreate(ctx, "s-prefix", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)
@@ -348,18 +348,17 @@ func TestRecallHistorySearchesAndHydratesRotatedArchives(t *testing.T) {
 	}
 
 	// RecallCueReminder stays alive for the recently compacted turn (u3) still in the active log...
-	warmCue, err := session.NewRecallCueReminder().Remind(ctx, runtime.ReminderState{
+	activeStore := seedStore(t, sid, active)
+	warmCue, err := session.NewRecallCueReminder(activeStore).Remind(ctx, runtime.ReminderState{
 		SessionID: sid,
-		Records:   active,
 		Input:     []runtime.ContentBlock{runtime.TextBlock("Re-check WARM_KAFKA_TOKEN_9921")},
 	})
 	if err != nil || !strings.Contains(warmCue, "record_id=u3") {
 		t.Fatalf("expected RecallCueReminder to match retained compacted record u3, got cue=%q err=%v", warmCue, err)
 	}
 	// ...while staying bounded to active-log records and never reading archive files from disk.
-	archiveCue, err := session.NewRecallCueReminder().Remind(ctx, runtime.ReminderState{
+	archiveCue, err := session.NewRecallCueReminder(activeStore).Remind(ctx, runtime.ReminderState{
 		SessionID: sid,
-		Records:   active,
 		Input:     []runtime.ContentBlock{runtime.TextBlock("Check ARCHIVED_REDIS_INCIDENT_8841 again")},
 	})
 	if err != nil || archiveCue != "" {
@@ -383,7 +382,7 @@ func TestRecallTimelineBoundsCheckpointPreviewBlobBudgetAndStoreOverride(t *test
 	ctx := context.Background()
 
 	// 1. Timeline overview caps at 60 latest entries and skips Markdown heading lines on checkpoints.
-	mem := runtime.NewEphemeralStore()
+	mem := store.NewMemoryStore()
 	sid, _ := mem.OpenOrCreate(ctx, "long-timeline", runtime.SessionMeta{})
 	for i := 1; i <= 75; i++ {
 		_ = mem.Append(ctx, sid, runtime.Record{
@@ -458,12 +457,12 @@ func TestRecallTimelineBoundsCheckpointPreviewBlobBudgetAndStoreOverride(t *test
 		t.Fatalf("expected total blob reads bounded by 2 MiB budget (<=33), got %d", wrapped.prefixCalls)
 	}
 
-	// 3. NewRecallToolSource honors ToolSourceState.Store (isolates NoPersist ephemeral runs).
-	src := session.NewRecallToolSource(mem) // mem has compacted sid "long-timeline"
-	ephemeral := runtime.NewEphemeralStore()
-	tools, err := src.Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid, Store: ephemeral})
+	// 3. Ephemeral store hides persistent recall_history.
+	ephemeral := store.NewMemoryStore()
+	src := session.NewRecallToolSource(ephemeral)
+	tools, err := src.Tools(ctx, runtime.ToolSourceState{Step: 1, SessionID: sid})
 	if err != nil || len(tools) != 0 {
-		t.Fatalf("expected NoPersist ephemeral store override to hide persistent recall_history, got %v err=%v", tools, err)
+		t.Fatalf("expected ephemeral store to hide persistent recall_history, got %v err=%v", tools, err)
 	}
 }
 
@@ -473,7 +472,7 @@ type loadOnlyStore struct {
 
 func TestRecallToolSourceFallsBackToLoadWithoutCompactionChecker(t *testing.T) {
 	ctx := context.Background()
-	inner := runtime.NewEphemeralStore()
+	inner := store.NewMemoryStore()
 	sid, err := inner.OpenOrCreate(ctx, "s-fallback", runtime.SessionMeta{})
 	if err != nil {
 		t.Fatal(err)

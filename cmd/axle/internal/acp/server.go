@@ -155,6 +155,8 @@ func (s *Server) dispatchLongRunning(ctx context.Context, msg rpcMessage) {
 	sess.busy = true
 	sess.runCtx = runCtx
 	sess.cancelFn = cancel
+	sess.runDone = make(chan struct{})
+	sess.runContextWindow = 0
 	sess.mu.Unlock()
 
 	s.wg.Add(1)
@@ -175,6 +177,7 @@ func (s *Server) releaseRun(sess *activeSession, seq uint64) {
 		return
 	}
 	var cleanup func()
+	var done chan struct{}
 	sess.mu.Lock()
 	if sess.runSeq == seq && sess.busy {
 		if sess.cancelFn != nil {
@@ -183,6 +186,9 @@ func (s *Server) releaseRun(sess *activeSession, seq uint64) {
 		sess.busy = false
 		sess.runCtx = nil
 		sess.cancelFn = nil
+		sess.runContextWindow = 0
+		done = sess.runDone
+		sess.runDone = nil
 		if sess.closing && sess.cleanup != nil {
 			cleanup = sess.cleanup
 			sess.cleanup = nil
@@ -192,13 +198,16 @@ func (s *Server) releaseRun(sess *activeSession, seq uint64) {
 	if cleanup != nil {
 		cleanup()
 	}
+	if done != nil {
+		close(done)
+	}
 }
 
 func (s *Server) closeAll() {
 	s.sessMu.Lock()
 	cleanups := make([]func(), 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		if fn := s.detachSession(sess); fn != nil {
+		if fn, _ := s.detachSession(sess); fn != nil {
 			cleanups = append(cleanups, fn)
 		}
 	}
@@ -211,13 +220,12 @@ func (s *Server) closeAll() {
 
 // detachSession marks sess closing, cancels any active run, and returns cleanup
 // immediately if the session is idle. If a run is still active, cleanup is
-// deferred to releaseRun once the run finishes so resources are never closed
-// concurrently with Agent.Run.
-func (s *Server) detachSession(sess *activeSession) func() {
+// deferred to releaseRun and wait is closed only after both the run and its
+// deferred cleanup finish.
+func (s *Server) detachSession(sess *activeSession) (cleanup func(), wait <-chan struct{}) {
 	if sess == nil {
-		return nil
+		return nil, nil
 	}
-	var cleanup func()
 	sess.mu.Lock()
 	sess.closing = true
 	if sess.cancelFn != nil {
@@ -228,9 +236,11 @@ func (s *Server) detachSession(sess *activeSession) func() {
 		sess.cleanup = nil
 		sess.runCtx = nil
 		sess.cancelFn = nil
+	} else {
+		wait = sess.runDone
 	}
 	sess.mu.Unlock()
-	return cleanup
+	return cleanup, wait
 }
 
 func (s *Server) handleMessage(ctx context.Context, msg rpcMessage) {

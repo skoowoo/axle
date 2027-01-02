@@ -1,425 +1,195 @@
 # Embedding Axle (Go SDK)
 
-Embed Axle into any Go application via the assembly backbone package `github.com/skoowoo/axle` (`axle.Open`), importing domain subsystem packages (`llmprovider`, `tool`, `policy`, `prompt`, `permission`, `session`, `skill`, `workspace`, `observe`, `mcpclient`) directly for customization and `runtime` for kernel contracts and events. You pass models, workspace, tools, skills, and storage explicitly and get back a ready-to-run `*axle.Harness`.
+Embed Axle in any Go application through root package `github.com/skoowoo/axle`. You pass an explicit `axle.Config` grouped by domain and receive a ready-to-run `*axle.Harness`—the single SDK facade over Axle's stateless microkernel and autonomous subsystems.
 
-> **SDK & dependency boundary**:
-> - `axle.Open` never reads `~/.config/axle`, never scans `$HOME` for skills, and makes zero network calls on startup (context windows come from in-memory presets). Always `defer h.Close()` to release plugins, shells, and any auto-created temporary workspace.
-> - CLI, TUI, ACP, and TOML config live in the separate `cmd/axle` Go module — importing `github.com/skoowoo/axle` pulls **zero** TUI/CLI/TOML dependencies, and MCP (`mcpclient`) is compiled in only when you opt in via `mcpclient.WithServers`.
+> **Dependency & startup guarantees**:
+> - `axle.Open` never reads `~/.config/axle`, never scans `$HOME` for skills, and makes zero network calls on startup. Always call `defer h.Close()` to release shells, extensions, and any auto-created temporary workspace.
+> - CLI, TUI, ACP, and TOML config live in the separate `cmd/axle` module. Importing `github.com/skoowoo/axle` pulls zero CLI/TUI/TOML dependencies, and MCP (`mcpclient`) is compiled in only if you explicitly attach it via `mcpclient.WithServers`.
 
 ---
 
 ## 1. Mental Model & Lifecycle
 
 ```text
-axle.Config (+ optional extensions) ──▶ axle.Open ──▶ *axle.Harness (embeds *runtime.Agent)
-                                                         ├── Execution: Run / RunText / ResumeSuspended
-                                                         ├── Live Control: Steer / FollowUp / IsRunning
-                                                         ├── Suspension: Pending / CancelPending
-                                                         └── Host Resources: Router / Store / Cwd / SetPermissionMode / Close
+axle.Config (+ optional runtime.Extension) ──▶ axle.Open ──▶ *axle.Harness
+                                                                ├── Execution: Run / RunText / ResumeSuspended
+                                                                ├── Live Control: Steer / FollowUp / IsRunning
+                                                                ├── Suspension: Pending / CancelPending
+                                                                └── Host Controls: Router / Store / Cwd / SetPermissionMode / Close
 
-session subsystem (independent)     ──▶ session.History / session.Exists / session.Fork / session.Compact
+session package (independent)              ──▶ session.History / Exists / Fork / Compact / Delete
 ```
 
-| Core Type | Role |
+| Core Component | Responsibility |
 | :--- | :--- |
-| `axle.Config` | Assembly-time config organized by subsystem (`Model`, `Prompt`, `Tools`, `Skills`, `Workspace`, `Permission`, `Policies`, `Session`, `Sinks`) |
-| `runtime.Extension` | Optional external module hook passed to `axle.Open(ctx, cfg, exts...)` (e.g. `mcpclient.WithServers`) |
-| `*axle.Harness` | Assembled runtime returned by `Open`; embeds `*runtime.Agent` directly (`Run`, `RunText`, `ResumeSuspended`, `Steer`, `FollowUp`, `IsRunning`, `Pending`, `CancelPending`, `SetAsyncCompaction`) and manages host resources (`Router`, `Store`, `Cwd()`, `Skills()`, `SetPermissionMode()`, `PermissionEngine()`, `Close()`) |
-| `session` package | Independent session timeline subsystem (`session.History`, `session.Exists`, `session.HasCompactedHistory`, `session.Fork`, `session.Compact`, `session.Open`) — works offline on `runtime.SessionStore` or coordinated with a live `*runtime.Agent` |
-| `runtime.EventSink` | Streaming lifecycle callback (`runtime.EventTextDelta`, `EventToolStart`/`End`, `EventSuspended`, `EventRunEnd`, etc.) |
+| **`axle.Config`** | Assembly-time configuration grouped by subsystem: `Model`, `Prompt`, `Tools`, `Skills`, `Workspace`, `Permission`, `Policies`, `Session`, and `Sinks`. Zero values are safe defaults. |
+| **`*axle.Harness`** | Single assembled SDK facade returned by `axle.Open`. Coordinates model/tool middleware chains, per-session execution, steering, suspend/resume, and resource cleanup. |
+| **`runtime.Extension`** | Optional external module hook passed to `axle.Open(ctx, cfg, exts...)` (such as `mcpclient.WithServers`), automatically closed on `h.Close()`. |
+| **`session` package** | Autonomous session timeline service for history inspection, forking, manual compaction, and deletion—usable offline against a `runtime.SessionStore` or lock-coordinated through `h.SessionService()`. |
+| **`runtime.EventSink`** | Streaming lifecycle callback receiving incremental output, tool progress, compaction telemetry, sub-agent events, and terminal run summaries. |
+
+### Safe Out-of-the-Box Defaults
+
+- **Workspace**: Leaving `Workspace.Cwd` empty creates an isolated temporary workspace (`h.Cwd()`) that is automatically deleted on `h.Close()`. Set `Workspace.DisableWorkspace: true` to disable the workspace and all built-in file/shell tools.
+- **Permissions**: Defaults to `permission.ModeStandard` (workspace reads/writes and standard dev commands allowed; destructive or publishing actions require approval; when no `Approver` is configured, approvals fail closed). See [Permissions & Security](./permissions.md).
+- **Sessions**: Setting `Session.Dir` enables local JSONL + `blobs/` persistence, automatic cache-warm compaction, and on-demand `recall_history`. Passing `Session.Store` plugs in a custom backend. Omitting both keeps sessions in memory.
+- **Linux Landlock sandbox**: Any Go binary embedding Axle on Linux must call `axle.MaybeRunTrampoline()` as the very first statement in `main()` so sandboxed child processes can apply Landlock kernel rules cleanly via self-exec (a no-op on macOS and non-trampoline invocations).
 
 ---
 
-## 2. Minimal Example
+## 2. Production & Long-Lived Server Architecture
 
-```go
-import (
-	"github.com/skoowoo/axle"
-	"github.com/skoowoo/axle/llmprovider"
-	"github.com/skoowoo/axle/runtime"
-)
+In long-lived applications (desktop apps, HTTP backends, multi-channel bots), separate lifecycles into three tiers instead of calling `axle.Open` and `Close` on every turn:
 
-h, err := axle.Open(ctx, axle.Config{
-	Model: axle.ModelConfig{
-		Router: llmprovider.RouterConfig{
-			DeepSeek: llmprovider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
-		},
-	},
-	Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
-		if ev.Type == runtime.EventTextDelta {
-			fmt.Print(ev.Delta)
-		}
-	})},
-})
-if err != nil {
-	return err
-}
-defer h.Close()
+1. **Process-wide (`*llmprovider.Router` + `runtime.SessionStore`)**: Create one shared router via `llmprovider.BuildRouter` (reusing one HTTP connection pool) and pass it through `Model.LLMProvider`. Call `router.Reload` to hot-swap API keys without restarting active harnesses.
+2. **Long-lived per workspace or bot (`*axle.Harness`)**: Keep `Workspace.Cwd`, `Prompt.Instructions`, `Skills`, and `Tools.Static` stable across turns so LLM prompt caches remain hot and mid-run `Steer` / `FollowUp` work seamlessly.
+3. **Per invocation (`axle.RunInput` / `axle.ResumeInput`)**: Pass request-scoped `Reminder` (ephemeral turn context), `Sink` (e.g., an HTTP SSE writer), `Approver` (interactive UI prompt, `runtime.DenyApprover()` for unattended jobs, or `runtime.SuspendApprover()` for async approval cards), `NoPersist` / `SessionStore` overrides, and `Meta`. Tools and interceptors inspect per-invocation metadata via `runtime.RunInfoFromContext(ctx)`.
 
-_, err = h.RunText(ctx, "demo", "Introduce yourself in one sentence.")
-```
-
-- **Default workspace**: Leaving `Workspace.Cwd` empty creates an isolated temporary directory (`h.Cwd()`), automatically deleted on `h.Close()`. Set `Workspace: axle.WorkspaceConfig{DisableWorkspace: true}` to disable the workspace and all built-in file/shell tools.
-- **Default permissions**: Configure `Permission.Rules` (including `Mode`) and `Permission.Approver`. The default mode is the built-in 8/10 baseline (`permission.ModeStandard`). See [Permissions & Security](./permissions.md).
-- **Env helper**: Call `llmprovider.RouterConfig{}.WithEnv()` to backfill empty API keys from process environment variables only.
-- **Runnable example**: See [`examples/quickstart/main.go`](../examples/quickstart/main.go) for a complete example covering streaming, custom tools (`tool.NewFunc`), and `axle.RunTypedText`.
-- **Linux Landlock sandbox requirement**: Any Go binary embedding `axle` on Linux **must** call `axle.MaybeRunTrampoline()` as the very first line of `main()` so child processes can apply Landlock LSM rules cleanly via self-exec:
-  ```go
-  func main() {
-      axle.MaybeRunTrampoline()
-      // ... rest of your server / app startup
-  }
-  ```
+> **Bare-metal microkernel**: For simple, tool-less, instruction-less dialogue completions without workspace, policies, or compaction, call `runtime.Run` directly with only a `runtime.Model` (a nil `Conversation` defaults to an ephemeral in-memory slice).
 
 ---
 
-## 3. Production Setup (Tools, Skills, MCP, Sessions, Approvals)
+## 3. Runtime Events, Stop Reasons & Error Classification
 
-```go
-var mcpMgr *mcpclient.Manager
-h, err := axle.Open(ctx, axle.Config{
-	Model: axle.ModelConfig{
-		Router: llmprovider.RouterConfig{
-			DefaultModel: "deepseek/deepseek-flash",
-			DeepSeek:     llmprovider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
-		},
-	},
-	Prompt: axle.PromptConfig{
-		Instructions: "You are a concise engineering assistant.",
-	},
-	Tools: axle.ToolsConfig{
-		Static: hostTools,
-	},
-	Skills: axle.SkillsConfig{Sources: []skill.Source{skill.NewFSSource(embeddedSkills, "skills")}},
-	Workspace: axle.WorkspaceConfig{
-		Cwd: cwd,
-	},
-	Permission: axle.PermissionConfig{
-		Rules:    &permission.Rules{Mode: permission.ModeSupervised},
-		Approver: hostApprover,
-	},
-	Policies: axle.PolicyConfig{Chain: policy.WithGuards(
-		policy.MaxSteps(64),
-		policy.RepeatFail(3),
-		policy.MaxTotalTokens(100_000),
-	)},
-	Session: axle.SessionConfig{
-		Dir: sessionDir,
-	},
-	Sinks: []runtime.EventSink{eventSink},
-},
-	// Optional MCP module (closed automatically on h.Close()):
-	mcpclient.WithServers(mcpServers, mcpclient.ConnectOptions{BestEffort: true}, func(m *mcpclient.Manager) {
-		mcpMgr = m
-	}),
-)
-if err != nil {
-	return err
-}
-defer h.Close()
-```
-
-Key options at a glance:
-- **Workspace**: Set `Permission.Rules.Path.DenyRead` / `DenyWrite` to hide or write-protect subtrees uniformly across `read`/`edit`/`write`, `bash`, and OS sandboxes, or `Workspace: axle.WorkspaceConfig{DisableWorkspace: true}` to disable workspace and all built-in tools.
-- **Skills**: Load from disk (`NewDirSource`), `embed.FS` (`NewFSSource`), memory (`NewStaticSource`), or pre-discovered metadata (`NewMetaSource`). Disk skill dirs are automatically mounted read-only.
-- **MCP (opt-in module)**: Pass `mcpclient.WithServers(servers, opts, onReady)` to `axle.Open`. `BestEffort: true` keeps starting even if one server is offline (inspect `mcpMgr.Statuses()`). Intentionally supports **MCP Tools only** — standalone MCP Resources, Prompts, and Sampling/Roots are not supported (see [Tools & Extensions](./tools.md#remote--local-mcp-tools)).
-- **Sessions**: `Session.Dir` uses local JSONL + `blobs/` + automatic cache-warm compaction and `recall_history`; `Session.Store` plugs in a custom backend; omitting both uses memory.
-- **Images**: Convert local image paths with `workspace.ImageFileBlocks` / `workspace.ImageFileBlock` (supports `Root` confinement and `SkipInvalid: true`).
-
-### 3.1 Long-Lived Server Pattern (Shared Router + Cached Harness + Per-Run Overrides)
-
-In long-lived servers (desktop apps, web backends, multi-channel bots), separate lifecycles into three layers instead of calling `axle.Open`/`Close` on every turn:
-
-1. **Process-wide (`*llmprovider.Router` + `runtime.SessionStore`)**: Create one `llmprovider.BuildRouter(cfg)` (shares the HTTP connection pool) and pass it via `Model.LLMProvider` — `axle.Open` automatically inherits `router.DefaultModel()` when `Model.Model` is empty. Call `router.Reload(newCfg)` to hot-swap API keys without tearing down active harnesses.
-2. **Long-lived per workspace/bot (`*axle.Harness`)**: Keep `Workspace.Cwd`, `Prompt.Instructions`, `Skills`, and `Tools.Static` stable so prompt caching (`StaticPrefix`) stays byte-stable and `h.Steer(sid, ...)` / `h.FollowUp(sid, ...)` work across turns.
-3. **Per invocation (`runtime.RunInput` / `runtime.ResumeInput`)**: Pass per-request `Reminder` (turn-wide ephemeral context), `Sink` (e.g., an HTTP SSE stream), `Approver` (e.g., interactive UI approver for chat, `runtime.DenyApprover()` for unattended cron/background jobs, or `runtime.SuspendApprover()` for async IM cards), and `Meta`. Inside tools and interceptors, read per-invocation state via `runtime.RunInfoFromContext(ctx)` (`RunID`, `SessionID`, `Meta`).
-
-> For raw, tool-less, instruction-less single-turn LLM completions (such as welcome messages or classifiers), call `runtime.New(runtime.WithLLMProvider(router), runtime.WithModel(model))` or `router.Stream(...)` directly rather than `axle.Open`. `runtime.New` only requires `WithLLMProvider` (defaulting `SessionStore` to an in-memory `runtime.EphemeralStore` and `SessionEngine` to a pass-through projector without compaction); registering tools or tool sources also requires `WithToolDispatcher`.
-
----
-
-## 4. Runtime Events
-
-Every event carries `RunID` (matching `RunResult.RunID`), `SessionID`, and `Step`. Events are serialized per run and do not block across concurrent sessions.
+Every emitted `runtime.Event` carries `RunID` (matching `RunResult.RunID`), `SessionID`, and `Step`. Events are serialized per run and never block concurrent sessions.
 
 | Tier | Events | Purpose |
 | :--- | :--- | :--- |
-| **Core** | `EventTextDelta`, `EventToolStart`, `EventToolEnd`, `EventRunEnd` | Minimum set for a working UI: streamed answer, tool progress (`ToolResult.Locations`, `Blocks`), and final summary (`Message`, normalized `StopReason` via `runtime.Stop*`, `Usage`, `Step`, `DurationMs`) |
-| **Rich UX** | `EventThoughtDelta`, `EventUsage`, `EventCompactStart`/`End`, `EventSubAgent`, `EventSuspended`, `EventError` | Reasoning stream, per-call usage (`TTFTMs`, `DurationMs`), compaction telemetry (`Compact.BeforeTokens`/`AfterTokens`), child sub-agent events, async suspension, and structured errors (`ErrorKind`, `Retryable`) |
-| **Control & Notices** | `EventRunStart`, `EventStepStart`/`End`, `EventSteer`, `EventStatus` | Run/step boundaries (`EventStepEnd` carries `Message`, `Usage`, `TTFTMs`), steering confirmation, and user-facing notices (retries, repeat-fail stops, MCP reconnects) |
+| **Core** | `EventTextDelta`, `EventToolStart`, `EventToolEnd`, `EventRunEnd` | Minimum set for a working UI: streamed answer, tool lifecycle (`Locations`, multimodal `Blocks`), and final summary (`Message`, normalized `StopReason`, `Usage`, `Step`, `DurationMs`). |
+| **Rich UX** | `EventThoughtDelta`, `EventUsage`, `EventCompactStart`/`End`, `EventSubAgent`, `EventSuspended`, `EventError` | Reasoning stream, per-call latency/usage (`TTFTMs`, `DurationMs`), compaction metrics, child sub-agent events, async suspension, and structured errors. |
+| **Control & Notices** | `EventRunStart`, `EventStepStart`/`End`, `EventSteer`, `EventStatus` | Run/step boundaries, steering confirmations, and user-facing notices (retries, repeat-fail cutoffs, MCP reconnects). |
 
-### 4.1 Stop Reasons & Error Classification
-
-All built-in providers normalize finish reasons onto `runtime.Stop*` constants (`StopEndTurn`, `StopMaxTokens`, `StopMaxSteps`, `StopTokenBudget`, `StopMaxDuration`, `StopRepeatFail`, `StopRefusal`, `StopSuspended`, `StopCancelled`, `StopError`). Classify errors programmatically with `runtime.ClassifyError` (or `llmprovider.IsErrorKind`):
-
-```go
-res, err := h.RunText(ctx, sessionID, prompt)
-if err != nil {
-	kind, retryable := runtime.ClassifyError(err) // ErrKindAuth, ErrKindRateLimit, ErrKindContextOverflow, ...
-	return fmt.Errorf("agent failed (kind=%s retryable=%v): %w", kind, retryable, err)
-}
-switch res.StopReason {
-case runtime.StopEndTurn:
-	fmt.Println(res.Message.Text())
-case runtime.StopSuspended:
-	// Persist res.PendingAction.Token and resume later via h.ResumeSuspended(...)
-case runtime.StopMaxTokens, runtime.StopMaxSteps, runtime.StopTokenBudget, runtime.StopMaxDuration, runtime.StopRepeatFail:
-	// Handle bounded/truncated run explicitly
-}
-```
+- **Normalized stop reasons**: All providers map finish reasons onto `runtime.Stop*` constants (`StopEndTurn`, `StopMaxTokens`, `StopMaxSteps`, `StopTokenBudget`, `StopMaxDuration`, `StopRepeatFail`, `StopRefusal`, `StopSuspended`, `StopCancelled`, `StopError`).
+- **Unified error classification**: Call `runtime.ClassifyError(err)` to inspect error category (`ErrKindAuth`, `ErrKindRateLimit`, `ErrKindServer`, `ErrKindNetwork`, `ErrKindContextOverflow`, `ErrKindBadRequest`, etc.) and whether retrying is safe.
 
 ---
 
-## 5. Advanced Patterns
+## 4. Built-In Capabilities
 
-### 5.1 Structured Output (`axle.RunTyped[T]`)
+### Structured Output (`axle.RunTyped` / `axle.RunTypedText`)
 
-Derives a JSON Schema from a Go struct, decodes the final answer into `T`, and feeds parse/validation errors back to the model for automatic retries (default: 2):
+Derives a JSON Schema from a Go struct `T`, sends it to the model, decodes and validates the final answer into `T`, and automatically runs repair turns on parse or validation failure (default: 2 retries). Customize with `WithTypedValidator`, `WithTypedRetries`, and `WithTypedName`. When `RunInput.NoPersist` is set, repair retries share an ephemeral in-memory history without touching the configured store; early stops (such as `StopSuspended`) return immediately with the partial `RunResult`.
 
-```go
-type Decision struct {
-	Action string `json:"action" jsonschema:"approve or reject"`
-	Reason string `json:"reason"`
-}
+### Isolated Sub-Agents (`axle.NewSubAgentTool`)
 
-out, err := axle.RunTypedText[Decision](ctx, h, sessionID, "Review this ticket...")
-// Or pass a full runtime.RunInput to axle.RunTyped[Decision](ctx, h, in)
-// out.Value is Decision
-```
+Exposes an autonomous, isolated sub-agent as a regular `runtime.Tool` for noisy auxiliary exploration or parallel research subtasks:
 
-Customize with `axle.WithTypedValidator`, `axle.WithTypedRetries`, and `axle.WithTypedName`. Both `*axle.Harness` and `*runtime.Agent` satisfy `axle.Runner`, so `axle.RunTyped[T]` and `axle.RunTypedText[T]` work identically with either. When `RunInput.NoPersist` is true, `RunTyped` keeps a shared ephemeral in-memory history across repair retries without touching the agent's configured `SessionStore`. If a run stops early (e.g. `StopSuspended`), `RunTyped` returns immediately with `out.Result` intact.
+- **Parallel-safe tool**: Declares `SubAgent` and parallel concurrency so multiple sub-agent calls in one parent turn execute concurrently.
+- **Zero approval & no nesting**: Runs strictly unattended (`Ask` fails closed, `ask_user` and `Suspend` are forbidden) and structurally disallows nested sub-agents.
+- **Isolated scratch workspace**: Each call gets a fresh temporary writable directory deleted on exit, with writes strictly confined inside it while inheriting the parent workspace read-only (plus optional `ReadOnlyDirs`, `CopyPaths`, or in-memory `Files`). Random temp paths are injected via an ephemeral run reminder so prompt caches stay warm across repeated calls.
+- **Distilled result & automatic rollup**: Intermediate steps stay private inside the sub-agent's ephemeral session; only the concise final answer returns to the parent (with a tool-less synthesis turn if `MaxSteps` is reached mid-loop). Token usage rolls automatically into the parent's `RunResult.TotalUsage`, `EventRunEnd.Usage`, and shared `MaxTotalTokens` budget, and child events forward as `EventSubAgent`.
 
-### 5.2 Isolated Sub-Agents (`axle.NewSubAgentTool`)
+### Mid-Run Intervention (`Steer` & `FollowUp`)
 
-Sub-agents are exposed as regular `runtime.Tool` instances for **parallel, autonomous, auxiliary** subtasks whose noisy exploration should stay out of the parent agent's context window:
-- **Tool-shaped & parallel-safe**: Declares `Annotations.SubAgent = true` and `Annotations.Concurrency = runtime.ToolConcurrencyParallel`, so multiple sub-agent calls in a single parent turn run concurrently (each with its own temp directory and ephemeral session).
-- **Zero approval & no nesting**: No prompts, no `ask_user`, no `Suspend`; any `Ask` fails closed (`Deny`), and nested sub-agents are structurally forbidden.
-- **Ephemeral writable workspace + broad read access**: Each invocation gets a fresh temporary writable directory deleted on exit (`Sandbox.IsolateWrites: true` confines writes strictly inside that directory, with `TMPDIR`/`XDG_CACHE_HOME`/`GOCACHE` redirected inside the scratch workspace so host `/tmp` and caches are never touched). The enclosing parent agent's workspace (`Cwd`, `ExtraWritableDirs`, `ReadOnlyDirs`) is automatically inherited read-only, and non-sensitive host reads are allowed by default (`Path.DefaultRead: "allow"` with sensitive credential paths hard-denied; customize via `Rules` using the same permission model as the main agent). Seed extra scratch inputs with `CopyPaths` or in-memory `Files`, or attach extra `ReadOnlyDirs`.
-- **Distilled result only & prompt-cache friendly**: Intermediate steps stay inside the sub-agent's ephemeral session; only the final concise answer returns to the parent (with a tool-less synthesis turn if `MaxSteps` is reached mid-tool-loop, plus built-in compaction). Random temp paths are injected via an ephemeral run-wide `Reminder` rather than `StaticPrefix` so parallel/repeated calls share prompt caches.
-- **Automatic rollup**: Token usage rolls into parent `TotalUsage` and `MaxTotalTokens`; child events forward as `EventSubAgent`.
+- **`h.Steer(sessionID, blocks...)`**: Redirects an active run at the next tool boundary (skipping unstarted tools in the current batch) and records the steering message in session history. Returns `false` if no run is active.
+- **`h.FollowUp(sessionID, blocks...)`**: Queues a follow-up turn to execute automatically once the active turn finishes.
 
-```go
-router := llmprovider.BuildRouter(routerCfg)
+### Cross-Process Suspend and Resume
 
-subTool, err := axle.NewSubAgentTool(axle.SubAgentConfig{
-	Name:          "subagent",
-	Description:   "Delegate focused auxiliary research or analysis to an isolated sub-agent and return only a concise final result.",
-	LLMProvider:   router,
-	Model:         "deepseek/deepseek-flash", // optional: pin a faster/cheaper model
-	ReadOnlyDirs: []string{"./docs"},        // optional extra read-only paths (parent workspace is inherited automatically)
-	CopyPaths:     []string{"./testdata/sample.json"},
-	Files:         map[string][]byte{"checklist.md": []byte("- Check edge cases\n")},
-	MaxSteps:      12,
-})
-// Pass router via Model.LLMProvider and subTool via Tools.Static in axle.Open
-```
+For web servers, IM approval cards, or webhooks where holding a goroutine open is impossible, Axle persists a mid-batch checkpoint to `SessionStore` and returns immediately with `StopReason == runtime.StopSuspended` and a one-time `PendingAction.Token`:
 
-See the complete runnable example in [`examples/subagent/main.go`](../examples/subagent/main.go).
+- **Async approval (`SuspendKindApproval`)**: Set `Permission.Approver` to `runtime.SuspendApprover()`. Resume later from any process via `h.ResumeSuspended` with `Approved`.
+- **Async external tool (`SuspendKindTool`)**: Return `runtime.Suspend(reason, payload)` from a tool. Resume later via `h.ResumeSuspended` with `ToolResult`.
+- **Inspection & cancellation**: Query active checkpoints with `h.Pending(ctx, sid)` or abort and unlock the session with `h.CancelPending(ctx, sid, reason)`. Resuming restores step counts, token usage, elapsed time, and failure counters seamlessly.
 
-### 5.3 Mid-Run Intervention (`Steer` & `FollowUp`)
+### Dynamic Reminders (Run vs. Step)
 
-```go
-// Redirect an active run after the current tool completes (skips unstarted tools in the batch).
-// Returns false if no run is active for this session.
-if !h.Steer(sessionID, runtime.TextBlock("Stop and inspect only prod logs")) {
-	_, err = h.RunText(ctx, sessionID, "Stop and inspect only prod logs")
-}
+Inject changing context without invalidating the cached static prompt prefix or polluting persisted history. All reminders merge into a single ephemeral `<system-reminder>` message at the tail of each model request:
 
-// Queue a follow-up turn to run automatically once the current turn finishes.
-h.FollowUp(sessionID, runtime.TextBlock("Summarize the findings in Markdown"))
-```
-
-### 5.4 Cross-Process Suspend and Resume
-
-For web backends, IM approval cards, or webhooks where blocking a goroutine is impossible, Axle serializes the mid-batch checkpoint to a persistent `SessionStore` and returns immediately with `StopReason == "suspended"`:
-
-- **Async approval (`SuspendKindApproval`)**: Set `Approver: runtime.SuspendApprover()`. Resume later with `Approved`.
-- **Async tool (`SuspendKindTool`)**: Return `runtime.Suspend("waiting webhook", payload)` from `Tool.Execute`. Resume later with `ToolResult`.
-
-```go
-// Process A: suspends immediately and exits
-hA, _ := axle.Open(ctx, axle.Config{
-	Tools:   axle.ToolsConfig{Static: myTools},
-	Permission:  axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModeSupervised}, Approver: runtime.SuspendApprover()},
-	Session: axle.SessionConfig{Dir: "/data/sessions"},
-})
-res, err := hA.RunText(ctx, sid, "Deploy v1.4.0")
-_ = hA.Close()
-token := res.PendingAction.Token
-
-// Process B (hours later): resume using the same Session.Dir
-approved := true
-res, err = hB.ResumeSuspended(ctx, runtime.ResumeInput{
-	SessionID: sid,
-	Token:     token,
-	Approved:  &approved, // For SuspendKindTool, pass ToolResult instead
-})
-```
-
-Call `hB.CancelPending(ctx, sid, "timed out")` to abort and unlock a suspended session (or inspect `hB.Pending(ctx, sid)`). See the runnable example in [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go). Resume restores the checkpointed step, usage, elapsed time, and tool-failure counters so stop conditions and the next loop-state reminder continue from the same run progress.
-
-### 5.5 Dynamic Reminders (Run vs. Step)
-
-To inject changing context (memory/RAG, live tenant state, mid-run notices) without breaking `StaticPrefix` prompt caching or polluting persisted session history, Axle attaches reminders as an ephemeral `<system-reminder>` tail message:
-
-| Scope | API | Persistence | When to Use |
+| Scope | Configured Via | Lifetime | Typical Use |
 | :--- | :--- | :--- | :--- |
-| **Run-wide** (all steps in one `Run`) | `RunInput.Reminder` or `Prompt.RunReminders` | Ephemeral (preserved across `Suspend`/`Resume`, never written to `SessionStore`) | Memory/RAG recall, live ticket/user context, per-run constraints (`Prompt.RunReminders` runs once per `Run`) |
-| **Single-step** (one model call only) | `Prompt.StepReminders` | Ephemeral (not carried over to the next step; return `""` when silent) | Live status probes, mid-run mode/state drift notices |
-| **Built-in loop notices** (every model call) | Runtime-injected | Ephemeral (never written to `SessionStore`) | Step budget, elapsed time, previous-step tool/parallel usage, wrap-up and failure notices |
-| **Session history** (persisted) | `h.Steer(sid, ...)` | Written to `SessionStore` | Mid-run user corrections or new facts that should remain in conversation history |
+| **Run-wide** | `axle.RunInput.Reminder` or `Prompt.RunReminders` | Evaluated once per run; reused across every step (preserved across suspend/resume) | Memory/RAG recall, live ticket/user context, per-run constraints |
+| **Single-step** | `Prompt.StepReminders` | Evaluated before each model call; applies to that step only | Live status probes, mid-run mode/state change notices |
+| **Built-in loop notices** | Automatic (`policy.Notices`) | Every model call | Step budget, elapsed time, previous-step tool summary, wrap-up and failure warnings |
+| **Persisted steering** | `h.Steer` | Written to `SessionStore` | Mid-run user corrections that belong in permanent history |
 
-```go
-h, err := axle.Open(ctx, axle.Config{
-	Model: axle.ModelConfig{Router: routerCfg},
-	Prompt: axle.PromptConfig{
-		// Runs once at the start of each Run; reused across every step of that run.
-		RunReminders: []runtime.Reminder{
-			runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
-				return recallMemories(ctx, st.Meta["user_id"], st.Input), nil
-			}),
-		},
-		// Runs before each individual model call; applies only to that single step.
-		StepReminders: []runtime.Reminder{
-			runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
-				return liveWarningIfAny(st.SessionID), nil
-			}),
-		},
-	},
-})
-
-// Or pass a one-off run-wide reminder directly on a single call:
-_, err = h.Run(ctx, runtime.RunInput{
-	SessionID: sid,
-	Blocks:    []runtime.ContentBlock{runtime.TextBlock("Review the open ticket")},
-	Reminder:  "<ticket id=\"TK-42\" priority=\"high\" />",
-})
-```
-
-See [Prompt Management](./prompts.md) for cache breakpoints and context inspection (`--dump-context` / `/context`).
+See [Prompt Management](./prompts.md) for cache layout and context inspection.
 
 ---
 
-## 6. `axle.Config` Reference & Programmable Customization
+## 5. Customization & Package Map
 
-Every programmable customization hook lives directly on the domain resource object where you look for it — there is no separate plugin framework or parallel registry:
+Every customization hook lives directly on the domain struct in `axle.Config`—there is no parallel registry or plugin bus:
 
-```text
-axle.Config
- ├── Model      (ModelConfig)           Model, LLMProvider/Router, Reasoning, Interceptors, Retry
- ├── Prompt     (PromptConfig)          Instructions, RunReminders, StepReminders, Composer, ProjectContext
- ├── Tools      (ToolsConfig)           Static, Sources, Dispatcher, Interceptors, MaxConcurrency, Timeout
- ├── Skills     (SkillsConfig)          Sources: lazy-loaded Agent Skills (Tools + Prompt + Workspace read-only mounts)
- ├── Workspace  (WorkspaceConfig)       Cwd, DisableWorkspace, ExtraWritableDirs, ReadOnlyDirs, FS, Exec, Shell (*workspace.ShellOptions)
- ├── Permission (PermissionConfig)      Rules, Checkers (Engine PermissionPass), Approver
- ├── Policies   (PolicyConfig)          Chain: MaxSteps, RepeatFail, MaxTotalTokens, MaxDuration, WrapUp, Notices
- ├── Session    (SessionConfig)         Dir, Store, Engine (runtime.SessionEngine), AsyncCompaction
- └── Sinks      ([]runtime.EventSink)   Lifecycle event subscribers
-```
-
-| Resource | Programmable Hooks | Typical Use |
+| Config Field | Key Extension Points | Typical Use |
 | :--- | :--- | :--- |
-| **`Model`** | `LLMProvider`, `Interceptors` (`runtime.ModelInterceptor`), `Retry` (`runtime.RetryPolicy`) | Custom LLM backend or shared `*llmprovider.Router`, per-step routing/telemetry/context dumps, custom backoff |
-| **`Prompt`** | `Instructions`, `RunReminders`, `StepReminders`, `Composer`, `ProjectContext` | Static identity, RAG/memory recall, live step probes, custom `SystemPrompt` or project context loader (`prompt.ProjectContextSource` / `prompt.NoProjectContext`) |
-| **`Tools`** | `Static` (`tool.NewFunc`/`tool.NewResultFunc`/`builtin.NewAskUserTool`), `Sources` (`runtime.ToolSourceFunc`), `Dispatcher` (`dispatch.New(...)`), `Interceptors` (`runtime.ToolInterceptor`), `Timeout` | Custom/overridden Go tools, step-dynamic tools, custom wave scheduler/truncator, auditing/caching/redaction middleware; bash inherits `Timeout` |
-| **`Skills`** | `Sources` (`skill.NewDirSource`, `NewFSSource`, `NewStaticSource`, `NewMetaSource`) | Lazy-loaded Agent Skills wired across `load_skill`, `<available_skills>`, and read-only mounts |
-| **`Workspace`** | `FS`, `Exec`, `Shell` (`*workspace.ShellOptions`: `Builtins`, `BaseEnv`, `OutputLimit`, `ArtifactDir`, `AuditLog`, `Audit`) | Virtual/remote FS, custom shell executor, pure-Go `agsh` builtins, structured `AuditSink` |
-| **`Permission`** | `Rules` (including `Mode` and `Sandbox.Backend`), `Checkers` (`runtime.PermissionCheckerFunc` + `runtime.PermissionPass`), `Approver` | Declarative `permissions.json` delta rules, Engine-evaluated tool checkers preserved across `SetPermissionMode`, sync/async approvals |
-| **`Policies`** | `Chain` (`policy.DefaultPolicies`, `policy.WithGuards`, `policy.MaxSteps`, `policy.MaxTotalTokens`, `policy.MaxDuration`, `policy.RepeatFail`, `policy.StopFunc`, `policy.WrapUp`, `policy.Notices`) | Empty `Chain` uses `policy.DefaultPolicies()`; a non-empty `Chain` is the complete policy chain (use `policy.WithGuards(...)` to customize guards while keeping wrap-up and notices) |
-| **`Session`** | `Dir`, `Store`, `Engine` (`compact.DefaultEngine(...)`, `compact.NewEngine(...)`, or custom `runtime.SessionEngine`), `AsyncCompaction` | Custom DB/Redis/S3 store (`session.BlobReader`, `session.HistoryReader`, `session.Forker`, `session.CompactionChecker`), custom compaction trigger/compactor/history view. Empty `Engine` uses `compact.DefaultEngine()`. Set `AsyncCompaction: true` (or call `h.SetAsyncCompaction(true)`) for long-lived hosts |
-| **`Sinks`** | `[]runtime.EventSink` (`runtime.EventSinkFunc`) | Multi-sink lifecycle event streaming (plus per-call `RunInput.Sink` / `Approver` / `Meta`) |
+| **`Model`** | `LLMProvider`, `Router`, `Middlewares` (`runtime.ModelMiddleware`), `Retry` | Custom provider or shared router, request logging/context dumping/routing middleware, custom retry backoff |
+| **`Prompt`** | `Instructions`, `RunReminders`, `StepReminders`, `Composer`, `ProjectContext` | Role instructions, RAG/memory reminders, custom system prompt or project-context loader |
+| **`Tools`** | `Static`, `Sources` (`runtime.ToolSource`), `Truncator`, `Interceptors`, `MaxConcurrency`, `Timeout` | Custom/overridden Go tools, step-dynamic tools, output truncation, audit/timing middleware; `bash` inherits `Timeout` |
+| **`Skills`** | `Sources` (`NewDirSource`, `NewFSSource`, `NewStaticSource`, `NewMetaSource`) | Lazy-loaded Agent Skills wired across `load_skill`, `<available_skills>`, and read-only mounts |
+| **`Workspace`** | `Cwd`, `DisableWorkspace`, `ExtraWritableDirs`, `ReadOnlyDirs`, `FS`, `Exec`, `Shell` | Virtual/remote FS, custom shell executor, `agsh` Go builtins, structured audit sinks |
+| **`Permission`** | `Rules` (includes `Mode` and `Sandbox`), `Checkers`, `Approver` | Mode baseline + minimal delta rules, layered Go/MCP checkers (`PermissionPass`), sync/async approvals |
+| **`Policies`** | `Chain` (`DefaultPolicies`, `WithGuards`, `MaxSteps`, `MaxTotalTokens`, `MaxDuration`, `RepeatFail`, `WrapUp`, `Notices`) | Guardrail budgets and loop-state notices (non-empty `Chain` replaces the default chain; use `WithGuards` to keep default notices) |
+| **`Session`** | `Dir`, `Store`, `Engine`, `AsyncCompaction` | Custom DB/Redis/S3 store, custom compaction trigger/compactor/history view, post-run async pre-compaction |
+| **`Sinks`** | `[]runtime.EventSink` | Lifecycle event subscribers (complemented by per-call `RunInput.Sink`) |
 
-### 6.1 Common Customization Snippets (`axle` + `runtime`)
+### Which Package Should I Import?
 
-```go
-h, err := axle.Open(ctx, axle.Config{
-	Model: axle.ModelConfig{
-		Router: routerCfg,
-		Interceptors: []runtime.ModelInterceptor{
-			func(next runtime.StreamFunc) runtime.StreamFunc {
-				return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
-					info, _ := runtime.RunInfoFromContext(ctx)
-					log.Printf("run=%s model=%s msgs=%d", info.RunID, req.Model, len(req.Messages))
-					return next(ctx, req)
-				}
-			},
-		},
-	},
-	Prompt: axle.PromptConfig{
-		Instructions: "Always cite ticket IDs when referencing incidents.",
-	},
-	Tools: axle.ToolsConfig{
-		Sources: []runtime.ToolSource{
-			runtime.ToolSourceFunc(func(ctx context.Context, state runtime.ToolSourceState) ([]runtime.Tool, error) {
-				return dynamicToolsForStep(ctx, sc.Step, sc.Meta), nil
-			}),
-		},
-		Interceptors: []runtime.ToolInterceptor{
-			func(next runtime.ToolExecFunc) runtime.ToolExecFunc {
-				return func(ctx context.Context, call runtime.ToolCall) (runtime.ToolResult, error) {
-					start := time.Now()
-					res, err := next(ctx, call)
-					metrics.ObserveTool(call.Name, time.Since(start), res.IsError)
-					return res, err
-				}
-			},
-		},
-	},
-	Permission: axle.PermissionConfig{
-		Rules: &permission.Rules{Mode: permission.ModeStandard},
-		// Layered checkers: return runtime.PermissionPass for unhandled tools to keep Mode/agsh guardrails intact.
-		Checkers: []runtime.PermissionChecker{
-			runtime.PermissionCheckerFunc(func(_ context.Context, call runtime.ToolCall, _ runtime.ToolSpec) (runtime.PermissionDecision, error) {
-				if call.Name == "delete_order" {
-					return runtime.PermissionDecision{Action: runtime.PermissionAsk, Reason: "deletes customer order"}, nil
-				}
-				return runtime.PermissionDecision{Action: runtime.PermissionPass}, nil
-			}),
-		},
-		Approver: hostApprover,
-	},
-	Policies: axle.PolicyConfig{Chain: policy.WithGuards(append(policy.DefaultGuards(), policy.MaxDuration(2*time.Minute))...)},
-})
-```
-
-### 6.2 Which Package Should I Import? & SDK Stability
-
-Root package `github.com/skoowoo/axle` is strictly the assembly and lifecycle backbone (`Open`, `Config`, `Harness`, `Runner`, `RunTyped`/`RunTypedText`, `NewSubAgentTool`, `MaybeRunTrampoline`) with zero duplicate aliases. Import each subsystem package directly for domain configuration and extensions, and `runtime` for kernel contracts and events:
-
-| Need | Package | Notes |
-| :--- | :--- | :--- |
-| Turnkey assembly & lifecycle (`Open`, `Harness`, `RunTyped`, `NewSubAgentTool`) | `github.com/skoowoo/axle` | Assembly backbone (embeds `*runtime.Agent`, zero alias wrappers) |
-| Pure microkernel: state machine, subsystem ports, interceptors, reminders, suspend/resume | `github.com/skoowoo/axle/runtime` | Pure kernel (zero OS/UI/schema deps) |
-| Unified loop governance policies (budgets, stop guards, wrap-up synthesis, loop notices, repeat-fail) | `github.com/skoowoo/axle/policy` | `DefaultPolicies`, `WithGuards`, `MaxSteps`, `MaxTotalTokens`, `MaxDuration`, `RepeatFail`, `StopFunc`, `WrapUp`, `Notices` |
-| Session timeline operations (`History`, `Exists`, `HasCompactedHistory`, `Fork`, `Delete`, `Compact`), persistence, recall & compaction | `github.com/skoowoo/axle/session` (`session/store`, `session/compact`) | `session.History`, `session.Exists`, `session.HasCompactedHistory`, `session.Fork`, `session.Delete`, `session.Compact`, `session.Open`, `session.NewRecallToolSource`, `session.NewRecallCueReminder`, `store.NewJSONLStore`, `compact.DefaultEngine`, `compact.NewEngine` |
-| Tool definition, parallel wave dispatcher, built-ins & sub-agents | `github.com/skoowoo/axle/tool` (`tool/dispatch`, `tool/builtin`) | `tool.NewFunc`, `tool.WrapAgent`, `dispatch.New`, `dispatch.WithTruncator`, `builtin.DefaultWorkspaceTools` |
-| Context dumps, request analysis & `ContextRecorder` | `github.com/skoowoo/axle/observe` | `DumpToDir`, `DumpToWriter`, `NewContextRecorder`, `AnalyzeRequest`, `FormatRequest` |
-| Connect remote/local MCP servers | `github.com/skoowoo/axle/mcpclient` | Opt-in `runtime.Extension` via `mcpclient.WithServers(...)`; zero compile cost when unused |
-| Load Agent Skills from disk / `embed.FS` / memory | `github.com/skoowoo/axle/skill` | `Meta`, `Source`, `List`, `NewDirSource`, `NewFSSource`, `NewStaticSource`, `NewMetaSource` |
-| Custom LLM gateways, `AuthFunc`, `WireCodec`, or `IsErrorKind` | `github.com/skoowoo/axle/llmprovider` | `NewOpenAICompat`, `NewHTTPProvider`, `Router.Reload` |
-| Custom prompt sections & project context sources | `github.com/skoowoo/axle/prompt` | `NewComposer`, `Static`, `DefaultSections`, `DefaultProjectContextSource`, `ProjectContextSource` |
-| Fine-grained permission rules, custom `FS`/`Exec`, or `agsh` hooks | `permission` / `workspace` / `agsh` | Pass delta rules via `Permission.Rules`, layered tool checkers via `Permission.Checkers`, shell runtime knobs via `Workspace.Shell` |
-
-**Stability commitment**: Core interfaces (`LLMProvider`, `Tool`, `SessionStore`, `SessionEngine`, `Approver`, `EventSink`, `PermissionChecker`) keep stable method signatures — new capabilities are introduced via optional extension interfaces (`runtime.ReadOnlyClassifier`, `runtime.ResourceInspector`, `runtime.BudgetReporter`, `runtime.AsyncCompactor`, `session.BlobReader`, `session.HistoryReader`, `session.Forker`, `session.Deleter`, `session.CompactionChecker`, `session.ManualCompactor`, `llmprovider.ModelLister`) or additive struct fields/options. `skill.Source` includes `ReadSkill` so a listed skill can always be loaded.
+| Need | Package |
+| :--- | :--- |
+| Assembly, lifecycle, typed runs, sub-agents (`Open`, `Config`, `Harness`, `RunTyped`, `NewSubAgentTool`, `MaybeRunTrampoline`) | `github.com/skoowoo/axle` |
+| Microkernel loop & shared ABI (`runtime.Run`, ports, messages, events, records, stop reasons, errors) | `github.com/skoowoo/axle/runtime` |
+| Multi-provider routing, unified `NewModel`, hot reload, custom codecs | `github.com/skoowoo/axle/llmprovider` |
+| Prompt composition, sections, project context & `prompt.Middleware` | `github.com/skoowoo/axle/prompt` |
+| Session service, timeline ops, JSONL/memory stores, rolling compaction | `github.com/skoowoo/axle/session` (`session/store`) |
+| Typed Go tools, registry, wave runner & built-in workspace tools | `github.com/skoowoo/axle/tool` (`tool/builtin`) |
+| Loop governance policies & shared token budgets | `github.com/skoowoo/axle/policy` |
+| Permission rules, modes, engine & shell hooks | `github.com/skoowoo/axle/permission` |
+| Workspace filesystem, shell adapter & `agsh` kernel | `github.com/skoowoo/axle/workspace`, `github.com/skoowoo/axle/agsh` |
+| Context dumps, request analysis & `ContextRecorder` | `github.com/skoowoo/axle/observe` |
+| Agent Skills & opt-in MCP tools | `github.com/skoowoo/axle/skill`, `github.com/skoowoo/axle/mcpclient` |
 
 ---
 
-## 7. Using `runtime.New` Directly
+## 6. Examples
 
-Skip `axle.Open` and call `runtime.New` directly when you want the minimal microkernel with zero built-in workspace, compaction, or policy defaults. `runtime.New` requires `WithLLMProvider` (`WithSessionStore` defaults to an in-memory `runtime.EphemeralStore` and `WithSessionEngine` defaults to pass-through projection without compaction); registering tools or tool sources also requires `WithToolDispatcher`. Plug in remaining subsystems via `runtime.WithSessionEngine`, `runtime.WithLoopPolicies`, and `runtime.WithPromptComposer`:
+Complete runnable examples live in [`examples/`](../examples/):
+- [`examples/quickstart/main.go`](../examples/quickstart/main.go) — Streaming output, custom Go tool (`tool.NewFunc`), and structured output (`axle.RunTypedText`).
+- [`examples/subagent/main.go`](../examples/subagent/main.go) — Parallel isolated sub-agents with a shared router and workspace inheritance.
+- [`examples/suspend_resume/main.go`](../examples/suspend_resume/main.go) — Cross-process async approval (`SuspendKindApproval`) and webhook tool (`SuspendKindTool`) suspend/resume.
+- [`examples/custom_compactor/main.go`](../examples/custom_compactor/main.go) — Custom `session.Trigger` and `session.Compactor` wired into `axle.Open`.
+
+### Minimal Embed
 
 ```go
-ag, err := runtime.New(
-	runtime.WithLLMProvider(prov),
-	runtime.WithModel("deepseek/deepseek-flash"),
-	runtime.WithSessionEngine(compact.DefaultEngine()),
-	runtime.WithToolDispatcher(dispatch.New()),
-	runtime.WithTools(hostTools...),
-	runtime.WithEventSinks(sink),
-)
+func main() {
+	axle.MaybeRunTrampoline() // Required on line 1 for Linux Landlock (no-op on macOS)
+
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model: axle.ModelConfig{
+			Router: llmprovider.RouterConfig{
+				DeepSeek: llmprovider.EndpointConfig{APIKey: os.Getenv("DEEPSEEK_API_KEY")},
+			},
+		},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
+			if ev.Type == runtime.EventTextDelta {
+				fmt.Print(ev.Delta)
+			}
+		})},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer h.Close()
+
+	if _, err := h.RunText(context.Background(), "demo", "Introduce yourself in one sentence."); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
-See [`examples/custom_compactor/main.go`](../examples/custom_compactor/main.go) for a complete runnable example.
+### Bare-Metal Microkernel (`runtime.Run`)
+
+Skip `axle.Open` when you only need a stateless model dialogue with zero built-in workspace, policy, or compaction defaults:
+
+```go
+res, err := runtime.Run(ctx, runtime.Deps{
+	Model: llmprovider.NewModel(prov, nil),
+}, runtime.RunInput{
+	Model:  "deepseek/deepseek-flash",
+	Blocks: []runtime.ContentBlock{runtime.TextBlock("Summarize this in one line.")},
+})
+```
 
 ## Related Guides
 

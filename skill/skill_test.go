@@ -11,10 +11,9 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/skoowoo/axle/prompt"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/skill"
-	"github.com/skoowoo/axle/tool/dispatch"
 )
 
 func TestDirSourceFrontmatterMultilineAndFields(t *testing.T) {
@@ -168,19 +167,16 @@ func TestFSSourceAndStaticSourceWithAgentLoadSkillTool(t *testing.T) {
 			},
 		},
 	}
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithLLMProvider(prov),
-		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
-			Skills: []skill.Source{staticSrc},
-		})),
-		runtime.WithToolSources(skill.NewToolSource(staticSrc)),
-	)
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Skills:    axle.SkillsConfig{Sources: []skill.Source{staticSrc}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag.Run(context.Background(), runtime.RunInput{
+	defer h.Close()
+	if _, err := h.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("make a briefing")},
 	}); err != nil {
 		t.Fatal(err)
@@ -303,19 +299,16 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 			},
 		},
 	}
-	ag1, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithLLMProvider(prov1),
-		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
-			Skills: []skill.Source{emptySrc},
-		})),
-		runtime.WithToolSources(skill.NewToolSource(emptySrc)),
-	)
+	h1, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov1},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Skills:    axle.SkillsConfig{Sources: []skill.Source{emptySrc}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag1.Run(context.Background(), runtime.RunInput{
+	defer h1.Close()
+	if _, err := h1.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("hello")},
 	}); err != nil {
 		t.Fatal(err)
@@ -356,19 +349,16 @@ func TestAgentHidesLoadSkillWhenEmptyAndPreservesResourceErrors(t *testing.T) {
 			},
 		},
 	}
-	ag2, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithLLMProvider(prov2),
-		runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{
-			Skills: []skill.Source{srcA, srcB},
-		})),
-		runtime.WithToolSources(skill.NewToolSource(srcA, srcB)),
-	)
+	h2, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov2},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Skills:    axle.SkillsConfig{Sources: []skill.Source{srcA, srcB}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ag2.Run(context.Background(), runtime.RunInput{
+	defer h2.Close()
+	if _, err := h2.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("deploy now")},
 	}); err != nil {
 		t.Fatal(err)

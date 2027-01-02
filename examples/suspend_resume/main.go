@@ -124,9 +124,9 @@ func runApprovalCardScenario(ctx context.Context, sessionDir string) error {
 	}
 	defer hB.Close()
 
-	// Tip: if approval timed out instead, call hB.Agent.CancelPending(ctx, sessionID, "approval timed out").
+	// Tip: if approval timed out instead, call hB.CancelPending(ctx, sessionID, "approval timed out").
 	approved := true
-	resB, err := hB.ResumeSuspended(ctx, runtime.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		Approved:  &approved,
@@ -210,7 +210,7 @@ func runAsyncWebhookToolScenario(ctx context.Context, sessionDir string) error {
 	}
 	defer hB.Close()
 
-	resB, err := hB.ResumeSuspended(ctx, runtime.ResumeInput{
+	resB, err := hB.ResumeSuspended(ctx, axle.ResumeInput{
 		SessionID: sessionID,
 		Token:     token,
 		ToolResult: &runtime.ToolResult{

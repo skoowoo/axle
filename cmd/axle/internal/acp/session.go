@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
@@ -137,14 +138,6 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	cfg.RegisterMCP = func(fn func() []MCPServerInfo) {
 		mcpInspector = fn
 	}
-	var modeSetter func(permission.Mode) error
-	cfg.RegisterModeSetter = func(fn func(permission.Mode) error) {
-		modeSetter = fn
-	}
-	var skillLister func(context.Context) []skill.Meta
-	cfg.RegisterSkillLister = func(fn func(context.Context) []skill.Meta) {
-		skillLister = fn
-	}
 
 	alreadyActive := s.getSession(sid) != nil
 
@@ -152,14 +145,6 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	if err != nil {
 		s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: err.Error()})
 		return
-	}
-	// Guarantee a single mode-switching path per session: use the host-registered
-	// Harness setter when provided, or fall back once at creation for bare Agents.
-	if modeSetter == nil && ag != nil {
-		modeSetter = func(m permission.Mode) error {
-			ag.SetPermissionChecker(permission.NewModeChecker(m))
-			return nil
-		}
 	}
 
 	replay := kind == sessionLoad && (p.Meta.Replay == nil || *p.Meta.Replay)
@@ -201,15 +186,13 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 	var prevCleanup func()
 	s.sessMu.Lock()
 	if prev, ok := s.sessions[sid]; ok {
-		prevCleanup = s.detachSession(prev)
+		prevCleanup, _ = s.detachSession(prev)
 	}
 	s.sessions[sid] = &activeSession{
 		cfg:          cfg,
 		ag:           ag,
 		cleanup:      cleanup,
 		mcpInspector: mcpInspector,
-		modeSetter:   modeSetter,
-		skillLister:  skillLister,
 	}
 	s.sessMu.Unlock()
 	if prevCleanup != nil {
@@ -225,8 +208,8 @@ func (s *Server) handleSessionOpen(ctx context.Context, msg rpcMessage, kind ses
 		result["sessionId"] = sid
 	}
 	var skillsList []skill.Meta
-	if skillLister != nil {
-		skillsList = skillLister(ctx)
+	if ag != nil {
+		skillsList, _ = ag.Skills(ctx)
 	}
 	var mcpServers []MCPServerInfo
 	if mcpInspector != nil {
@@ -324,7 +307,7 @@ func (s *Server) handleSessionClose(msg rpcMessage) {
 	var cleanup func()
 	s.sessMu.Lock()
 	if sess, ok := s.sessions[p.SessionID]; ok {
-		cleanup = s.detachSession(sess)
+		cleanup, _ = s.detachSession(sess)
 		delete(s.sessions, p.SessionID)
 	}
 	s.sessMu.Unlock()
@@ -347,14 +330,23 @@ func (s *Server) handleSessionDelete(ctx context.Context, msg rpcMessage) {
 		return
 	}
 	var cleanup func()
+	var wait <-chan struct{}
 	s.sessMu.Lock()
 	if sess, ok := s.sessions[p.SessionID]; ok {
-		cleanup = s.detachSession(sess)
+		cleanup, wait = s.detachSession(sess)
 		delete(s.sessions, p.SessionID)
 	}
 	s.sessMu.Unlock()
 	if cleanup != nil {
 		cleanup()
+	}
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			s.reply(msg.ID, nil, &rpcError{Code: errCodeServer, Message: ctx.Err().Error()})
+			return
+		}
 	}
 	if s.admin != nil {
 		if err := s.admin.Delete(ctx, p.SessionID); err != nil && !os.IsNotExist(err) {
@@ -438,7 +430,6 @@ func (s *Server) handleSetConfigOption(ctx context.Context, msg rpcMessage) {
 	sess.mu.Lock()
 	cfg := sess.cfg
 	ag := sess.ag
-	setter := sess.modeSetter
 	sess.mu.Unlock()
 
 	prevModel := cfg.Model
@@ -448,10 +439,10 @@ func (s *Server) handleSetConfigOption(ctx context.Context, msg rpcMessage) {
 		return
 	}
 
-	// Apply permission mode before committing state so a failed setter leaves cfg unchanged.
+	// Apply permission mode before committing state so a failed switch leaves cfg unchanged.
 	modeChanged := cfg.PermissionMode != "" && cfg.PermissionMode != prevMode
-	if modeChanged && setter != nil {
-		if err := setter(cfg.PermissionMode); err != nil {
+	if modeChanged && ag != nil {
+		if err := ag.SetPermissionMode(cfg.PermissionMode); err != nil {
 			s.reply(msg.ID, nil, &rpcError{Code: errCodeInvalidParams, Message: err.Error()})
 			return
 		}
@@ -488,15 +479,25 @@ func (s *Server) emitConfigOptionUpdate(ctx context.Context, sessionID string, c
 	})
 }
 
-func (s *Server) syncModelContextWindow(ctx context.Context, ag *runtime.Agent, modelID string) {
-	if ag == nil || strings.TrimSpace(modelID) == "" {
-		return
+func (s *Server) lookupModelContextWindow(ctx context.Context, modelID string) int {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return 0
 	}
 	for _, m := range s.listModels(ctx) {
 		if m.ID == modelID && m.ContextWindow > 0 {
-			ag.SetContextWindow(m.ContextWindow)
-			return
+			return m.ContextWindow
 		}
+	}
+	return 0
+}
+
+func (s *Server) syncModelContextWindow(ctx context.Context, ag *axle.Harness, modelID string) {
+	if ag == nil {
+		return
+	}
+	if cw := s.lookupModelContextWindow(ctx, modelID); cw > 0 {
+		ag.SetContextWindow(cw)
 	}
 }
 
@@ -510,11 +511,11 @@ func (s *Server) setPermissionMode(sessionID, modeID string) (SessionParams, *rp
 		return SessionParams{}, &rpcError{Code: errCodeSessionNotFound, Message: "unknown session"}
 	}
 	sess.mu.Lock()
-	setter := sess.modeSetter
+	ag := sess.ag
 	sess.mu.Unlock()
 
-	if setter != nil {
-		if err := setter(mode); err != nil {
+	if ag != nil {
+		if err := ag.SetPermissionMode(mode); err != nil {
 			return SessionParams{}, &rpcError{Code: errCodeInvalidParams, Message: err.Error()}
 		}
 	}

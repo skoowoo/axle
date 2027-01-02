@@ -13,9 +13,9 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// FormatOptions controls how FormatRequest and the dump ModelInterceptors render a ModelRequest.
+// FormatOptions controls how FormatRequest and the dump ModelMiddlewares render a ModelRequest.
 type FormatOptions struct {
-	// Step optionally labels the step number in the header. Interceptors fill this automatically.
+	// Step optionally labels the step number in the header. ModelMiddlewares fill this automatically.
 	Step int
 	// PrevPrefixHash is the previous step's PrefixHash used to detect prompt-cache drift
 	// and collapse unchanged StaticPrefix/Tools blocks when Full is false.
@@ -153,53 +153,52 @@ func FormatRequest(req runtime.ModelRequest, opts FormatOptions) string {
 	return sb.String()
 }
 
-// DumpToWriter returns a ModelInterceptor that writes each assembled ModelRequest to w.
-func DumpToWriter(w io.Writer, opts FormatOptions) runtime.ModelInterceptor {
+// DumpToWriter returns a ModelMiddleware that writes each assembled ModelRequest to w.
+func DumpToWriter(w io.Writer, opts FormatOptions) runtime.ModelMiddleware {
 	var (
-		mu       sync.Mutex
-		steps    = map[string]int{}
-		prevHash = map[string]string{}
+		stateMu sync.Mutex
+		writeMu sync.Mutex
+		tracker sessionTracker
 	)
-	return func(next runtime.StreamFunc) runtime.StreamFunc {
-		return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	return func(next runtime.Model) runtime.Model {
+		return runtime.ModelFunc(func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 			if w != nil {
 				curHash := prefixHash(req)
-				mu.Lock()
-				step := steps[req.SessionID] + 1
-				steps[req.SessionID] = step
-				prev := prevHash[req.SessionID]
-				prevHash[req.SessionID] = curHash
+				stateMu.Lock()
+				step, prev := tracker.next(req.SessionID, curHash)
+				stateMu.Unlock()
 
 				callOpts := opts
 				callOpts.Step = step
 				callOpts.PrevPrefixHash = prev
 				rendered := FormatRequest(req, callOpts)
+
+				writeMu.Lock()
 				_, _ = io.WriteString(w, rendered)
 				if !strings.HasSuffix(rendered, "\n") {
 					_, _ = io.WriteString(w, "\n")
 				}
-				mu.Unlock()
+				writeMu.Unlock()
 			}
-			return next(ctx, req)
-		}
+			return next.Generate(ctx, req)
+		})
 	}
 }
 
-// DumpToDir returns a ModelInterceptor that writes one file per model call into dir
+// DumpToDir returns a ModelMiddleware that writes one file per model call into dir
 // (e.g. 001-a1b2c3d4-step1.md or .json with 0600 permissions), without disturbing stdout or TUI output.
-func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
+func DumpToDir(dir string, opts FormatOptions) runtime.ModelMiddleware {
 	var (
-		mu       sync.Mutex
-		seq      int
-		steps    = map[string]int{}
-		prevHash = map[string]string{}
+		mu      sync.Mutex
+		seq     int
+		tracker sessionTracker
 	)
 	ext := ".md"
 	if opts.JSON {
 		ext = ".json"
 	}
-	return func(next runtime.StreamFunc) runtime.StreamFunc {
-		return func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	return func(next runtime.Model) runtime.Model {
+		return runtime.ModelFunc(func(ctx context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 			var (
 				filePath string
 				callOpts FormatOptions
@@ -210,10 +209,7 @@ func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
 				mu.Lock()
 				seq++
 				mySeq := seq
-				step := steps[req.SessionID] + 1
-				steps[req.SessionID] = step
-				prev := prevHash[req.SessionID]
-				prevHash[req.SessionID] = curHash
+				step, prev := tracker.next(req.SessionID, curHash)
 				mu.Unlock()
 
 				callOpts = opts
@@ -232,16 +228,15 @@ func DumpToDir(dir string, opts FormatOptions) runtime.ModelInterceptor {
 					_ = writeFileAtomic(filePath, []byte(rendered), 0o600)
 				}
 			}
-			stream, err := next(ctx, req)
-			if err != nil || stream == nil || filePath == "" {
-				return stream, err
-			}
-			return newCaptureStream(stream, func(msg *runtime.Message) {
+			resp, err := next.Generate(ctx, req)
+			if err == nil && filePath != "" && len(resp.Message.Blocks) > 0 {
+				msg := resp.Message
 				updatedOpts := callOpts
-				updatedOpts.Response = msg
+				updatedOpts.Response = &msg
 				_ = writeFileAtomic(filePath, []byte(FormatRequest(reqCopy, updatedOpts)), 0o600)
-			}), nil
-		}
+			}
+			return resp, err
+		})
 	}
 }
 
@@ -259,6 +254,33 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 		Ephemeral bool             `json:"ephemeral,omitempty"`
 		Blocks    []sanitizedBlock `json:"blocks"`
 	}
+	sanitizeBlock := func(b runtime.ContentBlock) sanitizedBlock {
+		sb := sanitizedBlock{
+			Type:     b.Type,
+			Text:     b.Text,
+			Thought:  b.Thought,
+			ToolCall: b.ToolCall,
+		}
+		if b.Type == runtime.BlockImage {
+			sb.Image = imageSummary(b)
+		}
+		if b.ToolResult != nil {
+			tr := *b.ToolResult
+			if len(tr.Blocks) > 0 {
+				trBlocks := make([]runtime.ContentBlock, len(tr.Blocks))
+				for j, tb := range tr.Blocks {
+					if tb.Type == runtime.BlockImage {
+						trBlocks[j] = runtime.TextBlock(imageSummary(tb))
+					} else {
+						trBlocks[j] = tb
+					}
+				}
+				tr.Blocks = trBlocks
+			}
+			sb.ToolResult = &tr
+		}
+		return sb
+	}
 	msgs := make([]sanitizedMessage, 0, len(req.Messages))
 	for i, m := range req.Messages {
 		sm := sanitizedMessage{
@@ -267,17 +289,7 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 			Blocks:    make([]sanitizedBlock, 0, len(m.Blocks)),
 		}
 		for _, b := range m.Blocks {
-			sb := sanitizedBlock{
-				Type:       b.Type,
-				Text:       b.Text,
-				Thought:    b.Thought,
-				ToolCall:   b.ToolCall,
-				ToolResult: b.ToolResult,
-			}
-			if b.Type == runtime.BlockImage {
-				sb.Image = imageSummary(b)
-			}
-			sm.Blocks = append(sm.Blocks, sb)
+			sm.Blocks = append(sm.Blocks, sanitizeBlock(b))
 		}
 		msgs = append(msgs, sm)
 	}
@@ -288,17 +300,7 @@ func formatRequestJSON(req runtime.ModelRequest, stats RequestStats, opts Format
 			Blocks: make([]sanitizedBlock, 0, len(opts.Response.Blocks)),
 		}
 		for _, b := range opts.Response.Blocks {
-			sb := sanitizedBlock{
-				Type:       b.Type,
-				Text:       b.Text,
-				Thought:    b.Thought,
-				ToolCall:   b.ToolCall,
-				ToolResult: b.ToolResult,
-			}
-			if b.Type == runtime.BlockImage {
-				sb.Image = imageSummary(b)
-			}
-			rm.Blocks = append(rm.Blocks, sb)
+			rm.Blocks = append(rm.Blocks, sanitizeBlock(b))
 		}
 		respView = &rm
 	}

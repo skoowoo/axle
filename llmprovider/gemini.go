@@ -381,7 +381,7 @@ func (s *geminiStream) Next() (runtime.ModelEvent, error) {
 	for {
 		raw, err := s.sse.Next()
 		if err != nil {
-			return runtime.ModelEvent{}, err
+			return runtime.ModelEvent{}, classifyStreamReadError("gemini", err)
 		}
 		if raw.Data == "" {
 			continue

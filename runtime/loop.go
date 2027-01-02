@@ -2,531 +2,731 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
-
-	"github.com/google/uuid"
 )
 
-// loopPhase enumerates the explicit states of Axle's core agent state machine.
-type loopPhase int
-
-const (
-	phaseResumeTools loopPhase = iota // ResumeSuspended entry: finish suspended tool batch
-	phasePlan                         // BeforeStep policies (stop guards, wrap-up, notices, adaptive compute)
-	phaseCallModel                    // ToolSources -> PromptComposer + Reminders -> SessionEngine -> LLMProvider
-	phaseRunTools                     // ToolDispatcher execution (parallel/barrier waves, permissions, Suspend)
-	phaseSettleTools                  // Batch stats, SteerInterrupt preemption, AfterToolBatch policies
-	phaseCheckFinish                  // Clear lastBatch, OnFinishCandidate gates, atomic SteerFollowUp
-	phaseFinish                       // Terminal exit -> After-loop teardown
-)
-
-// Run executes the core agent loop:
-// Session lock & load -> Before-loop setup -> State machine loop -> After-loop teardown.
-func (a *Agent) Run(ctx context.Context, in RunInput) (*RunResult, error) {
-	store := a.sessions
-	if in.SessionStore != nil {
-		store = in.SessionStore
-	} else if in.NoPersist {
-		store = NewEphemeralStore()
-	}
-	return a.run(ctx, store, in.NoPersist, in)
-}
-
-func (a *Agent) run(ctx context.Context, store SessionStore, ephemeral bool, in RunInput) (*RunResult, error) {
-	started := time.Now()
-	model := a.resolveModel(in.Model)
-	reasoning := a.resolveReasoning(a.reasoning, in.Reasoning)
-	meta := cloneMeta(in.Meta)
-	ctx, rc := withRunContext(ctx, uuid.NewString(), in.SessionID, in.Sink, a.effectiveApprover(in.Approver), meta)
-
-	sessionID, records, cp, release, err := a.admitSession(ctx, store, in.SessionID, a.sessionOpenMeta(model, meta), ephemeral)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	if cp != nil {
-		return nil, ErrSessionSuspended
-	}
-	rc.sessionID = sessionID
-
-	l := a.newLoop(ctx, loopConfig{
-		started:        started,
-		store:          store,
-		ephemeral:      ephemeral,
-		sessionID:      sessionID,
-		model:          model,
-		reasoning:      reasoning,
-		runReminder:    in.Reminder,
-		responseFormat: in.ResponseFormat,
-		meta:           meta,
-		records:        records,
-		currentInput:   in.Blocks,
-	})
-	return l.run(ctx)
-}
-
-type loopConfig struct {
-	started        time.Time
-	store          SessionStore
-	ephemeral      bool
-	sessionID      string
-	model          string
-	reasoning      ReasoningEffort
-	runReminder    string // RunInput.Reminder (enriched with RunReminders in Before-Loop) or checkpoint reminder
-	responseFormat *ResponseFormat
-	meta           map[string]any
-	records        []Record
-	userRecID      string
-	currentInput   []ContentBlock
-	resume         *resumeSpec
-}
-
-// loop represents one concrete execution of Agent.Run or Agent.ResumeSuspended,
-// holding all mutable per-run state while keeping Agent stateless across sessions.
-type loop struct {
-	loopConfig
-	agent *Agent
-
-	progress      LoopProgress
-	lastUsage     Usage
-	lastAssistant Message
-	lastSysPrompt SystemPrompt
-	lastTools     []ToolSpec
-
-	policies []LoopPolicy
-	sq       *steerQueue
-	subScope *subAgentScope
-	usageAcc *usageAccumulator
-}
-
-func (a *Agent) newLoop(ctx context.Context, cfg loopConfig) *loop {
-	return &loop{
-		loopConfig: cfg,
-		agent:      a,
-		policies:   a.loopPolicies,
-		subScope:   subAgentScopeFromContext(ctx),
-		usageAcc:   newUsageAccumulator(a.budgets.MaxTotalTokens),
-	}
-}
-
-// run is the core runtime state machine shared by Agent.Run and Agent.ResumeSuspended:
+// Run executes Axle's conversation protocol loop:
 //
-//  1. Before Loop  — pre-compact, collect RunReminders, persist user input (or restore checkpoint),
-//     emit EventRunStart, and register the mid-run steer queue.
-//  2. State Loop   — explicit state transitions across:
-//     phaseResumeTools -> phasePlan -> phaseCallModel -> phaseRunTools / phaseCheckFinish -> phaseSettleTools
-//  3. After Loop   — emit EventError/EventRunEnd, build RunResult, and schedule async pre-compaction.
-func (l *loop) run(ctx context.Context) (*RunResult, error) {
-	// ═══ 1. Before Loop: initialize run / resume lifecycle ═══════════════════
-	phase := phasePlan
-	if l.resume != nil {
-		l.progress = l.resume.cp.progress()
-		l.emit(ctx, Event{
-			Type:      EventRunStart,
-			SessionID: l.sessionID,
-			Step:      l.resume.step,
-			Status:    "resuming",
-			Meta:      l.meta,
-		})
-		phase = phaseResumeTools
+//  1. Normal entry: ensure no pending suspension, optionally pre-compact, append user input.
+//     Resume entry: validate pending token and resume the suspended tool batch.
+//  2. Loop: drain steering interrupts -> consult Policy.BeforeModel -> project & call Model
+//     (with one reactive overflow shrink) -> append Assistant message -> either execute ToolRunner
+//     batch (handling mid-batch Suspend & interrupt drainage) or settle Finish & FollowUp.
+//  3. Teardown: emit terminal EventError (when non-cancelled) and EventRunEnd.
+func Run(ctx context.Context, deps Deps, in RunInput) (*RunResult, error) {
+	if deps.Model == nil {
+		return nil, errors.New("runtime: model is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	started := time.Now()
+	conv := deps.Conversation
+	if conv == nil {
+		conv = &memConversation{}
+	}
+	comp, _ := conv.(Compactor)
+	chk, _ := conv.(Checkpointer)
+
+	runID := strings.TrimSpace(in.RunID)
+	if runID == "" {
+		if info, ok := RunInfoFromContext(ctx); ok && info.RunID != "" {
+			runID = info.RunID
+		} else {
+			runID = newID()
+		}
+	}
+	sessionID := in.SessionID
+	if sessionID == "" {
+		if info, ok := RunInfoFromContext(ctx); ok {
+			sessionID = info.SessionID
+		}
+	}
+
+	st := &runState{
+		started:   started,
+		runID:     runID,
+		sessionID: sessionID,
+		model:     in.Model,
+		reasoning: in.Reasoning,
+		maxTokens: in.MaxTokens,
+		reminder:  strings.TrimSpace(in.Reminder),
+		respFmt:   in.ResponseFormat,
+		meta:      in.Meta,
+		deps:      deps,
+		conv:      conv,
+		comp:      comp,
+		chk:       chk,
+	}
+
+	// --- 1. Entry: Resume suspended tool batch OR start normal turn ---
+	if in.Resume != nil {
+		if res, done, err := st.enterResume(ctx, *in.Resume); done {
+			return res, err
+		}
 	} else {
-		// Compact prior history before collecting run reminders and appending the new
-		// user message so reminders (such as lexical recall cues) see the post-compact state.
-		if err := l.prepareNewRun(ctx); err != nil {
+		st.reasoning = NormalizeReasoningEffort(st.reasoning)
+		if chk != nil && chk.Pending() != nil {
+			return nil, ErrSessionSuspended
+		}
+		if comp != nil {
+			u, err := comp.MaybeCompact(ctx, Usage{})
+			st.totalUsage.Add(u)
+			if err != nil {
+				return nil, err
+			}
+		}
+		userMsg := Message{
+			ID:        newID(),
+			Role:      RoleUser,
+			Blocks:    in.Blocks,
+			CreatedAt: time.Now(),
+			Meta:      in.Meta,
+		}
+		if err := conv.Append(ctx, userMsg); err != nil {
 			return nil, err
 		}
-		l.emit(ctx, Event{
+		Emit(ctx, Event{
 			Type:      EventRunStart,
-			SessionID: l.sessionID,
+			RunID:     runID,
+			SessionID: sessionID,
 			Status:    "working",
-			Meta:      l.meta,
+			Meta:      in.Meta,
 		})
 	}
-	if !l.ephemeral {
-		l.sq = l.agent.active.register(l.sessionID)
-		defer l.agent.active.unregister(l.sessionID, l.sq)
-	}
 
-	// ═══ 2. Core State Machine Loop ══════════════════════════════════════════
-	var (
-		plan         StepPlan
-		stepTools    map[string]Tool
-		stepCalls    []ToolCall
-		stepMsgID    string
-		settledBatch ToolBatchOutcome
-		stopReason   = StopEndTurn
-		fatalErr     error
-	)
+	// --- 2. Protocol Loop ---
+	stopReason := StopEndTurn
+	var fatalErr error
 
-	for phase != phaseFinish {
-		switch phase {
+	for {
+		if err := ctx.Err(); err != nil {
+			fatalErr = err
+			break
+		}
 
-		// [Resume Entry] Resolve suspended call + remaining batch via ToolDispatcher.
-		case phaseResumeTools:
-			batch, suspRes, err := l.resumeSuspendedBatch(ctx, l.resume)
-			if suspRes != nil {
-				return suspRes, err
-			}
-			if err != nil {
+		if err := st.drainInterrupt(ctx); err != nil {
+			fatalErr = err
+			break
+		}
+
+		dec := st.beforeModel(ctx)
+		if dec.Action == DecisionStop {
+			stopReason = dec.StopReason
+			break
+		}
+
+		finalTurn := dec.Action == DecisionFinalTurn
+		disableTools := finalTurn || deps.Tools == nil
+		if finalTurn && dec.StopReason != "" {
+			stopReason = dec.StopReason
+		}
+
+		resp, err := st.modelStep(ctx, dec, disableTools, finalTurn)
+		if err != nil {
+			if !finalTurn || errors.Is(err, context.Canceled) {
 				fatalErr = err
-				phase = phaseFinish
-				continue
 			}
-			settledBatch = batch
-			phase = phaseSettleTools
+			break
+		}
 
-		// [Step Plan & Policy Hook] Cancellation, live token budget, and BeforeStep policies.
-		case phasePlan:
-			if err := ctx.Err(); err != nil {
-				fatalErr = err
-				phase = phaseFinish
-				continue
-			}
-			if l.subScope.isBudgetExceeded() {
-				stopReason = StopTokenBudget
-				phase = phaseFinish
-				continue
-			}
-			plan = NormalStepPlan(l.model, l.reasoning)
+		if finalTurn {
+			break
+		}
 
-			// Extension point (BeforeStep): stop guards, wrap-up conversion, built-in notices, adaptive compute.
-			if reason, stop := l.runBeforeStepPolicies(ctx, &plan); stop {
-				stopReason = reason
-				phase = phaseFinish
-				continue
-			}
-			if plan.TerminalStop != "" && plan.Mode != StepModeWrapUp {
-				stopReason = plan.TerminalStop
-				phase = phaseFinish
-				continue
-			}
-			phase = phaseCallModel
-
-		// [Model Step] ToolSources -> PromptComposer + Reminders -> SessionEngine -> LLMProvider.
-		case phaseCallModel:
-			if plan.TerminalStop != "" {
-				stopReason = plan.TerminalStop
-			}
-			nextStep := l.progress.Steps + 1
-			if !plan.BestEffort {
-				l.progress.Steps = nextStep
-				l.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
-			}
-
-			var (
-				specs   []ToolSpec
-				toolMap map[string]Tool
-				err     error
-			)
-			if !plan.DisableTools {
-				specs, toolMap, err = l.resolveStepTools(ctx, nextStep)
+		calls := resp.Message.ToolCalls()
+		if len(calls) == 0 {
+			st.lastBatch = BatchStats{}
+			if deps.Policy != nil {
+				cont, err := deps.Policy.OnFinish(ctx, st.snapshot(st.steps))
 				if err != nil {
-					if !plan.BestEffort || errors.Is(err, context.Canceled) {
-						fatalErr = err
-					}
-					phase = phaseFinish
+					fatalErr = err
+					break
+				}
+				if cont {
 					continue
 				}
 			}
-
-			sysPrompt, msgs, reminder, err := l.assembleStepContext(ctx, nextStep, &specs, &toolMap, plan)
-			if err != nil {
-				if !plan.BestEffort || errors.Is(err, context.Canceled) {
-					fatalErr = err
+			if deps.Inbox != nil {
+				if msgs := deps.Inbox.DrainOrClose(); len(msgs) > 0 {
+					if err := st.applySteer(ctx, msgs); err != nil {
+						fatalErr = err
+						break
+					}
+					continue
 				}
-				phase = phaseFinish
-				continue
 			}
-			if plan.BestEffort {
-				l.progress.Steps = nextStep
-				l.emit(ctx, Event{Type: EventStepStart, SessionID: l.sessionID, Step: l.progress.Steps, Status: "thinking"})
-			}
-			if !plan.DisableTools {
-				l.lastSysPrompt = sysPrompt
-				l.lastTools = specs
-			}
-
-			req := ModelRequest{
-				SessionID:      l.sessionID,
-				Model:          plan.Model,
-				System:         sysPrompt,
-				Messages:       msgs,
-				Tools:          specs,
-				Reasoning:      plan.Reasoning,
-				MaxTokens:      l.agent.maxTokens,
-				ResponseFormat: l.responseFormat,
-				Meta:           l.meta,
-			}
-			var specsPtr *[]ToolSpec
-			var toolMapPtr *map[string]Tool
-			if !plan.DisableTools {
-				specsPtr = &specs
-				toolMapPtr = &toolMap
-			}
-
-			stepStarted := time.Now()
-			outcome, err := l.callModelWithOverflowFallback(ctx, stepStarted, req, reminder, specsPtr, toolMapPtr)
-			if err != nil {
-				if !plan.BestEffort || errors.Is(err, context.Canceled) {
-					fatalErr = err
-				}
-				phase = phaseFinish
-				continue
-			}
-
-			l.lastUsage = outcome.Usage
-			l.recordUsage(outcome.Usage)
-			l.lastAssistant = outcome.Message
-			if plan.TerminalStop != "" {
-				stopReason = plan.TerminalStop
-			} else if outcome.StopReason != "" {
-				stopReason = outcome.StopReason
+			if resp.StopReason != "" {
+				stopReason = resp.StopReason
 			} else {
 				stopReason = StopEndTurn
 			}
+			break
+		}
 
-			if err := l.appendRecord(ctx, Record{
-				ID:        uuid.NewString(),
-				Kind:      RecordMessage,
-				Message:   &outcome.Message,
-				CreatedAt: time.Now(),
-			}); err != nil {
-				if !plan.BestEffort || errors.Is(err, context.Canceled) {
-					fatalErr = err
-				}
-				phase = phaseFinish
-				continue
+		// Execute tool batch.
+		if deps.Tools == nil {
+			fatalErr = errors.New("runtime: model emitted tool calls with no ToolRunner configured")
+			break
+		}
+		batch, err := deps.Tools.RunBatch(ctx, st.steps, resp.Message.ID, calls)
+		st.totalUsage.Add(batch.Usage)
+		if batch.Pending != nil {
+			return st.persistSuspend(ctx, *batch.Pending)
+		}
+		blocks := batch.Blocks
+		if err != nil && errors.Is(err, context.Canceled) {
+			blocks = ensureClosedToolResults(calls, blocks)
+		}
+		if len(blocks) > 0 {
+			if aerr := conv.Append(ctx, newToolMessage(blocks)); aerr != nil {
+				fatalErr = aerr
+				break
 			}
-			l.emit(ctx, Event{
-				Type:       EventStepEnd,
-				SessionID:  l.sessionID,
-				Step:       l.progress.Steps,
-				Message:    &outcome.Message,
-				Usage:      &outcome.Usage,
-				DurationMs: time.Since(stepStarted).Milliseconds(),
-				TTFTMs:     outcome.TTFTMs,
-			})
+		}
+		if err != nil {
+			fatalErr = err
+			break
+		}
 
-			if plan.TerminalStop != "" {
-				phase = phaseFinish
-				continue
-			}
-			if calls := outcome.Message.ToolCalls(); len(calls) > 0 {
-				stepTools = toolMap
-				stepCalls = calls
-				stepMsgID = outcome.Message.ID
-				phase = phaseRunTools
-			} else {
-				phase = phaseCheckFinish
-			}
-
-		// [Tool Dispatch] Delegate wave execution, permissions/approvals, and Suspend to ToolDispatcher.
-		case phaseRunTools:
-			l.usageAcc.setParentUsage(l.progress.TotalUsage)
-			batch, suspSig, dispatchErr := l.agent.toolDispatcher.ExecuteBatch(ctx, l.toolDispatchRequest(ctx, l.progress.Steps, stepTools, stepCalls))
-			l.progress.TotalUsage.Add(l.usageAcc.drainSubUsage())
-			if suspSig != nil {
-				return l.persistSuspend(ctx, stepMsgID, suspSig)
-			}
-
-			if err := l.appendRecord(ctx, newToolResultRecord(batch.Blocks)); err != nil {
-				fatalErr = err
-				phase = phaseFinish
-				continue
-			}
-			if dispatchErr != nil {
-				fatalErr = dispatchErr
-				phase = phaseFinish
-				continue
-			}
-			settledBatch = batch
-			phase = phaseSettleTools
-
-		// [Post-Tool Settlement — shared by Run & Resume] Stats, SteerInterrupt, AfterToolBatch policies.
-		case phaseSettleTools:
-			l.progress.LastBatch = settledBatch.Stats
-
-			if steered := l.sq.drainInterrupt(); len(steered) > 0 {
-				if err := l.applySteerMessages(ctx, steered); err != nil {
-					fatalErr = err
-					phase = phaseFinish
-					continue
-				}
-				phase = phasePlan
-				continue
-			}
-
-			// Extension point (AfterToolBatch): repeat-fail guard, future semantic stall detection.
-			if reason, stop := l.runAfterToolBatchPolicies(ctx, settledBatch); stop {
-				stopReason = reason
-				phase = phaseFinish
-				continue
-			}
-			phase = phasePlan
-
-		// [Finish Gate] Clear lastBatch, OnFinishCandidate policies, and atomic SteerFollowUp check.
-		case phaseCheckFinish:
-			l.progress.ClearLastBatch()
-
-			// Extension point (OnFinishCandidate): future CompletionVerifier / Critic gates.
-			cont, err := l.runFinishCandidatePolicies(ctx)
-			if err != nil {
-				fatalErr = err
-				phase = phaseFinish
-				continue
-			}
-			if cont {
-				phase = phasePlan
-				continue
-			}
-
-			if steered := l.sq.drainOrClose(); len(steered) > 0 {
-				if err := l.applySteerMessages(ctx, steered); err != nil {
-					fatalErr = err
-					phase = phaseFinish
-					continue
-				}
-				phase = phasePlan
-				continue
-			}
-			phase = phaseFinish
+		if reason, stop, serr := st.settleTools(ctx, batch); serr != nil {
+			fatalErr = serr
+			break
+		} else if stop {
+			stopReason = reason
+			break
 		}
 	}
 
-	// ═══ 3. After Loop: terminal events, RunResult & async pre-compaction ════
-	res, err := l.finish(ctx, stopReason, fatalErr)
-	if !l.ephemeral && err == nil && res != nil && res.StopReason == StopEndTurn {
-		l.maybeScheduleAsyncCompact(ctx)
+	return st.finish(ctx, stopReason, fatalErr)
+}
+
+type runState struct {
+	started       time.Time
+	runID         string
+	sessionID     string
+	model         string
+	reasoning     ReasoningEffort
+	maxTokens     int
+	reminder      string
+	respFmt       *ResponseFormat
+	meta          map[string]any
+	deps          Deps
+	conv          Conversation
+	comp          Compactor
+	chk           Checkpointer
+	steps         int
+	totalUsage    Usage
+	lastUsage     Usage
+	lastAssistant Message
+	lastBatch     BatchStats
+}
+
+func (s *runState) enterResume(ctx context.Context, dec ResumeDecision) (*RunResult, bool, error) {
+	if s.chk == nil {
+		return nil, true, ErrNoPendingAction
+	}
+	cp := s.chk.Pending()
+	if cp == nil {
+		return nil, true, ErrNoPendingAction
+	}
+	if err := validateResume(cp, dec); err != nil {
+		return nil, true, err
+	}
+	resumer, ok := s.deps.Tools.(BatchResumer)
+	if !ok {
+		return nil, true, errors.New("runtime: tool runner does not support resume")
+	}
+
+	if cp.Step > 0 {
+		s.steps = cp.Step
+	} else {
+		s.steps = 1
+	}
+	if s.model == "" && cp.Model != "" {
+		s.model = cp.Model
+	}
+	if s.reasoning == "" && cp.Reasoning != "" {
+		s.reasoning = cp.Reasoning
+	}
+	s.reasoning = NormalizeReasoningEffort(s.reasoning)
+
+	Emit(ctx, Event{
+		Type:      EventRunStart,
+		RunID:     s.runID,
+		SessionID: s.sessionID,
+		Step:      s.steps,
+		Status:    "resuming",
+		Meta:      s.meta,
+	})
+
+	msgs, err := s.conv.Messages(ctx)
+	if err != nil {
+		res, ferr := s.finish(ctx, StopError, err)
+		return res, true, ferr
+	}
+	assistantMsg, assistantCalls := findAssistantCalls(msgs, cp.Action.AssistantMsgID)
+	if assistantMsg != nil {
+		s.lastAssistant = *assistantMsg
+	}
+
+	batch, err := resumer.ResumeBatch(ctx, s.steps, cp, dec, assistantCalls)
+	s.totalUsage.Add(batch.Usage)
+	if batch.Pending != nil {
+		if rerr := s.chk.ResolvePending(ctx, cp.Action.Token, nil); rerr != nil {
+			res, ferr := s.finish(ctx, StopError, rerr)
+			return res, true, ferr
+		}
+		res, serr := s.persistSuspend(ctx, *batch.Pending)
+		return res, true, serr
+	}
+	if err != nil {
+		if len(batch.Blocks) > 0 {
+			_ = s.chk.ResolvePending(ctx, cp.Action.Token, nil)
+			_ = s.conv.Append(ctx, newToolMessage(batch.Blocks))
+		}
+		res, ferr := s.finish(ctx, StopError, err)
+		return res, true, ferr
+	}
+	if err := s.chk.ResolvePending(ctx, cp.Action.Token, nil); err != nil {
+		res, ferr := s.finish(ctx, StopError, err)
+		return res, true, ferr
+	}
+	if err := s.conv.Append(ctx, newToolMessage(batch.Blocks)); err != nil {
+		res, ferr := s.finish(ctx, StopError, err)
+		return res, true, ferr
+	}
+
+	if reason, stop, serr := s.settleTools(ctx, batch); serr != nil {
+		res, ferr := s.finish(ctx, StopError, serr)
+		return res, true, ferr
+	} else if stop {
+		res, ferr := s.finish(ctx, reason, nil)
+		return res, true, ferr
+	}
+	return nil, false, nil
+}
+
+func (s *runState) modelStep(ctx context.Context, dec Decision, disableTools, finalTurn bool) (ModelResponse, error) {
+	nextStep := s.steps + 1
+	s.steps = nextStep
+	Emit(ctx, Event{
+		Type:      EventStepStart,
+		RunID:     s.runID,
+		SessionID: s.sessionID,
+		Step:      s.steps,
+		Status:    "thinking",
+	})
+
+	stepModel := s.model
+	if dec.Model != "" {
+		stepModel = dec.Model
+	}
+	stepReasoning := s.reasoning
+	if dec.Reasoning != "" {
+		stepReasoning = dec.Reasoning
+	}
+	stepReminder := joinNonEmpty(s.reminder, dec.Reminder)
+
+	buildReq := func() (ModelRequest, []ToolSpec, error) {
+		msgs, err := s.conv.Messages(ctx)
+		if err != nil {
+			return ModelRequest{}, nil, err
+		}
+		var specs []ToolSpec
+		if !disableTools {
+			specs, err = s.deps.Tools.Specs(ctx, s.steps)
+			if err != nil {
+				return ModelRequest{}, nil, err
+			}
+		}
+		return ModelRequest{
+			SessionID:         s.sessionID,
+			Step:              s.steps,
+			Model:             stepModel,
+			Messages:          msgs,
+			Tools:             specs,
+			Reasoning:         stepReasoning,
+			MaxTokens:         s.maxTokens,
+			ResponseFormat:    s.respFmt,
+			Reminder:          stepReminder,
+			SkipStepReminders: finalTurn,
+			Meta:              s.meta,
+		}, specs, nil
+	}
+
+	if !finalTurn && s.comp != nil {
+		u, err := s.comp.MaybeCompact(ctx, s.lastUsage)
+		s.totalUsage.Add(u)
+		if err != nil {
+			return ModelResponse{}, err
+		}
+	}
+
+	req, specs, err := buildReq()
+	if err != nil {
+		return ModelResponse{}, err
+	}
+
+	stepStarted := time.Now()
+	resp, err := s.deps.Model.Generate(ctx, req)
+	if err != nil && IsContextOverflow(err) && s.comp != nil {
+		shrank, cu, cerr := s.comp.Shrink(ctx, "context_overflow")
+		s.totalUsage.Add(cu)
+		if cerr == nil && shrank {
+			if req2, specs2, berr := buildReq(); berr == nil {
+				req, specs = req2, specs2
+				stepStarted = time.Now()
+				resp, err = s.deps.Model.Generate(ctx, req)
+			}
+		}
+	}
+	if err != nil {
+		return ModelResponse{}, err
+	}
+
+	if resp.Message.ID == "" {
+		resp.Message.ID = newID()
+	}
+	if resp.Message.Role == "" {
+		resp.Message.Role = RoleAssistant
+	}
+	if resp.Message.CreatedAt.IsZero() {
+		resp.Message.CreatedAt = time.Now()
+	}
+
+	s.lastUsage = resp.Usage
+	s.totalUsage.Add(resp.Usage)
+	s.lastAssistant = resp.Message
+	if s.comp != nil {
+		if !disableTools {
+			s.comp.ObserveStep(resp.System, specs, resp.Usage)
+		} else {
+			s.comp.ObserveStep(SystemPrompt{}, nil, resp.Usage)
+		}
+	}
+
+	if err := s.conv.Append(ctx, resp.Message); err != nil {
+		return ModelResponse{}, err
+	}
+	Emit(ctx, Event{
+		Type:       EventStepEnd,
+		RunID:      s.runID,
+		SessionID:  s.sessionID,
+		Step:       s.steps,
+		Message:    &resp.Message,
+		Usage:      &resp.Usage,
+		DurationMs: time.Since(stepStarted).Milliseconds(),
+		TTFTMs:     resp.TTFTMs,
+	})
+	return resp, nil
+}
+
+func (s *runState) settleTools(ctx context.Context, batch BatchResult) (StopReason, bool, error) {
+	s.lastBatch = batch.Stats
+	if err := s.drainInterrupt(ctx); err != nil {
+		return "", false, err
+	}
+	if s.deps.Policy != nil {
+		dec := s.deps.Policy.AfterTools(ctx, s.snapshot(s.steps), batch.Calls, batch.Blocks)
+		if dec.Action == DecisionStop {
+			return dec.StopReason, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (s *runState) beforeModel(ctx context.Context) Decision {
+	if s.deps.Policy == nil {
+		return Decision{Action: DecisionContinue}
+	}
+	return s.deps.Policy.BeforeModel(ctx, s.snapshot(s.steps+1))
+}
+
+func (s *runState) snapshot(step int) StepState {
+	return StepState{
+		SessionID:     s.sessionID,
+		Step:          step,
+		Elapsed:       time.Since(s.started),
+		TotalUsage:    s.totalUsage,
+		LastBatch:     s.lastBatch,
+		LastAssistant: s.lastAssistant,
+		HasHistory:    s.steps > 0 || len(s.lastAssistant.Blocks) > 0,
+		Meta:          s.meta,
+	}
+}
+
+func (s *runState) drainInterrupt(ctx context.Context) error {
+	if s.deps.Inbox == nil {
+		return nil
+	}
+	msgs := s.deps.Inbox.DrainInterrupt()
+	if len(msgs) == 0 {
+		return nil
+	}
+	return s.applySteer(ctx, msgs)
+}
+
+func (s *runState) applySteer(ctx context.Context, msgs []SteerMessage) error {
+	for i := range msgs {
+		sm := msgs[i]
+		m := sm.Message
+		mode := sm.Mode
+		if mode == "" {
+			mode = SteerInterrupt
+		}
+		if m.ID == "" {
+			m.ID = newID()
+		}
+		if m.Role == "" {
+			m.Role = RoleUser
+		}
+		if m.CreatedAt.IsZero() {
+			m.CreatedAt = time.Now()
+		}
+		m.SteerMode = mode
+		if err := s.conv.Append(ctx, m); err != nil {
+			return err
+		}
+		Emit(ctx, Event{
+			Type:      EventSteer,
+			RunID:     s.runID,
+			SessionID: s.sessionID,
+			Step:      s.steps,
+			Status:    string(mode),
+			Message:   &m,
+		})
+	}
+	if s.deps.Policy != nil {
+		s.deps.Policy.OnInput(ctx)
+	}
+	return nil
+}
+
+func (s *runState) persistSuspend(ctx context.Context, batch PendingBatch) (*RunResult, error) {
+	if s.chk == nil {
+		return s.finish(ctx, StopError, errors.New("runtime: conversation does not support suspension"))
+	}
+	if batch.Action.Token == "" {
+		batch.Action.Token = newID()
+	}
+	if batch.Action.CreatedAt.IsZero() {
+		batch.Action.CreatedAt = time.Now()
+	}
+	batch.Step = s.steps
+	batch.Model = s.model
+	batch.Reasoning = s.reasoning
+
+	if err := s.chk.Suspend(ctx, batch); err != nil {
+		return s.finish(ctx, StopError, err)
+	}
+	action := batch.Action
+	Emit(ctx, Event{
+		Type:          EventSuspended,
+		RunID:         s.runID,
+		SessionID:     s.sessionID,
+		Step:          s.steps,
+		PendingAction: &action,
+		StopReason:    StopSuspended,
+	})
+	Emit(ctx, Event{
+		Type:       EventRunEnd,
+		RunID:      s.runID,
+		SessionID:  s.sessionID,
+		Step:       s.steps,
+		Usage:      &s.totalUsage,
+		StopReason: StopSuspended,
+		DurationMs: time.Since(s.started).Milliseconds(),
+	})
+	var undelivered []SteerMessage
+	if s.deps.Inbox != nil {
+		undelivered = s.deps.Inbox.Close()
+	}
+	return &RunResult{
+		RunID:           s.runID,
+		SessionID:       s.sessionID,
+		Message:         s.lastAssistant,
+		Steps:           s.steps,
+		TotalUsage:      s.totalUsage,
+		LastInputTokens: s.lastUsage.PromptTokens(),
+		StopReason:      StopSuspended,
+		PendingAction:   &action,
+		Undelivered:     undelivered,
+		Duration:        time.Since(s.started),
+	}, nil
+}
+
+func (s *runState) finish(ctx context.Context, stopReason StopReason, err error) (*RunResult, error) {
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			stopReason = StopCancelled
+		} else {
+			stopReason = StopError
+			kind, retryable := ClassifyError(err)
+			Emit(ctx, Event{
+				Type:      EventError,
+				RunID:     s.runID,
+				SessionID: s.sessionID,
+				Step:      s.steps,
+				Error:     err.Error(),
+				ErrorKind: kind,
+				Retryable: retryable,
+			})
+		}
+	} else if stopReason == "" {
+		stopReason = StopEndTurn
+	}
+
+	var finalMsg *Message
+	if err == nil && len(s.lastAssistant.Blocks) > 0 {
+		cp := s.lastAssistant
+		finalMsg = &cp
+	}
+	Emit(ctx, Event{
+		Type:       EventRunEnd,
+		RunID:      s.runID,
+		SessionID:  s.sessionID,
+		Step:       s.steps,
+		Message:    finalMsg,
+		Usage:      &s.totalUsage,
+		StopReason: stopReason,
+		DurationMs: time.Since(s.started).Milliseconds(),
+	})
+
+	var undelivered []SteerMessage
+	if s.deps.Inbox != nil {
+		undelivered = s.deps.Inbox.Close()
+	}
+	res := &RunResult{
+		RunID:           s.runID,
+		SessionID:       s.sessionID,
+		Steps:           s.steps,
+		TotalUsage:      s.totalUsage,
+		LastInputTokens: s.lastUsage.PromptTokens(),
+		StopReason:      stopReason,
+		Undelivered:     undelivered,
+		Duration:        time.Since(s.started),
+	}
+	if err == nil || stopReason == StopCancelled {
+		res.Message = s.lastAssistant
 	}
 	return res, err
 }
 
-// resumeSpec carries the checkpoint being resumed into loop.run's phaseResumeTools.
-type resumeSpec struct {
-	cp    *SuspendCheckpoint
-	input ResumeInput
-	step  int
+// --- Pure Internal Helpers ---
+
+type memConversation struct {
+	msgs []Message
 }
 
-// newCheckpoint captures the loop's current execution state for a suspended batch.
-func (l *loop) newCheckpoint(assistantMsgID string, sig *ToolSuspendSignal) SuspendCheckpoint {
-	return SuspendCheckpoint{
-		Action: PendingAction{
-			Token:          uuid.NewString(),
-			Kind:           sig.Kind,
-			ToolCall:       sig.Call,
-			Reason:         sig.Err.Reason,
-			Payload:        sig.Err.Payload,
-			AssistantMsgID: assistantMsgID,
-			CreatedAt:      time.Now(),
-		},
-		CompletedResults:      sig.Completed,
-		RemainingCalls:        sig.Remaining,
-		OriginalOrder:         sig.OriginalOrder,
-		Model:                 l.model,
-		Reasoning:             l.reasoning,
-		Reminder:              l.runReminder,
-		ResponseFormat:        l.responseFormat,
-		KeepFrom:              l.userRecID,
-		Meta:                  l.meta,
-		Step:                  l.progress.Steps,
-		TotalUsage:            l.progress.TotalUsage,
-		ElapsedMs:             time.Since(l.started).Milliseconds(),
-		ConsecutiveToolErrors: l.progress.ConsecutiveToolErrors,
-		RepeatFailCount:       l.progress.RepeatFailCount,
-		LastFailSig:           l.progress.LastFailSig,
-		ParallelUsed:          sig.ParallelUsed,
+func (m *memConversation) Messages(_ context.Context) ([]Message, error) {
+	out := make([]Message, len(m.msgs))
+	copy(out, m.msgs)
+	return out, nil
+}
+
+func (m *memConversation) Append(_ context.Context, msgs ...Message) error {
+	m.msgs = append(m.msgs, msgs...)
+	return nil
+}
+
+func validateResume(cp *PendingBatch, dec ResumeDecision) error {
+	if dec.Token == "" || dec.Token != cp.Action.Token {
+		return ErrInvalidResumeToken
 	}
+	switch cp.Action.Kind {
+	case SuspendKindTool:
+		if dec.ToolResult == nil {
+			return errors.New("runtime: resume requires ToolResult for tool suspension")
+		}
+	case SuspendKindApproval:
+		if dec.Approved == nil && dec.ToolResult == nil {
+			return errors.New("runtime: resume requires Approved (or ToolResult) for approval suspension")
+		}
+	}
+	return nil
 }
 
-// persistSuspend appends a RecordSuspend checkpoint, emits EventSuspended and
-// EventRunEnd, and returns a StopSuspended RunResult.
-func (l *loop) persistSuspend(ctx context.Context, assistantMsgID string, sig *ToolSuspendSignal) (*RunResult, error) {
-	cp := l.newCheckpoint(assistantMsgID, sig)
-	action := cp.Action
-	if err := l.appendRecord(ctx, Record{
-		ID:        uuid.NewString(),
-		Kind:      RecordSuspend,
-		Suspend:   &cp,
+func findAssistantCalls(msgs []Message, id string) (*Message, []ToolCall) {
+	if id != "" {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].ID == id {
+				m := msgs[i]
+				return &m, m.ToolCalls()
+			}
+		}
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == RoleAssistant {
+			if calls := msgs[i].ToolCalls(); len(calls) > 0 {
+				m := msgs[i]
+				return &m, calls
+			}
+		}
+	}
+	return nil, nil
+}
+
+func ensureClosedToolResults(calls []ToolCall, blocks []ContentBlock) []ContentBlock {
+	seen := make(map[string]bool, len(blocks))
+	for _, b := range blocks {
+		if b.ToolResult != nil {
+			seen[b.ToolResult.ToolCallID] = true
+		}
+	}
+	out := append([]ContentBlock(nil), blocks...)
+	for _, c := range calls {
+		if !seen[c.ID] {
+			tr := ToolResult{
+				ToolCallID: c.ID,
+				Name:       c.Name,
+				Content:    "[tool execution interrupted]",
+				IsError:    true,
+			}
+			out = append(out, ContentBlock{Type: BlockToolResult, ToolResult: &tr})
+		}
+	}
+	return out
+}
+
+func newToolMessage(blocks []ContentBlock) Message {
+	return Message{
+		ID:        newID(),
+		Role:      RoleTool,
+		Blocks:    blocks,
 		CreatedAt: time.Now(),
-	}); err != nil {
-		return l.finish(ctx, StopError, err)
 	}
-	l.emit(ctx, Event{
-		Type:          EventSuspended,
-		SessionID:     l.sessionID,
-		Step:          l.progress.Steps,
-		PendingAction: &action,
-		StopReason:    StopSuspended,
-	})
-	l.emit(ctx, Event{
-		Type:       EventRunEnd,
-		SessionID:  l.sessionID,
-		Step:       l.progress.Steps,
-		Usage:      &l.progress.TotalUsage,
-		StopReason: StopSuspended,
-		DurationMs: time.Since(l.started).Milliseconds(),
-	})
-	return &RunResult{
-		RunID:           runIDFromContext(ctx),
-		SessionID:       l.sessionID,
-		Message:         l.lastAssistant,
-		Steps:           l.progress.Steps,
-		TotalUsage:      l.progress.TotalUsage,
-		LastInputTokens: l.lastUsage.PromptTokens(),
-		ContextWindow:   l.agent.ContextWindow(),
-		StopReason:      StopSuspended,
-		PendingAction:   &action,
-		Duration:        time.Since(l.started),
-	}, nil
 }
 
-// resumeSuspendedBatch runs inside phaseResumeTools of loop.run: delegates batch
-// execution to ToolDispatcher, persists RecordResume + RoleTool (or re-suspends),
-// and hands the completed ToolBatchOutcome into phaseSettleTools.
-func (l *loop) resumeSuspendedBatch(ctx context.Context, spec *resumeSpec) (ToolBatchOutcome, *RunResult, error) {
-	cp := spec.cp
-	_, toolMap, err := l.resolveStepTools(ctx, spec.step)
-	if err != nil {
-		return ToolBatchOutcome{}, nil, err
+func joinNonEmpty(parts ...string) string {
+	var clean []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			clean = append(clean, t)
+		}
 	}
+	return strings.Join(clean, "\n\n")
+}
 
-	l.usageAcc.setParentUsage(l.progress.TotalUsage)
-	outcome, suspSig, remErr := l.agent.toolDispatcher.ResumeBatch(ctx, ToolResumeRequest{
-		Dispatch:       l.toolDispatchRequest(ctx, spec.step, toolMap, cp.RemainingCalls),
-		Checkpoint:     cp,
-		Input:          spec.input,
-		AssistantCalls: toolCallsByMessageID(l.records, cp.Action.AssistantMsgID),
-	})
-	l.progress.TotalUsage.Add(l.usageAcc.drainSubUsage())
-
-	resolve := func(blocks []ContentBlock, withToolResults bool) error {
-		if err := l.appendRecord(ctx, newResumeRecord(cp.Action.Token, nil)); err != nil {
-			return err
-		}
-		if !withToolResults {
-			return nil
-		}
-		return l.appendRecord(ctx, newToolResultRecord(blocks))
-	}
-
-	if suspSig != nil {
-		if err := resolve(nil, false); err != nil {
-			return ToolBatchOutcome{}, nil, err
-		}
-		suspRes, suspErr := l.persistSuspend(ctx, cp.Action.AssistantMsgID, suspSig)
-		return ToolBatchOutcome{}, suspRes, suspErr
-	}
-	if remErr != nil {
-		// Keep the checkpoint unresolved unless partial results were produced.
-		if len(outcome.Blocks) > 0 {
-			_ = resolve(outcome.Blocks, true)
-		}
-		return ToolBatchOutcome{}, nil, remErr
-	}
-	if err := resolve(outcome.Blocks, true); err != nil {
-		return ToolBatchOutcome{}, nil, err
-	}
-	return outcome, nil, nil
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	var out [36]byte
+	hex.Encode(out[0:8], b[0:4])
+	out[8] = '-'
+	hex.Encode(out[9:13], b[4:6])
+	out[13] = '-'
+	hex.Encode(out[14:18], b[6:8])
+	out[18] = '-'
+	hex.Encode(out[19:23], b[8:10])
+	out[23] = '-'
+	hex.Encode(out[24:36], b[10:16])
+	return string(out[:])
 }

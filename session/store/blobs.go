@@ -31,6 +31,16 @@ type BlobGCReport struct {
 
 // WriteBlob writes data into the content-addressed blob store and returns its SHA-256 ref.
 func (s *JSONLStore) WriteBlob(data []byte) (string, error) {
+	var ref string
+	err := s.withStoreLockUnlocked(false, func() error {
+		var werr error
+		ref, werr = s.writeBlobUnlocked(data)
+		return werr
+	})
+	return ref, err
+}
+
+func (s *JSONLStore) writeBlobUnlocked(data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	ref := hex.EncodeToString(sum[:])
 	dir := s.blobsDir()
@@ -91,28 +101,27 @@ func (s *JSONLStore) ReadBlob(ref string, maxBytes int) ([]byte, error) {
 }
 
 // GCBlobs removes unreferenced files from the content-addressed blobs/ directory
-// by scanning all live *.jsonl session logs under the store and index locks.
-// Safe to run after Delete calls in long-lived servers; forked sessions sharing
-// blobs are preserved because mark-and-sweep scans every live session.
+// by scanning all live *.jsonl session logs and archives under the exclusive
+// store lock. Safe to run after Delete calls in long-lived or multi-process
+// servers; forked sessions and in-flight appends/blob writes are synchronized
+// via .locks/.store.lock.
 func (s *JSONLStore) GCBlobs() (BlobGCReport, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var report BlobGCReport
-	var gcErr error
-	s.withIndexLockUnlocked(func() {
+	err := s.withStoreLockUnlocked(true, func() error {
 		blobDir := s.blobsDir()
 		blobEntries, err := os.ReadDir(blobDir)
 		if err != nil {
-			if !os.IsNotExist(err) {
-				gcErr = err
+			if os.IsNotExist(err) {
+				return nil
 			}
-			return
+			return err
 		}
 		sessEntries, err := os.ReadDir(s.dir)
 		if err != nil {
-			gcErr = err
-			return
+			return err
 		}
 
 		referenced := make(map[string]struct{})
@@ -121,28 +130,30 @@ func (s *JSONLStore) GCBlobs() (BlobGCReport, error) {
 				continue
 			}
 			id := strings.TrimSuffix(e.Name(), ".jsonl")
-			recs, lerr := s.loadUnlocked(id, false)
-			if lerr != nil {
-				gcErr = fmt.Errorf("gc blobs: load session %q: %w", id, lerr)
-				return
-			}
-			for i := range recs {
-				collectRecordBlobRefs(&recs[i], referenced)
-			}
-			files, serr := s.listArchiveFilesUnlocked(id)
-			if serr != nil {
-				gcErr = fmt.Errorf("gc blobs: list archives %q: %w", id, serr)
-				return
-			}
-			for _, af := range files {
-				arecs, aerr := readRecordsFile(af.path, id+"/"+af.name)
-				if aerr != nil {
-					gcErr = fmt.Errorf("gc blobs: load archive %q/%s: %w", id, af.name, aerr)
-					return
+			if err := s.withSessionLockUnlocked(id, func() error {
+				recs, lerr := s.loadUnlocked(id, false)
+				if lerr != nil {
+					return fmt.Errorf("gc blobs: load session %q: %w", id, lerr)
 				}
-				for i := range arecs {
-					collectRecordBlobRefs(&arecs[i], referenced)
+				for i := range recs {
+					collectRecordBlobRefs(&recs[i], referenced)
 				}
+				files, serr := s.listArchiveFilesUnlocked(id)
+				if serr != nil {
+					return fmt.Errorf("gc blobs: list archives %q: %w", id, serr)
+				}
+				for _, af := range files {
+					arecs, aerr := readRecordsFile(af.path, id+"/"+af.name)
+					if aerr != nil {
+						return fmt.Errorf("gc blobs: load archive %q/%s: %w", id, af.name, aerr)
+					}
+					for i := range arecs {
+						collectRecordBlobRefs(&arecs[i], referenced)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 		report.Referenced = len(referenced)
@@ -163,14 +174,14 @@ func (s *JSONLStore) GCBlobs() (BlobGCReport, error) {
 				size = info.Size()
 			}
 			if rerr := os.Remove(filepath.Join(blobDir, name)); rerr != nil && !os.IsNotExist(rerr) {
-				gcErr = rerr
-				return
+				return rerr
 			}
 			report.Removed++
 			report.ReclaimedBytes += size
 		}
+		return nil
 	})
-	return report, gcErr
+	return report, err
 }
 
 // --- Internal Externalization, Hydration & Ref Scanning ---
@@ -216,7 +227,7 @@ func (s *JSONLStore) externalizeBlock(b runtime.ContentBlock) (runtime.ContentBl
 	switch b.Type {
 	case runtime.BlockImage:
 		if b.ImageData != "" {
-			ref, err := s.WriteBlob([]byte(b.ImageData))
+			ref, err := s.writeBlobUnlocked([]byte(b.ImageData))
 			if err != nil {
 				return b, err
 			}
@@ -227,7 +238,7 @@ func (s *JSONLStore) externalizeBlock(b runtime.ContentBlock) (runtime.ContentBl
 		if b.ToolResult != nil {
 			tr := *b.ToolResult
 			if len(tr.Content) > blobOffloadThreshold && tr.BlobRef == "" {
-				ref, err := s.WriteBlob([]byte(tr.Content))
+				ref, err := s.writeBlobUnlocked([]byte(tr.Content))
 				if err != nil {
 					return b, err
 				}
@@ -288,6 +299,12 @@ func (s *JSONLStore) hydrateBlock(b *runtime.ContentBlock) {
 		if b.ImageData == "" && b.BlobRef != "" {
 			if data, err := s.ReadBlob(b.BlobRef, 0); err == nil {
 				b.ImageData = string(data)
+			} else {
+				shortRef := b.BlobRef
+				if len(shortRef) > 12 {
+					shortRef = shortRef[:12]
+				}
+				*b = runtime.TextBlock("[missing image blob: " + shortRef + "]")
 			}
 		}
 	case runtime.BlockToolResult:
@@ -295,6 +312,8 @@ func (s *JSONLStore) hydrateBlock(b *runtime.ContentBlock) {
 			if b.ToolResult.BlobRef != "" && b.ToolResult.ByteCount > len(b.ToolResult.Content) {
 				if data, err := s.ReadBlob(b.ToolResult.BlobRef, 0); err == nil {
 					b.ToolResult.Content = string(data)
+				} else if !strings.Contains(b.ToolResult.Content, "[full tool output blob unavailable]") {
+					b.ToolResult.Content += "\n[full tool output blob unavailable]"
 				}
 			}
 			for i := range b.ToolResult.Blocks {
@@ -305,7 +324,7 @@ func (s *JSONLStore) hydrateBlock(b *runtime.ContentBlock) {
 }
 
 func activeWindowStartIndex(records []runtime.Record) int {
-	lastCompact, keepFrom := runtime.CompactWindowBounds(records)
+	lastCompact, keepFrom := CompactWindowBounds(records)
 	if lastCompact < 0 {
 		return 0
 	}
@@ -321,9 +340,9 @@ func collectRecordBlobRefs(r *runtime.Record, dst map[string]struct{}) {
 			collectBlockBlobRefs(&r.Message.Blocks[i], dst)
 		}
 	}
-	if r.Suspend != nil {
-		for i := range r.Suspend.CompletedResults {
-			collectToolResultBlobRefs(&r.Suspend.CompletedResults[i], dst)
+	if r.Pending != nil {
+		for i := range r.Pending.Completed {
+			collectToolResultBlobRefs(&r.Pending.Completed[i], dst)
 		}
 	}
 }

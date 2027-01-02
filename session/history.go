@@ -20,8 +20,7 @@ func History(ctx context.Context, st runtime.SessionStore, sessionID string) ([]
 	return st.Load(ctx, sessionID)
 }
 
-// Exists reports whether sessionID has any persisted records in the active log
-// without reading rotated archive files.
+// Exists reports whether sessionID has any persisted records in the active log.
 func Exists(ctx context.Context, st runtime.SessionStore, sessionID string) (bool, error) {
 	if st == nil || strings.TrimSpace(sessionID) == "" {
 		return false, nil
@@ -33,8 +32,7 @@ func Exists(ctx context.Context, st runtime.SessionStore, sessionID string) (boo
 	return len(recs) > 0, nil
 }
 
-// HasCompactedHistory reports whether the session log has undergone compaction,
-// meaning earlier turns are compacted and recall_history is useful.
+// HasCompactedHistory reports whether records contain a non-empty compaction checkpoint.
 func HasCompactedHistory(records []runtime.Record) bool {
 	for _, r := range records {
 		if r.Kind == runtime.RecordCompact && strings.TrimSpace(r.Summary) != "" {

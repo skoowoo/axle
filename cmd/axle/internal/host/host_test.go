@@ -99,11 +99,11 @@ func (s *mockHostStream) Close() error { return nil }
 func captureHostTools(t *testing.T, cfg Config) []runtime.ToolSpec {
 	t.Helper()
 	var captured []runtime.ToolSpec
-	cfg.ModelInterceptors = append(cfg.ModelInterceptors, func(_ runtime.StreamFunc) runtime.StreamFunc {
-		return func(_ context.Context, req runtime.ModelRequest) (runtime.ModelStream, error) {
+	cfg.ModelMiddlewares = append(cfg.ModelMiddlewares, func(_ runtime.Model) runtime.Model {
+		return runtime.ModelFunc(func(_ context.Context, req runtime.ModelRequest) (runtime.ModelResponse, error) {
 			captured = append([]runtime.ToolSpec(nil), req.Tools...)
-			return &mockHostStream{}, nil
-		}
+			return runtime.ModelResponse{StopReason: runtime.StopEndTurn}, nil
+		})
 	})
 	h, err := Open(context.Background(), cfg)
 	if err != nil {

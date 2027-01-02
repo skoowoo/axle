@@ -8,6 +8,7 @@ import (
 
 	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 type typedTestProvider struct {
@@ -56,15 +57,16 @@ func TestRunTypedAutoRepairsInvalidJSON(t *testing.T) {
 		},
 	}
 
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(prov),
-	)
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Close()
 
-	res, err := axle.RunTyped[Ticket](context.Background(), ag, runtime.RunInput{
+	res, err := axle.RunTyped[Ticket](context.Background(), h, axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("classify this incident")},
 	}, axle.WithTypedValidator(func(tk Ticket) error {
 		if tk.Priority != "high" && tk.Priority != "medium" && tk.Priority != "low" {
@@ -93,16 +95,18 @@ func TestRunTypedNoPersistPreservesHistoryAcrossRepair(t *testing.T) {
 			{{Type: runtime.ModelEventTextDelta, Delta: `{"title":"Fixed"}`}, {Type: runtime.ModelEventDone, StopReason: "stop"}},
 		},
 	}
-	memStore := runtime.NewEphemeralStore()
-	ag, err := runtime.New(
-		runtime.WithLLMProvider(prov),
-		runtime.WithSessionStore(memStore),
-	)
+	memStore := store.NewMemoryStore()
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: memStore},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Close()
 
-	res, err := axle.RunTyped[Summary](context.Background(), ag, runtime.RunInput{
+	res, err := axle.RunTyped[Summary](context.Background(), h, axle.RunInput{
 		SessionID: "ephemeral-check",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("summarize incident #42")},
 		NoPersist: true,
@@ -161,5 +165,41 @@ func TestRunTypedText(t *testing.T) {
 	}
 	if res.Result.SessionID != "typed-text" {
 		t.Fatalf("SessionID = %q, want typed-text", res.Result.SessionID)
+	}
+}
+
+func TestRunTypedEnforcesDerivedJSONSchemaLocally(t *testing.T) {
+	type Report struct {
+		Title string `json:"title"`
+		Score int    `json:"score"`
+	}
+	prov := &typedTestProvider{
+		turns: [][]runtime.ModelEvent{
+			// Valid JSON object, but missing required "score" field — must fail local schema validation and trigger repair.
+			{{Type: runtime.ModelEventTextDelta, Delta: `{"title":"incomplete"}`}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+			{{Type: runtime.ModelEventTextDelta, Delta: `{"title":"complete","score":95}`}, {Type: runtime.ModelEventDone, StopReason: "end_turn"}},
+		},
+	}
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	res, err := axle.RunTyped[Report](context.Background(), h, axle.RunInput{
+		Blocks:    []runtime.ContentBlock{runtime.TextBlock("score it")},
+		NoPersist: true,
+	})
+	if err != nil {
+		t.Fatalf("RunTyped: %v", err)
+	}
+	if len(prov.reqs) != 2 {
+		t.Fatalf("expected local schema validation to trigger repair retry (2 model calls), got %d", len(prov.reqs))
+	}
+	if res.Value.Title != "complete" || res.Value.Score != 95 {
+		t.Fatalf("unexpected decoded value: %+v", res.Value)
 	}
 }

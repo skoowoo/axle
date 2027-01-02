@@ -129,6 +129,9 @@ func (t *AskUserTool) Execute(ctx context.Context, call runtime.ToolCall) (runti
 		AllowFreeform: allowFreeform,
 	})
 	if err != nil {
+		if _, isSusp := runtime.AsSuspendError(err); isSusp {
+			return runtime.ToolResult{}, err
+		}
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "ask_user", Content: err.Error(), IsError: true}, nil
 	}
 	if ans.Cancelled {

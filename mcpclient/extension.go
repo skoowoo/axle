@@ -9,10 +9,10 @@ import (
 )
 
 // WithServers returns a runtime.Extension that connects to MCP servers during
-// harness assembly, registers their tools on the Agent, forwards progress
-// notifications to the EventSink, and closes all connections automatically on
-// Close(). Optional onReady callbacks receive the connected *Manager.
-func WithServers(servers []ServerConfig, opts ConnectOptions, onReady ...func(*Manager)) runtime.Extension {
+// harness assembly, registers their tools, forwards progress notifications to
+// the EventSink, and closes all connections automatically on Close(). Optional
+// onReady callbacks receive the connected *Client.
+func WithServers(servers []ServerConfig, opts ConnectOptions, onReady ...func(*Client)) runtime.Extension {
 	return runtime.ExtensionFunc(func(ctx context.Context, r runtime.ExtensionRegistrar) error {
 		if len(servers) == 0 {
 			return nil
@@ -31,18 +31,18 @@ func WithServers(servers []ServerConfig, opts ConnectOptions, onReady ...func(*M
 				sink.Emit(runtime.Event{Type: runtime.EventStatus, Status: status})
 			}
 		}
-		mgr, err := Connect(ctx, mcpOpts.ClientVersion, servers, mcpOpts)
+		client, err := Connect(ctx, servers, mcpOpts)
 		if err != nil {
 			return err
 		}
-		r.AddToolSources(mgr)
+		r.AddToolSources(client)
 		r.OnClose(func() error {
-			mgr.Close()
+			client.Close()
 			return nil
 		})
 		for _, fn := range onReady {
 			if fn != nil {
-				fn(mgr)
+				fn(client)
 			}
 		}
 		return nil

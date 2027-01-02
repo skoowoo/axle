@@ -7,41 +7,30 @@ import (
 	"github.com/skoowoo/axle/runtime"
 )
 
-// MaxSteps returns a LoopPolicy that stops a run after n reasoning steps.
-// It sets plan.TerminalStop = StopMaxSteps so a following WrapUp() policy can
-// convert eligible sub-agent runs into one tool-less synthesis turn.
-func MaxSteps(n int) runtime.LoopPolicy { return maxStepsPolicy{limit: n} }
+// MaxSteps returns a Policy that stops a run after n reasoning steps.
+func MaxSteps(n int) runtime.Policy { return maxStepsPolicy{limit: n} }
 
-// MaxTotalTokens returns a LoopPolicy that stops a run once cumulative tokens
-// reach limit (and reports the ceiling so runtime enforces it live across sub-agents).
-func MaxTotalTokens(limit int) runtime.LoopPolicy { return maxTotalTokensPolicy{limit: limit} }
+// MaxTotalTokens returns a Policy that stops a run once cumulative tokens reach limit.
+func MaxTotalTokens(limit int) runtime.Policy { return maxTotalTokensPolicy{limit: limit} }
 
-// MaxDuration returns a LoopPolicy that stops a run once elapsed wall-clock time reaches limit.
-func MaxDuration(limit time.Duration) runtime.LoopPolicy { return maxDurationPolicy{limit: limit} }
+// MaxDuration returns a Policy that stops a run once elapsed wall-clock time reaches limit.
+func MaxDuration(limit time.Duration) runtime.Policy { return maxDurationPolicy{limit: limit} }
 
-// StopFunc adapts a custom stop predicate into a LoopPolicy checked before each step.
-func StopFunc(fn func(ctx context.Context, snap runtime.LoopSnapshot) (bool, runtime.StopReason)) runtime.LoopPolicy {
+// StopFunc adapts a custom stop predicate into a Policy checked before each model step.
+func StopFunc(fn func(ctx context.Context, st runtime.StepState) (bool, runtime.StopReason)) runtime.Policy {
 	return stopFuncPolicy{fn: fn}
 }
-
-// --- Guard Policy Implementations ---
 
 type maxStepsPolicy struct {
 	BasePolicy
 	limit int
 }
 
-func (p maxStepsPolicy) ReportBudget(b *runtime.RunBudgets) {
-	if p.limit > 0 && (b.MaxSteps == 0 || p.limit < b.MaxSteps) {
-		b.MaxSteps = p.limit
+func (p maxStepsPolicy) BeforeModel(_ context.Context, st runtime.StepState) runtime.Decision {
+	if p.limit > 0 && st.Step > p.limit {
+		return runtime.Decision{Action: runtime.DecisionStop, StopReason: runtime.StopMaxSteps}
 	}
-}
-
-func (p maxStepsPolicy) BeforeStep(_ context.Context, snap runtime.LoopSnapshot, _ runtime.LoopControl, plan *runtime.StepPlan) (runtime.StopReason, bool) {
-	if p.limit > 0 && snap.Step > p.limit && plan.TerminalStop == "" {
-		plan.TerminalStop = runtime.StopMaxSteps
-	}
-	return "", false
+	return runtime.Decision{Action: runtime.DecisionContinue}
 }
 
 type maxTotalTokensPolicy struct {
@@ -49,17 +38,11 @@ type maxTotalTokensPolicy struct {
 	limit int
 }
 
-func (p maxTotalTokensPolicy) ReportBudget(b *runtime.RunBudgets) {
-	if p.limit > 0 && (b.MaxTotalTokens == 0 || p.limit < b.MaxTotalTokens) {
-		b.MaxTotalTokens = p.limit
+func (p maxTotalTokensPolicy) BeforeModel(_ context.Context, st runtime.StepState) runtime.Decision {
+	if p.limit > 0 && st.TotalUsage.Total() >= p.limit {
+		return runtime.Decision{Action: runtime.DecisionStop, StopReason: runtime.StopTokenBudget}
 	}
-}
-
-func (p maxTotalTokensPolicy) BeforeStep(_ context.Context, snap runtime.LoopSnapshot, _ runtime.LoopControl, _ *runtime.StepPlan) (runtime.StopReason, bool) {
-	if p.limit > 0 && snap.TotalUsage.Total() >= p.limit {
-		return runtime.StopTokenBudget, true
-	}
-	return "", false
+	return runtime.Decision{Action: runtime.DecisionContinue}
 }
 
 type maxDurationPolicy struct {
@@ -67,34 +50,24 @@ type maxDurationPolicy struct {
 	limit time.Duration
 }
 
-func (p maxDurationPolicy) ReportBudget(b *runtime.RunBudgets) {
-	if p.limit > 0 && (b.MaxDuration == 0 || p.limit < b.MaxDuration) {
-		b.MaxDuration = p.limit
+func (p maxDurationPolicy) BeforeModel(_ context.Context, st runtime.StepState) runtime.Decision {
+	if p.limit > 0 && st.Elapsed >= p.limit {
+		return runtime.Decision{Action: runtime.DecisionStop, StopReason: runtime.StopMaxDuration}
 	}
-}
-
-func (p maxDurationPolicy) BeforeStep(_ context.Context, snap runtime.LoopSnapshot, _ runtime.LoopControl, _ *runtime.StepPlan) (runtime.StopReason, bool) {
-	if p.limit > 0 && snap.Elapsed >= p.limit {
-		return runtime.StopMaxDuration, true
-	}
-	return "", false
+	return runtime.Decision{Action: runtime.DecisionContinue}
 }
 
 type stopFuncPolicy struct {
 	BasePolicy
-	fn func(ctx context.Context, snap runtime.LoopSnapshot) (bool, runtime.StopReason)
+	fn func(ctx context.Context, st runtime.StepState) (bool, runtime.StopReason)
 }
 
-func (p stopFuncPolicy) BeforeStep(ctx context.Context, snap runtime.LoopSnapshot, _ runtime.LoopControl, plan *runtime.StepPlan) (runtime.StopReason, bool) {
+func (p stopFuncPolicy) BeforeModel(ctx context.Context, st runtime.StepState) runtime.Decision {
 	if p.fn == nil {
-		return "", false
+		return runtime.Decision{Action: runtime.DecisionContinue}
 	}
-	if stop, reason := p.fn(ctx, snap); stop {
-		if reason == runtime.StopMaxSteps {
-			plan.TerminalStop = reason
-			return "", false
-		}
-		return reason, true
+	if stop, reason := p.fn(ctx, st); stop {
+		return runtime.Decision{Action: runtime.DecisionStop, StopReason: reason}
 	}
-	return "", false
+	return runtime.Decision{Action: runtime.DecisionContinue}
 }

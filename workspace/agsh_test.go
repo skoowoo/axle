@@ -61,47 +61,8 @@ func newTestAgshExec(t *testing.T, opts testExecOpts) (*workspace.AgshExec, *per
 	return exec, eng
 }
 
-func testShellConfig(fc permission.Rules, dir string, eng *permission.Engine) (agsh.Config, error) {
-	readOnly := eng != nil && eng.IsReadOnly()
-	backendName := strings.TrimSpace(fc.Sandbox.Backend)
-	if backendName == "" {
-		backendName = "auto"
-	}
-	sb, err := agsh.ResolveSandbox(backendName)
-	if err != nil {
-		return agsh.Config{}, err
-	}
-	netMode := agsh.NetworkAll
-	if rawNet := strings.TrimSpace(fc.Sandbox.Network); rawNet != "" {
-		nm, ok := agsh.ParseNetworkMode(rawNet)
-		if !ok {
-			return agsh.Config{}, errors.New("invalid sandbox.network")
-		}
-		netMode = nm
-	}
-	if readOnly {
-		netMode = agsh.NetworkNone
-	}
-	cfg := agsh.Config{
-		Dir:      dir,
-		ReadOnly: readOnly,
-		Env: agsh.EnvConfig{
-			NonInteractive: true,
-			DenySensitive:  true,
-			Allow:          fc.Env.Allow,
-			Deny:           fc.Env.Deny,
-		},
-		Sandbox: agsh.SandboxConfig{
-			Backend:       sb,
-			Network:       netMode,
-			IsolateWrites: fc.Sandbox.IsolateWrites,
-		},
-	}
-	if eng != nil {
-		cfg.PathGuard = eng.PathGuard()
-		cfg.Classifier = eng.Classifier()
-	}
-	return cfg, nil
+func testShellConfig(rules permission.Rules, dir string, eng *permission.Engine) (agsh.Config, error) {
+	return rules.BuildShellConfig(dir, eng)
 }
 
 func applyTestMode(t *testing.T, eng *permission.Engine, exec *workspace.AgshExec, mode permission.Mode) {

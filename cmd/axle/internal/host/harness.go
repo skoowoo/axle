@@ -43,17 +43,17 @@ type Config struct {
 	Approver          runtime.Approver
 	QuestionPrompter  builtin.QuestionPrompter
 	Sink              runtime.EventSink
-	ModelInterceptors []runtime.ModelInterceptor
+	ModelMiddlewares  []runtime.ModelMiddleware
 	MaxSteps          int
 	MaxTotalTokens    int
 	Timeout           time.Duration
 	AsyncCompaction   bool
 }
 
-// Harness bundles *axle.Harness with the host's MCP manager and SessionService.
+// Harness bundles *axle.Harness with the host's MCP client and SessionService.
 type Harness struct {
 	*axle.Harness
-	MCP      *mcpclient.Manager
+	MCP      *mcpclient.Client
 	Sessions *SessionService
 	skills   []skill.Source
 }
@@ -68,7 +68,7 @@ func (b *Harness) ModelCatalog() ModelCatalog {
 
 // SessionCatalog returns the harness's SessionCatalog port, or a true nil interface when unset.
 func (b *Harness) SessionCatalog() SessionCatalog {
-	if b == nil || b.Sessions == nil || b.Sessions.store == nil {
+	if b == nil || b.Sessions == nil || b.Sessions.catalog == nil {
 		return nil
 	}
 	return b.Sessions
@@ -99,16 +99,12 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	}
 	skillDirs := axlecfg.DefaultSkillDirs(p.Cwd, p.SkillsDirs...)
 	skillSrc := skill.NewDirSource(skillDirs...)
-	routerCfg := p.Config.RouterConfig(nil)
-	if strings.TrimSpace(routerCfg.UserAgent) == "" && strings.TrimSpace(p.Version) != "" {
-		routerCfg.UserAgent = "axle/" + strings.TrimSpace(p.Version)
-	}
-	router := llmprovider.BuildRouter(routerCfg)
+	router := BuildRouter(p.Config, p.Version)
 	maxSteps := p.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = policy.DefaultMaxSteps
 	}
-	guards := []runtime.LoopPolicy{
+	guards := []runtime.Policy{
 		policy.MaxSteps(maxSteps),
 		policy.RepeatFail(policy.DefaultRepeatFailLimit),
 	}
@@ -148,13 +144,13 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	if p.QuestionPrompter != nil {
 		staticTools = append(staticTools, builtin.NewAskUserTool(p.QuestionPrompter))
 	}
-	var mcpMgr *mcpclient.Manager
+	var mcpClient *mcpclient.Client
 	var exts []runtime.Extension
 	if mergedMCP := axlecfg.MergeMCPServers(p.Config.MCPServers, p.MCPServers); len(mergedMCP) > 0 {
 		exts = append(exts, mcpclient.WithServers(
 			mergedMCP,
 			mcpclient.ConnectOptions{BestEffort: true, ClientVersion: p.Version},
-			func(m *mcpclient.Manager) { mcpMgr = m },
+			func(c *mcpclient.Client) { mcpClient = c },
 		))
 	}
 	var sinks []runtime.EventSink
@@ -163,10 +159,10 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	}
 	h, err := axle.Open(ctx, axle.Config{
 		Model: axle.ModelConfig{
-			Model:        p.Model,
-			LLMProvider:  router,
-			Reasoning:    p.Reasoning,
-			Interceptors: p.ModelInterceptors,
+			Model:       p.Model,
+			LLMProvider: router,
+			Reasoning:   p.Reasoning,
+			Middlewares: p.ModelMiddlewares,
 		},
 		Prompt: axle.PromptConfig{
 			Instructions: p.Instructions,
@@ -196,7 +192,7 @@ func Open(ctx context.Context, p Config) (*Harness, error) {
 	}
 	return &Harness{
 		Harness:  h,
-		MCP:      mcpMgr,
+		MCP:      mcpClient,
 		Sessions: NewSessionService(catalog),
 		skills:   []skill.Source{skillSrc},
 	}, nil

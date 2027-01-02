@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -63,17 +64,27 @@ func (s *Server) handlePrompt(sess *activeSession, runSeq uint64, runCtx context
 	}
 	ag := sess.ag
 	sess.mu.Unlock()
+
+	var runCW int
 	if p.Meta.Model != "" {
-		s.syncModelContextWindow(runCtx, ag, model)
+		runCW = s.lookupModelContextWindow(runCtx, p.Meta.Model)
+		if runCW > 0 {
+			sess.mu.Lock()
+			if sess.runSeq == runSeq && sess.busy {
+				sess.runContextWindow = runCW
+			}
+			sess.mu.Unlock()
+		}
 	}
 
-	in := runtime.RunInput{
-		SessionID: p.SessionID,
-		Blocks:    blocks,
-		Model:     model,
-		Reasoning: reasoning,
-		Reminder:  firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
-		NoPersist: p.Meta.NoPersist,
+	in := axle.RunInput{
+		SessionID:     p.SessionID,
+		Blocks:        blocks,
+		Model:         model,
+		ContextWindow: runCW,
+		Reasoning:     reasoning,
+		Reminder:      firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
+		NoPersist:     p.Meta.NoPersist,
 	}
 	if format := parseResponseFormat(p.Meta.ResponseFormat); format != nil {
 		in.ResponseFormat = format

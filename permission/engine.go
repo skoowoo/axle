@@ -21,6 +21,7 @@ type EngineConfig struct {
 	PathGuard      *agsh.PathGuard
 	Classifier     *agsh.Classifier
 	PreflightShell bool // statically evaluate bash before execution (custom Exec / no agsh hooks)
+	IsolateWrites  bool // keeps PathGuard temp writes disabled across live mode changes
 	Checkers       []runtime.PermissionChecker
 }
 
@@ -30,7 +31,8 @@ type Engine struct {
 	cwd            string
 	classifier     *agsh.Classifier
 	pathGuard      *agsh.PathGuard
-	preflightShell bool
+	isolateWrites  bool
+	preflightShell atomic.Bool
 
 	mu   sync.Mutex
 	snap atomic.Pointer[engineSnapshot]
@@ -59,11 +61,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 	}
 
 	e := &Engine{
-		cwd:            absCwd,
-		classifier:     cls,
-		pathGuard:      cfg.PathGuard,
-		preflightShell: cfg.PreflightShell,
+		cwd:           absCwd,
+		classifier:    cls,
+		pathGuard:     cfg.PathGuard,
+		isolateWrites: cfg.IsolateWrites,
 	}
+	e.preflightShell.Store(cfg.PreflightShell)
 	s := &engineSnapshot{
 		mode:     mode,
 		checkers: copyNonNilCheckers(cfg.Checkers),
@@ -222,6 +225,9 @@ func (e *Engine) ApplyMode(mode Mode) error {
 	next.mode = parsed
 	next.sessionAllowWrite = false
 	e.snap.Store(next)
+	if e.pathGuard != nil {
+		e.pathGuard.SetTempWriteAllowed(parsed != ModeReadOnly && !e.isolateWrites)
+	}
 	return nil
 }
 
@@ -241,7 +247,7 @@ func (e *Engine) SetCheckers(checkers []runtime.PermissionChecker) {
 // Used when a custom Exec replaces agsh and no post-expansion hooks will run.
 func (e *Engine) EnableShellPreflight() {
 	if e != nil {
-		e.preflightShell = true
+		e.preflightShell.Store(true)
 	}
 }
 

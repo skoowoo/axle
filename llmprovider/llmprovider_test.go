@@ -196,7 +196,7 @@ func TestAPIErrorClassification(t *testing.T) {
 	}
 
 	_, err := makeProv("rate").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !llmprovider.IsErrorKind(err, llmprovider.ErrKindRateLimit) {
+	if !isErrKind(err, runtime.ErrKindRateLimit) {
 		t.Fatalf("expected ErrKindRateLimit, got %v", err)
 	}
 	var ae *llmprovider.APIError
@@ -205,12 +205,12 @@ func TestAPIErrorClassification(t *testing.T) {
 	}
 
 	_, err = makeProv("ctx").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !llmprovider.IsErrorKind(err, llmprovider.ErrKindContextOverflow) {
+	if !isErrKind(err, runtime.ErrKindContextOverflow) {
 		t.Fatalf("expected ErrKindContextOverflow, got %v", err)
 	}
 
 	_, err = makeProv("auth").Stream(context.Background(), runtime.ModelRequest{Model: "m"})
-	if !llmprovider.IsErrorKind(err, llmprovider.ErrKindAuth) {
+	if !isErrKind(err, runtime.ErrKindAuth) {
 		t.Fatalf("expected ErrKindAuth, got %v", err)
 	}
 }
@@ -815,7 +815,7 @@ func TestRouterListModelsReportSurfacesErrorsWithPresetFallback(t *testing.T) {
 		t.Fatal("expected static preset models as fallback on live fetch error")
 	}
 	err, ok := errs["deepseek"]
-	if !ok || !llmprovider.IsErrorKind(err, llmprovider.ErrKindAuth) {
+	if !ok || !isErrKind(err, runtime.ErrKindAuth) {
 		t.Fatalf("expected ErrKindAuth in ListModelsReport errs, got %+v", errs)
 	}
 	// ListModels remains graceful for callers like TUI startup.
@@ -892,7 +892,7 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 			}),
 		})
 		_, err := p.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
-		if !llmprovider.IsErrorKind(err, llmprovider.ErrKindContextOverflow) {
+		if !isErrKind(err, runtime.ErrKindContextOverflow) {
 			t.Fatalf("expected ErrKindContextOverflow for %q, got %v", body, err)
 		}
 	}
@@ -906,7 +906,7 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 		}),
 	})
 	_, err := p408.Stream(context.Background(), runtime.ModelRequest{Model: "gpt-5"})
-	if !llmprovider.IsErrorKind(err, llmprovider.ErrKindNetwork) {
+	if !isErrKind(err, runtime.ErrKindNetwork) {
 		t.Fatalf("expected HTTP 408 to classify as ErrKindNetwork, got %v", err)
 	}
 	if !utf8.ValidString(err.Error()) {
@@ -916,19 +916,19 @@ func TestProviderErrorClassificationAndStreamErrors(t *testing.T) {
 	// 2. In-band SSE error frames on OpenAI, Gemini, and Anthropic must surface classified *APIError (not silent EOF).
 	openaiSSE := "data: {\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\",\"code\":503}}\n\n"
 	sOpenAI := (llmprovider.OpenAICodec{}).DecodeStream(io.NopCloser(strings.NewReader(openaiSSE)))
-	if _, serr := sOpenAI.Next(); !llmprovider.IsErrorKind(serr, llmprovider.ErrKindServer) {
+	if _, serr := sOpenAI.Next(); !isErrKind(serr, runtime.ErrKindServer) {
 		t.Fatalf("expected OpenAI SSE error classified as ErrKindServer, got %v", serr)
 	}
 
 	geminiSSE := "data: {\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
 	sGemini := (llmprovider.GeminiCodec{}).DecodeStream(io.NopCloser(strings.NewReader(geminiSSE)))
-	if _, serr := sGemini.Next(); !llmprovider.IsErrorKind(serr, llmprovider.ErrKindRateLimit) {
+	if _, serr := sGemini.Next(); !isErrKind(serr, runtime.ErrKindRateLimit) {
 		t.Fatalf("expected Gemini SSE error classified as ErrKindRateLimit, got %v", serr)
 	}
 
 	anthSSE := "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
 	sAnth := (llmprovider.AnthropicCodec{}).DecodeStream(io.NopCloser(strings.NewReader(anthSSE)))
-	if _, serr := sAnth.Next(); !llmprovider.IsErrorKind(serr, llmprovider.ErrKindServer) {
+	if _, serr := sAnth.Next(); !isErrKind(serr, runtime.ErrKindServer) {
 		t.Fatalf("expected Anthropic SSE error classified as ErrKindServer, got %v", serr)
 	}
 }
@@ -1044,12 +1044,12 @@ func TestRouterReloadPreservesPoolAliasesAndClassifiesErrors(t *testing.T) {
 	}
 
 	// 3. *llmprovider.APIError satisfies runtime.ClassifiedError cleanly.
-	authErr := &llmprovider.APIError{Provider: "openai", StatusCode: 401, Kind: llmprovider.ErrKindAuth, Message: "bad key"}
+	authErr := &llmprovider.APIError{Provider: "openai", StatusCode: 401, Kind: runtime.ErrKindAuth, Message: "bad key"}
 	kind, retryable := runtime.ClassifyError(authErr)
 	if kind != runtime.ErrKindAuth || retryable {
 		t.Fatalf("ClassifyError(auth) = (%q, %v), want (auth, false)", kind, retryable)
 	}
-	rlErr := &llmprovider.APIError{Provider: "openai", StatusCode: 429, Kind: llmprovider.ErrKindRateLimit, Message: "slow down"}
+	rlErr := &llmprovider.APIError{Provider: "openai", StatusCode: 429, Kind: runtime.ErrKindRateLimit, Message: "slow down"}
 	kind, retryable = runtime.ClassifyError(rlErr)
 	if kind != runtime.ErrKindRateLimit || !retryable {
 		t.Fatalf("ClassifyError(rate_limit) = (%q, %v), want (rate_limit, true)", kind, retryable)
@@ -1202,8 +1202,8 @@ func TestRouterSlashModelRoundTripAliasAndProviderID(t *testing.T) {
 		t.Fatalf("expected compat/meta-llama/Llama-3.3-70B in ListModelsReport, got %+v", models)
 	}
 
-	if got := r.ResolveLLMProviderID("fast"); got != "anthropic" {
-		t.Fatalf("ResolveLLMProviderID(fast) = %q, want anthropic", got)
+	if p, _, err := r.Resolve("fast"); err != nil || p.ID() != "anthropic" {
+		t.Fatalf("Resolve(fast) = %v, %v, want anthropic", p, err)
 	}
 	if p, modelID, err := r.Resolve("default"); err != nil || p.ID() != "anthropic" || modelID != "claude-sonnet-4-6" {
 		t.Fatalf("Alias(default) failed: p=%v model=%q err=%v", p, modelID, err)
@@ -1293,5 +1293,68 @@ func TestOpenAIStrictSchemaUsageWatermarkAndGeminiRefInlining(t *testing.T) {
 	}
 	if !strings.Contains(string(gemEnc.Body), `"id"`) {
 		t.Fatalf("expected inlined Item.id field in Gemini schema, got: %s", string(gemEnc.Body))
+	}
+}
+
+func isErrKind(err error, want runtime.ErrorKind) bool {
+	kind, _ := runtime.ClassifyError(err)
+	return kind == want
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReader) Close() error             { return nil }
+
+func TestProviderStreamDisconnectRetriesAndCancelPreservesChain(t *testing.T) {
+	// 1. Pre-token mid-stream io.ErrUnexpectedEOF is classified as retryable ErrKindNetwork and retried by NewModel.
+	attempts := 0
+	client := newMockClient(func(_ *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       failingReader{err: io.ErrUnexpectedEOF},
+			}, nil
+		}
+		sse := "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	})
+	p := llmprovider.NewOpenAI(llmprovider.OpenAIConfig{APIKey: "k", BaseURL: "https://api.test", HTTPClient: client})
+	model := llmprovider.NewModel(p, runtime.RetryPolicyFunc(func(attempt int, err error) runtime.RetryDecision {
+		_, retryable := runtime.ClassifyError(err)
+		return runtime.RetryDecision{Retry: attempt < 2 && retryable}
+	}))
+	resp, err := model.Generate(context.Background(), runtime.ModelRequest{
+		Model:    "gpt-5",
+		Messages: []runtime.Message{{Role: runtime.RoleUser, Blocks: []runtime.ContentBlock{runtime.TextBlock("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("expected pre-token stream disconnect to retry and succeed, got %v", err)
+	}
+	if attempts != 2 || resp.Message.Text() != "recovered" {
+		t.Fatalf("unexpected retry result: attempts=%d text=%q", attempts, resp.Message.Text())
+	}
+
+	// 2. context.Canceled from HTTPClient.Do preserves errors.Is(err, context.Canceled) and is non-retryable.
+	cancelClient := newMockClient(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	})
+	pc := llmprovider.NewOpenAI(llmprovider.OpenAIConfig{APIKey: "k", BaseURL: "https://api.test", HTTPClient: cancelClient})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, cerr := pc.Stream(ctx, runtime.ModelRequest{Model: "gpt-5"})
+	if !errors.Is(cerr, context.Canceled) {
+		t.Fatalf("expected errors.Is(err, context.Canceled), got %v", cerr)
+	}
+	if _, retryable := runtime.ClassifyError(cerr); retryable {
+		t.Fatalf("expected canceled request to be non-retryable, got %v", cerr)
 	}
 }

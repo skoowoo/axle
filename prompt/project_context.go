@@ -2,10 +2,13 @@ package prompt
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+const maxProjectContextBytes = 64 * 1024
 
 // ProjectContextSource loads static project-level guidance (such as AGENTS.md)
 // for inclusion in StaticPrefix.
@@ -33,7 +36,12 @@ func defaultProjectContext(_ context.Context, cwd string) string {
 	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
-	data, err := os.ReadFile(filepath.Join(cwd, "AGENTS.md"))
+	f, err := os.Open(filepath.Join(cwd, "AGENTS.md"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxProjectContextBytes))
 	if err != nil {
 		return ""
 	}

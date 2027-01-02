@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 // NewRecallCueReminder returns a zero-cost Reminder that scans compacted
@@ -17,9 +18,19 @@ import (
 // user prompt. It never reads archive files or externalized blobs from disk,
 // and emits concise ephemeral tail cues pointing to recall_history without
 // modifying StaticPrefix or cached history.
-func NewRecallCueReminder() runtime.Reminder {
-	return runtime.ReminderFunc(func(_ context.Context, state runtime.ReminderState) (string, error) {
-		if !HasCompactedHistory(state.Records) {
+func NewRecallCueReminder(store runtime.SessionStore) runtime.Reminder {
+	return runtime.ReminderFunc(func(ctx context.Context, state runtime.ReminderState) (string, error) {
+		if store == nil || state.SessionID == "" {
+			return "", nil
+		}
+		if hc, ok := store.(CompactionChecker); ok {
+			has, err := hc.HasCompactedHistory(ctx, state.SessionID)
+			if err != nil || !has {
+				return "", nil
+			}
+		}
+		records, err := store.Load(ctx, state.SessionID)
+		if err != nil || !HasCompactedHistory(records) {
 			return "", nil
 		}
 		var inputParts []string
@@ -35,7 +46,7 @@ func NewRecallCueReminder() runtime.Reminder {
 		if len(tokens) == 0 {
 			return "", nil
 		}
-		compacted := compactedRecords(state.Records)
+		compacted := compactedRecords(records)
 		if len(compacted) == 0 {
 			return "", nil
 		}
@@ -46,7 +57,7 @@ func NewRecallCueReminder() runtime.Reminder {
 // compactedRecords returns original message records that are no longer
 // verbatim in the active LLM window (earlier turns folded by compaction).
 func compactedRecords(records []runtime.Record) []runtime.Record {
-	lastCompact, keepFrom := runtime.CompactWindowBounds(records)
+	lastCompact, keepFrom := store.CompactWindowBounds(records)
 	if lastCompact < 0 {
 		return nil
 	}

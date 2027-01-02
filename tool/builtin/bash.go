@@ -50,6 +50,9 @@ func (t *BashTool) Execute(ctx context.Context, call runtime.ToolCall) (runtime.
 	if strings.TrimSpace(in.Command) == "" {
 		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "command is required", IsError: true}, nil
 	}
+	if t == nil || t.Exec == nil {
+		return runtime.ToolResult{ToolCallID: call.ID, Name: "bash", Content: "shell executor is not configured", IsError: true}, nil
+	}
 	res, err := t.Exec.Run(ctx, workspace.ExecRequest{
 		Command: in.Command,
 		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,

@@ -12,23 +12,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/acp"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/prompt"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session/compact"
+	"github.com/skoowoo/axle/session"
 	sessionstore "github.com/skoowoo/axle/session/store"
 	"github.com/skoowoo/axle/skill"
 	"github.com/skoowoo/axle/tool"
 	"github.com/skoowoo/axle/tool/builtin"
-	"github.com/skoowoo/axle/tool/dispatch"
 	"github.com/skoowoo/axle/workspace"
 )
 
-func echoFactory(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithEventSinks(cfg.Sink))
+func echoFactory(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+	ag, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+		Sinks:     []runtime.EventSink{cfg.Sink},
+	})
 	return ag, nil, err
 }
 
@@ -90,18 +93,18 @@ func TestACPSetModelAndConfigOptionReachPrompt(t *testing.T) {
 	var mu sync.Mutex
 	var gotModel string
 	var gotReasoning runtime.ReasoningEffort
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: inspectProvider{onReq: func(req runtime.ModelRequest) {
 				mu.Lock()
 				gotModel = req.Model
 				gotReasoning = req.Reasoning
 				mu.Unlock()
-			}}),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			}}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	raw := serveACP(t, factory,
@@ -133,7 +136,7 @@ func TestACPSetModelAndConfigOptionReachPrompt(t *testing.T) {
 
 func TestACPSystemPromptAndExtraDirs(t *testing.T) {
 	var got acp.SessionParams
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
 		got = cfg
 		return echoFactory(context.Background(), cfg)
 	}
@@ -168,17 +171,17 @@ func TestACPSystemPromptAndExtraDirs(t *testing.T) {
 func TestACPImageAndResourceReachModel(t *testing.T) {
 	var mu sync.Mutex
 	var last runtime.ModelRequest
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: inspectProvider{onReq: func(req runtime.ModelRequest) {
 				mu.Lock()
 				last = req
 				mu.Unlock()
-			}}),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			}}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	serveACP(t, factory,
@@ -215,9 +218,13 @@ func TestACPLoadWithoutReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(echoProvider{}), runtime.WithSessionStore(store), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	serveACP(t, factory,
@@ -241,20 +248,20 @@ func TestACPNoPersistAndResponseFormat(t *testing.T) {
 	}
 	var gotFormat *runtime.ResponseFormat
 	var gotReminder string
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(inspectProvider{onReq: func(req runtime.ModelRequest) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model: axle.ModelConfig{LLMProvider: inspectProvider{onReq: func(req runtime.ModelRequest) {
 				gotFormat = req.ResponseFormat
 				for _, msg := range req.Messages {
 					if strings.Contains(msg.Text(), "cite sources") {
 						gotReminder = msg.Text()
 					}
 				}
-			}}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			}}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	serveACP(t, factory,
@@ -295,21 +302,20 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(usageProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-			runtime.WithSessionEngine(compact.NewEngine(
-				compact.WithTrigger(compact.TriggerFunc(func(context.Context, compact.State) (bool, string) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: usageProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session: axle.SessionConfig{Store: store, Engine: session.NewCompactionEngine(
+				session.WithTrigger(session.TriggerFunc(func(context.Context, session.CompactState) (bool, string) {
 					return true, "test"
 				})),
-				compact.WithCompactor(compact.CompactorFunc(func(context.Context, compact.State) (compact.Output, error) {
-					return compact.Output{Summary: "short summary"}, nil
+				session.WithCompactor(session.CompactorFunc(func(context.Context, session.CompactState) (session.CompactOutput, error) {
+					return session.CompactOutput{Summary: "short summary"}, nil
 				})),
-			)),
-		)
+			)},
+			Sinks: []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	raw := serveACP(t, factory,
@@ -324,10 +330,13 @@ func TestACPUsageNoticeAndCompactionEvents(t *testing.T) {
 		t.Fatalf("missing compaction_update: %s", raw)
 	}
 
-	errRaw := serveACP(t, func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(errProvider{}), runtime.WithEventSinks(cfg.Sink))
+	errRaw := serveACP(t, func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: errProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"session":{"notices":{}}}}}`,
@@ -345,18 +354,17 @@ func TestACPFollowUpPendingCancelAndCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(blockProvider{started: started}),
-			runtime.WithSessionStore(store),
-			runtime.WithSessionEngine(compact.NewEngine(
-				compact.WithCompactor(compact.CompactorFunc(func(context.Context, compact.State) (compact.Output, error) {
-					return compact.Output{Summary: "manual compact"}, nil
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: blockProvider{started: started}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session: axle.SessionConfig{Store: store, Engine: session.NewCompactionEngine(
+				session.WithCompactor(session.CompactorFunc(func(context.Context, session.CompactState) (session.CompactOutput, error) {
+					return session.CompactOutput{Summary: "manual compact"}, nil
 				})),
-			)),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			)},
+			Sinks: []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -413,18 +421,17 @@ func TestACPManualCompact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithSessionEngine(compact.NewEngine(
-				compact.WithCompactor(compact.CompactorFunc(func(context.Context, compact.State) (compact.Output, error) {
-					return compact.Output{Summary: "manual compact"}, nil
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session: axle.SessionConfig{Store: store, Engine: session.NewCompactionEngine(
+				session.WithCompactor(session.CompactorFunc(func(context.Context, session.CompactState) (session.CompactOutput, error) {
+					return session.CompactOutput{Summary: "manual compact"}, nil
 				})),
-			)),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			)},
+			Sinks: []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	client := startACP(t, factory, nil)
@@ -514,10 +521,13 @@ func TestACPAdminListDeleteAndModelLister(t *testing.T) {
 
 func TestACPCompactRejectsBusySession(t *testing.T) {
 	started := make(chan struct{})
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()), runtime.WithLLMProvider(blockProvider{started: started}), runtime.WithEventSinks(cfg.Sink))
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: blockProvider{started: started}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	client := startACP(t, factory, nil)
@@ -541,7 +551,7 @@ func TestACPCompactRejectsBusySession(t *testing.T) {
 
 func TestMCPHeadersAcceptObjectForm(t *testing.T) {
 	var headers map[string]string
-	serveACP(t, func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+	serveACP(t, func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
 		if len(cfg.MCPServers) == 1 {
 			headers = cfg.MCPServers[0].Headers
 		}
@@ -621,36 +631,34 @@ func (errProvider) Stream(context.Context, runtime.ModelRequest) (runtime.ModelS
 }
 
 func suspendFactory(store *sessionstore.JSONLStore) acp.SessionFactory {
-	return func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(deployProvider{}),
-			runtime.WithTools(tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
+	return func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model: axle.ModelConfig{LLMProvider: deployProvider{}},
+			Tools: axle.ToolsConfig{Static: []runtime.Tool{tool.NewFunc("deploy", "deploy", func(_ context.Context, in struct {
 				Version string `json:"version"`
 			}) (string, error) {
 				return "deployed " + in.Version, nil
-			})),
-			runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModeSupervised)),
-			runtime.WithApprover(cfg.Approver),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+			})}},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Approver: cfg.Approver},
+			Session:    axle.SessionConfig{Store: store},
+			Sinks:      []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(permission.ModeSupervised))
 		return ag, nil, err
 	}
 }
 
 func runPermissionPrompt(t *testing.T, memFS *workspace.MemFS, optionID string) string {
 	t.Helper()
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(writeProvider{}),
-			runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-			runtime.WithPermissionChecker(permission.NewModeChecker(cfg.PermissionMode)),
-			runtime.WithApprover(cfg.Approver),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := openACPHarness(axle.Config{
+			Model:      axle.ModelConfig{LLMProvider: writeProvider{}},
+			Tools:      axle.ToolsConfig{Static: builtin.DefaultWorkspaceTools(memFS, nil)},
+			Workspace:  axle.WorkspaceConfig{DisableWorkspace: true},
+			Permission: axle.PermissionConfig{Approver: cfg.Approver},
+			Session:    axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:      []runtime.EventSink{cfg.Sink},
+		}, 0, permission.NewModeChecker(cfg.PermissionMode))
 		return ag, nil, err
 	}
 	client := startACP(t, factory, nil)
@@ -795,20 +803,14 @@ func TestACPSkillsDiscoveryAvailableCommandsAndLoadSkillToolMeta(t *testing.T) {
 		Name:        "deploy-app",
 		Description: "Deploy services safely",
 	}}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		if cfg.RegisterSkillLister != nil {
-			cfg.RegisterSkillLister(func(ctx context.Context) []skill.Meta {
-				list, _ := skill.List(ctx, src)
-				return list
-			})
-		}
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(&loadSkillOnceProvider{}),
-			runtime.WithToolSources(skill.NewToolSource(src)),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: &loadSkillOnceProvider{}},
+			Skills:    axle.SkillsConfig{Sources: []skill.Source{src}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -893,7 +895,7 @@ func (p *callMCPToolOnceProvider) Stream(context.Context, runtime.ModelRequest) 
 }
 
 func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
 		if cfg.RegisterMCP != nil {
 			cfg.RegisterMCP(func() []acp.MCPServerInfo {
 				return []acp.MCPServerInfo{{
@@ -905,13 +907,13 @@ func TestACPMCPInspectionAndToolCallMetadata(t *testing.T) {
 				}}
 			})
 		}
-		ag, err := runtime.New(
-			runtime.WithSessionStore(runtime.NewEphemeralStore()),
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(&callMCPToolOnceProvider{}),
-			runtime.WithTools(mcpMockTool{}),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: &callMCPToolOnceProvider{}},
+			Tools:     axle.ToolsConfig{Static: []runtime.Tool{mcpMockTool{}}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: sessionstore.NewMemoryStore()},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -952,13 +954,13 @@ func TestACPForkExtension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 
@@ -1014,13 +1016,13 @@ func TestACPSessionLoadReplaysRotatedArchives(t *testing.T) {
 		}
 	}
 
-	factory := func(_ context.Context, cfg acp.SessionParams) (*runtime.Agent, func(), error) {
-		ag, err := runtime.New(
-			runtime.WithToolDispatcher(dispatch.New()),
-			runtime.WithLLMProvider(echoProvider{}),
-			runtime.WithSessionStore(store),
-			runtime.WithEventSinks(cfg.Sink),
-		)
+	factory := func(_ context.Context, cfg acp.SessionParams) (*axle.Harness, func(), error) {
+		ag, err := axle.Open(context.Background(), axle.Config{
+			Model:     axle.ModelConfig{LLMProvider: echoProvider{}},
+			Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+			Session:   axle.SessionConfig{Store: store},
+			Sinks:     []runtime.EventSink{cfg.Sink},
+		})
 		return ag, nil, err
 	}
 	raw := serveACP(t, factory,

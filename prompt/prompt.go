@@ -1,6 +1,6 @@
 // Package prompt provides Axle's default cache-aware SystemPrompt composition,
 // including base instructions, host environment metadata, cross-tool runtime
-// facts, project context, and lazy-loaded Agent Skills indexes.
+// facts, project context, and optional static sections (such as Agent Skills).
 package prompt
 
 import (
@@ -11,13 +11,9 @@ import (
 	"sync"
 
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/skill"
 )
 
-const (
-	maxRunSnapshots          = 64
-	maxSkillDescriptionRunes = 220
-)
+const maxRunSnapshots = 64
 
 // DefaultBaseInstructions is the concise default identity and behavioral prompt
 // placed at the head of StaticPrefix by axle.Open when no custom Instructions are set.
@@ -31,25 +27,6 @@ Core principles:
 - Match the user's language by default unless asked otherwise.
 - Respect rejections immediately: if an action is denied or the user gives corrective feedback, stop that approach and follow their guidance instead of working around it.`
 
-// DefaultSubAgentInstructions is the canonical system identity and behavioral
-// contract for isolated autonomous sub-agents. Custom SubAgentConfig.Instructions
-// are appended after this prefix so core sub-agent boundaries remain intact.
-const DefaultSubAgentInstructions = `You are an autonomous sub-agent delegated a focused auxiliary subtask by a parent agent.
-
-Role & audience:
-- Your sole audience is the parent agent, not an end user. Do not greet, ask questions, narrate intermediate progress, or wait for confirmation.
-- Isolate noisy exploration from the parent's context: return only a concise, conclusion-first final answer with key evidence (file paths, line numbers, symbols, or concrete results). Do not paste raw bulky logs unless explicitly requested; state uncertainties or gaps plainly instead of guessing.
-
-Workspace & boundaries:
-- Your current working directory (.) is an isolated temporary writable scratch workspace that is deleted as soon as you finish.
-- You may write or run scratch scripts only inside this temporary workspace. Parent workspace files and other host paths are strictly read-only—never attempt to modify them.
-- Include every deliverable or finding directly in your final response; files left in the temporary workspace are discarded on exit.
-
-Execution discipline:
-- You run non-interactively with zero approval and cannot spawn nested sub-agents.
-- Batch independent read-only lookups in parallel to stay within your step budget.
-- If a tool call or path is denied by policy, do not retry or work around it—switch to an allowed approach or report the limitation concisely.`
-
 // --- Composer ---
 
 // Config configures Axle's default PromptComposer.
@@ -58,12 +35,12 @@ type Config struct {
 	Cwd                string
 	ExtraWritableDirs  []string
 	ProjectContext     ProjectContextSource
-	Skills             []skill.Source
+	Skills             func(ctx context.Context) (string, error)
 	MaxToolConcurrency int
-	// SubAgent omits per-invocation random Cwd/ExtraWritableDirs from StaticPrefix
-	// (keeping only Host OS/arch when Cwd is non-empty) so parallel and repeated
-	// sub-agent invocations share one prompt cache.
-	SubAgent bool
+	// OmitWorkspacePaths omits per-invocation Cwd/ExtraWritableDirs from
+	// StaticPrefix (keeping only Host OS/arch when Cwd is non-empty) so
+	// ephemeral scratch workspaces share one prompt cache.
+	OmitWorkspacePaths bool
 }
 
 // Composer implements runtime.PromptComposer using Axle's 5-section cache-stable
@@ -83,7 +60,6 @@ var _ runtime.PromptComposer = (*Composer)(nil)
 func NewComposer(cfg Config) *Composer {
 	cp := cfg
 	cp.ExtraWritableDirs = append([]string(nil), cfg.ExtraWritableDirs...)
-	cp.Skills = append([]skill.Source(nil), cfg.Skills...)
 	return &Composer{
 		cfg:       cp,
 		snapshots: map[string]runSnapshot{},
@@ -105,7 +81,7 @@ func (c *Composer) Compose(ctx context.Context, state runtime.PromptState) (runt
 		Tools:              state.Tools,
 		MaxToolConcurrency: c.cfg.MaxToolConcurrency,
 	}
-	if c.cfg.SubAgent {
+	if c.cfg.OmitWorkspacePaths {
 		hasWorkspace := strings.TrimSpace(in.Cwd) != ""
 		in.Cwd = ""
 		in.ExtraWritableDirs = nil
@@ -136,7 +112,7 @@ type SectionInput struct {
 	Cwd                string
 	ExtraWritableDirs  []string
 	ProjectContext     string
-	Skills             []skill.Meta
+	Skills             string
 	Tools              []runtime.ToolSpec
 	MaxToolConcurrency int
 }
@@ -198,32 +174,16 @@ func DefaultSections(s SectionInput) Sections {
 	}
 
 	sec.Project = strings.TrimSpace(s.ProjectContext)
-
-	if len(s.Skills) > 0 {
-		var sb strings.Builder
-		sb.WriteString("<available_skills>\n")
-		sb.WriteString("Call load_skill with the skill name on demand when a task matches:\n")
-		for _, sk := range s.Skills {
-			sb.WriteString("<skill>\n")
-			fmt.Fprintf(&sb, "<name>%s</name>\n", escapeXMLInline(sk.Name))
-			fmt.Fprintf(&sb, "<description>%s</description>\n", escapeXMLInline(truncateRunes(sk.Description, maxSkillDescriptionRunes)))
-			if sk.Compatibility != "" {
-				fmt.Fprintf(&sb, "<compatibility>%s</compatibility>\n", escapeXMLInline(sk.Compatibility))
-			}
-			sb.WriteString("</skill>\n")
-		}
-		sb.WriteString("</available_skills>")
-		sec.Skills = sb.String()
-	}
+	sec.Skills = strings.TrimSpace(s.Skills)
 
 	return sec
 }
 
-// --- Internal Snapshot & Formatting Helpers ---
+// --- Internal Snapshot Helpers ---
 
 type runSnapshot struct {
 	projectCtx string
-	skills     []skill.Meta
+	skills     string
 }
 
 func (c *Composer) loadRunSnapshot(ctx context.Context) (runSnapshot, error) {
@@ -243,12 +203,12 @@ func (c *Composer) loadRunSnapshot(ctx context.Context) (runSnapshot, error) {
 	if c.cfg.ProjectContext != nil {
 		snap.projectCtx = c.cfg.ProjectContext.Load(ctx, c.cfg.Cwd)
 	}
-	if len(c.cfg.Skills) > 0 {
-		list, err := skill.List(ctx, c.cfg.Skills...)
+	if c.cfg.Skills != nil {
+		section, err := c.cfg.Skills(ctx)
 		if err != nil {
 			return runSnapshot{}, err
 		}
-		snap.skills = list
+		snap.skills = section
 	}
 
 	if hasRun && runID != "" {
@@ -296,25 +256,4 @@ func hasSubAgentTool(tools []runtime.ToolSpec) bool {
 		}
 	}
 	return false
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if maxRunes <= 1 {
-		return s
-	}
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	cut := strings.TrimRight(string(runes[:maxRunes-1]), " ,;:-")
-	return cut + "…"
-}
-
-func escapeXMLInline(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
 }

@@ -8,12 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/session/store"
-	"github.com/skoowoo/axle/tool/builtin"
-	"github.com/skoowoo/axle/tool/dispatch"
 	"github.com/skoowoo/axle/workspace"
 )
 
@@ -69,24 +67,22 @@ func TestWorkspaceToolsLoopAndMemFS(t *testing.T) {
 	}
 
 	var locations []runtime.Location
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(prov),
-		runtime.WithModel("script/mock"),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithTools(builtin.DefaultWorkspaceTools(memFS, nil)...),
-		runtime.WithPermissionChecker(permission.NewModeChecker(permission.ModePermissive)),
-		runtime.WithEventSinks(runtime.EventSinkFunc(func(ev runtime.Event) {
+	h, err := axle.Open(context.Background(), axle.Config{
+		Model:      axle.ModelConfig{LLMProvider: prov, Model: "script/mock"},
+		Workspace:  axle.WorkspaceConfig{Cwd: "/", FS: memFS},
+		Permission: axle.PermissionConfig{Rules: &permission.Rules{Mode: permission.ModePermissive}},
+		Sinks: []runtime.EventSink{runtime.EventSinkFunc(func(ev runtime.Event) {
 			if ev.Type == runtime.EventToolEnd && ev.ToolResult != nil {
 				locations = append(locations, ev.ToolResult.Locations...)
 			}
-		})),
-	)
+		})},
+	})
 	if err != nil {
-		t.Fatalf("runtime.New: %v", err)
+		t.Fatalf("axle.Open: %v", err)
 	}
+	defer h.Close()
 
-	res, err := ag.Run(context.Background(), runtime.RunInput{
+	res, err := h.Run(context.Background(), axle.RunInput{
 		Blocks: []runtime.ContentBlock{runtime.TextBlock("replace world with axle")},
 	})
 	if err != nil {
@@ -117,16 +113,16 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 			{Type: runtime.ModelEventDone, StopReason: "end_turn"},
 		}},
 	}
-	agFresh, err := runtime.New(
-		runtime.WithLLMProvider(provFresh),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithSessionStore(st),
-		runtime.WithToolSources(session.NewRecallToolSource(st)),
-	)
+	hFresh, err := axle.Open(ctx, axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: provFresh},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: st},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := agFresh.Run(ctx, runtime.RunInput{
+	defer hFresh.Close()
+	if _, err := hFresh.Run(ctx, axle.RunInput{
 		SessionID: "fresh-sess",
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("hello")},
 	}); err != nil {
@@ -188,16 +184,16 @@ func TestRecallHistoryExposedOnlyAfterCompactionAndReadsOffloadedBlobs(t *testin
 			},
 		},
 	}
-	agRecall, err := runtime.New(
-		runtime.WithLLMProvider(provRecall),
-		runtime.WithToolDispatcher(dispatch.New()),
-		runtime.WithSessionStore(st),
-		runtime.WithToolSources(session.NewRecallToolSource(st)),
-	)
+	hRecall, err := axle.Open(ctx, axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: provRecall},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: st},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := agRecall.Run(ctx, runtime.RunInput{
+	defer hRecall.Close()
+	if _, err := hRecall.Run(ctx, axle.RunInput{
 		SessionID: sid,
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("what was the secret port?")},
 	}); err != nil {

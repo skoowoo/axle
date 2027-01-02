@@ -1,6 +1,10 @@
 package llmprovider
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/skoowoo/axle/runtime"
+)
 
 func clearProviderEnv(t *testing.T) {
 	t.Helper()
@@ -108,13 +112,13 @@ func TestRouterDefaultModelCompatEnvAndAuthError(t *testing.T) {
 	}
 
 	// Missing built-in provider classifies as ErrKindAuth rather than ErrKindUnknown.
-	if _, _, err := r.Resolve("anthropic/claude-sonnet-4-5"); !IsErrorKind(err, ErrKindAuth) {
+	if _, _, err := r.Resolve("anthropic/claude-sonnet-4-5"); func() bool { k, _ := runtime.ClassifyError(err); return k != runtime.ErrKindAuth }() {
 		t.Fatalf("expected ErrKindAuth for unconfigured built-in provider, got %v", err)
 	}
 
 	// Empty router also classifies as ErrKindAuth.
 	empty := BuildRouter(RouterConfig{})
-	if _, _, err := empty.Resolve(""); !IsErrorKind(err, ErrKindAuth) {
+	if _, _, err := empty.Resolve(""); func() bool { k, _ := runtime.ClassifyError(err); return k != runtime.ErrKindAuth }() {
 		t.Fatalf("expected ErrKindAuth for empty router, got %v", err)
 	}
 }

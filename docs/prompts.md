@@ -1,189 +1,123 @@
-# Prompt Management & Customization
+# Prompt Management & Context Inspection
 
-Axle separates session-stable instructions from per-run dynamic context to **maximize LLM prompt cache hit rates**:
+Axle composes prompts inside a dedicated `prompt.Middleware` wrapping `runtime.Model`. Its core design principle is simple: **keep the static prefix byte-stable across turns and push everything dynamic to an ephemeral tail**, so LLM provider prompt caches stay hot on every step.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────┐
 │ Cached Prefix (byte-stable across runs)                         │
 │   Tools  ──▶  StaticPrefix (5 sections)  ──▶  History           │
 └────────────────────────────────┬────────────────────────────────┘
-                                 │  ◀── Anthropic cache breakpoint
+                                 │  ◀── Provider cache breakpoint
                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│ Ephemeral Tail (not persisted)                                  │
+│ Ephemeral Tail (never persisted to SessionStore)                │
 │   <system-reminder>  (host reminders + built-in loop notices)   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-- **Static System Prompt (`SystemPrompt.StaticPrefix`)**: Invariant across runs so provider prefix caches stay hot.
-- **Dynamic Reminders (`<system-reminder>`)**:
-  - **Run-wide (`RunInput.Reminder`, `WithRunReminders`)**: Evaluated once per `Run` and reused across every step of that run (ideal for memory/RAG recall or live tenant/ticket context).
-  - **Single-step transient (`WithStepReminders`)**: Evaluated before each individual model call and applies **only to that single step** (ideal for live status probes or mid-run notices).
-  - **Built-in loop notices**: Every model call, including a sub-agent's tool-less wrap-up, assembles runtime notices through one step-planning pipeline: step budget, elapsed time, actual previous-step tool/parallel usage, wrap-up warnings, and failure notices (tool-less wrap-up omits host `StepReminders` and retry-oriented failure notices). The loop records the previous-step summary when tools finish, including after `ResumeSuspended`, and clears it after no-tool steps.
-  - Host reminders (`RunInput.Reminder`, `RunReminders`, `StepReminders`) stay on the separate integration path. Both streams merge into one ephemeral tail message that is **never persisted** to the session store and never invalidates the cached `Tools + StaticPrefix + History` prefix. Use `Agent.Steer` when mid-run context should persist into conversation history.
-
 ---
 
-## 1. Five Sections of `StaticPrefix`
+## 1. Static Prefix vs. Ephemeral Reminders
 
-`prompt.NewComposer(prompt.Config{...})` (wired automatically by `axle.Open`) builds `StaticPrefix` via `prompt.DefaultSections(in)` in descending order of stability. Sections are independent and omitted when unconfigured:
+### Static System Prompt (`StaticPrefix`)
 
-| Order | `prompt.Sections` Field | Driven By (`prompt.Config`) | Content |
+Built once from stable inputs via `prompt.NewComposer` (wired automatically by `axle.Open`). Its five sections are assembled in descending order of stability, and empty sections are omitted automatically:
+
+| Order | Section | Driven By | Content |
 | :--- | :--- | :--- | :--- |
-| 1 | `Instructions` | `Instructions` | Role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents always start with `prompt.DefaultSubAgentInstructions` and append custom `SubAgentConfig.Instructions` after it) |
-| 2 | `Environment` | `Cwd`, `ExtraWritableDirs` | `<environment>` declaring host OS/arch, working directory, and any extra writable directories (`SubAgent: true` keeps static `Host` while moving the random temp path into an ephemeral run-wide `Reminder`) |
-| 3 | `Tools` | Active step tools & `MaxToolConcurrency` | `<tools>` declaring cross-tool read-only concurrency and barrier semantics (individual tool contracts such as `agsh` live in each tool's own `ToolSpec.Description`) |
-| 4 | `Project` | `ProjectContext` | Project rules (defaults to `AGENTS.md` in `Cwd` via `prompt.DefaultProjectContextSource()`; pass `prompt.NoProjectContext()` or `nil` to disable) |
-| 5 | `Skills` | `Skills` (`[]skill.Source`) | `<available_skills>` catalog (name, description, optional compatibility) loaded on demand via `load_skill`. `AllowedTools` in skill metadata is display-only. |
+| 1 | `Instructions` | `Prompt.Instructions` | Agent role and static domain rules (defaults to `prompt.DefaultBaseInstructions`; isolated sub-agents start from `axle.DefaultSubAgentInstructions` and append custom instructions after it). |
+| 2 | `Environment` | `Workspace.Cwd`, `ExtraWritableDirs` | Host OS/architecture and writable workspace paths. For sub-agents, random temp paths move to an ephemeral run reminder so repeated calls share the same cached prefix. |
+| 3 | `Tools` | Active step tools & `MaxConcurrency` | Cross-tool concurrency and barrier rules (individual tool contracts live in each tool's own description). |
+| 4 | `Project` | `Prompt.ProjectContext` | Repository rules—auto-loads `AGENTS.md` from `Cwd` by default; disable with `prompt.NoProjectContext()` or supply a custom `ProjectContextSource` (e.g. from a database). |
+| 5 | `Skills` | `Skills.Sources` | Compact `<available_skills>` catalog listing each skill's name, description, and optional compatibility. |
+
+### Ephemeral Tail (`<system-reminder>`)
+
+Changing runtime context never mutates `StaticPrefix` and is never written to `SessionStore`. Instead, Axle merges all active reminders into one ephemeral tail message per model call:
+
+- **Run-wide reminders (`axle.RunInput.Reminder`, `Prompt.RunReminders`)**: Evaluated once when a run starts and reused across every step of that run (including across `Suspend`/`Resume`). Ideal for memory/RAG recall, live ticket details, or per-request constraints.
+- **Single-step reminders (`Prompt.StepReminders`)**: Evaluated immediately before each model call and applied only to that step (return an empty string to stay silent). Ideal for live status probes or mid-run state changes.
+- **Built-in loop notices (`policy.Notices`)**: Automatically injected by the policy chain on every model call—step budget, elapsed time, previous-step tool summary, wrap-up warnings, and failure notices. (Tool-less wrap-up turns omit host step reminders and retry notices.)
+- **Persisted mid-run guidance**: Use `h.Steer` instead of reminders when mid-run user input should remain permanently in conversation history.
 
 ---
 
-## 2. Usage Patterns
+## 2. Customization Options
 
-### Pattern A: Static Role & Domain Instructions
-
-Replaces `DefaultBaseInstructions` at the head of `StaticPrefix` while keeping all other sections intact (maps to `axle.Config.Prompt.Instructions` and CLI `--system-prompt` / `--system-prompt-file`):
-
-```go
-ag, _ := runtime.New(
-    runtime.WithLLMProvider(router),
-    runtime.WithPromptComposer(prompt.Static("You are a Go code review assistant. Focus strictly on real bugs and concurrency risks.")),
-)
-```
-
-### Pattern B: Dynamic Memory (Run-Wide) & Transient Step Reminders
-
-Inject changing state at the request tail as `<system-reminder>` without mutating `StaticPrefix` or session history:
-
-```go
-ag, _ := runtime.New(
-    runtime.WithLLMProvider(router),
-    // Evaluated once per Run; automatically active across every step of the run:
-    runtime.WithRunReminders(runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
-        return "<memory>\nThe user prefers concise technical answers.\n</memory>", nil
-    })),
-    // Evaluated before each model step; applies only to that single step:
-    runtime.WithStepReminders(runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
-        return "", nil
-    })),
-)
-
-// Or pass a one-off run-wide reminder directly at call time:
-_, err := ag.Run(ctx, runtime.RunInput{
-    SessionID: sid,
-    Blocks:    []runtime.ContentBlock{runtime.TextBlock("Review the current changes")},
-    Reminder:  "Keep your response to at most 3 bullet points for this run.",
-})
-```
-
-### Pattern C: Disable or Override Project Context
-
-```go
-// Disable automatic AGENTS.md loading in axle.Config.Prompt
-Prompt: axle.PromptConfig{ProjectContext: prompt.NoProjectContext()}
-
-// Supply project rules from a database or memory
-Prompt: axle.PromptConfig{
-    ProjectContext: prompt.ProjectContextFunc(func(ctx context.Context, cwd string) string {
-        return "<project_context>\nRepo rules from DB...\n</project_context>"
-    }),
-}
-```
-
-### Pattern D: Edit or Clear One Section (`prompt.DefaultSections`)
-
-```go
-runtime.WithPromptComposer(runtime.PromptComposerFunc(func(_ context.Context, s runtime.PromptState) (runtime.SystemPrompt, error) {
-    sec := prompt.DefaultSections(prompt.SectionInput{
-        Instructions: prompt.DefaultBaseInstructions,
-        Cwd:          cwd,
-        Tools:        s.Tools,
-    })
-    sec.Tools = "" // Drop <tools> concurrency note; keep all other sections
-    return runtime.SystemPrompt{StaticPrefix: sec.Join()}, nil
-}))
-```
-
-### Pattern E: Full Custom Composition
-
-Pass a custom `runtime.PromptComposer` to return any `runtime.SystemPrompt` directly.
+- **Replace role instructions**: Set `Prompt.Instructions` (or CLI `--system-prompt` / `--system-prompt-file`) while keeping Environment, Tools, Project, and Skills intact. Use `prompt.Static(...)` when you want only a fixed system prompt with no extra sections.
+- **Override project context**: Pass `prompt.NoProjectContext()` to turn off `AGENTS.md` auto-loading, or implement `prompt.ProjectContextSource` (`prompt.ProjectContextFunc`) to load rules from memory or a database.
+- **Edit one section or replace composition entirely**: Supply a custom `Prompt.Composer` (`runtime.PromptComposer`). Call `prompt.DefaultSections` to modify or drop individual sections before joining, or construct any `runtime.SystemPrompt` directly.
 
 ---
 
-## 3. Agent Skills (On-Demand Loading)
+## 3. On-Demand Agent Skills
 
-Keep specialized playbooks out of the initial prompt by registering skill sources. Only each skill's `name`, `description`, and optional `compatibility` enter `<available_skills>`; the full `SKILL.md` body (frontmatter stripped) and companion files load on demand when the model calls `load_skill` (or `read`).
+Keep large playbooks out of the initial prompt by registering `skill.Source` providers in `Skills.Sources`:
 
-```go
-src := skill.NewDirSource(".agents/skills", "/path/to/shared/skills")
-
-// axle.Open wires load_skill and prompt skill indexing automatically when Config.Skills.Sources is set.
-// With runtime.New directly, pass skills to prompt.NewComposer and register skill.NewToolSource:
-runtime.WithPromptComposer(prompt.NewComposer(prompt.Config{Skills: []skill.Source{src}})),
-runtime.WithToolSources(skill.NewToolSource(src)),
-```
-
-Other built-in sources that avoid directory scanning: `skill.NewFSSource(embedFS, "skills")`, `skill.NewStaticSource(...)`, and host-filtered `skill.NewMetaSource(...)`.
+- Only lightweight metadata (`name`, `description`, optional `compatibility`) enters `<available_skills>` in the static prefix.
+- The full `SKILL.md` body and companion files load lazily when the model calls `load_skill` (or `read`).
+- Built-in sources cover local directories (`NewDirSource`, automatically mounted read-only), embedded files (`NewFSSource`), in-memory definitions (`NewStaticSource`), and pre-filtered metadata (`NewMetaSource`).
 
 ---
 
-## 4. Debugging and Inspecting Assembled Context
+## 4. Context Inspection & Debugging (`observe`)
 
-To see the **exact** context sent to the LLM at every loop step—after prompt composition, compaction, dynamic tool resolution (`load_skill`, `recall_history`, MCP), and ephemeral `<system-reminder>` injection—Axle provides built-in inspection tools with zero overhead when unused.
+To inspect the exact payload sent to the LLM on every step—after prompt composition, compaction, dynamic tool resolution, and `<system-reminder>` injection—Axle provides zero-overhead inspection tools built on `runtime.ModelMiddleware` in `github.com/skoowoo/axle/observe`.
 
-Every diagnostic view includes:
-- **Token breakdown**: Estimated wire prompt tokens across `system`, `tools`, `history`, and `reminder` (with stored `thought` tokens reported separately when present).
-- **Prompt cache health (`prefix_hash`)**: Short SHA-256 hash over `StaticPrefix + Tools`, flagging `unchanged — cache-hot` vs. `CHANGED — cache miss` across steps.
-- **Cross-step folding & image sanitization**: Unchanged `StaticPrefix` and `Tools` collapse on subsequent steps by default, and base64 images render as `[image <mime> · ~size]`.
+Every diagnostic view reports:
+- **Token breakdown**: Estimated wire tokens split across `system`, `tools`, `history`, and `reminder` (plus stored `thought` tokens when present).
+- **Prompt cache health (`prefix_hash`)**: Short SHA-256 hash over `StaticPrefix + Tools`, marking steps as `unchanged — cache-hot` vs. `CHANGED — cache miss`.
+- **Cross-step folding & sanitization**: Unchanged prefixes and tool schemas collapse after step 1 by default, and base64 images render as compact size placeholders.
 
-### 4.1 Per-Step Context Dumps (`--dump-context` / `AXLE_DUMP_CONTEXT`)
+| Surface | How to Inspect |
+| :--- | :--- |
+| **CLI / TUI / ACP** | Pass `--dump-context <dir>` (writes one `0600` file per step), `--dump-context -` (streams to `stderr` in headless mode), or set `AXLE_DUMP_CONTEXT`. |
+| **Interactive TUI** | Run `/context-inspect` for a compact token & cache-status summary, or `/context-dump [path]` to save the full request and response to a file. |
+| **Go SDK (`observe`)** | Add `observe.DumpToDir`, `observe.DumpToWriter`, or `observe.NewContextRecorder().Middleware()` to `Model.Middlewares`, and format snapshots with `observe.FormatRequest` or `observe.AnalyzeRequest`. |
 
-Works across **TUI**, **Headless (`-p`)**, and **ACP** without disturbing interactive UIs or protocol streams:
+---
 
-```sh
-# Write one 0600 file per step (e.g. 001-a1b2c3d4-step1.md) — ideal for editor search & diffing
-axle --dump-context ./tmp/ctx
-axle -p "Review runtime/loop.go" --dump-context ./tmp/ctx
-axle acp --dump-context ./tmp/ctx
+## 5. Examples
 
-# Stream directly to stderr in headless mode (stdout remains clean)
-axle -p "Review runtime/loop.go" --dump-context -
-
-# Or enable globally via environment variable
-export AXLE_DUMP_CONTEXT=./tmp/ctx
-```
-
-### 4.2 Interactive TUI Inspection (`/context-inspect` & `/context-dump`)
-
-Inside the TUI (even mid-run):
-- `/context-inspect` — Prints a compact card with the latest step's model, `prefix_hash` cache status, token breakdown, message count, and active tools.
-- `/context-dump [path]` — Writes the full assembled `ModelRequest` and its captured assistant response to `path` (or a temp `.md` file if omitted) for reading in your editor.
-
-### 4.3 Go SDK Interceptors (`observe` package)
-
-Context dumping and inspection live in `github.com/skoowoo/axle/observe` and plug directly into `runtime.WithModelInterceptors` (keeping `runtime/` and `prompt/` focused):
+### Go SDK: Static Instructions, Dynamic Reminders & Context Dump
 
 ```go
-// Write one readable Markdown (or JSON) file per LLM step
+rec := observe.NewContextRecorder()
+
 h, err := axle.Open(ctx, axle.Config{
 	Model: axle.ModelConfig{
-		Router: routerCfg,
-		Interceptors: []runtime.ModelInterceptor{
-			observe.DumpToDir("./debug-ctx", observe.FormatOptions{
-				// Full: true,               // Disable cross-step prefix folding
-				// IncludeToolSchemas: true, // Print tool JSON schemas
-				// JSON: true,               // Emit sanitized JSON (.json) instead of Markdown (.md)
+		Router:      routerCfg,
+		Middlewares: []runtime.ModelMiddleware{rec.Middleware()},
+	},
+	Prompt: axle.PromptConfig{
+		Instructions:   "You are a concise Go code reviewer.",
+		ProjectContext: prompt.NoProjectContext(),
+		RunReminders: []runtime.Reminder{
+			runtime.ReminderFunc(func(ctx context.Context, st runtime.ReminderState) (string, error) {
+				return "<memory>User prefers concise bullet points.</memory>", nil
 			}),
 		},
 	},
 })
+if err != nil {
+	return err
+}
+defer h.Close()
 
-// Or stream to any io.Writer (e.g. os.Stderr or a logger buffer)
-runtime.WithModelInterceptors(observe.DumpToWriter(os.Stderr, observe.FormatOptions{}))
+// Per-call ephemeral reminder (never written to SessionStore)
+_, err = h.Run(ctx, axle.RunInput{
+	SessionID: "review-1",
+	Blocks:    []runtime.ContentBlock{runtime.TextBlock("Review the latest changes")},
+	Reminder:  "Limit the answer to 3 bullet points.",
+})
+```
 
-// Or capture the latest request in memory for on-demand inspection
-rec := observe.NewContextRecorder()
-runtime.WithModelInterceptors(rec.Interceptor())
-// Later: req, step, prevHash, ok := rec.Last()
-//        text := observe.FormatRequest(req, observe.FormatOptions{Step: step, PrevPrefixHash: prevHash, Full: true})
+### CLI: Dump Per-Step Context
+
+```sh
+# Write one readable Markdown file per step
+axle -p "Review runtime/loop.go" --dump-context ./tmp/ctx
+
+# Stream context diagnostics to stderr while keeping stdout clean
+axle -p "Review runtime/loop.go" --dump-context -
 ```

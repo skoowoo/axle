@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/runtime"
 	"github.com/skoowoo/axle/session"
 	"github.com/skoowoo/axle/skill"
@@ -76,14 +77,27 @@ func (s *Server) handleSuspendResume(sess *activeSession, runSeq uint64, runCtx 
 		resumeReasoning = parsed
 	}
 
-	res, err := ag.ResumeSuspended(runCtx, runtime.ResumeInput{
-		SessionID:  p.SessionID,
-		Token:      p.Token,
-		Approved:   p.Approved,
-		ToolResult: p.ToolResult,
-		Model:      p.Meta.Model,
-		Reasoning:  resumeReasoning,
-		Reminder:   firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
+	var runCW int
+	if p.Meta.Model != "" {
+		runCW = s.lookupModelContextWindow(runCtx, p.Meta.Model)
+		if runCW > 0 {
+			sess.mu.Lock()
+			if sess.runSeq == runSeq && sess.busy {
+				sess.runContextWindow = runCW
+			}
+			sess.mu.Unlock()
+		}
+	}
+
+	res, err := ag.ResumeSuspended(runCtx, axle.ResumeInput{
+		SessionID:     p.SessionID,
+		Token:         p.Token,
+		Approved:      p.Approved,
+		ToolResult:    p.ToolResult,
+		Model:         p.Meta.Model,
+		ContextWindow: runCW,
+		Reasoning:     resumeReasoning,
+		Reminder:      firstNonEmpty(p.Meta.Reminder, p.Meta.Instructions),
 	})
 	wasCancelled := runCtx.Err() != nil || errors.Is(err, context.Canceled)
 	s.releaseRun(sess, runSeq)
@@ -159,7 +173,7 @@ func (s *Server) handleCompact(ctx context.Context, msg rpcMessage) {
 		return
 	}
 	summary, err := session.Compact(ctx, session.CompactOptions{
-		Agent:     ag,
+		Service:   ag.SessionService(),
 		SessionID: p.SessionID,
 		Model:     model,
 	})
@@ -189,7 +203,7 @@ func (s *Server) handleFork(ctx context.Context, msg rpcMessage) {
 	ag := sess.ag
 	sess.mu.Unlock()
 	newID, err := session.Fork(ctx, session.ForkOptions{
-		Agent:           ag,
+		Service:         ag.SessionService(),
 		SourceSessionID: p.SessionID,
 		AtRecordID:      p.AtRecordID,
 		NewSessionID:    p.NewSessionID,
@@ -215,11 +229,11 @@ func (s *Server) handleSkills(ctx context.Context, msg rpcMessage) {
 		return
 	}
 	sess.mu.Lock()
-	lister := sess.skillLister
+	ag := sess.ag
 	sess.mu.Unlock()
 	var list []skill.Meta
-	if lister != nil {
-		list = lister(ctx)
+	if ag != nil {
+		list, _ = ag.Skills(ctx)
 	}
 	if list == nil {
 		list = []skill.Meta{}

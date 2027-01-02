@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 const (
@@ -62,10 +63,7 @@ type recallToolSource struct {
 }
 
 func (s *recallToolSource) Tools(ctx context.Context, sc runtime.ToolSourceState) ([]runtime.Tool, error) {
-	store := sc.Store
-	if store == nil {
-		store = s.store
-	}
+	store := s.store
 	if store == nil || sc.SessionID == "" {
 		return nil, nil
 	}
@@ -107,15 +105,7 @@ func (t *recallTool) Execute(ctx context.Context, call runtime.ToolCall) (runtim
 }
 
 func (t *recallTool) run(ctx context.Context, in recallIn) (string, error) {
-	var (
-		records []runtime.Record
-		err     error
-	)
-	if hr, ok := t.store.(HistoryReader); ok {
-		records, err = hr.LoadHistory(ctx, t.sessionID)
-	} else {
-		records, err = t.store.Load(ctx, t.sessionID)
-	}
+	records, err := History(ctx, t.store, t.sessionID)
 	if err != nil {
 		return "", err
 	}
@@ -125,7 +115,7 @@ func (t *recallTool) run(ctx context.Context, in recallIn) (string, error) {
 	}
 
 	if id := strings.TrimSpace(in.RecordID); id != "" {
-		idx, rerr := runtime.ResolveRecordID(records, id)
+		idx, rerr := store.ResolveRecordID(records, id)
 		if rerr != nil {
 			return "", fmt.Errorf("record %q not found in session history: %w", id, rerr)
 		}

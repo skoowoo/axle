@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"sync"
 
+	"github.com/skoowoo/axle"
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
-	"github.com/skoowoo/axle/skill"
 )
 
 const ProtocolVersion = 1
@@ -51,23 +51,21 @@ type rpcError struct {
 // MCPServerInfo describes the live connection state and tools of one MCP server in a session.
 type MCPServerInfo = host.MCPServerInfo
 
-// SessionFactory creates an Agent for a session given its runtime parameters.
+// SessionParams describes the parameters for creating a Harness session.
 type SessionParams struct {
-	SessionID           string
-	Cwd                 string
-	Model               string
-	Reasoning           runtime.ReasoningEffort
-	PermissionMode      permission.Mode
-	Instructions        string
-	ExtraWritableDirs   []string
-	SkillsDirs          []string
-	MCPServers          []MCPServerSpec
-	ApprovalMode        string // "callback" (default) or "suspend"
-	Approver            runtime.Approver
-	Sink                runtime.EventSink
-	RegisterMCP         func(inspector func() []MCPServerInfo)
-	RegisterModeSetter  func(setter func(permission.Mode) error)
-	RegisterSkillLister func(lister func(context.Context) []skill.Meta)
+	SessionID         string
+	Cwd               string
+	Model             string
+	Reasoning         runtime.ReasoningEffort
+	PermissionMode    permission.Mode
+	Instructions      string
+	ExtraWritableDirs []string
+	SkillsDirs        []string
+	MCPServers        []MCPServerSpec
+	ApprovalMode      string // "callback" (default) or "suspend"
+	Approver          runtime.Approver
+	Sink              runtime.EventSink
+	RegisterMCP       func(inspector func() []MCPServerInfo)
 }
 
 type MCPServerSpec struct {
@@ -138,7 +136,7 @@ func (m *MCPServerSpec) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type SessionFactory func(ctx context.Context, cfg SessionParams) (*runtime.Agent, func(), error)
+type SessionFactory func(ctx context.Context, cfg SessionParams) (*axle.Harness, func(), error)
 
 // SessionInfo is one entry returned by session/list.
 type SessionInfo = host.SessionInfo
@@ -159,16 +157,16 @@ type clientCaps struct {
 }
 
 type activeSession struct {
-	mu           sync.Mutex
-	cfg          SessionParams
-	ag           *runtime.Agent
-	cleanup      func()
-	mcpInspector func() []MCPServerInfo
-	modeSetter   func(permission.Mode) error
-	skillLister  func(context.Context) []skill.Meta
-	busy         bool
-	closing      bool
-	runSeq       uint64
-	runCtx       context.Context
-	cancelFn     context.CancelFunc
+	mu               sync.Mutex
+	cfg              SessionParams
+	ag               *axle.Harness
+	cleanup          func()
+	mcpInspector     func() []MCPServerInfo
+	busy             bool
+	closing          bool
+	runSeq           uint64
+	runCtx           context.Context
+	cancelFn         context.CancelFunc
+	runDone          chan struct{}
+	runContextWindow int
 }

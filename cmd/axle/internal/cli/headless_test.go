@@ -18,6 +18,7 @@ import (
 	"github.com/skoowoo/axle/cmd/axle/internal/host"
 	"github.com/skoowoo/axle/permission"
 	"github.com/skoowoo/axle/runtime"
+	"github.com/skoowoo/axle/session/store"
 )
 
 func TestResolveRulesFilePrecedence(t *testing.T) {
@@ -300,7 +301,7 @@ func TestHeadlessTextSinkLevel3RawDiagnostic(t *testing.T) {
 }
 
 func TestHeadlessTextSinkMarkdownTTYvsPipe(t *testing.T) {
-	md := "# Title\n\n- **bold** item with `code`\n"
+	md := "# Title\n\n- **bold** item with `code`\n\n| item | status |\n| --- | --- |\n| table | ok |\n"
 
 	// Non-TTY pipe: pure Markdown, zero ANSI escapes.
 	var pipeOut, pipeErr bytes.Buffer
@@ -324,6 +325,9 @@ func TestHeadlessTextSinkMarkdownTTYvsPipe(t *testing.T) {
 	stripped := ansi.Strip(ttyOut.String())
 	if !strings.Contains(stripped, "Title") || !strings.Contains(stripped, "• bold item with") || !strings.Contains(stripped, "code") {
 		t.Fatalf("expected rendered Markdown on TTY, got %q", stripped)
+	}
+	if !strings.Contains(stripped, "┌") || !strings.Contains(stripped, "table") || strings.Contains(stripped, "| item |") {
+		t.Fatalf("expected rendered Markdown table on TTY, got %q", stripped)
 	}
 	if strings.Contains(stripped, "# Title") || strings.Contains(stripped, "**bold**") {
 		t.Fatalf("expected raw Markdown syntax to be rendered on TTY, got %q", stripped)
@@ -776,15 +780,17 @@ func TestLoadAndRunOutputSchemaValidation(t *testing.T) {
 	sink := newHeadlessTextSinkTo(&stdout, &stderr, 0, "")
 	sink.SetSuppressStdout(true)
 
-	ag, err := runtime.New(
-		runtime.WithSessionStore(runtime.NewEphemeralStore()),
-		runtime.WithLLMProvider(prov),
-		runtime.WithEventSinks(sink),
-	)
+	ag, err := axle.Open(context.Background(), axle.Config{
+		Model:     axle.ModelConfig{LLMProvider: prov},
+		Workspace: axle.WorkspaceConfig{DisableWorkspace: true},
+		Session:   axle.SessionConfig{Store: store.NewMemoryStore()},
+		Sinks:     []runtime.EventSink{sink},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	typed, err := runHeadlessWithSchema(context.Background(), ag, runtime.RunInput{
+	defer ag.Close()
+	typed, err := runHeadlessWithSchema(context.Background(), ag, axle.RunInput{
 		Blocks:    []runtime.ContentBlock{runtime.TextBlock("check")},
 		NoPersist: true,
 	}, raw, resolved)

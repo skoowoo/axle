@@ -388,9 +388,6 @@ func (r *Router) Reload(cfg RouterConfig) {
 	if defaultProv == "" && firstRegistered != "" {
 		defaultProv = firstRegistered
 	}
-	if defaultProv == "" {
-		defaultProv = "deepseek"
-	}
 
 	r.providers = next
 	r.defaultProvider = defaultProv
@@ -425,10 +422,7 @@ func (r *Router) Alias(alias, target string) {
 
 func (r *Router) ID() string { return "router" }
 
-// ResolveLLMProviderID returns the underlying provider ID that handles spec
-// (resolving aliases and default models so thinking-signature attribution stays
-// accurate even for bare or aliased model names).
-func (r *Router) ResolveLLMProviderID(spec string) string {
+func (r *Router) resolveProviderID(spec string) string {
 	p, _, err := r.Resolve(spec)
 	if err != nil || p == nil {
 		return ""
@@ -461,7 +455,7 @@ func (r *Router) Resolve(spec string) (runtime.LLMProvider, string, error) {
 		if len(r.providers) == 0 {
 			return nil, "", &APIError{
 				Provider: provID,
-				Kind:     ErrKindAuth,
+				Kind:     runtime.ErrKindAuth,
 				Message:  "no LLM provider configured (missing API key or base URL)",
 			}
 		}
@@ -469,12 +463,12 @@ func (r *Router) Resolve(spec string) (runtime.LLMProvider, string, error) {
 			if s.ID == provID {
 				return nil, "", &APIError{
 					Provider: provID,
-					Kind:     ErrKindAuth,
+					Kind:     runtime.ErrKindAuth,
 					Message:  fmt.Sprintf("provider %q is not configured (missing API key or base URL)", provID),
 				}
 			}
 		}
-		return nil, "", fmt.Errorf("axle: unknown provider %q (model %q)", provID, spec)
+		return nil, "", fmt.Errorf("llmprovider: unknown provider %q (model %q)", provID, spec)
 	}
 	return p, modelID, nil
 }

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/skoowoo/axle/agsh"
-	"github.com/skoowoo/axle/agsh/audit"
 	"github.com/skoowoo/axle/runtime"
 )
 
@@ -35,9 +34,9 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		if approved {
 			act = "allow"
 		}
-		aud.Log(audit.Event{
+		aud.Log(agsh.AuditEvent{
 			Time:     time.Now().UTC(),
-			Kind:     audit.KindApproval,
+			Kind:     agsh.AuditKindApproval,
 			Cwd:      cwd,
 			Script:   script,
 			Argv:     argv,
@@ -51,14 +50,48 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 	}
 
 	beforeRun := func(ctx context.Context, script, cwd string) (context.Context, error) {
-		if eng == nil || eng.IsReadOnly() || runtime.IsApprovedCall(ctx) {
+		if eng == nil || eng.IsReadOnly() {
 			return ctx, nil
+		}
+		approvedCall := runtime.IsApprovedCall(ctx)
+		plan := eng.EvalScript(script, cwd)
+		if approvedCall {
+			// Bind pre-flight approval strictly to the statically-visible Ask commands
+			// and write redirects in this script, never blindly approving dynamically
+			// expanded runtime commands.
+			if plan.ParseError != "" {
+				return ctx, nil
+			}
+			absDir := cleanDir(cwd)
+			cmdKeys := map[string]bool{}
+			fileKeys := map[string]bool{}
+			for _, c := range plan.Commands {
+				if c.Decision.Action == runtime.PermissionAsk && len(c.Argv) > 0 {
+					cmdKeys[joinCmdKey(absDir, c.Argv)] = true
+				}
+			}
+			for _, r := range plan.Redirects {
+				if !r.Write || r.Decision == nil || r.Decision.Action != runtime.PermissionAsk {
+					continue
+				}
+				target := agsh.ExpandHome(r.Target)
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(absDir, target)
+				}
+				fileKeys[joinFileKey(filepath.Clean(target), agsh.FileWrite)] = true
+			}
+			if len(cmdKeys) == 0 && len(fileKeys) == 0 {
+				return ctx, nil
+			}
+			return context.WithValue(ctx, preApprovedKey{}, &preApprovedSet{
+				commands: cmdKeys,
+				files:    fileKeys,
+			}), nil
 		}
 		app := resolveApprover(ctx)
 		if app == nil {
 			return ctx, nil
 		}
-		plan := eng.EvalScript(script, cwd)
 		if plan.ParseError != "" || plan.HasDynamicCode || plan.Overall != runtime.PermissionAsk {
 			return ctx, nil
 		}
@@ -165,7 +198,7 @@ func NewShellHooks(eng *Engine, fallbackApprover runtime.Approver, aud agsh.Audi
 		approval *runtime.ApprovalInfo,
 		onAudit func(approved bool, reason string),
 	) error {
-		if runtime.IsApprovedCall(ctx) || preApproved {
+		if preApproved {
 			return nil
 		}
 		approveCtx, release, ok := agsh.ForegroundContext(ctx)
